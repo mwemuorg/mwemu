@@ -468,6 +468,7 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
             api_call_log: std::collections::VecDeque::new(),
             instruction_count: 0,
             fault_count: 0,
+            last_exception: None,
             entropy,
             last_error,
             count_read,

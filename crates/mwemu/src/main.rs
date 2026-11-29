@@ -8,13 +8,17 @@ extern crate clap;
 use clap::{App, Arg, ArgMatches};
 use libmwemu::ApiMode;
 use libmwemu::arch::OperatingSystem;
+use libmwemu::debug::crashlog;
 use libmwemu::emu::Emu;
 use libmwemu::emu_aarch64;
 use libmwemu::emu32;
 use libmwemu::emu64;
 use libmwemu::serialization;
+use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::process;
+use std::sync::{Arc, Mutex};
 //use libmwemu::definitions;
 use fast_log::Config;
 use fast_log::appender::{Command, FastLogRecord, RecordFormat};
@@ -25,10 +29,17 @@ use libmwemu::emu::object_handle::file_handle::init_guest_file_system;
 #[cfg(test)]
 mod tests;
 
+struct CrashLog<'a> {
+    directory: &'a str,
+    recent: Arc<Mutex<VecDeque<String>>>,
+}
+
 /// Drop log records emitted by `goblin::*` (Mach-O / ELF / PE parser). It uses
 /// `debug!()` to dump every load command, header, and Ctx — under `-vv` (which
 /// raises our level to TRACE) those drown out our own emulator trace lines.
-struct DropNoisyDepsFilter;
+struct DropNoisyDepsFilter {
+    crash_diagnostics: Option<Arc<Mutex<VecDeque<String>>>>,
+}
 
 impl Filter for DropNoisyDepsFilter {
     fn do_log(&self, record: &log::Record) -> bool {
@@ -55,7 +66,21 @@ impl Filter for DropNoisyDepsFilter {
             "httparse",
             "tokio",
         ];
-        !NOISY.iter().any(|p| m.starts_with(p))
+        if NOISY.iter().any(|p| m.starts_with(p)) {
+            return false;
+        }
+        if record.level() <= log::Level::Warn
+            && let Some(recent) = &self.crash_diagnostics
+        {
+            let message: String = record.args().to_string().chars().take(512).collect();
+            if let Ok(mut recent) = recent.lock() {
+                if recent.len() == 32 {
+                    recent.pop_front();
+                }
+                recent.push_back(format!("{} {message}", record.level()));
+            }
+        }
+        true
     }
 }
 
@@ -138,6 +163,7 @@ fn cli() -> App<'static, 'static> {
         .author("@sha0coder")
         .arg(clap_arg!("filename", "f", "filename", "set the shellcode or binary file.", "FILE"))
         .arg(clap_arg!("dump", "d", "dump", "load from dump.", "FILE"))
+        .arg(clap_arg!("crashlog", "", "crashlog", "save a crash report and radare2 annotations in a new directory on failure or memory-safety findings", "DIR"))
         .arg(clap_arg!("verbose", "v", "verbose", "-v syscalls+api calls, -vv assembly, -vvv reps; default shows only syscalls", multiple: true))
         .arg(clap_arg!("verbose_at", "V", "verbose_at", "enable assembly display from position N (-V N) or between positions (-V N-M)", "RANGE"))
         .arg(clap_arg!("64bits", "6", "64bits", "enable 64bits architecture emulation (rejected for PE32/x86 inputs)"))
@@ -345,7 +371,7 @@ fn main() -> process::ExitCode {
     // tracing
     emu.cfg.trace_mem = matches.is_present("trace_memory");
     emu.cfg.trace_regs = matches.is_present("trace_registers");
-    emu.cfg.trace_calls = matches.is_present("call");
+    emu.cfg.trace_calls = matches.is_present("call") || matches.is_present("crashlog");
 
     if matches.is_present("entropy") {
         emu.cfg.entropy = true;
@@ -739,6 +765,14 @@ fn main() -> process::ExitCode {
             .replace('"', "");
     }
 
+    let crash_log = matches.value_of("crashlog").map(|directory| CrashLog {
+        directory,
+        recent: Arc::new(Mutex::new(VecDeque::new())),
+    });
+    let filter = DropNoisyDepsFilter {
+        crash_diagnostics: crash_log.as_ref().map(|log| Arc::clone(&log.recent)),
+    };
+
     // log to file
     if matches.is_present("log") {
         let filename = matches.value_of("log").expect("log filename is missing");
@@ -752,7 +786,7 @@ fn main() -> process::ExitCode {
                 .format(CustomLogFormat::new())
                 .file(filename)
                 .chan_len(Some(100000))
-                .add_filter(DropNoisyDepsFilter),
+                .add_filter(filter),
         )
         .unwrap();
     } else {
@@ -761,7 +795,7 @@ fn main() -> process::ExitCode {
                 .format(CustomLogFormat::new())
                 .console()
                 .chan_len(Some(100000))
-                .add_filter(DropNoisyDepsFilter),
+                .add_filter(filter),
         )
         .unwrap();
     }
@@ -773,11 +807,21 @@ fn main() -> process::ExitCode {
     // still gets the state dump: once the stack has unwound we own `emu`
     // again and can read it safely (no global pointer to a borrowed `Emu`).
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-        execute(&mut emu, &matches, &filename, target_os)
+        execute(&mut emu, &matches, &filename, target_os, crash_log.as_ref())
     }));
     match outcome {
         Ok(code) => code,
         Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            write_crashlog(
+                &emu,
+                crash_log.as_ref(),
+                Some(&format!("Host panic: {message}")),
+            );
             libmwemu::emu_context::log_emu_state(&emu);
             if emu.cfg.dump_on_exit
                 && let Some(dump_filename) = emu.cfg.dump_filename.as_ref()
@@ -790,11 +834,32 @@ fn main() -> process::ExitCode {
     }
 }
 
+fn write_crashlog(emu: &Emu, crash_log: Option<&CrashLog<'_>>, error: Option<&str>) {
+    let Some(crash_log) = crash_log else {
+        return;
+    };
+    let reason = error
+        .map(str::to_owned)
+        .or_else(|| crashlog::automatic_reason(emu));
+    if let Some(reason) = reason {
+        let directory = crash_log.directory;
+        let diagnostics = crash_log
+            .recent
+            .lock()
+            .map(|recent| recent.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        match crashlog::write(emu, Path::new(directory), &reason, &diagnostics) {
+            Ok(()) => eprintln!("[mwemu] crash report saved in {directory}"),
+            Err(error) => eprintln!("[mwemu] cannot save crash report in '{directory}': {error}"),
+        }
+    }
+}
+
 /// Load the binary and drive it in the mode the command line selected
 /// What a Windows driver exposed after DriverEntry, then the requests the
 /// user asked for (`--ioctl`, `--ioctl-scan`) and every privileged operation
 /// they reached: the summary a BYOVD assessment starts from.
-fn report_windows_driver(emu: &mut Emu, matches: &ArgMatches) {
+fn report_windows_driver(emu: &mut Emu, matches: &ArgMatches) -> Option<String> {
     for d in emu.kernel_devices() {
         println!(
             "device   {:<40} 0x{:x} type 0x{:x} ext {}",
@@ -820,6 +885,7 @@ fn report_windows_driver(emu: &mut Emu, matches: &ArgMatches) {
         println!("privileged (DriverEntry): {}", p.report());
     }
 
+    let mut error = None;
     if let Some(spec) = matches.value_of("ioctl") {
         let mut parts = spec.split(':');
         let code = parts
@@ -864,8 +930,13 @@ fn report_windows_driver(emu: &mut Emu, matches: &ArgMatches) {
                     if !r.unimplemented.is_empty() {
                         println!("unimplemented kernel API: {}", r.unimplemented.join(", "));
                     }
+                    error = r.error;
                 }
-                Err(e) => println!("ioctl 0x{:08x} could not be delivered: {}", code, e),
+                Err(e) => {
+                    let message = format!("ioctl 0x{code:08x} could not be delivered: {e}");
+                    println!("{message}");
+                    error = Some(message);
+                }
             },
             None => println!("--ioctl: cannot parse control code in '{}'", spec),
         }
@@ -885,6 +956,7 @@ fn report_windows_driver(emu: &mut Emu, matches: &ArgMatches) {
             println!("no privileged operation reached from the scanned IOCTLs");
         }
     }
+    error
 }
 
 /// (script, GDB server, kernel module init, or a plain run).
@@ -893,10 +965,12 @@ fn execute(
     matches: &ArgMatches,
     filename: &str,
     target_os: Option<OperatingSystem>,
+    crash_log: Option<&CrashLog<'_>>,
 ) -> process::ExitCode {
     // load code
     if let Err(e) = emu.load_code(filename) {
         eprintln!("[mwemu] load failed: {}", e);
+        write_crashlog(emu, crash_log, Some(&format!("Load failed: {e}")));
         return process::ExitCode::FAILURE;
     }
 
@@ -914,6 +988,7 @@ fn execute(
     let result_ok = init_guest_file_system(emu);
     if result_ok.is_err() {
         log::error!("Cannot initialize file system (see error above).");
+        write_crashlog(emu, crash_log, Some("Cannot initialize guest filesystem"));
         return process::ExitCode::from(1u8);
     }
 
@@ -924,6 +999,11 @@ fn execute(
             Ok(loaded) => loaded,
             Err(error) => {
                 eprintln!("[mwemu] cannot load snapshot '{dump_filename}': {error}");
+                write_crashlog(
+                    emu,
+                    crash_log,
+                    Some(&format!("Cannot load snapshot: {error}")),
+                );
                 return process::ExitCode::FAILURE;
             }
         };
@@ -963,6 +1043,9 @@ fn execute(
             }
             Err(e) => {
                 log::error!("GDB server error: {}", e);
+                write_crashlog(emu, crash_log, Some(&e.to_string()));
+                log::logger().flush();
+                return process::ExitCode::SUCCESS;
             }
         }
 
@@ -975,17 +1058,23 @@ fn execute(
         // stops cleanly when init returns to the pad. Then print whatever the
         // slab ledger caught — this is the point of loading a driver at all.
         if emu.kernel.as_ref().and_then(|k| k.module.init).is_some() {
-            match emu.run_module_init() {
-                Ok(ret) => log::info!("module init returned {} (0 = success)", ret as i64),
-                Err(e) => log::error!("module init error: {}", e),
+            let init = emu.run_module_init();
+            match &init {
+                Ok(ret) => log::info!("module init returned {} (0 = success)", *ret as i64),
+                Err(e) => {
+                    log::error!("module init error: {}", e);
+                    write_crashlog(emu, crash_log, Some(&e.message));
+                }
             }
-            if emu
+            let driver_error = if emu
                 .kernel
                 .as_ref()
                 .is_some_and(|k| k.os == libmwemu::kernel::KernelOs::Windows)
             {
-                report_windows_driver(emu, matches);
-            }
+                report_windows_driver(emu, matches)
+            } else {
+                None
+            };
             let findings = emu.kernel_findings();
             if findings.is_empty() {
                 log::info!("no kernel memory-safety findings after init");
@@ -995,6 +1084,9 @@ fn execute(
                     println!("{}", f.report());
                 }
             }
+            if init.is_ok() {
+                write_crashlog(emu, crash_log, driver_error.as_deref());
+            }
             log::logger().flush();
             return process::ExitCode::SUCCESS;
         }
@@ -1002,13 +1094,6 @@ fn execute(
         // `--handle` was already applied before load_code (Ctrl-C → console must
         // cover the SSDT LdrInitializeThunk init that runs during load).
         let result = emu.run(None);
-
-        // Dump registers/stack like the panic hook — run() returns Err without panicking.
-        if let Err(ref e) = result
-            && e.message != "empty code block"
-        {
-            libmwemu::emu_context::log_emu_state(emu);
-        }
 
         // --memory-guard: check leaks and report all findings
         if emu.cfg.memory_guard {
@@ -1027,15 +1112,18 @@ fn execute(
             }
         }
 
-        log::logger().flush();
         if let Err(e) = result {
-            let msg = e.to_string();
+            write_crashlog(emu, crash_log, Some(&e.message));
             if e.message != "empty code block" {
-                log::error!("{}", msg);
+                libmwemu::emu_context::log_emu_state(emu);
+                log::error!("{e}");
             }
+            log::logger().flush();
             return process::ExitCode::from(1u8);
         }
+        log::logger().flush();
     }
 
+    write_crashlog(emu, crash_log, None);
     process::ExitCode::SUCCESS
 }

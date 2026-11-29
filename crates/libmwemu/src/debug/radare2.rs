@@ -1,6 +1,6 @@
 //! Interactive radare2 access to the live emulator through GDB remote protocol.
 
-use std::io;
+use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -23,6 +23,9 @@ fn run(emu: &mut Emu, address: u64, command: &mut Command) -> io::Result<()> {
         Arch::X86_64 => ("x86", "64"),
         Arch::Aarch64 => ("arm", "64"),
     };
+    let mut annotations = tempfile::NamedTempFile::new()?;
+    super::crashlog::write_live_annotations(emu, annotations.as_file_mut())?;
+    annotations.as_file_mut().flush()?;
     let mut child = command
         .args([
             "-n",
@@ -35,8 +38,10 @@ fn run(emu: &mut Emu, address: u64, command: &mut Command) -> io::Result<()> {
             &format!("0x{address:x}"),
             "-e",
             "dbg.exitkills=false",
-            &format!("gdb://127.0.0.1:{port}"),
         ])
+        .arg("-i")
+        .arg(annotations.path())
+        .arg(format!("gdb://127.0.0.1:{port}"))
         .spawn()?;
 
     let connection = accept_child(&listener, &mut child);
@@ -125,7 +130,7 @@ mod tests {
                 Arch::Aarch64 => "x0",
             };
             let script = format!(
-                "y 4 @ 0x1000; yy @ 0x2000; wx 11223344 @ 0x1000; dr {register}=0x12345678; :detach; q!"
+                "y 4 @ mwemu.stop.pc; yy @ mwemu.map.data.2000; wx 11223344 @ mwemu.stop.pc; dr {register}=0x12345678; :detach; q!"
             );
             let mut command = Command::new("radare2");
             command.args(["-NN", "-q", "-c", &script]);

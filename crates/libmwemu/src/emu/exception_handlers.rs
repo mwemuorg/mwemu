@@ -10,6 +10,7 @@ use rs_header::pe::shared::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
 use serde::{Deserialize, Serialize};
 
 use crate::console::Console;
+use crate::debug::crashlog::GuestException;
 use crate::emu::Emu;
 use crate::exception::handlers::{self, HandlerKind};
 use crate::exception::seh32;
@@ -330,6 +331,7 @@ impl Emu {
 
     fn dispatch_exception(&mut self, ex_type: ExceptionType, mut record: ExceptionRecord) {
         self.fault_count += 1;
+        self.last_exception = Some(GuestException::capture(self, &record, false));
         if let Some(mut hook) = self.hooks.hook_on_exception.take() {
             let handle = hook(self, self.pc(), ex_type);
             self.hooks.hook_on_exception = Some(hook);
@@ -344,7 +346,7 @@ impl Emu {
                 self.pc(),
                 ex_type
             );
-            self.stop();
+            self.stop_with_exception(&record);
             return;
         }
         record.nested = handlers::active_record(self).unwrap_or(0);
@@ -365,7 +367,7 @@ impl Emu {
             return;
         }
         let Some(registration) = seh32::guest_registration(self, self.seh() as u32) else {
-            self.stop();
+            self.stop_with_exception(record);
             return;
         };
         if registration == 0 || registration == EXCEPTION_CHAIN_END {
@@ -377,12 +379,12 @@ impl Emu {
             .read_dword(registration as u64 + size_of::<u32>() as u64)
         else {
             log::error!("unreadable x86 SEH registration at 0x{:x}", self.seh());
-            self.stop();
+            self.stop_with_exception(record);
             return;
         };
         if self.maps.read_dword(registration as u64).is_none() {
             log::error!("invalid x86 SEH registration at 0x{:x}", self.seh());
-            self.stop();
+            self.stop_with_exception(record);
             return;
         }
         if !self.running_script {
@@ -397,6 +399,7 @@ impl Emu {
 
     pub(crate) fn dispatch_unhandled_exception(&mut self, record: &ExceptionRecord) {
         if self.kernel_driver_active() {
+            self.last_exception = Some(GuestException::capture(self, record, true));
             self.kernel_abort(format!(
                 "unhandled exception 0x{:x} at 0x{:x}",
                 record.code, record.address
@@ -411,8 +414,13 @@ impl Emu {
                 record.code,
                 record.address
             );
-            self.stop();
+            self.stop_with_exception(record);
         }
+    }
+
+    pub(crate) fn stop_with_exception(&mut self, record: &ExceptionRecord) {
+        self.last_exception = Some(GuestException::capture(self, record, true));
+        self.stop();
     }
 
     fn call_exception_handler(
@@ -428,7 +436,7 @@ impl Emu {
             .is_none_or(|mem| mem.read_code(address, 1).is_empty())
         {
             log::error!("inaccessible exception handler at 0x{:x}", address);
-            self.stop();
+            self.stop_with_exception(record);
             return;
         }
         handlers::enter_record(self, record, kind, veh_index);

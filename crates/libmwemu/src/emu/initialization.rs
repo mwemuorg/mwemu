@@ -183,6 +183,7 @@ impl Emu {
             is_break_on_api: false,
             instruction_count: 0,
             fault_count: 0,
+            last_exception: None,
             handle_management: HandleManagement::new(),
             library_loaded: false,
             section_handles: HashMap::new(),
