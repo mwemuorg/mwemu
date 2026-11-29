@@ -86,10 +86,16 @@ impl Emu {
         Ok(false)
     }
 
-    pub(crate) fn trace_pre_step_state(&mut self, pos: u64) {
-        if self.cfg.trace_regs && self.cfg.trace_filename.is_some() && pos >= self.cfg.trace_start {
+    pub(super) fn trace_pre_step_state(
+        &mut self,
+        pos: u64,
+        address: u64,
+        size: usize,
+    ) -> Option<crate::emu::trace::InstructionTrace> {
+        let trace = self.trace_file_enabled_at(pos).then(|| {
             self.capture_pre_op();
-        }
+            crate::emu::trace::InstructionTrace::capture(self, pos, address, size)
+        });
 
         if self.cfg.trace_reg {
             for reg in &self.cfg.reg_names {
@@ -104,6 +110,7 @@ impl Emu {
         if self.cfg.trace_string {
             self.trace_string();
         }
+        trace
     }
 
     pub(crate) fn check_runtime_limits(&mut self, pc: u64) -> Option<u64> {

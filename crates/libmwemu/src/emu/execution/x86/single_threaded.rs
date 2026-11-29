@@ -150,7 +150,6 @@ impl Emu {
             || self.cfg.trace_reg
             || self.cfg.trace_flags
             || self.cfg.trace_string;
-        let has_post_trace = self.cfg.inspect || self.cfg.trace_regs;
         let has_execution_breakpoints = self.exp != u64::MAX
             || self.cfg.console2
             || !self.bp.addr.is_empty()
@@ -463,9 +462,11 @@ impl Emu {
                     }
 
                     // --- Pre-instruction tracing ---
-                    if has_pre_trace {
-                        self.trace_pre_step_state(self.pos);
-                    }
+                    let trace = if has_pre_trace {
+                        self.trace_pre_step_state(self.pos, addr, sz)
+                    } else {
+                        None
+                    };
 
                     // --- Pre-instruction hook ---
                     if let Some(mut hook_fn) = self.hooks.hook_on_pre_instruction.take() {
@@ -513,9 +514,10 @@ impl Emu {
                     let emulation_ok =
                         !debug_fault && engine::emulate_instruction(self, &x86_ins, sz, false);
                     self.last_instruction_size = sz;
-                    self.check_api_stop()?;
-
-                    if self.is_running.load(atomic::Ordering::Relaxed) == 0 {
+                    let api_status = self.check_api_stop();
+                    if api_status.is_err() || self.is_running.load(atomic::Ordering::Relaxed) == 0 {
+                        self.trace_post_step_state(trace, decoded);
+                        api_status?;
                         return Ok(self.pc());
                     }
 
@@ -535,19 +537,10 @@ impl Emu {
                     }
 
                     // --- Post-execution tracing ---
-                    if has_post_trace {
-                        if self.cfg.inspect {
-                            self.trace_memory_inspection();
-                        }
-
-                        if self.cfg.trace_regs
-                            && self.cfg.trace_filename.is_some()
-                            && self.pos >= self.cfg.trace_start
-                        {
-                            self.capture_post_op();
-                            self.write_to_trace_file();
-                        }
+                    if self.cfg.inspect {
+                        self.trace_memory_inspection();
                     }
+                    self.trace_post_step_state(trace, decoded);
 
                     // --- Failure handling ---
                     if !emulation_ok {

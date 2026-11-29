@@ -2,11 +2,43 @@ use crate::windows::constants::system::*;
 use std::io::Write as _;
 
 use crate::{
-    emu::Emu,
+    emu::{Emu, decoded_instruction::DecodedInstruction},
     flags::Flags,
     regs_aarch64::{FlagsNZCV, RegsAarch64},
     regs64::Regs64,
 };
+
+pub(super) struct InstructionTrace {
+    position: u64,
+    address: u64,
+    bytes: Vec<u8>,
+}
+
+impl InstructionTrace {
+    pub(super) fn capture(emu: &Emu, position: u64, address: u64, size: usize) -> Self {
+        let mut bytes = Vec::with_capacity(size);
+        let mut cursor = address;
+        while bytes.len() < size {
+            let Some(map) = emu.maps.get_mem_by_addr(cursor) else {
+                break;
+            };
+            let chunk = map.read_code(cursor, size - bytes.len());
+            if chunk.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+            let Some(next) = cursor.checked_add(chunk.len() as u64) else {
+                break;
+            };
+            cursor = next;
+        }
+        Self {
+            position,
+            address,
+            bytes,
+        }
+    }
+}
 
 impl Emu {
     /// Open the trace output file specified in `cfg.trace_filename`.
@@ -54,20 +86,47 @@ impl Emu {
         }
     }
 
-    /// dump the registers and memory write operations to file
+    /// Write the retained instruction and the caller's register snapshots.
+    /// Run loops capture the bytes before execution via `trace_pre_step_state`.
     pub fn write_to_trace_file(&mut self) {
-        let index = self.pos - 1;
-        let pc = self.pc();
+        let decoded = self.last_decoded;
+        let address = decoded.map_or(self.pc(), |_| self.last_decoded_addr);
+        let size = decoded.map_or(0, |instruction| instruction.size());
+        let trace = InstructionTrace::capture(self, self.pos, address, size);
+        self.write_instruction_trace(trace, decoded);
+    }
 
-        let (instruction_size, instruction_bytes, output) = if let Some(decoded) = self.last_decoded
-        {
-            let sz = decoded.size();
-            let bytes = self.maps.read_bytes(pc, sz).to_vec();
-            let out = self.format_instruction(&decoded);
-            (sz, bytes, out)
-        } else {
-            (0, vec![], String::from("???"))
-        };
+    #[inline]
+    pub(super) fn trace_post_step_state(
+        &mut self,
+        trace: Option<InstructionTrace>,
+        decoded: Option<DecodedInstruction>,
+    ) {
+        if let Some(trace) = trace {
+            self.capture_post_op();
+            self.write_instruction_trace(trace, decoded);
+        }
+    }
+
+    fn write_instruction_trace(
+        &mut self,
+        trace: InstructionTrace,
+        decoded: Option<DecodedInstruction>,
+    ) {
+        let index = trace.position;
+        let address = trace.address;
+        let size = decoded.map_or(0, |instruction| instruction.size());
+        let output = decoded.map_or_else(
+            || "???".into(),
+            |instruction| self.format_instruction(&instruction),
+        );
+        let bytes = trace
+            .bytes
+            .iter()
+            .take(size)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
 
         let mut comments = String::new();
 
@@ -81,9 +140,6 @@ impl Emu {
                 writeln!(
                     trace_file,
                     r#""{index}","{address:016X}","{bytes}","{disassembly}","{registers}","","{flags}""#,
-                    index = index + 1,
-                    address = pc,
-                    bytes = instruction_bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
                     disassembly = output,
                     registers = registers,
                     flags = flags,
@@ -99,7 +155,7 @@ impl Emu {
         let pre_op_regs = self.pre_op_regs();
         let post_op_regs = self.post_op_regs();
         let mut registers = String::new();
-        if self.pos == self.cfg.trace_start || index == 0 {
+        if index == self.cfg.trace_start || index == 1 {
             registers = format!(
                 "{} rax: {:x}-> {:x}",
                 registers, pre_op_regs.rax, post_op_regs.rax
@@ -171,7 +227,7 @@ impl Emu {
         let mut flags = String::new();
         let pre_op_flags = self.pre_op_flags();
         let post_op_flags = self.post_op_flags();
-        if index == 0 {
+        if index == 1 {
             flags = format!(
                 "rflags: {:x}-> {:x}",
                 pre_op_flags.dump(),
@@ -198,18 +254,10 @@ impl Emu {
             );
         }
 
-        let trace_address = pre_op_regs.rip;
         let registers = format!("{} {}", registers, flags);
-        let bytes = instruction_bytes
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<Vec<_>>()
-            .join(" ");
 
         log::trace!(
             r#"trace: "{index}","{address:016X}","{bytes}","{disassembly}","{registers}","{memory}","{comments}""#,
-            index = index + 1,
-            address = trace_address,
             bytes = bytes,
             disassembly = output,
             registers = registers,
@@ -221,8 +269,6 @@ impl Emu {
             writeln!(
                 trace_file,
                 r#""{index}","{address:016X}","{bytes}","{disassembly}","{registers}","{memory}","{comments}""#,
-                index = index + 1,
-                address = trace_address,
                 bytes = bytes,
                 disassembly = output,
                 registers = registers,
@@ -332,5 +378,137 @@ impl Emu {
             s,
             bytes
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::{Arch, OperatingSystem};
+    use crate::maps::mem64::Permission;
+    use crate::threading::context::ThreadContext;
+
+    const ENTRY: u64 = 0x1fff;
+
+    fn setup(arch: Arch, scheduled: bool) -> Emu {
+        let mut emu = Emu::new(arch);
+        emu.set_os(OperatingSystem::Linux);
+        if scheduled {
+            let mut thread = ThreadContext::new(0x1001, arch);
+            thread.suspended = true;
+            emu.threads.push(thread);
+            emu.enable_threading(true);
+        }
+        emu
+    }
+
+    fn run_trace(
+        emu: &mut Emu,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<csv::StringRecord>, Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let filename = directory.path().join("trace.csv");
+        emu.set_pc(start);
+        emu.cfg.trace_regs = true;
+        emu.cfg.trace_filename = Some(filename.to_string_lossy().into_owned());
+        emu.open_trace_file();
+        emu.run(end)?;
+        emu.trace_file = None;
+        Ok(csv::Reader::from_path(filename)?
+            .into_records()
+            .collect::<Result<_, _>>()?)
+    }
+
+    #[test]
+    fn instruction_trace_keeps_taken_branch_at_source() -> Result<(), Box<dyn std::error::Error>> {
+        for scheduled in [false, true] {
+            for arch in [Arch::X86, Arch::X86_64] {
+                let mut emu = setup(arch, scheduled);
+                // The jmp instruction straddles two execute-only maps.
+                for (name, address, bytes) in [
+                    ("source", ENTRY, &[0xeb][..]),
+                    (
+                        "target",
+                        ENTRY + 1,
+                        &[0x02, 0x90, 0x90, 0x31, 0xc0, 0x90][..],
+                    ),
+                ] {
+                    let map = emu.maps.create_map(
+                        name,
+                        address,
+                        bytes.len() as u64,
+                        Permission::READ_WRITE_EXECUTE,
+                    )?;
+                    map.write_bytes(address, bytes);
+                    map.set_permission(Permission::EXECUTE);
+                }
+                let rows = run_trace(&mut emu, ENTRY, Some(ENTRY + 6))?;
+                assert_eq!(rows.len(), 2, "{arch:?}, scheduled={scheduled}");
+                assert_eq!(rows[0].get(1), Some("0000000000001FFF"));
+                assert_eq!(rows[0].get(2), Some("eb 02"));
+                assert!(rows[0][3].starts_with("jmp"));
+                assert_eq!(rows[1].get(1), Some("0000000000002003"));
+                assert_eq!(rows[1].get(2), Some("31 c0"));
+            }
+
+            // b +8, nop, mov x0, #0, nop.
+            let mut emu = setup(Arch::Aarch64, scheduled);
+            let bytes = [
+                0x02, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0x00, 0x00, 0x80, 0xd2, 0x1f, 0x20,
+                0x03, 0xd5,
+            ];
+            emu.maps
+                .create_map("code", 0x1000, 16, Permission::READ_WRITE_EXECUTE)?;
+            assert!(emu.maps.write_bytes(0x1000, &bytes));
+            let rows = run_trace(&mut emu, 0x1000, Some(0x100c))?;
+            assert_eq!(rows.len(), 2, "AArch64, scheduled={scheduled}");
+            assert_eq!(rows[0].get(1), Some("0000000000001000"));
+            assert_eq!(rows[0].get(2), Some("02 00 00 14"));
+            assert!(rows[0][3].starts_with("b "));
+            assert_eq!(rows[1].get(1), Some("0000000000001008"));
+            assert_eq!(rows[1].get(2), Some("00 00 80 d2"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn instruction_trace_keeps_bytes_before_self_write() -> Result<(), Box<dyn std::error::Error>> {
+        for scheduled in [false, true] {
+            let mut emu = setup(Arch::X86_64, scheduled);
+            emu.maps
+                .create_map("code", 0x1000, 16, Permission::READ_WRITE_EXECUTE)?;
+            // mov byte ptr [rip-7], 0x90 overwrites its own first byte.
+            assert!(
+                emu.maps
+                    .write_bytes(0x1000, &[0xc6, 0x05, 0xf9, 0xff, 0xff, 0xff, 0x90])
+            );
+            let rows = run_trace(&mut emu, 0x1000, Some(0x1007))?;
+            assert_eq!(emu.maps.read_byte(0x1000), Some(0x90));
+            assert_eq!(rows.len(), 1, "scheduled={scheduled}");
+            assert_eq!(rows[0].get(2), Some("c6 05 f9 ff ff ff 90"));
+            assert!(rows[0][3].starts_with("mov"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn instruction_trace_records_the_terminating_syscall() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for scheduled in [false, true] {
+            let mut emu = setup(Arch::X86_64, scheduled);
+            emu.maps
+                .create_map("code", 0x1000, 16, Permission::READ_WRITE_EXECUTE)?;
+            assert!(emu.maps.write_bytes(0x1000, &[0x31, 0xff, 0x0f, 0x05]));
+            emu.regs_mut().rax = 60; // Linux exit.
+            emu.cfg.trace_start = 2;
+            let rows = run_trace(&mut emu, 0x1000, None)?;
+            assert!(emu.process_terminated);
+            assert_eq!(rows.len(), 1, "scheduled={scheduled}");
+            assert_eq!(rows[0].get(0), Some("2"));
+            assert_eq!(rows[0].get(1), Some("0000000000001002"));
+            assert_eq!(rows[0].get(2), Some("0f 05"));
+        }
+        Ok(())
     }
 }

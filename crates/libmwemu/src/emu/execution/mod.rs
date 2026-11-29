@@ -74,15 +74,15 @@ impl Emu {
     }
 
     #[inline]
-    fn needs_trace_file_instruction(&self) -> bool {
-        self.cfg.trace_regs && self.cfg.trace_filename.is_some() && self.pos >= self.cfg.trace_start
+    fn trace_file_enabled_at(&self, pos: u64) -> bool {
+        self.cfg.trace_regs && self.cfg.trace_filename.is_some() && pos >= self.cfg.trace_start
     }
 
     #[inline]
     pub(crate) fn needs_decoded_instruction_for_observers(&self) -> bool {
         self.hooks.hook_on_pre_instruction.is_some()
             || self.hooks.hook_on_post_instruction.is_some()
-            || self.needs_trace_file_instruction()
+            || self.trace_file_enabled_at(self.pos)
             || self.cfg.verbose >= 2
     }
 
@@ -200,6 +200,19 @@ impl Emu {
     fn select_runnable_thread(&mut self) -> bool {
         ThreadScheduler::schedule_next_thread(self);
         self.threads[self.current_thread_id].is_runnable(self.tick)
+    }
+
+    fn trace_scheduled_step(&mut self, next_pos: u64, address: u64, size: usize) -> bool {
+        let trace = self.trace_pre_step_state(next_pos, address, size);
+        if trace.is_some() {
+            // A step can stop before decoding, including on an exit-position limit.
+            self.clear_last_decoded_instruction();
+        }
+        let result = self.step_scheduled_thread();
+        if trace.is_some() && self.last_decoded_addr == address && self.last_decoded.is_some() {
+            self.trace_post_step_state(trace, self.last_decoded);
+        }
+        result
     }
 
     fn step_scheduled_thread(&mut self) -> bool {
