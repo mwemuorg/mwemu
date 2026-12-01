@@ -446,7 +446,7 @@ impl Frame {
         };
         if disposition != search {
             log::error!("unsupported exception disposition 0x{:x}", disposition);
-            emu.stop();
+            emu.stop_with_exception(&record);
         } else if kind == HandlerKind::Veh.as_u32() {
             emu.dispatch_vectored_exception(&record, next_veh);
         } else if is_seh {
@@ -457,7 +457,7 @@ impl Frame {
                 record.code,
                 record.address
             );
-            emu.stop();
+            emu.stop_with_exception(&record);
         }
     }
 }

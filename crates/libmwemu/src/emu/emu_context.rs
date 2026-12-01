@@ -6,7 +6,7 @@ use crate::emu::decoded_instruction::DecodedInstruction;
 /// Format a decoded instruction read-only (with a throwaway formatter), so we
 /// don't need `&mut Emu` just to render one line. Used by the panic-time state
 /// dump; the per-call formatter allocation is irrelevant on that path.
-fn format_decoded(decoded: &DecodedInstruction) -> String {
+pub(crate) fn format_decoded(decoded: &DecodedInstruction) -> String {
     match decoded {
         DecodedInstruction::X86(ins) => {
             use iced_x86::{Formatter as _, IntelFormatter};

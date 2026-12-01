@@ -98,6 +98,8 @@ Kernel initialization enables `kernel_guard`. Instrumented x86 and AArch64 acces
 
 Findings retain the instruction, address, access size, and available allocation provenance. Repeated findings with the same kind, instruction, and object increase a hit count. Poison-only findings may have no original object identity. Freed memory can remain readable after a report, but later faults or invalid control flow can still stop the run.
 
+Use `--crashlog <new-directory>` to save these findings with flags for their instruction, object, allocation, and free sites. See [Crash reports and radare2 annotations](CRASHLOG.md).
+
 Call `kernel_check_leaks()` explicitly after the intended cleanup and exit paths. It reports all remaining tracked allocations, so running it before cleanup can include objects that are still intentionally live. `kernel_set_fail_alloc(Some(index))` makes one allocation attempt return null. The index is zero-based. `kernel_alloc_count()` exposes the attempt count, and `None` disables injection.
 
 ## Deferred callbacks

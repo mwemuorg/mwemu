@@ -162,6 +162,11 @@ Use `r2` to open the installed radare2 at the current program counter, or
 to its GDB remote server over an ephemeral localhost port. No memory dump is
 written to disk, and all mapped guest memory is available through the connection.
 
+The live session loads flags and comments for the current stop, maps, recent
+resolved calls, and findings. Run `crashlog <new-directory>` at the mwemu prompt
+to save the annotations and matching JSON report. See [Crash reports and radare2
+annotations](CRASHLOG.md).
+
 Reads and writes operate on the live emulator. For example, inside radare2:
 
 ```text
