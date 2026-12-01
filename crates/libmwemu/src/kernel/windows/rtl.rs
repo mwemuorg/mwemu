@@ -275,7 +275,16 @@ pub const fn handlers() -> HandlerRegistry {
         | "RtlQueryFeatureConfigurationChangeStamp"
         | "RtlRegisterFeatureConfigurationChangeNotification"
         | "RtlUnregisterFeatureConfigurationChangeNotification"
-        | "RtlNotifyFeatureUsage" => feature_configuration_stub,
+        | "RtlNotifyFeatureUsage"
+        | "RtlRecordFeatureUsage"
+        | "RtlRegisterFeatureUsageProvider"
+        | "RtlArmFeatureUsageProviderFlushNotification" => feature_configuration_stub,
+        "RtlComputeCrc32" => RtlComputeCrc32,
+        "RtlCreateUnicodeString" => RtlCreateUnicodeString,
+        "RtlGetNtSystemRoot" => RtlGetNtSystemRoot,
+        "RtlGetPersistedStateLocation" => RtlGetPersistedStateLocation,
+        "RtlCheckTokenMembership" | "RtlCheckTokenMembershipEx" => RtlCheckTokenMembership,
+        "RtlRunOnceExecuteOnce" => RtlRunOnceExecuteOnce,
         "RtlIsGenericTableEmptyAvl" | "RtlIsGenericTableEmpty" => return_one,
         "RtlInitializeGenericTableAvl" | "RtlInitializeGenericTable" => table_initialize_stub,
         // RtlInsertElementGenericTableAvl(Table, Buffer, BufferSize, *NewElement)
@@ -1559,4 +1568,94 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 fn initialize_counted_string(emu: &mut Emu, symbol: &str) {
     ntdll::dispatch_counted_string(symbol, "ntoskrnl", emu);
+}
+
+fn RtlComputeCrc32(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let mut crc = api_try!(emu, call.arg(emu, 0)) as u32;
+    let buf = api_try!(emu, call.arg(emu, 1));
+    let len = api_try!(emu, call.arg(emu, 2)) as usize;
+    if buf != 0 && len > 0 {
+        let data = emu.maps.read_bytes(buf, len.min(0x10000));
+        for &b in data.as_ref() {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+    }
+    call.set_return(emu, crc as u64);
+}
+
+fn RtlCreateUnicodeString(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let dest = api_try!(emu, call.arg(emu, 0));
+    let src = api_try!(emu, call.arg(emu, 1));
+    let s = emu.maps.read_wide_string(src);
+    let byte_len = (s.encode_utf16().count() + 1) * 2;
+    let buf = emu.kernel_alloc(
+        Region::Slab,
+        byte_len as u64,
+        "unicode-string",
+        "RtlCreateUnicodeString",
+        true,
+    );
+    if buf == 0 {
+        call.set_return(emu, 0);
+        return;
+    }
+    emu.maps.write_wide_string(buf, &s);
+    let data_len = byte_len - 2;
+    emu.maps.write_word(dest, data_len as u16);
+    emu.maps.write_word(dest + 2, byte_len as u16);
+    emu.maps.write_qword(dest + 8, buf);
+    call.set_return(emu, 1);
+}
+
+fn RtlGetNtSystemRoot(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let root = r"C:\Windows";
+    let buf = emu.kernel_alloc(Region::Slab, 128, "system-root", "RtlGetNtSystemRoot", true);
+    emu.maps.write_wide_string(buf, root);
+    call.set_return(emu, buf);
+}
+
+fn RtlGetPersistedStateLocation(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    call.set_return(emu, STATUS_NOT_FOUND);
+}
+
+fn RtlCheckTokenMembership(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let result_ptr = api_try!(emu, call.arg(emu, 2));
+    if result_ptr != 0 {
+        emu.maps.write_byte(result_ptr, 1);
+    }
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn RtlRunOnceExecuteOnce(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let run_once = api_try!(emu, call.arg(emu, 0));
+    let init_fn = api_try!(emu, call.arg(emu, 1));
+    let val = emu.maps.read_qword(run_once).unwrap_or(0);
+    if val & 1 != 0 {
+        call.set_return(emu, STATUS_SUCCESS);
+        return;
+    }
+    emu.maps.write_qword(run_once, 1);
+    if init_fn != 0 {
+        let param = api_try!(emu, call.arg(emu, 2));
+        let ctx = api_try!(emu, call.arg(emu, 3));
+        emu.kernel_defer(crate::kernel::DeferredCall {
+            kind: "run_once".to_string(),
+            func: init_fn,
+            args: vec![run_once, param, ctx],
+        });
+    }
+    call.set_return(emu, STATUS_SUCCESS);
 }

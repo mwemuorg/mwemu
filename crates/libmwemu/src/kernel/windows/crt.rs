@@ -523,6 +523,10 @@ pub const fn handlers() -> HandlerRegistry {
         "_wtoi" | "_wtol" | "_wtoi64" | "wcstol" | "wcstoul" | "_wcstoui64" | "_wcstoi64"
         | "wcstoll" | "wcstoull" => _wtoi,
         "mbstowcs" | "wcstombs" => mbstowcs,
+        "wcsspn" | "wcscspn" => wcsspn,
+
+        // --- scanf family ------------------------------------------------------------------
+        "swscanf" | "swscanf_s" | "sscanf" | "sscanf_s" | "_snscanf" | "_snwscanf" => scanf_stub,
 
         // --- printf family -----------------------------------------------------------------
         "sprintf" | "_snprintf" | "sprintf_s" | "_snprintf_s" => sprintf,
@@ -1188,6 +1192,23 @@ fn mbstowcs(emu: &mut Emu, symbol: &str) {
         }
         call.set_return(emu, s.len() as u64);
     }
+}
+
+fn wcsspn(emu: &mut Emu, symbol: &str) {
+    let call = WinApi(Stdcall);
+    let s = emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 0)));
+    let accept = emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 1)));
+    let n = if symbol == "wcsspn" {
+        s.chars().take_while(|c| accept.contains(*c)).count()
+    } else {
+        s.chars().take_while(|c| !accept.contains(*c)).count()
+    };
+    call.set_return(emu, n as u64);
+}
+
+fn scanf_stub(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    call.set_return(emu, 0);
 }
 
 fn sprintf(emu: &mut Emu, symbol: &str) {

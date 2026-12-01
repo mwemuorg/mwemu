@@ -303,7 +303,17 @@ pub const fn handlers() -> HandlerRegistry {
         "ZwReadFile" => ZwReadFile,
         "ZwWriteFile" => ZwWriteFile,
         // ZwQueryInformationFile(Handle, IoStatus, Info, Length, Class)
-        "ZwQueryInformationFile" => ZwQueryInformationFile,
+        "ZwQueryInformationFile" | "NtQueryInformationFile" => ZwQueryInformationFile,
+        "ZwQueryInformationByName" => ZwQueryInformationByName,
+        "ZwDuplicateObject" => ZwDuplicateObject,
+        "ZwFreeVirtualMemory" => ZwFreeVirtualMemory,
+        "ZwQueryInformationProcess" | "NtQueryInformationProcess" => ZwQueryInformationProcess,
+        "ZwSetInformationProcess" | "NtSetInformationProcess" => ZwSetInformationProcess,
+        "ZwQueryInformationToken" | "NtQueryInformationToken" => ZwQueryInformationToken,
+        "ZwQuerySection" | "NtQuerySection" => ZwQuerySection,
+        "ZwQuerySecurityObject" | "NtQuerySecurityObject" => ZwQuerySecurityObject,
+        "ZwSetSecurityObject" | "NtSetSecurityObject" => ZwSetSecurityObject,
+        "ZwUnmapViewOfSection" | "NtUnmapViewOfSection" => ZwUnmapViewOfSection,
         // ZwQuerySystemInformation(Class, Buffer, Length, *ReturnLength)
         "ZwQuerySystemInformation" | "NtQuerySystemInformation" | "ZwQuerySystemInformationEx" => ZwQuerySystemInformation,
 
@@ -499,6 +509,12 @@ pub const fn handlers() -> HandlerRegistry {
         | "KdDeregisterPowerHandler"
         | "KdPowerTransition" => debugger_stub,
         "NtBuildNumber" => NtBuildNumber,
+
+        // --- misc system ------------------------------------------------------------------
+        "VerSetConditionMask" => VerSetConditionMask,
+        "LdrResFindResource"
+        | "LdrResFindResourceDirectory"
+        | "LdrResSearchResource" => LdrResSearchResource,
     }
 }
 
@@ -1346,4 +1362,126 @@ fn debugger_stub(emu: &mut Emu, symbol: &str) {
 fn NtBuildNumber(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     call.set_return(emu, NT_BUILD_NUMBER as u64);
+}
+
+fn ZwQueryInformationByName(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let iosb = api_try!(emu, call.arg(emu, 1));
+    let info = api_try!(emu, call.arg(emu, 2));
+    let len = api_try!(emu, call.arg(emu, 3));
+    if info != 0 && len != 0 {
+        emu.maps
+            .write_bytes(info, &vec![0u8; len.min(0x1000) as usize]);
+    }
+    write_iosb(emu, iosb, 0, len);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwDuplicateObject(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let target_handle_ptr = api_try!(emu, call.arg(emu, 3));
+    let src_handle = api_try!(emu, call.arg(emu, 1));
+    let h = new_handle(emu, format!("dup 0x{:x}", src_handle));
+    write_out_qword(emu, target_handle_ptr, h);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwFreeVirtualMemory(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwQueryInformationProcess(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let info = api_try!(emu, call.arg(emu, 2));
+    let len = api_try!(emu, call.arg(emu, 3));
+    let ret_len = api_try!(emu, call.arg(emu, 4));
+    if info != 0 && len != 0 {
+        emu.maps
+            .write_bytes(info, &vec![0u8; len.min(0x1000) as usize]);
+    }
+    write_out_dword(emu, ret_len, len.min(0x1000) as u32);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwSetInformationProcess(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwQueryInformationToken(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let info = api_try!(emu, call.arg(emu, 2));
+    let len = api_try!(emu, call.arg(emu, 3));
+    let ret_len = api_try!(emu, call.arg(emu, 4));
+    if info != 0 && len != 0 {
+        emu.maps
+            .write_bytes(info, &vec![0u8; len.min(0x1000) as usize]);
+    }
+    write_out_dword(emu, ret_len, len.min(0x1000) as u32);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwQuerySection(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let info = api_try!(emu, call.arg(emu, 2));
+    let len = api_try!(emu, call.arg(emu, 3));
+    let ret_len = api_try!(emu, call.arg(emu, 4));
+    if info != 0 && len != 0 {
+        emu.maps
+            .write_bytes(info, &vec![0u8; len.min(0x1000) as usize]);
+    }
+    write_out_dword(emu, ret_len, len.min(0x1000) as u32);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwQuerySecurityObject(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let info = api_try!(emu, call.arg(emu, 2));
+    let len = api_try!(emu, call.arg(emu, 3));
+    let ret_len = api_try!(emu, call.arg(emu, 4));
+    if info != 0 && len != 0 {
+        emu.maps
+            .write_bytes(info, &vec![0u8; len.min(0x1000) as usize]);
+    }
+    write_out_dword(emu, ret_len, len.min(0x1000) as u32);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwSetSecurityObject(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn ZwUnmapViewOfSection(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    call.set_return(emu, STATUS_SUCCESS);
+}
+
+fn VerSetConditionMask(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    let mask = api_try!(emu, call.arg(emu, 0));
+    let type_mask = api_try!(emu, call.arg(emu, 1));
+    let condition = api_try!(emu, call.arg(emu, 2));
+    let shift = match type_mask {
+        0x01 => 0,  // VER_MINORVERSION
+        0x02 => 3,  // VER_MAJORVERSION
+        0x04 => 6,  // VER_BUILDNUMBER
+        0x08 => 9,  // VER_PLATFORMID
+        0x10 => 12, // VER_SERVICEPACKMINOR
+        0x20 => 15, // VER_SERVICEPACKMAJOR
+        0x40 => 18, // VER_SUITENAME
+        0x80 => 21, // VER_PRODUCT_TYPE
+        _ => {
+            call.set_return(emu, mask);
+            return;
+        }
+    };
+    let result = (mask & !(7u64 << shift)) | ((condition & 7) << shift);
+    call.set_return(emu, result);
+}
+
+fn LdrResSearchResource(emu: &mut Emu, _symbol: &str) {
+    let call = WinApi(Stdcall);
+    call.set_return(emu, STATUS_NOT_FOUND);
 }

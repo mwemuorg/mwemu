@@ -38,6 +38,9 @@ fn run(emu: &mut Emu, address: u64, command: &mut Command) -> io::Result<()> {
             &format!("0x{address:x}"),
             "-e",
             "dbg.exitkills=false",
+            "-e",
+            "cfg.fortunes=false",
+            &format!("gdb://127.0.0.1:{port}"),
         ])
         .arg("-i")
         .arg(annotations.path())
