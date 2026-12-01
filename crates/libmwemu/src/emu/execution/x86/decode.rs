@@ -8,7 +8,7 @@ use crate::windows::constants::memory::BLOCK_LEN;
 
 use super::assert_x86_arch;
 
-const MAX_X86_INSTRUCTION_LEN: usize = 15;
+pub(super) const MAX_X86_INSTRUCTION_LEN: usize = 15;
 
 /// x86-family cache fill. Performs the cache hit/miss check, reads a block
 /// of code from the maps, and inserts the decoded instructions into the
