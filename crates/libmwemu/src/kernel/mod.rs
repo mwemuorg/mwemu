@@ -822,8 +822,14 @@ impl Emu {
             {
                 kernel.unimplemented.push(symbol.clone());
             }
-            if os == KernelOs::Windows {
+            if os == KernelOs::Windows && !self.cfg.skip_unimplemented {
                 policy::unsupported(self, "windows-kernel", &symbol, addr);
+            } else if os == KernelOs::Windows {
+                log::warn!(
+                    "kernel API {} is not implemented — returning 0 and continuing",
+                    symbol
+                );
+                self.regs_mut().rax = 0;
             } else {
                 log::warn!(
                     "kernel API {} is not implemented — returning 0 and continuing",

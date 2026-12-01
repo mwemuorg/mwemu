@@ -442,6 +442,7 @@ impl Emu {
                         self.maps
                             .write_qword(irp + IRP_SYSTEM_BUFFER, system_buffer);
                         self.maps.write_qword(irp + IRP_USER_BUFFER, user_out);
+                        self.maps.write_qword(sl + IOSL_IOCTL_TYPE3_INPUT, user_in);
                         self.maps.write_dword(
                             irp + IRP_FLAGS,
                             IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION,

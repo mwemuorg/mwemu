@@ -187,6 +187,8 @@ pub const fn handlers() -> HandlerRegistry {
         | "IoGetDeviceAttachmentBaseRef" => device_stack_stub,
         "IoAttachDeviceToDeviceStackSafe" => IoAttachDeviceToDeviceStackSafe,
         "IoAttachDevice" => IoAttachDevice,
+        "IoRegisterShutdownNotification"
+        | "IoRegisterLastChanceShutdownNotification" => return_zero,
         "IoDetachDevice"
         | "IoStartPacket"
         | "IoStartNextPacket"

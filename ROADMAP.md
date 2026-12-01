@@ -12,8 +12,6 @@
 - invlpg, wbinvd, invd, clts, lfence-style serialisation: no-ops.
 - xsetbv, rdtscp, rdpid, monitor/mwait: trivial.
 
-
-
-
+test tests::loaders::pe::ssdt::win11_ssdt_executes_enigma_entry ... FAILED
 
 
