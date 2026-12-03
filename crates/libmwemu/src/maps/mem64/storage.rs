@@ -1,5 +1,6 @@
 use crate::maps::mem64::Mem64;
 use crate::maps::shared::{SharedStorage, SharedView};
+use crate::maps::writes::{WriteData, WriteOrigin};
 use std::borrow::Cow;
 
 impl Mem64 {
@@ -46,12 +47,19 @@ impl Mem64 {
     }
 
     pub(crate) fn write_backing(&mut self, offset: usize, bytes: &[u8]) {
+        self.update_backing(offset, bytes.len(), WriteData::Bytes(bytes));
+    }
+
+    pub(super) fn update_backing(&mut self, offset: usize, len: usize, update: WriteData<'_>) {
+        if len == 0 {
+            return;
+        }
+        let origin = WriteOrigin::Mapped(self.base_addr + offset as u64);
         if let (Some(view), Some(shared)) = (self.view, &self.shared) {
-            shared.bytes.borrow_mut()[view.offset + offset..view.offset + offset + bytes.len()]
-                .copy_from_slice(bytes);
-            shared.mark_written();
+            shared.write(view.offset + offset, len, update, origin);
         } else {
-            self.mem[offset..offset + bytes.len()].copy_from_slice(bytes);
+            self.private_writes
+                .write(&mut self.mem[offset..offset + len], offset, update, origin);
         }
     }
 }

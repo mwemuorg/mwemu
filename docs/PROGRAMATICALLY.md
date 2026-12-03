@@ -56,3 +56,25 @@ but run(0) means forever.
 
 you can build a program that decrypt stuff by emulating malwares's decryption functions.
 
+## Observing memory writes
+
+Call `emu.maps.observe_writes()` after loading the guest to observe subsequent writes. Each cursor reads the same history independently. Reading it leaves the instruction cache and file synchronization state intact.
+
+```rust
+let mut cursor = emu.maps.observe_writes();
+// Run a step or another bounded interval here.
+let batch = cursor.read();
+if batch.missed != 0 {
+    println!("missed {} writes", batch.missed);
+}
+for write in batch.writes {
+    println!("{}: {:?} + {} bytes, changed={}", write.generation, write.backing, write.len, write.changed);
+}
+```
+
+Each event describes the committed byte range in its backing store. Writes through two views of the same bytes have the same backing ID and offset. A mapped write records the guest address even when an API handler issued it. A same-value store has `changed == false`. Linux file synchronization reports the spans whose bytes changed. A denied or empty write produces no event. A successful write across two maps produces an event for each backing span.
+
+To correlate a write with execution through another view, resolve the instruction address with `cursor.location(&emu.maps, pc)` in an instruction hook and call `write.overlaps(location, instruction_len)`. Split an instruction that spans two maps at the boundary. Events contain metadata. To capture the bytes at a particular step, read them before resuming the guest.
+
+The history retains the latest `MemoryWriteCursor::CAPACITY` events. A reader that falls behind receives the retained events and an exact count in `missed`. The last cursor's drop releases the history. Observers follow guest process switches and successful Linux `exec` calls. Host clones and restored snapshots start without observers. Map creation, host backing replacement and unmapping are lifecycle operations and do not generate write events.
+

@@ -132,6 +132,57 @@ fn host_write_from_hook_is_executed() {
     assert_eq!(emu.regs().get_eax(), 2, "host write rewrote the stub");
 }
 
+#[test]
+fn observing_a_write_through_an_alias_keeps_the_executable_view_coherent() {
+    use crate::maps::mem64::Permission;
+    use crate::maps::virtual_memory::PAGE_SIZE;
+    use crate::maps::writes::WriteOrigin;
+
+    const EXEC: u64 = 0x4000_0000;
+    const WRITER: u64 = 0x5000_0000;
+    let mut emu = emu64();
+    emu.load_code_bytes(&[0xff, 0xd3, 0xff, 0xd3, 0xf4])
+        .unwrap(); // call rbx twice, then hlt
+    let second_call = emu.pc() + 2;
+    let store = emu
+        .maps
+        .create_shared_storage(vec![0; PAGE_SIZE as usize])
+        .unwrap();
+    emu.maps
+        .create_shared_view("exec", EXEC, PAGE_SIZE, store, 0, Permission::READ_EXECUTE)
+        .unwrap();
+    emu.maps
+        .create_shared_view(
+            "writer",
+            WRITER,
+            PAGE_SIZE,
+            store,
+            0,
+            Permission::READ_WRITE,
+        )
+        .unwrap();
+    emu.maps.write_bytes(WRITER, &stub(1));
+    emu.regs_mut().rbx = EXEC;
+    let mut cursor = emu.maps.observe_writes();
+    emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
+        if pc == second_call {
+            assert_eq!(emu.regs().get_eax(), 1);
+            cursor.read();
+            assert!(emu.maps.write_byte(WRITER + 1, 2));
+            let writes = cursor.read().writes;
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].origin, WriteOrigin::Mapped(WRITER + 1));
+            let instruction = cursor.location(&emu.maps, EXEC).unwrap();
+            assert!(writes[0].overlaps(instruction, 5)); // mov eax, imm32
+            let next_instruction = cursor.location(&emu.maps, EXEC + 5).unwrap();
+            assert!(!writes[0].overlaps(next_instruction, 1));
+        }
+        true
+    });
+    emu.run(None).unwrap();
+    assert_eq!(emu.regs().get_eax(), 2);
+}
+
 /// Two blocks in a page whose index ends in 0xffff used to probe past the end
 /// of the cache-entry table (index out of bounds panic).
 #[test]

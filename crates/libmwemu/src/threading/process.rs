@@ -264,6 +264,7 @@ impl Emu {
         mem::swap(&mut self.cfg.arch, &mut frame.arch);
         mem::swap(&mut self.ld_bootstrap, &mut frame.ld_bootstrap);
         mem::swap(&mut self.elf64, &mut frame.elf64);
+        frame.maps.follow_write_observers(&self.maps);
         mem::swap(&mut self.maps, &mut frame.maps);
         mem::swap(&mut self.elf32, &mut frame.elf32);
         mem::swap(&mut self.threads, &mut frame.threads);

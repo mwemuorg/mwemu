@@ -2,17 +2,24 @@
 use crate::maps::Maps;
 use crate::maps::budget::{BackingCharge, GuestMemoryLimitExceeded, MemoryBudget};
 use crate::maps::mem64::{Mem64, Permission};
+use crate::maps::writes::{BackingLocation, Journal, WriteData, WriteOrigin, WriteSource};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+
+#[derive(Default)]
+struct SharedWrites {
+    code_dirty: Cell<bool>,
+    file_dirty: Cell<bool>,
+    source: RefCell<WriteSource>,
+}
 
 #[derive(Clone)]
 pub struct SharedStorage {
     charge: Rc<BackingCharge>,
     pub(crate) bytes: Rc<RefCell<Vec<u8>>>,
-    pub(crate) code_dirty: Rc<Cell<bool>>,
-    pub(crate) file_dirty: Rc<Cell<bool>>,
+    writes: Rc<SharedWrites>,
 }
 
 impl SharedStorage {
@@ -20,8 +27,7 @@ impl SharedStorage {
         Self {
             charge: Rc::default(),
             bytes: Rc::new(RefCell::new(bytes)),
-            code_dirty: Rc::new(Cell::new(false)),
-            file_dirty: Rc::new(Cell::new(false)),
+            writes: Rc::default(),
         }
     }
 
@@ -51,15 +57,66 @@ impl SharedStorage {
         Some(())
     }
 
-    pub(crate) fn mark_written(&self) {
-        self.code_dirty.set(true);
-        self.file_dirty.set(true);
+    pub(super) fn observe(&self, journal: &Weak<RefCell<Journal>>) {
+        *self.writes.source.borrow_mut() = WriteSource::new(journal);
+    }
+
+    pub(super) fn location(&self, offset: usize) -> Option<BackingLocation> {
+        self.writes.source.borrow().location(offset)
+    }
+
+    pub(super) fn write(
+        &self,
+        offset: usize,
+        len: usize,
+        update: WriteData<'_>,
+        origin: WriteOrigin,
+    ) {
+        let mut bytes = self.bytes.borrow_mut();
+        self.writes
+            .source
+            .borrow()
+            .write(&mut bytes[offset..offset + len], offset, update, origin);
+        self.writes.code_dirty.set(true);
+        self.writes.file_dirty.set(true);
+    }
+
+    pub(super) fn has_code_writes(&self) -> bool {
+        self.writes.code_dirty.get()
+    }
+
+    pub(super) fn take_code_writes(&self) -> bool {
+        self.writes.code_dirty.replace(false)
+    }
+
+    pub(crate) fn take_file_writes(&self) -> bool {
+        self.writes.file_dirty.replace(false)
+    }
+
+    pub(crate) fn mark_file_dirty(&self) {
+        self.writes.file_dirty.set(true);
+    }
+
+    /// Publish only the bytes that became different in a mapped file.
+    pub(crate) fn publish_file(&self, data: &[u8], tail: &[u8]) {
+        let mut bytes = self.bytes.borrow_mut();
+        let source = self.writes.source.borrow();
+        let split = data.len();
+        let end = split + tail.len();
+        let mut changed =
+            source.publish_file_changes(&mut bytes[..split], 0, WriteData::Bytes(data));
+        changed |=
+            source.publish_file_changes(&mut bytes[split..end], split, WriteData::Bytes(tail));
+        changed |= source.publish_file_changes(&mut bytes[end..], end, WriteData::Fill(0));
+        if changed {
+            self.writes.code_dirty.set(true);
+        }
     }
 
     pub fn deep_clone(&self) -> Self {
         let clone = Self::new(self.bytes.borrow().clone());
-        clone.code_dirty.set(self.code_dirty.get());
-        clone.file_dirty.set(self.file_dirty.get());
+        clone.writes.code_dirty.set(self.has_code_writes());
+        clone.writes.file_dirty.set(self.writes.file_dirty.get());
         clone
     }
 }
@@ -94,6 +151,7 @@ impl Maps {
             .map_or(1, |(&id, _)| id + 1);
         let mut storage = SharedStorage::new(bytes);
         storage.attach_budget(&self.budget);
+        storage.observe(&self.write_journal);
         self.shared_stores.insert(id, storage);
         Ok(id)
     }
@@ -135,6 +193,7 @@ impl Maps {
         );
         mem.bind_shared(SharedView { storage, offset }, backing);
         mem.attach_budget(&self.budget);
+        mem.private_writes = WriteSource::new(&self.write_journal);
         let key = self.mem_slab.insert(mem);
         self.maps.insert(address, key);
         self.name_map.insert(name.into(), key);
@@ -186,6 +245,7 @@ impl Maps {
             tlb: self.tlb.clone(),
             max_alloc_size: self.max_alloc_size,
             code_writes: self.code_writes.clone(),
+            write_journal: Weak::new(),
             shared_stores: self
                 .shared_stores
                 .iter()

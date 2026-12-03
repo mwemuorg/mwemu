@@ -10,6 +10,7 @@ pub mod shared;
 pub mod tlb;
 mod utilities;
 pub mod virtual_memory;
+pub mod writes;
 
 use crate::maps::buffers::BufferAllocation;
 use crate::maps::mem64::Permission;
@@ -29,7 +30,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::convert::TryInto;
 use std::fs::File;
+use std::rc::Weak;
 use tlb::TLB;
+use writes::{Journal, WriteSource};
 
 /// Memory map manager: owns all memory regions, handles allocation, read/write, and address lookup.
 #[derive(Serialize, Deserialize)]
@@ -63,6 +66,8 @@ pub struct Maps {
     /// emulator starts with an empty instruction cache anyway.
     #[serde(skip)]
     code_writes: RefCell<Vec<(u64, u64)>>,
+    #[serde(skip)]
+    write_journal: Weak<RefCell<Journal>>,
 }
 
 impl Serialize for Maps {
@@ -95,6 +100,7 @@ impl Default for Maps {
             tlb: RefCell::new(TLB::new()),
             max_alloc_size: 0xffffff,
             code_writes: RefCell::new(Vec::new()),
+            write_journal: Weak::new(),
         }
     }
 }
@@ -125,6 +131,7 @@ impl Maps {
             tlb,
             max_alloc_size: 0xffffff,
             code_writes: RefCell::new(Vec::new()),
+            write_journal: Weak::new(),
         };
         result.attach_backings();
         result
@@ -199,7 +206,10 @@ impl Maps {
     #[inline(always)]
     pub fn has_code_writes(&self) -> bool {
         !self.code_writes.borrow().is_empty()
-            || self.shared_stores.values().any(|s| s.code_dirty.get())
+            || self
+                .shared_stores
+                .values()
+                .any(SharedStorage::has_code_writes)
     }
 
     /// Move the pending executable-memory writes into `out` (cleared first).
@@ -209,7 +219,7 @@ impl Maps {
         out.append(&mut self.code_writes.borrow_mut());
         let mut shared_dirty = false;
         for storage in self.shared_stores.values() {
-            shared_dirty |= storage.code_dirty.replace(false);
+            shared_dirty |= storage.take_code_writes();
         }
         if shared_dirty {
             out.clear();
@@ -349,6 +359,7 @@ impl Maps {
         mem.set_base(base);
         mem.try_set_size(size)?;
         mem.set_permission(permission);
+        mem.private_writes = WriteSource::new(&self.write_journal);
 
         let base_key = self.mem_slab.insert(mem);
         self.name_map.insert(name.to_string(), base_key);
@@ -985,6 +996,7 @@ impl Maps {
                 let mem = &mut self.mem_slab[key];
                 let permissions = mem.permission_runs(end, bottom - end);
                 let shared = mem.shared_tail(end);
+                let writes = mem.private_writes.tail((end - base) as usize);
                 let tail = if shared.is_some() {
                     Vec::new()
                 } else {
@@ -995,6 +1007,7 @@ impl Maps {
                 let prefix = format!("{}_{:x}", mem.get_name(), end);
                 let name = self.unique_map_name(&prefix);
                 let mut tail = Mem64::new(name.clone(), end, bottom, tail, perm);
+                tail.private_writes = writes;
                 if let Some((view, storage)) = shared {
                     tail.bind_shared(view, storage);
                 }
