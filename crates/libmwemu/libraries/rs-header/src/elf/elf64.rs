@@ -869,10 +869,11 @@ impl Elf64 {
 
         if !dynamic_linking && !map_by_segments {
             let hdr_copy_len = self.bin.len().min(512);
-            loader
-                .map("elf64.hdr", elf64_base, 512, Perm::READ_WRITE)
-                .expect("cannot create elf64.hdr map");
-            loader.write_bytes(elf64_base, &self.bin[..hdr_copy_len]);
+            let Some(header) = loader.map("elf64.hdr", elf64_base, 512, Perm::READ_WRITE) else {
+                log::error!("cannot map the ELF64 header");
+                return;
+            };
+            loader.write_bytes(header, &self.bin[..hdr_copy_len]);
         }
 
         self.base = elf64_base;

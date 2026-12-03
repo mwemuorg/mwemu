@@ -128,6 +128,7 @@ impl Emu {
     /// loader for that format. For raw files, choose the architecture at construction
     /// and call `set_os` before loading a non-Windows guest.
     pub fn load_code(&mut self, filename: &str) -> Result<(), MwemuError> {
+        self.check_guest_memory_limit()?;
         self.filename = filename.to_string();
         self.cfg.filename = self.filename.clone();
 
@@ -154,18 +155,22 @@ impl Emu {
             path: filename,
             bytes: &bytes,
         };
-        dispatch(format, self, &input)
+        let result = dispatch(format, self, &input);
+        self.check_guest_memory_limit()?;
+        result
     }
 
     /// Load a shellcode from a variable.
     /// This assumes that there is no headers like PE/ELF and it's direclty code.
     /// Any OS simulation is triggered, but init() could be called by the user
     pub fn load_code_bytes(&mut self, bytes: &[u8]) -> Result<(), MwemuError> {
+        self.check_guest_memory_limit()?;
         if self.cfg.verbose >= 1 {
             log::trace!("Loading shellcode from bytes");
         }
 
         self.init_cpu();
+        self.check_guest_memory_limit()?;
 
         let code = match self.maps.create_map(
             "code",
@@ -175,6 +180,7 @@ impl Emu {
         ) {
             Ok(m) => m,
             Err(_) => {
+                self.check_guest_memory_limit()?;
                 log::error!("cannot create code map for load_code_bytes");
                 return Err(MwemuError::new(
                     "cannot create code map for load_code_bytes",

@@ -21,6 +21,9 @@ impl Emu {
             }
         };
         macho.load(&mut self.maps);
+        if self.maps.guest_memory_limit_exceeded().is_some() {
+            return;
+        }
         if self.cfg.arch.is_aarch64() {
             self.init_macos_aarch64();
         } else if self.cfg.arch.is_x64() {

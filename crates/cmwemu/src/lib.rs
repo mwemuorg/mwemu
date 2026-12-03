@@ -634,6 +634,9 @@ pub extern "C" fn mwemu_init_win32(emu: *mut MwemuEmu) {
 pub extern "C" fn mwemu_init_linux64(emu: *mut MwemuEmu, dynamic: i32) {
     let e = emu!(emu, ());
     e.init_linux64(dynamic != 0);
+    if let Err(error) = e.check_guest_memory_limit() {
+        set_error(error.message);
+    }
 }
 
 /// Load a binary (PE/ELF/Mach-O or shellcode) from a file path.
@@ -671,6 +674,10 @@ pub extern "C" fn mwemu_alloc(
     let e = emu!(emu, 0);
     let n = cstr!(name, 0);
     let addr = e.alloc(n, size, Permission::from_bits(perm_bits));
+    if let Err(error) = e.check_guest_memory_limit() {
+        set_error(error.message);
+        return 0;
+    }
     if !out_addr.is_null() {
         unsafe { *out_addr = addr };
     }
@@ -711,14 +718,8 @@ pub extern "C" fn mwemu_load_map(
     let e = emu!(emu, 0);
     let n = cstr!(name, 0);
     let f = cstr!(filename, 0);
-    match e
-        .maps
-        .create_map(n, base_addr, 1, Permission::READ_WRITE_EXECUTE)
-    {
-        Ok(map) => {
-            map.load(f);
-            1
-        }
+    match e.maps.load_file_map(n, f, base_addr) {
+        Ok(()) => 1,
         Err(err) => {
             set_error(format!("load_map failed: {}", err));
             0
@@ -1837,6 +1838,76 @@ pub extern "C" fn mwemu_dump(emu: *mut MwemuEmu, filename: *const c_char) {
 // Config getters / setters
 // ---------------------------------------------------------------------------
 
+/// First guest backing allocation refused by the guest memory limit, in bytes.
+#[repr(C)]
+pub struct MwemuGuestMemoryLimitExceeded {
+    pub limit: u64,
+    pub used: u64,
+    pub requested: u64,
+}
+
+/// Set the guest backing limit in bytes. Zero for `has_value` clears the limit.
+/// Returns 0 and sets the last error if the requested limit is below current usage.
+#[unsafe(no_mangle)]
+pub extern "C" fn mwemu_set_guest_memory_limit(
+    emu: *mut MwemuEmu,
+    has_value: i32,
+    bytes: u64,
+) -> i32 {
+    let e = emu!(emu, 0);
+    match e
+        .maps
+        .set_guest_memory_limit((has_value != 0).then_some(bytes))
+    {
+        Ok(()) => 1,
+        Err(error) => {
+            set_error(error.to_string());
+            0
+        }
+    }
+}
+
+/// Return 1 when a limit is set and optionally write its value.
+#[unsafe(no_mangle)]
+pub extern "C" fn mwemu_get_guest_memory_limit(emu: *mut MwemuEmu, out: *mut u64) -> i32 {
+    let e = emu!(emu, 0);
+    let Some(limit) = e.maps.guest_memory_limit() else {
+        return 0;
+    };
+    if !out.is_null() {
+        unsafe { out.write(limit) };
+    }
+    1
+}
+
+/// Current guest backing bytes across the process tree.
+#[unsafe(no_mangle)]
+pub extern "C" fn mwemu_backing_bytes_used(emu: *mut MwemuEmu) -> u64 {
+    emu!(emu, 0).maps.backing_bytes_used()
+}
+
+/// Return 1 and optionally write the first refusal when the guest memory limit stopped the guest.
+#[unsafe(no_mangle)]
+pub extern "C" fn mwemu_get_guest_memory_limit_exceeded(
+    emu: *mut MwemuEmu,
+    out: *mut MwemuGuestMemoryLimitExceeded,
+) -> i32 {
+    let e = emu!(emu, 0);
+    let Some(stop) = e.maps.guest_memory_limit_exceeded() else {
+        return 0;
+    };
+    if !out.is_null() {
+        unsafe {
+            out.write(MwemuGuestMemoryLimitExceeded {
+                limit: stop.limit,
+                used: stop.used,
+                requested: stop.requested,
+            })
+        };
+    }
+    1
+}
+
 /// Set max instructions; `has_value` 0 clears the limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_set_max_instructions(emu: *mut MwemuEmu, has_value: i32, value: u64) {
@@ -2892,6 +2963,38 @@ mod tests {
             0
         );
         assert!(!mwemu_last_error().is_null());
+    }
+
+    #[test]
+    fn budget_reports_first_refusal_and_allows_explicit_reset() {
+        let emu = mwemu_init64();
+        let mut limit = 0;
+        assert_eq!(mwemu_set_guest_memory_limit(emu, 1, 8), 1);
+        assert_eq!(mwemu_get_guest_memory_limit(emu, &mut limit), 1);
+        assert_eq!(limit, 8);
+        let alloc = |name, size| {
+            mwemu_alloc(
+                emu,
+                cs(name).as_ptr(),
+                size,
+                MWEMU_PERM_RWX,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(alloc("first", 8), 1);
+        assert_eq!(alloc("extra", 1), 0);
+        assert!(!mwemu_last_error().is_null());
+        let mut stop = MwemuGuestMemoryLimitExceeded {
+            limit: 0,
+            used: 0,
+            requested: 0,
+        };
+        assert_eq!(mwemu_get_guest_memory_limit_exceeded(emu, &mut stop), 1);
+        assert_eq!((stop.limit, stop.used, stop.requested), (8, 8, 1));
+        assert_eq!(mwemu_backing_bytes_used(emu), 8);
+        assert_eq!(mwemu_set_guest_memory_limit(emu, 0, 0), 1);
+        assert_eq!(mwemu_get_guest_memory_limit_exceeded(emu, &mut stop), 0);
+        mwemu_free_emu(emu);
     }
 
     #[test]

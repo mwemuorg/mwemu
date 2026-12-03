@@ -24,7 +24,7 @@ impl Emu {
     ) -> Result<u64, MwemuError> {
         super::super::assert_aarch64_arch(self, "run_multi_threaded_aarch64");
 
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         if self.process_terminated {
             return Err(MwemuError::new("process terminated (NtTerminateProcess)"));
         }
@@ -94,7 +94,7 @@ impl Emu {
                 }
 
                 let step_ok = self.trace_scheduled_step(next_pos, pc, 4);
-                self.check_api_stop()?;
+                self.check_execution_stop()?;
 
                 self.instruction_count = self.instruction_count.saturating_add(1);
 
@@ -158,7 +158,7 @@ impl Emu {
                 }
             }
 
-            self.check_api_stop()?;
+            self.check_execution_stop()?;
             if self.is_break_on_api {
                 return Ok(0);
             }

@@ -49,6 +49,16 @@ Also it's possible to spawn the console at specific address with `-C addr`
 
 `--noloops` stops before an instruction address exceeds one million visits in the same run. Set `--loop-limit N` to change that limit. Zero disables it. The counter stores one entry per distinct address and counts a repeated string instruction once each time control reaches it.
 
+## Guest memory limit
+
+`--guest-memory-limit BYTES` sets a separate limit on guest memory backing. The default is unlimited. Private maps consume their byte length. Views of a shared section share one charge. A guest fork charges its copy, and a pending exec image shares the same limit until it replaces the old image.
+
+A request that fits the limit exactly succeeds. The loader or run stops on the first refusal and reports the limit, bytes already in use and additional bytes requested. Existing backing stays readable. Host-side allocations for parsing, serialization, tracing and the filesystem, as well as allocator overhead, fall outside this count. Use a process limit to bound total host memory.
+
+In Rust, call `emu.maps.set_guest_memory_limit(Some(bytes))` before loading. Read `emu.maps.backing_bytes_used()` and `emu.maps.guest_memory_limit_exceeded()` after a run or step. The first refusal stays available until the host sets a valid limit again. After loading a snapshot, apply the reader's limit to the restored backing.
+
+C callers can use `mwemu_set_guest_memory_limit` and query the refusal with `mwemu_get_guest_memory_limit_exceeded`. In Python the properties are `guest_memory_limit`, `backing_bytes_used` and `guest_memory_limit_exceeded`. MCP accepts `guest_memory_limit` in `mwemu_config` and reports all three fields in `mwemu_status`.
+
 ## 64bits
 
 The 64bits engine is not 100% ready, but you can emulate some instructions, use the `-6` or `--64bits` to emulate 64bits shellcodes.

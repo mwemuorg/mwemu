@@ -326,6 +326,17 @@ fn check_i386_interpreter_handoff(kind: u16) {
         .unwrap()
         .mount_executable(INTERP, &image(0, ET_DYN, false, &handoff))
         .unwrap();
+
+    // A refused exec leaves the caller's address space available for retry.
+    let used = emu.maps.backing_bytes_used();
+    emu.maps.set_guest_memory_limit(Some(used)).unwrap();
+    exec(&mut emu);
+    assert_eq!(emu.maps.guest_memory_limit_exceeded().unwrap().used, used);
+    assert_eq!(emu.maps.backing_bytes_used(), used);
+    assert_eq!(emu.pc(), before);
+    assert_eq!(emu.maps.read_string(DATA), filename);
+    emu.maps.set_guest_memory_limit(None).unwrap();
+
     exec(&mut emu);
     let sp = emu.sp();
     let stack = |index| emu.maps.read_dword(sp + index * 4u64).unwrap() as u64;

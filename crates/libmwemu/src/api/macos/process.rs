@@ -30,7 +30,7 @@ fn api_fork(emu: &mut Emu, name: &str) {
     let call = UnixApi;
     run_atfork(emu, AtForkPhase::Prepare);
     let parent = emu.processes.pid;
-    let child = emu.fork_begin();
+    let Ok(child) = emu.fork_begin() else { return };
     run_atfork(emu, AtForkPhase::Child);
     trace(
         emu,

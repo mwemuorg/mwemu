@@ -4,7 +4,8 @@ use std::borrow::Cow;
 
 impl Mem64 {
     pub(crate) fn bind_shared(&mut self, view: SharedView, storage: SharedStorage) {
-        self.mem.clear();
+        self.mem = Vec::new();
+        self.charge.record(0);
         self.view = Some(view);
         self.shared = Some(storage);
     }
@@ -17,14 +18,6 @@ impl Mem64 {
         let mut view = self.view?;
         view.offset += (address - self.base_addr) as usize;
         Some((view, self.shared.as_ref()?.clone()))
-    }
-
-    pub(crate) fn detach_shared(&mut self) {
-        if self.view.is_some() {
-            self.mem = self.get_bytes().into_owned();
-            self.view = None;
-            self.shared = None;
-        }
     }
 
     pub(crate) fn with_backing<T>(&self, read: impl FnOnce(&[u8]) -> T) -> T {

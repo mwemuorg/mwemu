@@ -54,6 +54,7 @@ impl Elf32 {
             }
         };
         elf32.load(&mut emu.maps);
+        emu.check_guest_memory_limit()?;
 
         // REL stores its addend in the guest slot. A local relative relocation
         // needs no symbol provider, including for a library loaded on its own.
