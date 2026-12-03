@@ -603,9 +603,7 @@ fn api_signal(emu: &mut Emu) {
 fn api_time(emu: &mut Emu) {
     let call = UnixApi;
     let tloc = api_try!(emu, call.arg(emu, 0));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = emu.guest_unix_time().as_secs();
     if tloc != 0 {
         emu.maps.write_qword(tloc, now);
     }

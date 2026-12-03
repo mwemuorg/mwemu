@@ -19,6 +19,7 @@ pub(crate) fn decode_instruction(bytes: &[u8]) -> Result<Instruction, DecodeErro
 
 /// Emulate a single decoded AArch64 instruction. Returns true on success.
 pub fn emulate_instruction(emu: &mut Emu, ins: &Instruction) -> bool {
+    emu.account_guest_instructions(1);
     match ins.opcode {
         // --- Data Processing (register/immediate) ---
         Opcode::ADD | Opcode::SUB

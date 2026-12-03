@@ -202,7 +202,7 @@ pub fn write_out_dword(emu: &mut Emu, ptr: u64, value: u32) {
     }
 }
 
-/// Current time as a Windows `FILETIME` (100ns ticks since 1601).
+/// Host wall time as a Windows `FILETIME` (100 ns ticks since 1601).
 pub fn system_time_now() -> u64 {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
     let now = std::time::SystemTime::now()

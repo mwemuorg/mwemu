@@ -187,9 +187,8 @@ fn materialize_timer(
         {
             return None;
         }
-        emu.tick = deadline;
     }
-    let now = emu.tick as u64;
+    let now = now.max(timer.deadline);
     let period = u64::from(timer.period.max(USER_TIMER_MINIMUM));
     let elapsed = now.saturating_sub(timer.deadline);
     timer.deadline = now.saturating_add(period - elapsed % period);
@@ -198,9 +197,10 @@ fn materialize_timer(
         id: WM_TIMER,
         wparam: id,
         lparam: timer.callback,
-        time: emu.tick as u32,
+        time: now as u32,
         point: windows.user.cursor_position.unwrap_or([960, 540]),
     };
+    emu.advance_to_guest_tick(now as usize);
     let queue = emu.guest_windows.user.messages.entry(thread).or_default();
     let index = queue.len();
     queue.push(m.clone());

@@ -671,6 +671,52 @@ fn i386_waitpid_resumes_a_sleeping_child_before_reaping_it() {
 }
 
 #[test]
+fn nanosleep_advances_linux_realtime_and_monotonic_clocks_by_the_same_interval() {
+    use crate::syscall::linux::constants::errors::{EFAULT, EINVAL};
+    use crate::syscall::linux::constants::syscalls::*;
+
+    const DATA: u64 = 0x500000;
+    const STAMP: u64 = DATA + 32;
+    const NANOS: u64 = 987_654;
+    for (mut emu, sleep, clock) in [
+        (emu32(), NR32_NANOSLEEP, NR32_CLOCK_GETTIME64),
+        (emu64(), NR64_NANOSLEEP, NR64_CLOCK_GETTIME),
+        (emu_aarch64(), NRA64_NANOSLEEP, NRA64_CLOCK_GETTIME),
+    ] {
+        emu.os = OperatingSystem::Linux;
+        emu.maps
+            .create_map("timespec", DATA, 4096, Permission::READ_WRITE)
+            .unwrap();
+        let clock_pair = |emu: &mut Emu, id| {
+            assert_eq!(raw_linux_syscall(emu, clock, [id, STAMP, 0]), 0);
+            (
+                emu.maps.read_qword(STAMP).unwrap(),
+                emu.maps.read_qword(STAMP + 8).unwrap(),
+            )
+        };
+        let (epoch, fraction) = clock_pair(&mut emu, 0);
+        assert_eq!(fraction, 0);
+        assert_eq!(clock_pair(&mut emu, 1), (0, 0));
+        assert_eq!(raw_linux_syscall(&mut emu, sleep, [0, 0, 0]), EFAULT);
+        let write_interval = |emu: &mut Emu, nanos: u64| {
+            if emu.cfg.arch == Arch::X86 {
+                emu.maps.write_dword(DATA, 2);
+                emu.maps.write_dword(DATA + 4, nanos as u32);
+            } else {
+                emu.maps.write_qword(DATA, 2);
+                emu.maps.write_qword(DATA + 8, nanos);
+            }
+        };
+        write_interval(&mut emu, 1_000_000_000);
+        assert_eq!(raw_linux_syscall(&mut emu, sleep, [DATA, 0, 0]), EINVAL);
+        write_interval(&mut emu, NANOS);
+        assert_eq!(raw_linux_syscall(&mut emu, sleep, [DATA, 0, 0]), 0);
+        assert_eq!(clock_pair(&mut emu, 1), (2, NANOS));
+        assert_eq!(clock_pair(&mut emu, 0), (epoch + 2, NANOS));
+    }
+}
+
+#[test]
 fn raw_linux_clocks_validate_the_full_timespec_on_each_abi() {
     use crate::syscall::linux::constants::errors::{EFAULT, EINVAL};
     use crate::syscall::linux::constants::syscalls::*;

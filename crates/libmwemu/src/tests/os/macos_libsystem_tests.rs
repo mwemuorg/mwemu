@@ -153,10 +153,16 @@ fn time_queries_fill_structs() {
     assert!(emu.maps.read_qword(d).unwrap() > 1_600_000_000);
     assert!(emu.maps.read_dword(d + 8).unwrap() < 1_000_000);
 
-    set_args(&mut emu, &[0, d + 0x100]);
-    gateway("_clock_gettime", &mut emu);
-    assert!(emu.maps.read_qword(d + 0x100).unwrap() > 1_600_000_000);
-    assert!(emu.maps.read_qword(d + 0x108).unwrap() < 1_000_000_000);
+    let epoch = emu.maps.read_qword(d).unwrap();
+    set_args(&mut emu, &[1_234_567]);
+    gateway("_usleep", &mut emu);
+    for (clock, seconds) in [(0, epoch + 1), (6, 1)] {
+        set_args(&mut emu, &[clock, d + 0x100]);
+        gateway("_clock_gettime", &mut emu);
+        assert_eq!(ret(&emu), 0);
+        assert_eq!(emu.maps.read_qword(d + 0x100), Some(seconds));
+        assert_eq!(emu.maps.read_qword(d + 0x108), Some(234_567_000));
+    }
 }
 
 #[test]

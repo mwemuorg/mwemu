@@ -3,7 +3,6 @@ use crate::api::dispatch_api;
 use crate::emu;
 use crate::winapi::common::critical_section::critical_section;
 use crate::winapi::common::threads;
-use crate::winapi::libraries::kernel32::file_time::native_delay;
 use crate::winapi::policy;
 use crate::winapi::policy::api_try;
 
@@ -17,7 +16,6 @@ pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
         "RtlInitializeCriticalSectionEx" => critical_section(emu, api),
         "RtlAddVectoredExceptionHandler" => threads::vectored(emu, api, true),
         "RtlRemoveVectoredExceptionHandler" => threads::vectored(emu, api, false),
-        "NtDelayExecution" => NtDelayExecution(emu),
         "RtlQueueWorkItem" => policy::unsupported(emu, "ntdll", api, emu.pc()),
         "RtlTlsAlloc" => threads::tls(emu, api),
         "RtlTlsFree" => threads::tls(emu, api),
@@ -28,10 +26,6 @@ pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
         handled(()) => true,
         fallback => false,
     )
-}
-
-pub fn NtDelayExecution(emu: &mut emu::Emu) {
-    native_delay(emu);
 }
 
 fn RtlInitializeSListHead(emu: &mut emu::Emu) {

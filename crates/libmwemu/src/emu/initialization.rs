@@ -156,6 +156,7 @@ impl Emu {
             memory_operations: vec![],
             rep: None,
             tick: 0,
+            submillis_ns: 0,
             trace_file: None,
             api_call_log: std::collections::VecDeque::new(),
             base: 0,

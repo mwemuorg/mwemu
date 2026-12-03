@@ -3,10 +3,10 @@ use crate::emu::Emu;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::common::{buffers, memory, strings};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::libraries::kernel32::file_time::guest_file_time;
 use crate::winapi::policy::api_try;
 use crate::winapi::registry_store as registry;
 use crate::windows::constants::errors::*;
+use crate::windows::time::guest_file_time;
 
 type Guid = [u8; 16];
 const TEXT_CAPACITY: usize = "{00000000-0000-0000-0000-000000000000}".len() + 1;

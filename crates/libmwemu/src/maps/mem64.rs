@@ -502,6 +502,10 @@ impl Mem64 {
         self.backing_bytes(0, self.size())
     }
 
+    pub(super) fn private_backing_mut(&mut self) -> Option<&mut [u8]> {
+        self.view.is_none().then_some(self.mem.as_mut_slice())
+    }
+
     #[inline(always)]
     pub fn read_byte(&self, addr: u64) -> u8 {
         if !self.can_read_range(addr, 1) {

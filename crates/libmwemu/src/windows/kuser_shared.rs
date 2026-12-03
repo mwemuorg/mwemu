@@ -1,10 +1,15 @@
+use std::mem::offset_of;
+
 use crate::emu;
 use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
+use crate::maps::scalar::LittleEndianScalar;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::windows::constants::process::DEP_OPT_IN;
 use crate::windows::constants::system::*;
+use crate::windows::constants::time::{FILETIME_TICKS_PER_SECOND, SYSTEM_TIME_INCREMENT};
 use crate::windows::structures::PROCESSORS;
+use crate::windows::time::{guest_file_time, performance_count};
 use bitfield::bitfield;
 
 pub(crate) const PROCESSOR_FEATURES: &[u32] = &[
@@ -277,10 +282,43 @@ pub struct KuserSharedData {
     pub Reserved10: [u32; 210],
 }
 
+const SHARED_DATA_MAP: &str = "KuserSharedData";
+const _: () = assert!(size_of::<KuserSharedData>() <= PAGE_SIZE as usize);
+
+pub(crate) fn update_shared_time(emu: &mut emu::Emu) {
+    let interrupt_time = performance_count(emu);
+    let system_time = guest_file_time(emu);
+    emu.maps
+        .refresh_system_page(SHARED_DATA_MAP, USER_KUSER_SHARED_ADDR, |page| {
+            for (offset, value) in [
+                (offset_of!(KuserSharedData, InterruptTime), interrupt_time),
+                (offset_of!(KuserSharedData, SystemTime), system_time),
+                (
+                    offset_of!(KuserSharedData, TickCount),
+                    interrupt_time / SYSTEM_TIME_INCREMENT,
+                ),
+            ] {
+                value.write_le(&mut page[offset..]);
+                let high_copy = offset + offset_of!(KsystemTime, High2Time);
+                ((value >> 32) as u32).write_le(&mut page[high_copy..]);
+            }
+            for offset in [
+                offset_of!(KuserSharedData, BaselineSystemTimeQpc),
+                offset_of!(KuserSharedData, BaselineInterruptTimeQpc),
+            ] {
+                interrupt_time.write_le(&mut page[offset..]);
+            }
+            // Guest readers retry if the sequence changes between reads.
+            interrupt_time
+                .wrapping_mul(2)
+                .write_le(&mut page[offset_of!(KuserSharedData, TimeUpdateLock)..]);
+        });
+}
+
 pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     emu.maps
         .create_map(
-            "KuserSharedData",
+            SHARED_DATA_MAP,
             USER_KUSER_SHARED_ADDR,
             PAGE_SIZE,
             Permission::READ_WRITE,
@@ -294,7 +332,6 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     // non-zero field is written at its `#[repr(C)]` offset (resolved by
     // `offset_of!`). No `unsafe`: no zeroed-enum, no union access, no raw byte
     // reinterpretation. Fields left at zero keep their zero-initialized value.
-    use std::mem::offset_of;
     let base = USER_KUSER_SHARED_ADDR;
     emu.maps
         .write_bytes(base, &vec![0u8; std::mem::size_of::<KuserSharedData>()]);
@@ -334,16 +371,7 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
         FEATURE_CONFIGURATION_CHANGE_STAMP as u32
     );
     wr32!(TickCountMultiplier, 0x0fa00000);
-    wr32!(InterruptTime.LowPart, 0x17bd9547);
-    wr32!(InterruptTime.High1Time, 0x0000004b);
-    wr32!(InterruptTime.High2Time, 0x0000004b);
-    wr32!(SystemTime.LowPart, 0x7af9da99);
-    wr32!(SystemTime.High1Time, 0x01db27b9);
-    wr32!(SystemTime.High2Time, 0x01db27b9);
-    wr32!(TimeZoneBias.LowPart, 0x3c773000);
-    wr32!(TimeZoneBias.High1Time, (-17i32) as u32);
-    wr32!(TimeZoneBias.High2Time, (-17i32) as u32);
-    wr32!(TimeZoneId, 0x00000002);
+    wr64!(QpcFrequency, FILETIME_TICKS_PER_SECOND);
     wr32!(LargePageMinimum, 0x00200000);
     wr64!(RNGSeedVersion, 0x0000000000000013);
     wr32!(TimeZoneBiasStamp, 0x00000004);
@@ -362,15 +390,9 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     wr16!(CyclesPerYield, 0x0064);
     wr32!(DismountCount, 0x00000006);
     wr32!(ComPlusPackage, 0x00000001);
-    wr32!(LastSystemRITEventTickCount, 0x01ec1fd3);
     wr32!(NumberOfPhysicalPages, 0x00bf0958);
-    // TickCount union: write the 64-bit quad (covers LowPart; high parts stay 0).
-    wr64!(TickCount, 0x00000000001f7f05);
     wr32!(Cookie, 0x1c3471da);
     wr64!(ConsoleSessionForegroundProcessId, 0x00000000000028f4);
-    wr64!(TimeUpdateLock, 0x0000000002b28586);
-    wr64!(BaselineSystemTimeQpc, 0x0000004b17cd596c);
-    wr64!(BaselineInterruptTimeQpc, 0x0000004b17cd596c);
     wr64!(QpcSystemTimeIncrement, 0x8000000000000000);
     wr64!(QpcInterruptTimeIncrement, 0x8000000000000000);
     wr8!(QpcSystemTimeIncrementShift, 0x01);
@@ -384,17 +406,13 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     wr16!(UnparkedProcessorCount, PROCESSORS as u16);
     wr32!(TelemetryCoverageRound, 0x00000001);
     wr32!(LangGenerationCount, 0x00000003);
-    wr64!(InterruptTimeBias, 0x00000015a5d56406);
     wr32!(ActiveProcessorCount, PROCESSORS);
     wr8!(ActiveGroupCount, 0x01);
-    wr64!(TimeZoneBiasEffectiveStart, 0x01db276e654cb2ff);
-    wr64!(TimeZoneBiasEffectiveEnd, 0x01db280b8c3b2800);
     wr64!(XState.EnabledFeatures, 0x000000000000001f);
     wr64!(XState.EnabledVolatileFeatures, 0x000000000000000f);
     wr32!(XState.Size, 0x000003c0);
-    // QpcData union (u16): 0x0083 sets the low byte (QpcBypassEnabled).
-    wr16!(QpcData, 0x0083);
-    wr64!(QpcBias, 0x000000159530c4af);
+    // Leave QpcBypassEnabled clear: ntdll reads the modeled 10 MHz counter through its syscall.
+    update_shared_time(emu);
 
     // RtlAllocateHeap checks [0x7ffe0380]. If 0, it falls back to STATUS_NO_MEMORY (error).
     emu.maps.write_byte(base + 0x380, 1);
@@ -406,6 +424,36 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
 mod tests {
     use super::*;
     use std::mem::offset_of;
+    use std::time::Duration;
+
+    use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
+
+    #[test]
+    fn clock_refresh_respects_the_guest_view_and_invalidates_executable_bytes() {
+        let mut emu = crate::emu64();
+        let base = init_kuser_shared_data(&mut emu).unwrap();
+        let interrupt_time = base + offset_of!(KuserSharedData, InterruptTime) as u64;
+        let mut invalidations = Vec::new();
+        for (elapsed, permission) in [(1, Permission::READ), (2, Permission::READ_EXECUTE)] {
+            emu.maps
+                .get_map_by_name_mut(SHARED_DATA_MAP)
+                .unwrap()
+                .set_permission(permission);
+            emu.maps.drain_code_writes(&mut invalidations);
+            assert!(!emu.maps.write_qword(interrupt_time, 42));
+            emu.advance_guest_time(Duration::from_millis(1));
+            assert_eq!(
+                emu.maps.read_qword(interrupt_time),
+                Some(elapsed * FILETIME_TICKS_PER_MILLISECOND)
+            );
+            emu.maps.drain_code_writes(&mut invalidations);
+            if permission.can_execute() {
+                assert_eq!(invalidations, [(base, PAGE_SIZE)]);
+            } else {
+                assert!(invalidations.is_empty());
+            }
+        }
+    }
 
     // Guards the field-by-field "save" rewrite (no more unsafe struct→bytes copy):
     // verifies representative fields land at their `#[repr(C)]` offsets with the
@@ -423,10 +471,7 @@ mod tests {
             rd32(offset_of!(KuserSharedData, TickCountMultiplier)),
             0x0fa00000
         );
-        assert_eq!(
-            rd32(offset_of!(KuserSharedData, InterruptTime.LowPart)),
-            0x17bd9547
-        );
+        assert_eq!(rd32(offset_of!(KuserSharedData, InterruptTime.LowPart)), 0);
         assert_eq!(
             emu.maps
                 .read_wide_string(base + offset_of!(KuserSharedData, NtSystemRoot) as u64),
@@ -442,8 +487,8 @@ mod tests {
                 .unwrap(),
             0x0a
         );
-        assert_eq!(rd(offset_of!(KuserSharedData, TickCount)), 0x1f7f05);
-        assert_eq!(rd(offset_of!(KuserSharedData, QpcBias)), 0x000000159530c4af);
+        assert_eq!(rd(offset_of!(KuserSharedData, TickCount)), 0);
+        assert_eq!(rd(offset_of!(KuserSharedData, QpcBias)), 0);
         assert_eq!(
             rd(offset_of!(KuserSharedData, XState.EnabledFeatures)),
             0x1f

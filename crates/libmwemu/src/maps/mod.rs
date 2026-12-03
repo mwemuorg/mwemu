@@ -289,6 +289,32 @@ impl Maps {
         self.mem_slab.get_mut(*name_key)
     }
 
+    /// Publish emulator-owned data into a private system page between guest instructions.
+    pub(crate) fn refresh_system_page(
+        &mut self,
+        name: &str,
+        base: u64,
+        refresh: impl FnOnce(&mut [u8; PAGE_SIZE as usize]),
+    ) {
+        let Some(map) = self.get_map_by_name_mut(name) else {
+            return;
+        };
+        if map.get_base() != base {
+            return;
+        }
+        let executable = map.has_permission(Permission::EXECUTE);
+        let Some(page) = map
+            .private_backing_mut()
+            .and_then(|bytes| bytes.try_into().ok())
+        else {
+            return;
+        };
+        refresh(page);
+        if executable {
+            self.note_code_write(base, PAGE_SIZE);
+        }
+    }
+
     pub fn get_mem_size(&self, addr: u64) -> Option<usize> {
         self.maps
             .range(..=addr)

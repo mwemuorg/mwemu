@@ -1,14 +1,13 @@
-use super::thread::yield_current;
 use crate::arch::Arch;
 use crate::emu;
 use crate::syscall::linux::constants::syscalls::*;
-use crate::syscall::linux::{mappings, unsupported};
+use crate::syscall::linux::{mappings, process, unsupported};
 
 pub(super) fn dispatch(emu: &mut emu::Emu) -> bool {
     match emu.regs().rax {
         NR64_BRK if emu.ld_bootstrap => mappings::brk64(emu, Arch::X86_64),
         NR64_BRK => handle_syscall64_brk(emu),
-        NR64_NANOSLEEP => handle_syscall64_nanosleep(emu),
+        NR64_NANOSLEEP => process::nanosleep(emu, Arch::X86_64),
         NR64_MREMAP => unsupported(emu, "mremap"),
         _ => return false,
     }
@@ -86,23 +85,4 @@ pub(super) fn handle_syscall64_brk(emu: &mut emu::Emu) {
         emu.regs().rax,
         emu.colors.nc
     );
-}
-
-pub(super) fn handle_syscall64_nanosleep(emu: &mut emu::Emu) {
-    let req = emu.regs().rdi;
-    let tv_sec = emu.maps.read_qword(req).unwrap_or(0);
-    let tv_nsec = emu.maps.read_qword(req + 8).unwrap_or(0);
-
-    log::info!(
-        "{}** {} syscall nanosleep(tv_sec: 0x{:x}, tv_nsec: 0x{:x}) {}",
-        emu.colors.light_red,
-        emu.pos,
-        tv_sec,
-        tv_nsec,
-        emu.colors.nc
-    );
-
-    // No wall clock to sleep on: let every other thread run first.
-    yield_current(emu);
-    emu.regs_mut().rax = 0;
 }

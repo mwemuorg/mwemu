@@ -1,5 +1,6 @@
 use lazy_static::lazy_static;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::emu;
 
@@ -254,8 +255,8 @@ pub fn socket_exist(sock: u64) -> bool {
 /// on every call as an emulator).
 pub fn read_tick_count(emu: &mut emu::Emu) -> u64 {
     if emu.cfg.realistic_tick {
-        let interrupts = emu.tick as u64 * 64 / 1000;
-        return interrupts * 1000 / 64;
+        let interrupts = emu.tick as u128 * 64 / 1000;
+        return (interrupts * 1000 / 64) as u64;
     }
     let tick = emu.tick as u64;
     advance_tick(emu, 1);
@@ -270,5 +271,5 @@ pub fn advance_tick(emu: &mut emu::Emu, millis: u64) {
         millis as usize
     };
 
-    emu.tick += time_advance;
+    emu.advance_guest_time(Duration::from_millis(time_advance as u64));
 }

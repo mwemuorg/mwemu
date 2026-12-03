@@ -14,6 +14,7 @@ use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::api::dispatch_api;
 use crate::api::windows::policy::api_try;
 use crate::kernel::{HandlerRegistry, kernel_handlers, return_one, return_zero};
+use crate::windows::time::guest_file_time;
 
 use super::structs::*;
 use super::*;
@@ -904,7 +905,7 @@ fn ZwSetValueKey(emu: &mut Emu, _symbol: &str) {
 fn ZwQuerySystemTime(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let output = api_try!(emu, call.arg(emu, 0));
-    let status = if output != 0 && emu.maps.write_qword(output, system_time_now()) {
+    let status = if output != 0 && emu.maps.write_qword(output, guest_file_time(emu)) {
         STATUS_SUCCESS
     } else {
         STATUS_ACCESS_VIOLATION

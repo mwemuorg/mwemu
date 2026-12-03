@@ -3,7 +3,6 @@ use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::{pointer_size, read_array, read_guest_bytes, read_pointer};
 use crate::winapi::common::strings;
-use crate::winapi::libraries::kernel32::file_time::guest_file_time;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::crypto::{
     CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_A, CERT_STORE_PROV_SYSTEM_W,
@@ -11,6 +10,7 @@ use crate::windows::constants::crypto::{
 use crate::windows::constants::errors::{
     CRYPT_E_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
 };
+use crate::windows::time::guest_file_time;
 
 struct Blob {
     address: u64,

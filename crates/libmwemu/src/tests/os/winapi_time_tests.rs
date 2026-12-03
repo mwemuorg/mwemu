@@ -116,7 +116,54 @@ fn query_performance_frequency() {
 }
 
 #[test]
+fn shared_clock_matches_winapi_across_a_counter_rollover() {
+    use std::mem::offset_of;
+
+    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
+    use crate::windows::constants::time::SYSTEM_TIME_INCREMENT;
+    use crate::windows::kuser_shared::{KsystemTime, KuserSharedData, init_kuser_shared_data};
+
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let base = init_kuser_shared_data(&mut emu).unwrap();
+        let dll = "kernel32.dll";
+        // At 500 seconds the upper DWORD of a 10 MHz counter is nonzero.
+        call_winapi_export(&mut emu, dll, "Sleep", &[500_000]);
+        call_winapi_export(&mut emu, dll, "QueryPerformanceCounter", &[data]);
+        call_winapi_export(&mut emu, dll, "GetSystemTimeAsFileTime", &[data + 8]);
+        let elapsed = emu.maps.read_qword(data).unwrap();
+        let system = emu.maps.read_qword(data + 8).unwrap();
+        assert_eq!(elapsed, 5_000_000_000);
+        for (offset, value) in [
+            (offset_of!(KuserSharedData, InterruptTime), elapsed),
+            (offset_of!(KuserSharedData, SystemTime), system),
+            (
+                offset_of!(KuserSharedData, TickCount),
+                elapsed / SYSTEM_TIME_INCREMENT,
+            ),
+        ] {
+            let field = base + offset as u64;
+            assert_eq!(emu.maps.read_qword(field), Some(value));
+            assert_eq!(
+                emu.maps
+                    .read_dword(field + offset_of!(KsystemTime, High2Time) as u64),
+                Some((value >> 32) as u32)
+            );
+        }
+        assert_eq!(
+            emu.maps
+                .read_qword(base + offset_of!(KuserSharedData, BaselineSystemTimeQpc) as u64),
+            Some(elapsed)
+        );
+    }
+}
+
+#[test]
 fn nt_delay_execution() {
+    use crate::syscall::windows::syscall64;
+    use crate::windows::constants::syscalls::WIN64_NTDELAYEXECUTION;
+    use std::time::Duration;
+
     helpers::setup();
     let mut emu = emu64();
 
@@ -129,18 +176,31 @@ fn nt_delay_execution() {
     let interval = -500 * HUNDRED_NS_PER_MILLISECOND;
     emu.maps.write_qword(interval_addr, interval as u64);
 
-    helpers::call_winapi64(
+    helpers::call_winapi_export(
         &mut emu,
-        winapi64::ntdll::NtDelayExecution,
+        "ntdll.dll",
+        "NtDelayExecution",
         &[0, interval_addr],
     );
 
-    assert!(
-        emu.tick > start_tick,
-        "NtDelayExecution should advance tick (start: {}, now: {})",
-        start_tick,
-        emu.tick
+    assert_eq!(emu.tick - start_tick, 500);
+    helpers::call_winapi_export(
+        &mut emu,
+        "kernel32.dll",
+        "GetSystemTimeAsFileTime",
+        &[interval_addr],
     );
+    let deadline = emu.maps.read_qword(interval_addr).unwrap() + 1;
+    emu.maps.write_qword(interval_addr, deadline);
+    let elapsed = emu.guest_elapsed();
+    emu.syscall_name_by_real
+        .insert(WIN64_NTDELAYEXECUTION, "NtDelayExecution".into());
+    emu.regs_mut().rax = WIN64_NTDELAYEXECUTION;
+    emu.regs_mut().r10 = 0;
+    emu.regs_mut().rdx = interval_addr;
+    syscall64::gateway(&mut emu);
+    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
+    assert_eq!(emu.guest_elapsed() - elapsed, Duration::from_nanos(100));
 }
 
 #[test]
