@@ -2,6 +2,7 @@ mod protection;
 mod storage;
 
 use crate::emu::emu_context;
+use crate::maps::budget::{BackingCharge, MemoryBudget};
 use crate::maps::scalar::{LittleEndianScalar, ScalarTrace, read_le};
 use crate::maps::shared::{SharedStorage, SharedView};
 use bytemuck::cast_slice;
@@ -10,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::BufReader;
 use std::io::Read;
 use std::io::SeekFrom;
 use std::io::Write;
@@ -145,6 +145,8 @@ impl std::ops::Not for Permission {
 /// A single contiguous memory region with base address, permissions, and byte storage.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Mem64 {
+    #[serde(skip)]
+    charge: BackingCharge,
     mem_name: String,
     base_addr: u64,
     bottom_addr: u64,
@@ -161,6 +163,7 @@ pub struct Mem64 {
 impl Default for Mem64 {
     fn default() -> Self {
         Mem64 {
+            charge: BackingCharge::default(),
             mem_name: "".to_string(),
             base_addr: 0,
             bottom_addr: 0,
@@ -182,6 +185,7 @@ impl Mem64 {
         permission: Permission,
     ) -> Mem64 {
         Mem64 {
+            charge: BackingCharge::default(),
             mem_name,
             base_addr,
             bottom_addr,
@@ -191,6 +195,14 @@ impl Mem64 {
             view: None,
             shared: None,
         }
+    }
+
+    pub(super) fn attach_budget(&mut self, budget: &MemoryBudget) {
+        self.charge.attach(budget, self.mem.len() as u64);
+    }
+
+    pub(super) fn private_bytes(&self) -> u64 {
+        self.mem.len() as u64
     }
 
     pub fn permission(&self) -> Permission {
@@ -238,7 +250,8 @@ impl Mem64 {
         self.mem_name = "".to_string();
         self.base_addr = 0;
         self.bottom_addr = 0;
-        self.mem.clear();
+        self.mem = Vec::new();
+        self.charge.record(0);
         self.view = None;
         self.shared = None;
         self.permission_overrides.clear();
@@ -261,15 +274,41 @@ impl Mem64 {
 
     #[inline(always)]
     pub fn alloc(&mut self, amount: usize) {
+        if self.charge.check_size(amount as u64).is_err() {
+            return;
+        }
+        let Ok(bytes) = bytemuck::try_zeroed_vec(amount) else {
+            return;
+        };
         self.view = None;
         self.shared = None;
-        self.mem = vec![0; amount];
+        self.mem = bytes;
+        self.charge.record(amount as u64);
         self.permission_overrides.clear();
     }
 
     pub fn extend(&mut self, amount: usize) {
-        self.detach_shared();
-        self.mem.resize(self.mem.len() + amount, 0);
+        let Some(size) = self.size().checked_add(amount) else {
+            return;
+        };
+        if self.charge.check_size(size as u64).is_err()
+            || self.bottom_addr.checked_add(amount as u64).is_none()
+        {
+            return;
+        }
+        if self.view.is_some() {
+            let Ok(mut bytes) = bytemuck::try_zeroed_vec(size) else {
+                return;
+            };
+            self.with_backing(|old| bytes[..old.len()].copy_from_slice(old));
+            self.mem = bytes;
+            self.view = None;
+            self.shared = None;
+        } else if self.mem.try_reserve_exact(amount).is_err() {
+            return;
+        }
+        self.mem.resize(size, 0);
+        self.charge.record(size as u64);
         self.bottom_addr += amount as u64;
     }
 
@@ -289,6 +328,8 @@ impl Mem64 {
             view.offset += n;
         } else {
             self.mem.drain(..n);
+            self.mem.shrink_to_fit();
+            self.charge.record(self.mem.len() as u64);
         }
         self.base_addr += n as u64;
         self.permission = permission;
@@ -300,6 +341,8 @@ impl Mem64 {
     pub fn truncate(&mut self, n: usize) {
         if self.view.is_none() {
             self.mem.truncate(n);
+            self.mem.shrink_to_fit();
+            self.charge.record(self.mem.len() as u64);
         }
         self.bottom_addr = self.base_addr + n as u64;
         self.permission_overrides
@@ -316,7 +359,10 @@ impl Mem64 {
             )
             .into_owned()
         } else {
-            self.mem.split_off((at - self.base_addr) as usize)
+            let tail = self.mem.split_off((at - self.base_addr) as usize);
+            self.mem.shrink_to_fit();
+            self.charge.record(self.mem.len() as u64);
+            tail
         };
         self.bottom_addr = at;
         self.permission_overrides.retain(|addr, _| *addr < at);
@@ -369,9 +415,9 @@ impl Mem64 {
     }
 
     pub fn set_bottom(&mut self, bottom_addr: u64) {
-        self.bottom_addr = bottom_addr;
-        let size = self.bottom_addr - self.base_addr;
-        self.alloc(size as usize);
+        if let Some(size) = bottom_addr.checked_sub(self.base_addr) {
+            self.set_size(size);
+        }
     }
 
     #[inline(always)]
@@ -385,6 +431,9 @@ impl Mem64 {
             .checked_add(size)
             .ok_or("memory range overflow")?;
         let len = usize::try_from(size).map_err(|_| "memory size overflow")?;
+        self.charge
+            .check_size(size)
+            .map_err(|err| err.to_string())?;
         // One zeroed allocation: the allocator returns untouched zero pages.
         // Reserving and then `resize`-ing writes every byte instead, which for
         // a 1 MB stack costs milliseconds in a debug build.
@@ -393,6 +442,7 @@ impl Mem64 {
         self.view = None;
         self.shared = None;
         self.mem = bytes;
+        self.charge.record(size);
         self.bottom_addr = end;
         self.permission_overrides.clear();
         Ok(())
@@ -414,8 +464,9 @@ impl Mem64 {
     }
 
     pub fn set_size(&mut self, size: u64) {
-        self.bottom_addr = self.base_addr + size;
-        self.alloc(size as usize);
+        if let Err(error) = self.try_set_size(size) {
+            log::error!("{error}");
+        }
     }
 
     #[inline(always)]
@@ -873,60 +924,56 @@ impl Mem64 {
         if self.view.is_some() {
             return;
         }
-        self.set_base(base_addr);
-        let mut name: String = String::from(&self.mem_name);
-        name.push_str(".bin");
-        self.load(name.as_str());
+        if self.load_file_at(&format!("{}.bin", self.mem_name), base_addr) {
+            self.permission_overrides.clear();
+        }
     }
 
     pub fn load_chunk(&mut self, filename: &str, off: u64, sz: usize) -> bool {
-        if self.view.is_some() {
+        let Ok(mut file) = File::open(filename) else {
             return false;
-        }
-        // log::trace!("loading chunk: {} {} {}", filename, off, sz);
-        let mut f = match File::open(filename) {
-            Ok(f) => f,
-            Err(_) => {
-                return false;
-            }
         };
-        f.seek(SeekFrom::Start(off));
-        let mut reader = BufReader::new(&f);
-        self.mem.clear();
-        for i in 0..sz {
-            self.mem.push(0);
-        }
-        if let Err(e) = reader.read_exact(&mut self.mem) {
-            log::error!("cannot load chunk of file: {}", e);
+        if file.seek(SeekFrom::Start(off)).is_err() {
             return false;
         }
-        f.sync_all(); // thanks, Alberto Segura
-        true
+        self.load_backing(file, self.base_addr, sz as u64)
     }
 
     pub fn load(&mut self, filename: &str) -> bool {
-        // log::trace!("loading map: {}", filename);
-        let f = match File::open(filename) {
-            Ok(f) => f,
-            Err(_) => {
-                return false;
-            }
+        self.load_file_at(filename, self.base_addr)
+    }
+
+    fn load_file_at(&mut self, filename: &str, base: u64) -> bool {
+        let Ok(file) = File::open(filename) else {
+            return false;
         };
-        let len = match f.metadata() {
-            Ok(m) => m.len(),
-            Err(e) => {
-                log::error!("cannot read metadata for '{}': {}", filename, e);
-                return false;
-            }
+        let Ok(metadata) = file.metadata() else {
+            return false;
         };
-        self.bottom_addr = self.base_addr + len;
-        let mut reader = BufReader::new(&f);
-        self.mem.clear();
-        if let Err(e) = reader.read_to_end(&mut self.mem) {
-            log::error!("cannot load map file '{}': {}", filename, e);
+        self.load_backing(file, base, metadata.len())
+    }
+
+    pub(super) fn read_private_file(&mut self, file: &mut File) -> std::io::Result<()> {
+        file.read_exact(&mut self.mem)
+    }
+
+    fn load_backing(&mut self, mut source: impl Read, base: u64, len: u64) -> bool {
+        if self.view.is_some() || self.charge.check_size(len).is_err() {
             return false;
         }
-        f.sync_all(); // thanks, Alberto Segura
+        let (Some(end), Ok(size)) = (base.checked_add(len), usize::try_from(len)) else {
+            return false;
+        };
+        let Ok(mut bytes) = bytemuck::try_zeroed_vec(size) else {
+            return false;
+        };
+        if source.read_exact(&mut bytes).is_err() {
+            return false;
+        }
+        self.mem = bytes;
+        self.base_addr = base;
+        self.bottom_addr = end;
+        self.charge.record(len);
         true
     }
 

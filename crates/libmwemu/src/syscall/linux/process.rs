@@ -7,7 +7,9 @@ use iced_x86::{Decoder, DecoderOptions};
 use crate::api::abi::unix::LinuxSyscall;
 use crate::arch::Arch;
 use crate::emu::Emu;
-use crate::syscall::linux::constants::errors::{EAGAIN, ECHILD, EFAULT, EINVAL, ENOEXEC, ENOSYS};
+use crate::syscall::linux::constants::errors::{
+    EAGAIN, ECHILD, EFAULT, EINVAL, ENOEXEC, ENOMEM, ENOSYS,
+};
 use crate::syscall::linux::files::MAX_PATH;
 use crate::syscall::linux::syscall64::vfork_parent;
 use crate::threading::process::exit_status;
@@ -23,7 +25,6 @@ fn can_save_process(emu: &Emu) -> bool {
 
 pub(super) fn fork(emu: &mut Emu, arch: Arch) {
     let call = LinuxSyscall;
-    let pc = emu.pc();
     if emu.cfg.arch != arch {
         call.set_return(emu, ENOSYS);
         return;
@@ -36,12 +37,15 @@ pub(super) fn fork(emu: &mut Emu, arch: Arch) {
         call.set_return(emu, EFAULT);
         return;
     };
-    // Save the parent's syscall continuation, including any instruction prefixes.
-    emu.set_pc(next_pc);
-    call.set_return(emu, emu.processes.next_child_pid());
-    emu.fork_begin();
-    emu.set_pc(pc);
-    call.set_return(emu, 0);
+    let child = emu.fork_with_parent_continuation(|parent, child_pid| {
+        parent.set_pc(next_pc);
+        call.set_return(parent, child_pid);
+    });
+    // A memory limit refusal stops at this instruction. Keep the syscall number
+    // so the host can raise the limit and retry the fork.
+    if child.is_ok() {
+        call.set_return(emu, 0);
+    }
 }
 
 pub(super) fn exit(emu: &mut Emu) {
@@ -164,17 +168,20 @@ pub(super) fn exec_image(emu: &mut Emu) -> Result<(), u64> {
         .transpose()?;
     let arch = if elf.is_64 { Arch::X86_64 } else { Arch::X86 };
     let mut next = Emu::new(arch);
+    next.maps.budget = emu.maps.budget.clone();
     next.cfg.exe_name = argv.first().cloned().unwrap_or_default();
     next.set_linux_files(Vec::new(), Vec::new());
     if let Some(fs) = &mut next.linux_files {
         fs.args.extend(argv.iter().skip(1).cloned());
         fs.env.extend_from_slice(envp);
     }
-    if elf.is_64 {
-        next.load_guest_elf64(path, bytes, &elf, interpreter)?;
+    let loaded = if elf.is_64 {
+        next.load_guest_elf64(path, bytes, &elf, interpreter)
     } else {
-        next.load_guest_elf32(path, bytes, &elf, interpreter)?;
-    }
+        next.load_guest_elf32(path, bytes, &elf, interpreter)
+    };
+    next.check_guest_memory_limit().map_err(|_| ENOMEM)?;
+    loaded?;
     emu.sync_linux_files();
     emu.enter_linux_exec(parent)?;
     let files = emu.linux_files.as_mut().ok_or(ENOEXEC)?;

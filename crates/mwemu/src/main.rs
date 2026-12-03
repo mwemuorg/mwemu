@@ -192,6 +192,9 @@ fn cli() -> App<'static, 'static> {
         .arg(clap_arg!("console_addr", "C", "console_addr", "spawn console on first eip = address", "ADDRESS"))
         .arg(clap_arg!("entry_point", "a", "entry", "entry point of the shellcode, by default starts from the beginning.", "ADDRESS"))
         .arg(clap_arg!("exit_position", "e", "exit", "exit position of the shellcode", "POSITION"))
+        .arg(Arg::with_name("guest_memory_limit").long("guest-memory-limit").value_name("BYTES").takes_value(true)
+            .validator(|s| s.parse::<u64>().map(|_| ()).map_err(|_| "expected a byte count".to_string()))
+            .help("Limit total backing bytes for guest memory across the emulated process tree. Shared views count once."))
         .arg(clap_arg!("code_base_address", "b", "base", "set base address for code", "ADDRESS"))
         .arg(clap_arg!("stack_address", "", "stack_address", "set stack address", "ADDRESS"))
         .arg(clap_arg!("handle", "h", "handle", "handle Ctrl+C to spawn console"))
@@ -328,6 +331,14 @@ fn main() -> process::ExitCode {
     }
 
     emu.running_script = false;
+    if let Some(limit) = matches
+        .value_of("guest_memory_limit")
+        .and_then(|s| s.parse().ok())
+        && let Err(error) = emu.maps.set_guest_memory_limit(Some(limit))
+    {
+        eprintln!("[mwemu] {error}");
+        return process::ExitCode::FAILURE;
+    }
 
     // `--handle`: Ctrl-C → spawn console. Set this BEFORE any emulation runs
     // (in SSDT mode `load_code` already runs ntdll!LdrInitializeThunk, and the
@@ -1007,6 +1018,13 @@ fn execute(
                 return process::ExitCode::FAILURE;
             }
         };
+        if let Err(error) = loaded
+            .maps
+            .set_guest_memory_limit(emu.maps.guest_memory_limit())
+        {
+            eprintln!("[mwemu] {error}");
+            return process::ExitCode::FAILURE;
+        }
         loaded.cfg = std::mem::take(&mut emu.cfg);
         if let (Some(mode), _) = cli_api_mode(matches) {
             loaded.set_api_mode(mode);

@@ -39,7 +39,7 @@ impl Emu {
         self.host_call_return = previous_return;
 
         let pc = result?;
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         if self.process_terminated
             || self.is_running.load(Ordering::Relaxed) == 0
             || pc != ret_addr
@@ -55,7 +55,7 @@ impl Emu {
     /// Call a 32bits function at addr, passing argument in an array of u64 but will cast to u32.
     /// The calling convention is stack, like winapi32.
     pub fn call32(&mut self, addr: u64, args: &[u32]) -> Result<u32, MwemuError> {
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         if addr == self.regs().get_eip() {
             if addr == 0 {
                 return Err(MwemuError::new(
@@ -83,7 +83,7 @@ impl Emu {
     /// the guest state at the failure point. Floating-point/aggregate arguments
     /// need a typed ABI adapter and are not marshalled by this interface.
     pub fn call64(&mut self, addr: u64, args: &[u64]) -> Result<u64, MwemuError> {
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         let ret_addr = if addr == self.regs().rip {
             if addr == 0 {
                 return Err(MwemuError::new(

@@ -67,7 +67,7 @@ pub(crate) fn ensure_instruction_cache_populated_aarch64(
 /// AArch64 variant of `decode_and_execute`. Panics if the configured
 /// architecture is not AArch64.
 pub(crate) fn decode_and_execute_aarch64(emu: &mut Emu) -> (usize, bool) {
-    if emu.api_stopped() {
+    if emu.execution_stopped() {
         return (0, false);
     }
     super::super::assert_aarch64_arch(emu, "decode_and_execute_aarch64");
@@ -109,6 +109,9 @@ pub(crate) fn decode_and_execute_aarch64(emu: &mut Emu) -> (usize, bool) {
     if let Some(mut hook_fn) = emu.hooks.hook_on_pre_instruction.take() {
         let skip = !hook_fn(emu, pc, &decoded, 4);
         emu.hooks.hook_on_pre_instruction = Some(hook_fn);
+        if emu.execution_stopped() {
+            return (0, false);
+        }
         if skip {
             return (4, true); // skip instruction emulation but report as successful
         }
@@ -121,6 +124,9 @@ pub(crate) fn decode_and_execute_aarch64(emu: &mut Emu) -> (usize, bool) {
     if let Some(mut hook_fn) = emu.hooks.hook_on_post_instruction.take() {
         hook_fn(emu, pc, &decoded, 4, result_ok);
         emu.hooks.hook_on_post_instruction = Some(hook_fn);
+        if emu.execution_stopped() {
+            return (0, false);
+        }
     }
 
     (4, result_ok)
@@ -130,7 +136,7 @@ pub(crate) fn decode_and_execute_aarch64(emu: &mut Emu) -> (usize, bool) {
 /// advances PC by `sz` bytes (normal decoders always pass 4). Panics on x86.
 #[inline]
 pub(crate) fn advance_pc_aarch64(emu: &mut Emu, sz: usize) {
-    if emu.api_stopped() {
+    if emu.execution_stopped() {
         return;
     }
     super::super::assert_aarch64_arch(emu, "advance_pc_aarch64");

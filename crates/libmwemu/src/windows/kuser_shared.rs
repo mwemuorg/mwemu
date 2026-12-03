@@ -1,5 +1,7 @@
 use crate::emu;
+use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::windows::constants::process::DEP_OPT_IN;
 use crate::windows::constants::system::*;
 use crate::windows::structures::PROCESSORS;
@@ -275,18 +277,15 @@ pub struct KuserSharedData {
     pub Reserved10: [u32; 210],
 }
 
-pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> u64 {
+pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     emu.maps
         .create_map(
             "KuserSharedData",
             USER_KUSER_SHARED_ADDR,
-            0x1000,
+            PAGE_SIZE,
             Permission::READ_WRITE,
         )
-        .unwrap_or_else(|e| {
-            log::error!("cannot create KuserSharedData map: {}", e);
-            panic!("KuserSharedData is required for emulation");
-        });
+        .map_err(|error| MwemuError::new(&format!("cannot map KuserSharedData: {error}")))?;
 
     // KUSER_SHARED_DATA layout from Windows 11 24H2 (vergiliusproject) / sogen.
     //
@@ -400,7 +399,7 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> u64 {
     // RtlAllocateHeap checks [0x7ffe0380]. If 0, it falls back to STATUS_NO_MEMORY (error).
     emu.maps.write_byte(base + 0x380, 1);
 
-    USER_KUSER_SHARED_ADDR
+    Ok(USER_KUSER_SHARED_ADDR)
 }
 
 #[cfg(test)]
@@ -414,7 +413,7 @@ mod tests {
     #[test]
     fn writes_expected_fields() {
         let mut emu = crate::emu64();
-        let base = init_kuser_shared_data(&mut emu);
+        let base = init_kuser_shared_data(&mut emu).unwrap();
         assert_eq!(base, USER_KUSER_SHARED_ADDR);
 
         let rd = |o: usize| -> u64 { emu.maps.read_qword(base + o as u64).unwrap() };

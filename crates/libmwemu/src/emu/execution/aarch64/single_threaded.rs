@@ -24,7 +24,7 @@ impl Emu {
     ) -> Result<u64, MwemuError> {
         assert_aarch64_arch(self, "run_single_threaded_aarch64");
 
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         if self.process_terminated {
             return Err(MwemuError::new("process terminated (NtTerminateProcess)"));
         }
@@ -228,6 +228,7 @@ impl Emu {
                         let hook_pc = self.pc();
                         let skip = !hook_fn(self, hook_pc, &decoded, sz);
                         self.hooks.hook_on_pre_instruction = Some(hook_fn);
+                        self.check_execution_stop()?;
                         if skip {
                             inner_running = self.instruction_cache_can_decode();
                             continue;
@@ -253,10 +254,11 @@ impl Emu {
                     // --- Emulate ---
                     let emulation_ok = engine::aarch64::emulate_instruction(self, &aarch64_ins);
                     self.last_instruction_size = sz;
-                    let api_status = self.check_api_stop();
-                    if api_status.is_err() || self.is_running.load(atomic::Ordering::Relaxed) == 0 {
+                    let stop_status = self.check_execution_stop();
+                    if stop_status.is_err() || self.is_running.load(atomic::Ordering::Relaxed) == 0
+                    {
                         self.trace_post_step_state(trace, decoded);
-                        api_status?;
+                        stop_status?;
                         return Ok(self.pc());
                     }
 
@@ -266,6 +268,7 @@ impl Emu {
                         let hook_pc = self.pc();
                         hook_fn(self, hook_pc, &decoded, sz, emulation_ok);
                         self.hooks.hook_on_post_instruction = Some(hook_fn);
+                        self.check_execution_stop()?;
                     }
 
                     // --- Post-execution tracing ---
@@ -336,7 +339,7 @@ impl Emu {
                 }
             } // end running loop
 
-            self.check_api_stop()?;
+            self.check_execution_stop()?;
             if self.is_break_on_api {
                 return Ok(0);
             }

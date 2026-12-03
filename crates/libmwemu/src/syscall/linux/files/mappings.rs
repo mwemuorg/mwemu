@@ -70,18 +70,31 @@ impl LinuxFiles {
         if size.saturating_sub(previous) > MAX_STORAGE.saturating_sub(total) {
             return Err(ENOMEM);
         }
-        let store = *self
-            .mapping_stores
-            .entry(inode)
-            .or_insert_with(|| maps.create_shared_storage(Vec::new()));
-        let backing = maps.shared_stores.get(&store).ok_or(ENOMEM)?;
-        let mut bytes = backing.bytes.borrow_mut();
-        if bytes.len() < size {
-            let old = bytes.len();
-            bytes.resize(size, 0);
-            let (data, tail) = node.mapping_parts(old, size - old);
-            let split = old + data.len();
-            bytes[old..split].copy_from_slice(data);
+        maps.budget
+            .check_growth(size.saturating_sub(previous) as u64)
+            .map_err(|_| ENOMEM)?;
+        let store = match self.mapping_stores.get(&inode) {
+            Some(&id) => {
+                maps.shared_stores
+                    .get(&id)
+                    .ok_or(ENOMEM)?
+                    .grow(size)
+                    .ok_or(ENOMEM)?;
+                id
+            }
+            None => {
+                let bytes = bytemuck::try_zeroed_vec(size).map_err(|_| ENOMEM)?;
+                let id = maps.create_shared_storage(bytes).map_err(|_| ENOMEM)?;
+                self.mapping_stores.insert(inode, id);
+                id
+            }
+        };
+        if previous < size {
+            let backing = maps.shared_stores.get(&store).ok_or(ENOMEM)?;
+            let mut bytes = backing.bytes.borrow_mut();
+            let (data, tail) = node.mapping_parts(previous, size - previous);
+            let split = previous + data.len();
+            bytes[previous..split].copy_from_slice(data);
             bytes[split..split + tail.len()].copy_from_slice(tail);
         }
         Ok(store)

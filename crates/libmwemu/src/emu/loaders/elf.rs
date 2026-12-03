@@ -68,11 +68,13 @@ impl Emu {
             dyn_link,
             self.cfg.code_base_addr,
         );
+        self.check_guest_memory_limit()?;
         if self.cfg.arch.is_aarch64() {
             self.init_linux64_aarch64();
         } else {
             self.init_linux64(dyn_link);
         }
+        self.check_guest_memory_limit()?;
 
         // --- Real ld.so bootstrap path (counterpart of --ssdt for Linux) ---
         // If the program has an interpreter and we're in --libc mode, hand the

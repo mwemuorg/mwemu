@@ -9,7 +9,9 @@ const PAGE: u64 = 0x1000;
 
 fn views() -> Maps {
     let mut maps = Maps::default();
-    let storage = maps.create_shared_storage(vec![0; 3 * PAGE as usize]);
+    let storage = maps
+        .create_shared_storage(vec![0; 3 * PAGE as usize])
+        .unwrap();
     maps.create_shared_view(
         "first",
         FIRST,

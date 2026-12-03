@@ -138,7 +138,7 @@ impl Emu {
 /// x86-family variant of `decode_and_execute`. Panics if the configured
 /// architecture is AArch64.
 pub(crate) fn decode_and_execute_x86(emu: &mut Emu) -> (usize, bool) {
-    if emu.api_stopped() {
+    if emu.execution_stopped() {
         return (0, false);
     }
     assert_x86_arch(emu, "decode_and_execute_x86");
@@ -157,6 +157,9 @@ pub(crate) fn decode_and_execute_x86(emu: &mut Emu) -> (usize, bool) {
     if let Some(mut hook_fn) = emu.hooks.hook_on_pre_instruction.take() {
         let skip = !hook_fn(emu, pc, &decoded, sz);
         emu.hooks.hook_on_pre_instruction = Some(hook_fn);
+        if emu.execution_stopped() {
+            return (0, false);
+        }
         if skip {
             return (sz, true); // skip instruction emulation but report as successful
         }
@@ -175,6 +178,9 @@ pub(crate) fn decode_and_execute_x86(emu: &mut Emu) -> (usize, bool) {
     if let Some(mut hook_fn) = emu.hooks.hook_on_post_instruction.take() {
         hook_fn(emu, pc, &decoded, sz, result_ok);
         emu.hooks.hook_on_post_instruction = Some(hook_fn);
+        if emu.execution_stopped() {
+            return (0, false);
+        }
     }
 
     (sz, result_ok)
@@ -184,7 +190,7 @@ pub(crate) fn decode_and_execute_x86(emu: &mut Emu) -> (usize, bool) {
 /// advances RIP (64-bit) or EIP (32-bit) by `sz` bytes. Panics on AArch64.
 #[inline]
 pub(crate) fn advance_pc_x86(emu: &mut Emu, sz: usize) {
-    if emu.api_stopped() {
+    if emu.execution_stopped() {
         return;
     }
     assert_x86_arch(emu, "advance_pc_x86");

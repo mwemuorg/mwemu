@@ -19,7 +19,7 @@ fn set_fork_result(emu: &mut Emu, pid: u64, child: bool) {
 }
 
 fn fork(emu: &mut Emu) {
-    let child = emu.fork_begin();
+    let Ok(child) = emu.fork_begin() else { return };
     log::trace!("Darwin fork: child {child}");
     set_fork_result(emu, child, true);
 }

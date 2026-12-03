@@ -7,6 +7,23 @@ use crate::err::MwemuError;
 use super::Emu;
 
 impl Emu {
+    /// Report a guest backing allocation refused during the current operation.
+    pub fn check_guest_memory_limit(&self) -> Result<(), MwemuError> {
+        match self.maps.guest_memory_limit_exceeded() {
+            Some(stop) => Err(stop.into()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn check_execution_stop(&self) -> Result<(), MwemuError> {
+        self.check_guest_memory_limit()?;
+        self.check_api_stop()
+    }
+
+    pub(crate) fn execution_stopped(&self) -> bool {
+        self.maps.guest_memory_limit_exceeded().is_some() || self.api_stopped()
+    }
+
     pub(crate) fn ensure_run_start_pc_mapped(&self, pc: u64) -> Result<(), MwemuError> {
         if self.maps.get_mem_by_addr(pc).is_some() {
             return Ok(());

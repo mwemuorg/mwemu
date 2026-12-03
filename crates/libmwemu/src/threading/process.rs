@@ -15,9 +15,10 @@ use std::{mem, sync::Arc, time::Duration};
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::kernel::heap::KernelHeap;
+use crate::maps::GuestMemoryLimitExceeded;
 use crate::maps::Maps;
 use crate::maps::heap_allocation::O1Heap;
-use crate::syscall::linux::constants::errors::ENOEXEC;
+use crate::syscall::linux::constants::errors::{ENOEXEC, ENOMEM};
 use crate::syscall::linux::files::LinuxFileContext;
 use crate::threading::context::ThreadContext;
 use rs_header::elf::{elf32::Elf32, elf64::Elf64};
@@ -99,10 +100,6 @@ impl ProcessTable {
         }
     }
 
-    pub(crate) fn next_child_pid(&self) -> u64 {
-        self.next_pid
-    }
-
     pub(crate) fn sleeping_child(&self, pid: i32) -> Option<usize> {
         self.sleeping
             .iter()
@@ -169,31 +166,41 @@ impl Emu {
     }
 
     /// Snapshot the parent and switch to the child. Returns the child's pid.
-    pub fn fork_begin(&mut self) -> u64 {
+    pub fn fork_begin(&mut self) -> Result<u64, GuestMemoryLimitExceeded> {
+        self.fork_with_parent_continuation(|_, _| {})
+    }
+
+    /// Apply the parent's return state only after its address space can be copied.
+    pub(crate) fn fork_with_parent_continuation(
+        &mut self,
+        prepare_parent: impl FnOnce(&mut Self, u64),
+    ) -> Result<u64, GuestMemoryLimitExceeded> {
+        let maps = self.maps.clone_for_guest()?;
+        // The child inherits the caller's registers before we prepare the parent's return.
+        let caller = self.threads[self.current_thread_id].clone();
         let child_pid = self.processes.next_pid;
+        prepare_parent(self, child_pid);
+        let frame = self.fork_frame(maps);
         self.processes.next_pid += 1;
 
-        let frame = self.fork_frame();
         self.processes.frames.push(frame);
 
-        // The child only carries the thread that called fork().
-        let caller = self.threads[self.current_thread_id].clone();
         self.threads = vec![caller];
         self.current_thread_id = 0;
 
         self.processes.ppid = self.processes.pid;
         self.processes.pid = child_pid;
-        child_pid
+        Ok(child_pid)
     }
 
-    fn fork_frame(&mut self) -> ForkFrame {
+    fn fork_frame(&mut self, maps: Maps) -> ForkFrame {
         ForkFrame {
             arch: self.cfg.arch,
             ld_bootstrap: self.ld_bootstrap,
             elf64: self.elf64.clone(),
             pid: self.processes.pid,
             ppid: self.processes.ppid,
-            maps: self.maps.clone(),
+            maps,
             linux_files: self.linux_files.as_mut().map(|files| files.begin_child()),
             elf32: self.elf32.clone(),
             heap_addr: self.heap_addr,
@@ -214,14 +221,17 @@ impl Emu {
         &mut self,
         vfork_parent: Option<(usize, u64)>,
     ) -> Result<(), u64> {
-        let parent = vfork_parent.map(|(parent_thread, tid)| {
-            let mut frame = self.fork_frame();
+        let parent = if let Some((parent_thread, tid)) = vfork_parent {
+            let maps = self.maps.clone_for_guest().map_err(|_| ENOMEM)?;
+            let mut frame = self.fork_frame(maps);
             frame.threads[self.current_thread_id].suspended = true;
             frame.threads[parent_thread].blocked_on_cs = None;
             frame.threads[parent_thread].wake_tick = 0;
             frame.current_thread_id = parent_thread;
-            (frame, tid)
-        });
+            Some((frame, tid))
+        } else {
+            None
+        };
         let files = self.linux_files.as_mut().ok_or(ENOEXEC)?;
         if let Err(errno) = files.enter_exec() {
             if let Some((frame, _)) = parent
