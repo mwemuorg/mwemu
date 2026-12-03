@@ -41,6 +41,8 @@ pub(super) fn fork(emu: &mut Emu, arch: Arch) {
         parent.set_pc(next_pc);
         call.set_return(parent, child_pid);
     });
+    // A memory limit refusal stops at this instruction. Keep the syscall number
+    // so the host can raise the limit and retry the fork.
     if child.is_ok() {
         call.set_return(emu, 0);
     }

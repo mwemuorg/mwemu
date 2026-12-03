@@ -396,7 +396,7 @@ fn raw_linux_syscall(emu: &mut Emu, number: u64, args: [u64; 3]) -> u64 {
 }
 
 #[test]
-fn refused_linux_fork_preserves_the_call_site_and_registers() {
+fn refused_linux_fork_retries_after_raising_the_memory_limit() {
     use crate::syscall::linux::constants::syscalls::{NR32_FORK, NR64_FORK};
 
     const CODE: u64 = 0x400000;
@@ -417,12 +417,25 @@ fn refused_linux_fork_preserves_the_call_site_and_registers() {
             .unwrap();
         assert!(emu.maps.write_bytes(CODE, instruction));
         emu.set_pc(CODE);
+        emu.regs_mut().rax = accumulator;
         let parent = emu.processes.pid;
-        raw_linux_syscall(&mut emu, accumulator, [0; 3]);
+
+        assert!(!emu.step(), "{arch:?}");
         assert!(emu.maps.guest_memory_limit_exceeded().is_some(), "{arch:?}");
         assert_eq!(emu.regs().rax, accumulator, "{arch:?}");
         assert_eq!((emu.pc(), emu.processes.pid), (CODE, parent), "{arch:?}");
         assert!(!emu.processes.in_child());
+
+        emu.maps.set_guest_memory_limit(Some(2 * size)).unwrap();
+        assert!(emu.step(), "{arch:?}");
+        let child = emu.processes.pid;
+        let next_pc = CODE + size;
+        assert_ne!(child, parent, "{arch:?}");
+        assert_eq!((emu.pc(), emu.regs().rax), (next_pc, 0), "{arch:?}");
+
+        assert_eq!(emu.process_exit(0), Some(child), "{arch:?}");
+        assert_eq!(emu.processes.pid, parent, "{arch:?}");
+        assert_eq!((emu.pc(), emu.regs().rax), (next_pc, child), "{arch:?}");
     }
 }
 
