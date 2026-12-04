@@ -14,10 +14,10 @@ const NUM_LINES: usize = 2048;
 const MAX_CACHE_PER_LINE: usize = 32;
 const CACHE_SIZE: usize = NUM_LINES * MAX_CACHE_PER_LINE;
 
-// we need INVALID_KEY and INVALID_LEN to be the same as INVALID_LPF_ADDR to optimize for memset
-pub const INVALID_LPF_ADDR: u64 = 0xffffffffffffffff;
-pub const INVALID_KEY: usize = 0xffffffffffffffff;
-pub const INVALID_LEN: usize = 0xffffffffffffffff;
+// All invalid cache fields have the same byte representation on each host.
+pub const INVALID_LPF_ADDR: u64 = u64::MAX;
+pub const INVALID_KEY: usize = usize::MAX;
+pub const INVALID_LEN: usize = usize::MAX;
 
 pub fn LPF_OF(addr: u64) -> u64 {
     // Implementation of LPF_OF macro/function

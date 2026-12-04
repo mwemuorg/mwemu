@@ -8,6 +8,10 @@
 //! `L: PeLoader`, so calls are monomorphized and inlined — no dynamic dispatch,
 //! no runtime cost versus hand-written code.
 
+use std::collections::{HashMap, hash_map::Entry};
+use std::fmt::LowerHex;
+use std::hash::Hash;
+
 /// Environment a PE is mapped and bound into. Implement this for your memory /
 /// API-resolution backend and pass `&mut self` to the loader entry points.
 pub trait PeLoader {
@@ -46,4 +50,34 @@ pub trait PeLoader {
 
     /// Best-effort search for a function by name; returns `(addr, dll, name)`.
     fn search_api_name(&mut self, name: &str) -> (u64, String, String);
+}
+
+pub(crate) fn is_api_set_contract(module: &str) -> bool {
+    let name = module.trim().to_ascii_lowercase();
+    name.starts_with("api-ms-win-") || name.starts_with("ext-ms-")
+}
+
+/// A raw thunk identifies an import only while all its users agree on the export.
+pub(crate) fn record_unresolved_import<A: Eq + Hash + LowerHex + Copy>(
+    names: &mut HashMap<A, String>,
+    thunk: A,
+    module: &str,
+    name: &str,
+) {
+    match names.entry(thunk) {
+        Entry::Vacant(slot) => {
+            slot.insert(format!("{module}!{name}"));
+        }
+        Entry::Occupied(mut slot) => {
+            let previous = slot.get();
+            let Some((old_module, old_name)) = previous.split_once('!') else {
+                return;
+            };
+            if !old_module.eq_ignore_ascii_case(module) || old_name != name {
+                log::warn!("ambiguous import thunk {thunk:#x}: {previous} and {module}!{name}");
+                // Keep the entry empty so a third import cannot claim the thunk again.
+                slot.get_mut().clear();
+            }
+        }
+    }
 }

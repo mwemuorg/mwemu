@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::PE32;
-use crate::pe::loader::PeLoader;
+use crate::pe::loader::{PeLoader, is_api_set_contract, record_unresolved_import};
 use crate::pe::readers::{read_c_string, read_u32_le};
 
 const THUNK_SIZE: usize = size_of::<u32>();
@@ -55,10 +55,7 @@ impl PE32 {
         if module.is_empty() || lookup == 0 || slot == 0 {
             return;
         }
-        if loader.load_library(module) == 0 && !is_api_set_contract(module) {
-            log::debug!("cannot import library {} (IAT binding skips it)", module);
-            return;
-        }
+        let can_resolve = loader.load_library(module) != 0 || is_api_set_contract(module);
         let mut unresolved = 0;
         loop {
             let Some(data) = self
@@ -79,6 +76,7 @@ impl PE32 {
                 break;
             };
             if next_slot as u64 > self.image_layout().size {
+                log::warn!("{module}: import address table slot {slot:#x} lies outside the image");
                 break;
             }
             let Some(address) = (base_addr as u64).checked_add(slot as u64) else {
@@ -111,8 +109,11 @@ impl PE32 {
                 }
                 name
             };
-            let key = format!("{}!{}", module.to_lowercase(), name.to_lowercase());
+            let key = format!("{}!{name}", module.to_ascii_lowercase());
             let resolved = *cache.entry(key).or_insert_with(|| {
+                if !can_resolve {
+                    return 0;
+                }
                 if let Some(ordinal) = ordinal {
                     loader.resolve_api_ordinal_in_module(module, ordinal)
                 } else {
@@ -129,7 +130,7 @@ impl PE32 {
                 self.iat_names
                     .insert(resolved as u32, format!("{module}!{name}"));
             } else {
-                self.iat_names.insert(thunk, format!("{module}!{name}"));
+                record_unresolved_import(&mut self.iat_names, thunk, module, &name);
                 unresolved += 1;
                 if !is_api_set_contract(module) {
                     log::trace!(
@@ -159,9 +160,4 @@ impl PE32 {
     pub fn import_addr_to_dll_and_name(&self, paddr: u32) -> String {
         self.iat_names.get(&paddr).cloned().unwrap_or_default()
     }
-}
-
-fn is_api_set_contract(module: &str) -> bool {
-    let name = module.trim().to_ascii_lowercase();
-    name.starts_with("api-ms-win-") || name.starts_with("ext-ms-")
 }

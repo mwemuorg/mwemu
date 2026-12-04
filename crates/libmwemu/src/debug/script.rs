@@ -1,6 +1,6 @@
 use std::fs::File;
-use std::io::BufRead;
 use std::io::BufReader;
+use std::io::{self, BufRead};
 use std::vec::Vec;
 
 use crate::debug::console::Console;
@@ -37,67 +37,61 @@ impl Script {
         }
     }
 
-    pub fn load(&mut self, filename: &str) {
-        // log::trace!("loading script: {}", filename);
-        let file = File::open(filename).unwrap();
-        let buf = BufReader::new(file);
-
-        for line in buf.lines().map_while(Result::ok) {
-            self.code.push(line);
-        }
+    pub fn load(&mut self, filename: &str) -> io::Result<()> {
+        let file = File::open(filename)?;
+        let lines = BufReader::new(file)
+            .lines()
+            .collect::<io::Result<Vec<_>>>()?;
+        self.code.extend(lines);
+        Ok(())
     }
 
     pub fn resolve(&self, arg: &str, i: usize, emu: &mut Emu) -> u64 {
-        if arg == "result" {
-            return self.result;
-        } else if arg.starts_with("0x") {
-            let a = match self.to_hex(arg) {
-                Some(v) => v,
-                None => {
-                    log::warn!("error in line {}, bad hexa", i);
-                    return 0;
-                }
-            };
-            return a;
-        }
-        if emu.cfg.arch.is_aarch64() {
-            emu.regs_aarch64().get_by_name(arg).unwrap_or_else(|| {
-                log::warn!("error in line {}, unknown aarch64 register: {}", i, arg);
-                0
-            })
+        self.address(arg, emu, i).unwrap_or_else(|error| {
+            log::warn!("{error}");
+            0
+        })
+    }
+
+    fn address(&self, arg: &str, emu: &Emu, line: usize) -> Result<u64, String> {
+        let value = if arg == "result" {
+            Some(self.result)
+        } else if arg.starts_with("0x") || arg.starts_with("0X") {
+            self.to_hex(arg)
+        } else if emu.cfg.arch.is_aarch64() {
+            emu.regs_aarch64().get_by_name(arg)
+        } else if emu.regs().is_reg(arg) {
+            Some(emu.regs().get_by_name(arg))
         } else {
-            emu.regs().get_by_name(arg)
-        }
+            None
+        };
+        value.ok_or_else(|| format!("line {line}: invalid address or register {arg}"))
     }
 
     pub fn to_int(&self, s: &str) -> Option<u64> {
-        let value: u64 = match s.parse::<u64>() {
-            Ok(value) => value,
-            Err(_) => return None,
-        };
-
-        Some(value)
+        match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => s.parse().ok(),
+        }
     }
 
     pub fn to_hex(&self, s: &str) -> Option<u64> {
-        let mut x = s.to_string();
-        if x.ends_with('h') {
-            x = x[0..x.len() - 1].to_string();
-        }
-        if x.starts_with("0x") {
-            x = x[2..x.len()].to_string();
-        }
-
-        let value: u64 = match u64::from_str_radix(x.as_str(), 16) {
-            Ok(value) => value,
-            Err(_) => return None,
-        };
-
-        Some(value)
+        let digits = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        u64::from_str_radix(digits.strip_suffix('h').unwrap_or(digits), 16).ok()
     }
 
-    pub fn run(&mut self, emu: &mut Emu) {
+    pub fn run(&mut self, emu: &mut Emu) -> Result<(), String> {
+        let previous = emu.running_script;
         emu.running_script = true;
+        let result = self.execute_lines(emu);
+        emu.running_script = previous;
+        result
+    }
+
+    fn execute_lines(&mut self, emu: &mut Emu) -> Result<(), String> {
         let mut i = 0;
 
         loop {
@@ -106,7 +100,7 @@ impl Script {
             if i > self.code.len() {
                 break;
             }
-            let line = &self.code[i - 1];
+            let line = self.code[i - 1].trim();
             if line.is_empty() || line.starts_with(";") {
                 continue;
             }
@@ -131,11 +125,9 @@ impl Script {
                 }
                 "p" => {
                     if args.len() < 2 {
-                        log::trace!(
-                            "error in line {}, `p` command needs a message to be printed",
-                            i
-                        );
-                        return;
+                        return Err(format!(
+                            "line {i}: `p` command needs a message to be printed"
+                        ));
                     }
                     let msg = args
                         .iter()
@@ -148,7 +140,7 @@ impl Script {
                 }
                 "q" => {
                     emu.process_terminated = true;
-                    return;
+                    return Ok(());
                 }
                 "r" => {
                     if args.len() == 1 {
@@ -247,7 +239,7 @@ impl Script {
                     if args.len() != 3 {
                         log::trace!("expected: rc <register> <value>");
                     } else {
-                        let value: u64 = self.resolve(args[2], i, emu);
+                        let value: u64 = self.address(args[2], emu, i)?;
                         if emu.cfg.arch.is_aarch64() {
                             if !emu.regs_aarch64_mut().set_by_name(args[1], value) {
                                 log::trace!(
@@ -263,8 +255,7 @@ impl Script {
                 }
                 "mr" | "rm" => {
                     if args.len() < 2 {
-                        log::trace!("error in line {}, command `mr` without arguments", i);
-                        return;
+                        return Err(format!("line {i}: command `mr` without arguments"));
                     }
 
                     let ins = args
@@ -278,8 +269,7 @@ impl Script {
                     let value = match emu.memory_read(&ins) {
                         Some(v) => v,
                         None => {
-                            log::trace!("error in line {}, bad address.", i);
-                            return;
+                            return Err(format!("line {i}: bad address."));
                         }
                     };
                     self.result = value;
@@ -289,8 +279,7 @@ impl Script {
                     // mw 0x11223344 dword ptr [eax + 3]
 
                     if args.len() < 3 {
-                        log::trace!("error in line {}, command `mw` without arguments", i);
-                        return;
+                        return Err(format!("line {i}: command `mw` without arguments"));
                     }
 
                     let ins = args
@@ -300,63 +289,59 @@ impl Script {
                         .collect::<Vec<_>>()
                         .join(" ");
 
-                    let value = self.resolve(args[1], i, emu);
+                    let value = self.address(args[1], emu, i)?;
 
                     if !emu.memory_write(&ins, value) {
-                        log::trace!("error in line {}, cannot write on `{}`", i, args[1]);
-                        return;
+                        return Err(format!("line {i}: cannot write on `{}`", args[1]));
                     }
                 }
                 "mwb" => {
-                    let addr = self.resolve(args[1], i, emu);
-                    let bytes = args
-                        .iter()
-                        .skip(1)
-                        .take(args.len() - 2)
-                        .map(|s| s.to_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    emu.maps.write_spaced_bytes(addr, &bytes);
+                    let ["mwb", address, bytes @ ..] = args.as_slice() else {
+                        return Err(format!("line {i}: expected mwb <address> <hex bytes>"));
+                    };
+                    if bytes.is_empty() {
+                        return Err(format!("line {i}: expected at least one hex byte"));
+                    }
+                    let addr = self.address(address, emu, i)?;
+                    if !emu.maps.write_spaced_bytes(addr, &bytes.join(" ")) {
+                        return Err(format!(
+                            "line {i}: invalid bytes or unwritable range at {addr:#x}"
+                        ));
+                    }
                 }
                 "b" => {
                     emu.bp.show();
                 }
                 "ba" => {
                     if args.len() < 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
                     emu.bp.add_bp(addr);
                 }
                 "bmr" => {
                     if args.len() < 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     emu.bp.add_bp_mem_read(addr);
                 }
                 "bmw" => {
                     if args.len() < 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
                     emu.bp.add_bp_mem_write(addr);
                 }
                 "bi" => {
                     if args.len() < 2 {
-                        log::trace!("error in line {}, number is missing", i);
-                        return;
+                        return Err(format!("line {i}: number is missing"));
                     }
                     let num = match self.to_int(args[1]) {
                         Some(v) => v,
                         None => {
-                            log::trace!("error in line {}, bad number", i);
-                            return;
+                            return Err(format!("line {i}: bad number"));
                         }
                     };
                     emu.bp.add_bp_instruction(num);
@@ -396,22 +381,19 @@ impl Script {
                 }
                 "sv" => {
                     if args.len() < 2 {
-                        log::trace!("error in line {}, number is missing", i);
-                        return;
+                        return Err(format!("line {i}: number is missing"));
                     }
                     let num = match self.to_int(args[1]) {
                         Some(v) => v,
                         None => {
-                            log::trace!("error in line {}, bad number", i);
-                            return;
+                            return Err(format!("line {i}: bad number"));
                         }
                     };
                     emu.cfg.verbose = num as u32;
                 }
                 "tr" => {
                     if args.len() < 2 {
-                        log::trace!("error in line {}, register is missing", i);
-                        return;
+                        return Err(format!("line {i}: register is missing"));
                     }
                     emu.cfg.trace_reg = true;
                     emu.cfg.reg_names.push(args[1].to_string());
@@ -469,77 +451,72 @@ impl Script {
                         emu.flags_mut().f_sf = !emu.flag_sf();
                     }
                 }
-                "mc" => {
-                    // mc mymap 1024
-                    if args.len() != 3 {
-                        log::trace!("error in line {}, mc <mapname> <size>", i);
-                        return;
-                    }
-                    let sz = match self.to_int(args[2]) {
-                        Some(v) => v,
-                        None => {
-                            log::trace!("error in line {}, bad size", i);
-                            return;
+                "mc" | "mca" => {
+                    let (name, addr, size) = match args.as_slice() {
+                        ["mc", name, size] => (*name, None, *size),
+                        ["mca", name, addr, size] => {
+                            (*name, Some(self.address(addr, emu, i)?), *size)
+                        }
+                        _ => {
+                            return Err(format!(
+                                "line {i}: expected mc <map> <size> or mca <map> <address> <size>"
+                            ));
                         }
                     };
-                    let addr = match emu.maps.alloc(sz) {
-                        Some(a) => a,
-                        None => {
-                            log::trace!("error in line {}, memory full", i);
-                            return;
-                        }
-                    };
-                    emu.maps
-                        .create_map(args[1], addr, sz, Permission::READ_WRITE_EXECUTE);
-                    log::trace!("allocated {} at 0x{:x} sz: {}", args[1], addr, sz);
-                    self.result = addr;
-                }
-                "mca" => {
-                    // mc mymap <addr> <sz>
-                    if args.len() != 4 {
-                        log::trace!("error in line {}, mc <mapname> <addr> <size>", i);
-                        return;
-                    }
-                    let addr = self.resolve(args[2], i, emu);
-                    let sz = match self.to_int(args[3]) {
-                        Some(v) => v,
-                        None => {
-                            log::trace!("error in line {}, bad size", i);
-                            return;
-                        }
+                    let size = self
+                        .to_int(size)
+                        .ok_or_else(|| format!("line {i}: invalid map size {size}"))?;
+                    let base = match addr {
+                        Some(addr) => addr,
+                        None => emu
+                            .maps
+                            .alloc(size)
+                            .ok_or_else(|| format!("line {i}: no space for map {name}"))?,
                     };
                     emu.maps
-                        .create_map(args[1], addr, sz, Permission::READ_WRITE_EXECUTE);
-                    log::trace!("allocated {} at 0x{:x} sz: {}", args[1], addr, sz);
+                        .create_map(name, base, size, Permission::READ_WRITE_EXECUTE)
+                        .map_err(|error| {
+                            format!("line {i}: cannot create map {name} at {base:#x}: {error}")
+                        })?;
+                    if addr.is_none() {
+                        self.result = base;
+                    }
+                    log::trace!("allocated {name} at {base:#x}, size {size}");
                 }
                 "ml" => {
-                    // ml <mapname> <file>
-                    if args.len() != 3 {
-                        log::trace!("error in line {}, `ml` needs mapname and a filename", i);
-                        return;
-                    }
-                    emu.maps.get_mem_mut(args[1]).load(args[2]);
+                    let (name, file, offset) = match args.as_slice() {
+                        ["ml", name, file] => (*name, *file, 0),
+                        ["ml", name, file, offset] => (
+                            *name,
+                            *file,
+                            self.to_int(offset)
+                                .ok_or_else(|| format!("line {i}: invalid offset {offset}"))?,
+                        ),
+                        _ => return Err(format!("line {i}: expected ml <map> <file> [offset]")),
+                    };
+                    emu.maps
+                        .load_file_into_map(name, file, offset)
+                        .map_err(|error| {
+                            format!("line {i}: cannot load {file} into {name}: {error}")
+                        })?;
                 }
                 "mn" => {
                     // mn <address>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, `mn` needs an address", i);
-                        return;
+                        return Err(format!("line {i}: `mn` needs an address"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     let name = match emu.maps.get_addr_name(addr) {
                         Some(n) => n,
                         None => {
-                            log::trace!("error in line {}, address not found on any map", i);
-                            return;
+                            return Err(format!("line {i}: address not found on any map"));
                         }
                     };
 
                     let Some(mem) = emu.maps.get_mem_by_addr(addr) else {
-                        log::trace!("error in line {}, address not found on any map", i);
-                        return;
+                        return Err(format!("line {i}: address not found on any map"));
                     };
                     if emu.cfg.is_x64() {
                         log::trace!(
@@ -565,28 +542,25 @@ impl Script {
                 "md" => {
                     // md <addr>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, address missing", i);
-                        return;
+                        return Err(format!("line {i}: address missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     emu.maps.dump(addr);
                 }
                 "mrd" => {
                     // mrd <addr> <n>
                     if args.len() != 3 {
-                        log::trace!("error in line {}, address or number of dwords missing", i);
-                        return;
+                        return Err(format!("line {i}: address or number of dwords missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     let num = match self.to_int(args[2]) {
                         Some(v) => v,
                         None => {
-                            log::trace!("error in line {}, bad number", i);
-                            return;
+                            return Err(format!("line {i}: bad number"));
                         }
                     };
 
@@ -595,17 +569,15 @@ impl Script {
                 "mrq" => {
                     // mrq <addr> <n>
                     if args.len() != 3 {
-                        log::trace!("error in line {}, address or number of qwords missing", i);
-                        return;
+                        return Err(format!("line {i}: address or number of qwords missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     let num = match self.to_int(args[2]) {
                         Some(v) => v,
                         None => {
-                            log::trace!("error in line {}, bad number", i);
-                            return;
+                            return Err(format!("line {i}: bad number"));
                         }
                     };
 
@@ -614,11 +586,10 @@ impl Script {
                 "mds" => {
                     // mds <addr>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     if emu.cfg.is_x64() {
                         log::trace!("0x{:x}: '{}'", addr, emu.maps.read_string(addr));
@@ -629,11 +600,10 @@ impl Script {
                 "mdw" => {
                     // mdw <addr>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     if emu.cfg.is_x64() {
                         log::trace!("0x{:x}: '{}'", addr, emu.maps.read_wide_string(addr));
@@ -644,31 +614,27 @@ impl Script {
                 "mdd" => {
                     // mdd <addr> <sz> <filename>
                     if args.len() != 4 {
-                        log::trace!("error in line {}, address, size or filename is missing", i);
-                        return;
+                        return Err(format!("line {i}: address, size or filename is missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     let sz = match self.to_int(args[2]) {
                         Some(v) => v,
                         None => {
-                            log::trace!("error in line {}, bad size", i);
-                            return;
+                            return Err(format!("line {i}: bad size"));
                         }
                     };
 
                     if sz == 0 {
-                        log::trace!("error in line {}, bad size", i);
-                        return;
+                        return Err(format!("line {i}: bad size"));
                     }
                     emu.maps.save(addr, sz, args[3].to_string());
                 }
                 "mdda" => {
                     // mdda <folder>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, foler is needed", i);
-                        return;
+                        return Err(format!("line {i}: folder is required"));
                     }
                     emu.maps.save_all_allocs(args[1].to_string());
                 }
@@ -681,42 +647,38 @@ impl Script {
                 }
                 "pc" => {
                     if args.len() != 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
                     emu.set_pc(addr);
                 }
                 "eip" => {
                     // eip <addr>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     emu.set_eip(addr, false);
                 }
                 "rip" => {
                     // rip <addr>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, address is missing", i);
-                        return;
+                        return Err(format!("line {i}: address is missing"));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     emu.set_rip_with_check(addr, false);
                 }
                 "push" => {
                     // push <hexvalue>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, hex value is missing", i);
-                        return;
+                        return Err(format!("line {i}: hex value is missing"));
                     }
 
-                    let value = self.resolve(args[1], i, emu);
+                    let value = self.address(args[1], emu, i)?;
 
                     if emu.cfg.arch.is_aarch64() || emu.cfg.is_x64() {
                         emu.stack_push64(value);
@@ -727,21 +689,18 @@ impl Script {
                 "pop" => {
                     // pop
                     if args.len() != 1 {
-                        log::trace!("error in line {}, no args required.", i);
-                        return;
+                        return Err(format!("line {i}: no args required."));
                     }
 
                     if emu.cfg.arch.is_aarch64() || emu.cfg.is_x64() {
                         let Some(value) = emu.stack_pop64(false) else {
-                            log::trace!("error in line {}, pop failed", i);
-                            return;
+                            return Err(format!("line {i}: pop failed"));
                         };
                         log::trace!("poped value 0x{:x}", value);
                         self.result = value;
                     } else {
                         let Some(value) = emu.stack_pop32(false) else {
-                            log::trace!("error in line {}, pop failed", i);
-                            return;
+                            return Err(format!("line {i}: pop failed"));
                         };
                         log::trace!("poped value 0x{:x}", value);
                         self.result = value as u64;
@@ -751,33 +710,29 @@ impl Script {
                 "md5" => {
                     // md5 <mapname>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, no args required.", i);
-                        return;
+                        return Err(format!("line {i}: expected md5 <map>"));
                     }
 
-                    let mem = emu.maps.get_mem(args[1]);
+                    let mem = emu
+                        .maps
+                        .get_map_by_name(args[1])
+                        .ok_or_else(|| format!("line {i}: unknown map {}", args[1]))?;
                     let md5 = mem.md5();
                     log::trace!("md5sum: {:x}", md5);
                 }
                 "ss" => {
                     // ss <mapname> <string>
-                    if args.len() < 2 {
-                        log::trace!("error in line {}, need map name and string", i);
-                        return;
+                    if args.len() < 3 {
+                        return Err(format!("line {i}: need map name and string"));
                     }
 
-                    let kw = args
-                        .iter()
-                        .skip(2)
-                        .map(|s| s.to_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let kw = args[2..].join(" ");
 
                     let result = match emu.maps.search_string(&kw, args[1]) {
                         Some(v) => v,
                         None => {
                             log::trace!("string not found");
-                            return;
+                            return Ok(());
                         }
                     };
 
@@ -795,33 +750,25 @@ impl Script {
                 }
                 "sb" => {
                     // sb <map> <spaced bytes>
-                    if args.len() < 2 {
-                        log::trace!("error in line {}, need map name and spaced bytes", i);
-                        return;
+                    if args.len() < 3 {
+                        return Err(format!("line {i}: need map name and spaced bytes"));
                     }
 
-                    let bytes = args
-                        .iter()
-                        .skip(2)
-                        .map(|s| s.to_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    if emu.maps.search_spaced_bytes(&bytes, args[1]).is_empty() {
+                    let hits = emu.maps.search_spaced_bytes(&args[2..].join(" "), args[1]);
+                    if hits.is_empty() {
                         log::trace!("bytes not found.");
+                    }
+                    for addr in hits {
+                        log::trace!("found at {addr:#x}");
                     }
                 }
                 "sba" => {
                     // sba <spaced bytes>
 
-                    let bytes = args
-                        .iter()
-                        .skip(1)
-                        .map(|s| s.to_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    let results = emu.maps.search_spaced_bytes_in_all(&bytes);
+                    if args.len() < 2 {
+                        return Err(format!("line {i}: expected sba <hex bytes>"));
+                    }
+                    let results = emu.maps.search_spaced_bytes_in_all(&args[1..].join(" "));
                     for addr in results.iter() {
                         log::trace!("found at 0x{:x}", addr);
                         self.result = *addr;
@@ -853,8 +800,10 @@ impl Script {
                     }
                 }
                 "ll" => {
-                    // ll <addr>
-                    let addr = self.resolve(args[1], i, emu);
+                    if args.len() != 2 {
+                        return Err(format!("line {i}: expected ll <address>"));
+                    }
+                    let addr = self.address(args[1], emu, i)?;
                     let mut ptr = addr;
                     loop {
                         log::trace!("- 0x{:x}", ptr);
@@ -876,28 +825,24 @@ impl Script {
                 "ms" => {
                     // ms <keyword>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, `ms` command needs a keyword", i);
-                        return;
+                        return Err(format!("line {i}: `ms` command needs a keyword"));
                     }
                     emu.maps.print_maps_keyword(args[1]);
                 }
                 "d" => {
                     // d <addr> <sz>
                     if args.len() != 3 {
-                        log::trace!(
-                            "error in line {}, `d` command needs an address to disasemble and amount of bytes",
-                            i
-                        );
-                        return;
+                        return Err(format!(
+                            "line {i}: `d` command needs an address to disassemble and amount of bytes"
+                        ));
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     let sz = match self.to_int(args[2]) {
                         Some(v) => v,
                         None => {
-                            log::trace!("error in line {}, bad size", i);
-                            return;
+                            return Err(format!("line {i}: bad size"));
                         }
                     };
 
@@ -914,8 +859,7 @@ impl Script {
                 "iat" => {
                     // iat <keyword>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, keyword expected", i);
-                        return;
+                        return Err(format!("line {i}: keyword expected"));
                     }
 
                     let addr: u64;
@@ -937,8 +881,7 @@ impl Script {
                     // iatx <api>
                     //TODO: implement this well
                     if args.len() != 2 {
-                        log::trace!("error in line {}, api expected", i);
-                        return;
+                        return Err(format!("line {i}: api expected"));
                     }
 
                     let addr: u64;
@@ -959,8 +902,7 @@ impl Script {
                 "iatd" => {
                     // iatd <module>
                     if args.len() != 2 {
-                        log::trace!("error in line {}, module expected", i);
-                        return;
+                        return Err(format!("line {i}: module expected"));
                     }
                     if emu.cfg.is_x64() {
                         winapi64::kernel32::dump_module_iat(emu, args[1]);
@@ -971,11 +913,10 @@ impl Script {
                 "dt" => {
                     // dt <structure> <address>
                     if args.len() != 3 {
-                        log::trace!("error in line {}, structure and address expected", i);
-                        return;
+                        return Err(format!("line {i}: structure and address expected"));
                     }
 
-                    let addr = self.resolve(args[2], i, emu);
+                    let addr = self.address(args[2], emu, i)?;
 
                     match args[1] {
                         "peb" => {
@@ -1039,12 +980,11 @@ impl Script {
                     // if rbx > 0x123
 
                     if args.len() != 4 {
-                        log::trace!("error in line {}, incomplete `if`", i);
-                        return;
+                        return Err(format!("line {i}: incomplete `if`"));
                     }
 
-                    let a: u64 = self.resolve(args[1], i, emu);
-                    let b: u64 = self.resolve(args[3], i, emu);
+                    let a: u64 = self.address(args[1], emu, i)?;
+                    let b: u64 = self.address(args[3], emu, i)?;
 
                     if args[2] == "==" {
                         if a != b {
@@ -1071,8 +1011,7 @@ impl Script {
                             self.skip = true;
                         }
                     } else {
-                        log::trace!("error in line {}, if with worng operator", i);
-                        return;
+                        return Err(format!("line {i}: unknown comparison operator"));
                     }
                 }
                 "console" => {
@@ -1082,16 +1021,15 @@ impl Script {
                     // call <addr> <args>
                     if args.len() < 2 {
                         {
-                            log::warn!("error in line {}, call with no address", i);
-                            return;
+                            return Err(format!("line {i}: call with no address"));
                         }
                     }
 
-                    let addr = self.resolve(args[1], i, emu);
+                    let addr = self.address(args[1], emu, i)?;
 
                     // push arguments
                     for j in (2..args.len()).rev() {
-                        let v = self.resolve(args[j], i, emu);
+                        let v = self.address(args[j], emu, i)?;
                         if emu.cfg.arch.is_aarch64() || emu.cfg.is_x64() {
                             emu.stack_push64(v);
                         } else {
@@ -1117,12 +1055,11 @@ impl Script {
                     //set <hexnum>
                     if args.len() < 2 {
                         {
-                            log::warn!("error in line {}, call with no value", i);
-                            return;
+                            return Err(format!("line {i}: call with no value"));
                         }
                     }
 
-                    let value = self.resolve(args[1], i, emu);
+                    let value = self.address(args[1], emu, i)?;
 
                     self.result = value;
                 }
@@ -1144,9 +1081,10 @@ impl Script {
                 }
 
                 _ => {
-                    log::warn!("script: unknown command in line {}", i);
+                    return Err(format!("line {i}: unknown command {}", args[0]));
                 }
             }
         }
+        Ok(())
     }
 }

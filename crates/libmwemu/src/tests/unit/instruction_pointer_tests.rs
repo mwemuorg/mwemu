@@ -58,7 +58,10 @@ fn test_skip_apicall_flag() {
 // `Emu::handle_winapi` path. No sample bundle or network is required.
 
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
+use rs_header::pe::pe32::PE32;
+use rs_header::pe::pe64::PE64;
 
+use crate::api::windows::policy::{ApiDisposition, ApiMode, ApiRoute, ApiStopReason};
 use crate::arch::OperatingSystem;
 use crate::emu::Emu;
 use crate::tests::helpers::prepare_winapi;
@@ -69,6 +72,41 @@ const NATIVE_MAP_BASE: u64 = MODULE_BASE + 0x1_000;
 const STACK_TOP: u64 = 0x8000_0000_0800;
 const CALLER_IP: u64 = 0x0001_0000;
 const CALLER_NEXT: u64 = CALLER_IP + 2;
+
+#[test]
+fn unmapped_imports_retain_their_name_in_strict_mode() {
+    const THUNK: u32 = 0x2100;
+    const IMPORT: &str = "missing.dll!Probe";
+    let headers = [0; 0x400];
+    for is64 in [false, true] {
+        for emulate_winapi in [false, true] {
+            let (mut emu, _) = prepare_winapi(is64);
+            emu.cfg.emulate_winapi = emulate_winapi;
+            emu.set_api_mode(ApiMode::Strict);
+            if is64 {
+                let mut pe = PE64::parse("test.exe", &headers);
+                pe.iat_names.insert(THUNK as u64, IMPORT.into());
+                emu.pe64 = Some(pe);
+                assert!(emu.stack_push64(CALLER_NEXT));
+                assert!(emu.set_rip_with_check(THUNK as u64, false));
+            } else {
+                let mut pe = PE32::parse("test.exe", &headers);
+                pe.iat_names.insert(THUNK, IMPORT.into());
+                emu.pe32 = Some(pe);
+                assert!(emu.stack_push32(CALLER_NEXT as u32));
+                assert!(emu.set_eip(THUNK as u64, false));
+            }
+            let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
+            assert_eq!(outcome.call.library, "missing.dll");
+            assert_eq!(outcome.call.name, "Probe");
+            assert_eq!(outcome.call.route, ApiRoute::Import);
+            assert_eq!(
+                outcome.disposition,
+                ApiDisposition::Stopped(ApiStopReason::StrictPolicy)
+            );
+        }
+    }
+}
 
 fn build_native_emu(module: &str, map_name: &str, export_name: &str) -> Emu {
     use crate::maps::mem64::Permission;

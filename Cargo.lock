@@ -1290,6 +1290,7 @@ dependencies = [
  "log",
  "md-5",
  "md5",
+ "memchr",
  "memmap2",
  "minidump",
  "nohash-hasher",

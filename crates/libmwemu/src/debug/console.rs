@@ -361,8 +361,11 @@ impl Console {
                     };
                     con.print("spaced bytes");
                     let bytes = con.prompt()?.to_lowercase();
-                    emu.maps.write_spaced_bytes(addr, &bytes);
-                    log::trace!("done.");
+                    if emu.maps.write_spaced_bytes(addr, &bytes) {
+                        log::trace!("done.");
+                    } else {
+                        log::error!("invalid bytes or unwritable range at {addr:#x}");
+                    }
                 }
                 "b" => {
                     emu.bp.show();
@@ -573,8 +576,10 @@ impl Console {
                     con.print("map name");
                     let name = con.prompt()?.to_lowercase();
                     con.print("filename");
-                    let filename = con.prompt()?.to_lowercase();
-                    emu.maps.get_mem_mut(name.as_str()).load(filename.as_str());
+                    let filename = con.prompt()?;
+                    if let Err(error) = emu.maps.load_file_into_map(&name, &filename, 0) {
+                        log::error!("cannot load {filename} into {name}: {error}");
+                    }
                 }
                 "mn" => {
                     con.print("address");
@@ -798,9 +803,11 @@ impl Console {
                 "md5" => {
                     con.print("map name");
                     let mem_name = con.prompt()?.to_lowercase();
-                    let mem = emu.maps.get_mem(&mem_name);
-                    let md5 = mem.md5();
-                    log::trace!("md5sum: {:x}", md5);
+                    if let Some(mem) = emu.maps.get_map_by_name(&mem_name) {
+                        log::trace!("md5sum: {:x}", mem.md5());
+                    } else {
+                        log::error!("unknown map {mem_name}");
+                    }
                 }
                 "ss" => {
                     con.print("map name");
