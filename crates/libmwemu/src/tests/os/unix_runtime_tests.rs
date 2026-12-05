@@ -493,6 +493,7 @@ fn amd64_fork_resumes_the_parent_and_reaps_the_child_once() {
 
 #[test]
 fn i386_parent_reaps_child_that_execs_an_amd64_image() {
+    use crate::maps::writes::WriteOrigin;
     use crate::syscall::linux::constants::syscalls::{
         NR32_EXECVE, NR32_EXIT, NR32_FORK, NR32_WAITPID, NR64_EXIT,
     };
@@ -500,7 +501,7 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
     use byteorder::{LittleEndian as LE, WriteBytesExt};
     use goblin::elf::{
         header::{ELFCLASS64, ELFDATA2LSB, ELFMAG, EM_X86_64, ET_EXEC},
-        program_header::{PF_R, PF_X, PT_LOAD},
+        program_header::{PF_R, PF_W, PF_X, PT_LOAD},
     };
 
     const CHILD_STATUS: u8 = 37;
@@ -517,10 +518,13 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
         0x41, 0xb8, CHILD_STATUS, 0, 0, 0,   // mov r8d, CHILD_STATUS
         0xb8, NR64_EXIT as u8, 0, 0, 0,      // mov eax, SYS_exit
         0x44, 0x89, 0xc7,                    // mov edi, r8d
+        0xc6, 0x05, 2, 0, 0, 0, 1,           // mov byte ptr [rip + 2], 1
         0x0f, 0x05,                          // syscall
+        0,                                   // byte written by the child
     ];
     let entry_offset = (EHDR + PHDR) as u64;
     let size = entry_offset + CHILD_CODE.len() as u64;
+    let child_output = CHILD_BASE + size - 1;
     let mut image = ELFMAG.to_vec();
     image.extend_from_slice(&[ELFCLASS64, ELFDATA2LSB, 1]);
     image.resize(16, 0);
@@ -535,7 +539,7 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
         image.write_u16::<LE>(value).unwrap();
     }
     image.write_u32::<LE>(PT_LOAD).unwrap();
-    image.write_u32::<LE>(PF_R | PF_X).unwrap();
+    image.write_u32::<LE>(PF_R | PF_W | PF_X).unwrap();
     for value in [0, CHILD_BASE, CHILD_BASE, size, size, 4096] {
         image.write_u64::<LE>(value).unwrap();
     }
@@ -585,9 +589,18 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
     [regs.rbx, regs.rcx, regs.rdx, regs.rsi] = [PATH, 0, 0, STATUS];
     emu.set_pc(PARENT_BASE);
     let parent = emu.processes.pid;
+    let mut cursor = emu.maps.observe_writes();
 
     emu.run(None).unwrap();
 
+    let writes = cursor.read().writes;
+    assert!(
+        writes
+            .iter()
+            .any(|w| w.origin == WriteOrigin::Mapped(child_output) && w.len == 1 && w.changed)
+    );
+    let status = cursor.location(&emu.maps, STATUS).unwrap();
+    assert!(writes.iter().any(|w| w.overlaps(status, 4)));
     assert_eq!(emu.fault_count, 0);
     assert_eq!(emu.cfg.arch, Arch::X86);
     assert_eq!(emu.processes.pid, parent);

@@ -109,7 +109,7 @@ impl LinuxFiles {
                 continue;
             };
             let n = node.bytes.len().min(store.len());
-            if store.file_dirty.replace(false) {
+            if store.take_file_writes() {
                 let bytes = store.bytes.borrow();
                 node.bytes[..n].copy_from_slice(&bytes[..n]);
                 // tmpfs keeps writes after EOF in the final partial page for subsequent mmap.
@@ -124,11 +124,8 @@ impl LinuxFiles {
                 }
             }
             if std::mem::take(&mut node.mapping_dirty) {
-                let mut bytes = store.bytes.borrow_mut();
-                bytes[..n].copy_from_slice(&node.bytes[..n]);
-                let tail_len = (bytes.len() - n).min(node.page_tail.len());
-                bytes[n..n + tail_len].copy_from_slice(&node.page_tail[..tail_len]);
-                bytes[n + tail_len..].fill(0);
+                let tail_len = (store.len() - n).min(node.page_tail.len());
+                store.publish_file(&node.bytes[..n], &node.page_tail[..tail_len]);
             }
         }
     }
@@ -137,7 +134,7 @@ impl LinuxFiles {
         // Native snapshots save page contents; the transient dirty bit starts clear on restore.
         for id in self.mapping_stores.values() {
             if let Some(store) = maps.shared_stores.get(id) {
-                store.file_dirty.set(true);
+                store.mark_file_dirty();
             }
         }
         self.sync_mappings(maps);

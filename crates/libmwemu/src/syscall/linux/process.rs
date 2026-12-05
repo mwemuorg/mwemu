@@ -189,6 +189,7 @@ pub(super) fn exec_image(emu: &mut Emu) -> Result<(), u64> {
         files.copy_process_auxv(fresh);
     }
     emu.cfg.arch = arch;
+    next.maps.follow_write_observers(&emu.maps);
     emu.maps = next.maps;
     emu.threads = next.threads;
     emu.current_thread_id = 0;

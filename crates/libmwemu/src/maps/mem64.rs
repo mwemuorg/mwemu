@@ -5,16 +5,14 @@ use crate::emu::emu_context;
 use crate::maps::budget::{BackingCharge, MemoryBudget};
 use crate::maps::scalar::{LittleEndianScalar, ScalarTrace, read_le};
 use crate::maps::shared::{SharedStorage, SharedView};
+use crate::maps::writes::{BackingLocation, WriteData, WriteSource};
 use bytemuck::cast_slice;
 use md5;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
-use std::io::SeekFrom;
-use std::io::Write;
-use std::io::prelude::*;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Memory region permission flags (read/write/execute).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +156,8 @@ pub struct Mem64 {
     view: Option<SharedView>,
     #[serde(skip)]
     shared: Option<SharedStorage>,
+    #[serde(skip)]
+    pub(super) private_writes: WriteSource,
 }
 
 impl Default for Mem64 {
@@ -172,6 +172,7 @@ impl Default for Mem64 {
             mem: Vec::new(),
             view: None,
             shared: None,
+            private_writes: WriteSource::default(),
         }
     }
 }
@@ -194,6 +195,16 @@ impl Mem64 {
             mem,
             view: None,
             shared: None,
+            private_writes: WriteSource::default(),
+        }
+    }
+
+    pub(super) fn write_location(&self, address: u64) -> Option<BackingLocation> {
+        let offset = (address - self.base_addr) as usize;
+        if let (Some(view), Some(storage)) = (self.view, &self.shared) {
+            storage.location(view.offset + offset)
+        } else {
+            self.private_writes.location(offset)
         }
     }
 
@@ -247,6 +258,7 @@ impl Mem64 {
     }
 
     pub fn clear(&mut self) {
+        self.private_writes.renew();
         self.mem_name = "".to_string();
         self.base_addr = 0;
         self.bottom_addr = 0;
@@ -280,6 +292,7 @@ impl Mem64 {
         let Ok(bytes) = bytemuck::try_zeroed_vec(amount) else {
             return;
         };
+        self.private_writes.renew();
         self.view = None;
         self.shared = None;
         self.mem = bytes;
@@ -302,6 +315,7 @@ impl Mem64 {
             };
             self.with_backing(|old| bytes[..old.len()].copy_from_slice(old));
             self.mem = bytes;
+            self.private_writes.renew();
             self.view = None;
             self.shared = None;
         } else if self.mem.try_reserve_exact(amount).is_err() {
@@ -330,6 +344,7 @@ impl Mem64 {
             self.mem.drain(..n);
             self.mem.shrink_to_fit();
             self.charge.record(self.mem.len() as u64);
+            self.private_writes = self.private_writes.tail(n);
         }
         self.base_addr += n as u64;
         self.permission = permission;
@@ -443,6 +458,7 @@ impl Mem64 {
         self.shared = None;
         self.mem = bytes;
         self.charge.record(size);
+        self.private_writes.renew();
         self.bottom_addr = end;
         self.permission_overrides.clear();
         Ok(())
@@ -450,13 +466,7 @@ impl Mem64 {
 
     pub(crate) fn fill_backing(&mut self, addr: u64, value: u8, size: usize) {
         let offset = (addr - self.base_addr) as usize;
-        if let (Some(view), Some(shared)) = (self.view, &self.shared) {
-            shared.bytes.borrow_mut()[view.offset + offset..view.offset + offset + size]
-                .fill(value);
-            shared.mark_written();
-        } else {
-            self.mem[offset..offset + size].fill(value);
-        }
+        self.update_backing(offset, size, WriteData::Fill(value));
     }
 
     pub(crate) fn zero_backing(&mut self, addr: u64, size: usize) {
@@ -972,6 +982,7 @@ impl Mem64 {
         self.base_addr = base;
         self.bottom_addr = end;
         self.charge.record(len);
+        self.private_writes.renew();
         true
     }
 
