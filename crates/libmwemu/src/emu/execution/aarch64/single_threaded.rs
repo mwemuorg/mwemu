@@ -158,8 +158,9 @@ impl Emu {
 
                         if self.cfg.dump_on_exit
                             && let Some(ref fname) = self.cfg.dump_filename
+                            && let Err(e) = serialization::Serialization::dump(self, fname)
                         {
-                            serialization::Serialization::dump(self, fname);
+                            log::error!("dump failed: {e}");
                         }
 
                         if self.cfg.trace_regs

@@ -499,13 +499,25 @@ pub fn nt_query_virtual_memory(emu: &mut Emu) {
             typ: 0,
         }
     } else {
-        let mem = emu.maps.get_mem_by_addr(base_address).unwrap();
+        let mem = match emu.maps.get_mem_by_addr(base_address) {
+            Some(m) => m,
+            None => {
+                emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
+                return;
+            }
+        };
         let base = base_address & !0xfff;
-        let (_, region_size, permission) = mem
+        let (_, region_size, permission) = match mem
             .permission_runs(base, mem.get_bottom() - base)
             .into_iter()
             .next()
-            .unwrap();
+        {
+            Some(run) => run,
+            None => {
+                emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
+                return;
+            }
+        };
         let protect = permission_to_nt_page_protection(permission);
         MemoryBasicInformation64 {
             base_address: base,

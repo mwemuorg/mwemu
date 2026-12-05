@@ -141,6 +141,103 @@ fn threading_idempotent_disable() {
 }
 
 #[test]
+fn sleeping_threads_wake_in_deadline_order_on_guest_time() {
+    use helpers::call_winapi_export as call;
+    use std::time::Duration;
+
+    fn replay(is64: bool, host_pause: Duration, restore: bool) -> (u64, u64, u64) {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        emu.enable_threading(true);
+        let code = 0x600000;
+        emu.maps
+            .create_map("clock_probe", code, 0x1000, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+        // Both guests use EBX/RBX for the shared byte. The worker stores 1 and reads
+        // RDTSC. The parent loads that byte into ECX and reads RDTSCP.
+        emu.maps.write_bytes(code, &[0xc6, 0x03, 1, 0x0f, 0x31]);
+        let parent = code + 16;
+        emu.maps
+            .write_bytes(parent, &[0x0f, 0xb6, 0x0b, 0x0f, 0x01, 0xf9]);
+        let library = "kernel32.dll";
+        assert_ne!(
+            call(&mut emu, library, "CreateThread", &[0, 0, code, 0, 0, 0]),
+            0
+        );
+        emu.regs_mut().rip = parent;
+        emu.regs_mut().rbx = data;
+        call(&mut emu, library, "Sleep", &[20]);
+        assert_eq!(emu.tick, 0, "the worker can run while its parent sleeps");
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.current_thread_id, 1);
+        emu.regs_mut().rbx = data;
+        call(&mut emu, library, "Sleep", &[5]);
+        std::thread::sleep(host_pause);
+        assert!(emu.step());
+        assert_eq!((emu.current_thread_id, emu.tick), (1, 5));
+        if restore {
+            emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        }
+        assert!(emu.step());
+        let worker_tsc = (emu.regs().rdx << 32) | emu.regs().rax;
+        call(&mut emu, library, "Sleep", &[100]);
+        assert!(emu.step());
+        assert_eq!((emu.current_thread_id, emu.tick), (0, 20));
+        assert_eq!(emu.regs().rcx, 1, "parent observed the worker's write");
+        assert!(emu.step());
+        let parent_tsc = (emu.regs().rdx << 32) | emu.regs().rax;
+        assert_ne!(
+            call(&mut emu, library, "QueryPerformanceCounter", &[data + 8]),
+            0
+        );
+        let qpc = emu.maps.read_qword(data + 8).unwrap();
+        assert_eq!(worker_tsc, 5_002_000);
+        assert_eq!(parent_tsc, 20_002_000);
+        assert_eq!(parent_tsc / 100, qpc);
+        (worker_tsc, parent_tsc, qpc)
+    }
+
+    for is64 in [false, true] {
+        let baseline = replay(is64, Duration::ZERO, false);
+        assert_eq!(replay(is64, Duration::from_millis(25), false), baseline);
+        assert_eq!(replay(is64, Duration::ZERO, true), baseline);
+    }
+}
+
+#[test]
+fn busy_worker_advances_time_until_its_parent_is_runnable() {
+    use helpers::call_winapi_export as call;
+
+    let (mut emu, data) = helpers::prepare_winapi(true);
+    let dll = "kernel32.dll";
+    let event = call(&mut emu, dll, "CreateEventW", &[0, 0, 0, 0]);
+    assert_ne!(event, 0);
+    assert_eq!(
+        call(&mut emu, dll, "WaitForSingleObject", &[event, 7]),
+        WAIT_TIMEOUT
+    );
+    assert_eq!(emu.tick, 7);
+
+    let code = 0x600000;
+    emu.maps
+        .create_map("busy_worker", code, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
+    // inc dword ptr [rcx]; jmp back to inc. CreateThread passes data in RCX.
+    emu.maps.write_bytes(code, &[0xff, 0x01, 0xeb, 0xfc]);
+    emu.enable_threading(true);
+    assert_ne!(
+        call(&mut emu, dll, "CreateThread", &[0, 0, code, data, 0, 0]),
+        0
+    );
+    let parent = code + 16;
+    emu.set_pc(parent);
+    call(&mut emu, dll, "Sleep", &[2]);
+    emu.max_pos = Some(3_000);
+    assert_eq!(emu.run(Some(parent)).unwrap(), parent);
+    assert_eq!((emu.current_thread_id, emu.tick), (0, 9));
+    assert_eq!(emu.maps.read_dword(data), Some(1_000));
+}
+
+#[test]
 fn windows_thread_creation_prepares_stack_and_preserves_parent() {
     for (is_64, library, size) in iproduct!(
         [false, true],

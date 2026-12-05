@@ -49,6 +49,7 @@ pub fn emulate_instruction(
     instruction_sz: usize,
     rep_step: bool,
 ) -> bool {
+    emu.account_guest_instructions(1);
     let trace = emu.flags_ref().f_tf && emu.os.is_windows() && !emu.kernel_driver_active();
     let resume = emu.flags_ref().f_rf && emu.rep.is_none();
     if !trace && !resume {

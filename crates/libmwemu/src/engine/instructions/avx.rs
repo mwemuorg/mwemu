@@ -10,8 +10,8 @@ use crate::engine::instructions::fp;
 pub fn to_pair(v: U256) -> (u128, u128) {
     let b = v.to_little_endian();
     (
-        u128::from_le_bytes(b[0..16].try_into().unwrap()),
-        u128::from_le_bytes(b[16..32].try_into().unwrap()),
+        u128::from_le_bytes(b[0..16].try_into().unwrap_or_default()),
+        u128::from_le_bytes(b[16..32].try_into().unwrap_or_default()),
     )
 }
 

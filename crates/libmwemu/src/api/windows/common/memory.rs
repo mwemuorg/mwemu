@@ -673,7 +673,7 @@ pub(crate) fn nt_protect(emu: &mut Emu, call: WindowsAbi) {
         write_pointer(emu, size_ptr, length);
         emu.maps.write_dword(old, previous);
         virtual_protect::protect(&mut emu.maps, base, length, protection)
-            .expect("validated protection range");
+            .map_err(|e| e.nt_status())?;
         Ok(())
     })();
     call.set_return(emu, result.err().unwrap_or(0));

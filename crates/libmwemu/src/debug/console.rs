@@ -989,11 +989,10 @@ impl Console {
                     }
                 }
                 "dump" => {
-                    if emu.cfg.dump_filename.is_some() {
-                        serialization::Serialization::dump(
-                            emu,
-                            emu.cfg.dump_filename.as_deref().unwrap_or("mwemu_dump.bin"),
-                        );
+                    if let Some(fname) = emu.cfg.dump_filename.as_deref()
+                        && let Err(e) = serialization::Serialization::dump(emu, fname)
+                    {
+                        log::error!("dump failed: {e}");
                     }
                 }
                 "dt" => {

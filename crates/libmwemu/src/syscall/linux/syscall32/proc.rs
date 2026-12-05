@@ -22,7 +22,7 @@ pub(super) fn dispatch(emu: &mut emu::Emu) -> bool {
         NR32_RESTART_SYSCALL => unsupported(emu, "restart_syscall"),
         NR32_EXIT | NR32_EXIT_GROUP => process::exit(emu),
         NR32_FORK => process::fork(emu, Arch::X86),
-        NR32_NANOSLEEP => process::nanosleep(emu),
+        NR32_NANOSLEEP => process::nanosleep(emu, Arch::X86),
         NR32_WAITPID => process::wait_child(emu, Arch::X86),
         NR32_EXECVE => unsupported(emu, "execve"),
         NR32_TIME => unsupported(emu, "time"),

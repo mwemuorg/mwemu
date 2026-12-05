@@ -5,7 +5,7 @@ use crate::syscall::linux::constants::errors::ENOSYS;
 use crate::syscall::linux::constants::syscalls::*;
 use crate::syscall::linux::files;
 use crate::syscall::linux::time::{Timespec, clock_gettime, gettimeofday};
-use crate::syscall::linux::{self, io};
+use crate::syscall::linux::{self, io, process};
 
 pub fn gateway(emu: &mut emu::Emu) {
     let syscall_nr = emu.regs_aarch64().x[8];
@@ -195,6 +195,7 @@ pub fn gateway(emu: &mut emu::Emu) {
         }
 
         NRA64_GETTIMEOFDAY => gettimeofday(emu, Arch::Aarch64, Timespec::Time64),
+        NRA64_NANOSLEEP => process::nanosleep(emu, Arch::Aarch64),
         NRA64_CLOCK_GETTIME => clock_gettime(emu, Arch::Aarch64, Timespec::Time64),
 
         NRA64_GETRANDOM => linux::getrandom(emu, Arch::Aarch64),

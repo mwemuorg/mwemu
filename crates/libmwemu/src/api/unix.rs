@@ -141,8 +141,9 @@ fn halt(emu: &mut Emu, call: &ApiCall) {
     emu.is_running.store(0, Ordering::Relaxed);
     if emu.cfg.dump_on_exit
         && let Some(filename) = emu.cfg.dump_filename.as_deref()
+        && let Err(e) = Serialization::dump(emu, filename)
     {
-        Serialization::dump(emu, filename);
+        log::error!("dump failed: {e}");
     }
 }
 

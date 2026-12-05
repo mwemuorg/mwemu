@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, Timelike};
 
@@ -15,6 +16,7 @@ use crate::windows::constants::nls::{
 };
 use crate::windows::constants::time::*;
 use crate::windows::structures::SystemTime;
+use crate::windows::time::{guest_file_time, performance_count};
 
 fn read_file_time(emu: &Emu, input: u64) -> Result<u64, u64> {
     if input == 0 {
@@ -159,16 +161,6 @@ pub fn CompareFileTime(emu: &mut Emu) {
     call.cleanup_args(emu, 2);
 }
 
-// The guest clock starts on 2024-01-01 UTC. The modeled local time zone is UTC.
-const GUEST_EPOCH_FILETIME: u64 = 133_485_408_000_000_000;
-
-pub(crate) fn guest_file_time(emu: &Emu) -> u64 {
-    GUEST_EPOCH_FILETIME.saturating_add(performance_count(emu))
-}
-fn performance_count(emu: &Emu) -> u64 {
-    (emu.tick as u64).saturating_mul(FILETIME_TICKS_PER_MILLISECOND)
-}
-
 fn clock_output(emu: &mut Emu, api: &str, structure: bool) {
     let call = WinApi(Stdcall);
     let address = api_try!(emu, call.arg(emu, 0));
@@ -240,8 +232,7 @@ pub(crate) fn win_performance(emu: &mut Emu, frequency: bool) {
     call.cleanup_args(emu, 1);
 }
 
-pub(crate) fn native_delay(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub(crate) fn native_delay(emu: &mut Emu, call: WindowsAbi) {
     let _alertable = api_try!(emu, call.arg_u8(emu, 0));
     let pointer = api_try!(emu, call.arg(emu, 1));
     let status = if let Some(raw) = emu.maps.read_qword(pointer) {
@@ -251,9 +242,13 @@ pub(crate) fn native_delay(emu: &mut Emu) {
         } else {
             raw.saturating_sub(guest_file_time(emu))
         };
-        let millis = usize::try_from(duration.div_ceil(FILETIME_TICKS_PER_MILLISECOND))
-            .unwrap_or(usize::MAX);
-        emu.tick = emu.tick.saturating_add(millis);
+        let delay = Duration::new(
+            duration / FILETIME_TICKS_PER_SECOND,
+            (duration % FILETIME_TICKS_PER_SECOND) as u32 * NANOSECONDS_PER_FILETIME_TICK,
+        );
+        if !delay.is_zero() {
+            emu.sleep_guest_thread(delay);
+        }
         STATUS_SUCCESS
     } else {
         STATUS_ACCESS_VIOLATION

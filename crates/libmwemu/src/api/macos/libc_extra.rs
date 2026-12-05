@@ -1,10 +1,12 @@
 //! Additional libSystem (libc/pthread) stubs for macOS binaries. Nothing here
 //! modifies the host: mutating filesystem calls only pretend to succeed.
+use std::time::Duration;
+
 use crate::api::abi::unix::UnixApi;
 use crate::api::dispatch_api;
 use crate::api::macos::libsystem::allocate_memory;
 use crate::api::strconv::{integer, parse_c_float};
-use crate::api::unix::{api_try, memory};
+use crate::api::unix::{api_try, errno_address, memory};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 
@@ -12,6 +14,15 @@ const RAND_STATE_MAP: &str = "macos_rand_state";
 const FAKE_CWD: &str = "/";
 const FAKE_HOSTNAME: &str = "localhost";
 const UTSNAME_FIELD: u64 = 256;
+
+const CLOCK_REALTIME: u32 = 0;
+const CLOCK_MONOTONIC_RAW: u32 = 4;
+const CLOCK_MONOTONIC_RAW_APPROX: u32 = 5;
+const CLOCK_MONOTONIC: u32 = 6;
+const CLOCK_UPTIME_RAW: u32 = 8;
+const CLOCK_UPTIME_RAW_APPROX: u32 = 9;
+const EFAULT: u32 = 14;
+const EINVAL: u32 = 22;
 
 /// Dispatch `symbol` if it is implemented here. Returns false otherwise.
 pub fn gateway(symbol: &str, emu: &mut Emu) -> bool {
@@ -178,22 +189,44 @@ fn api_access(emu: &mut Emu) {
 
 fn api_sleep(emu: &mut Emu, name: &str) {
     let call = UnixApi;
-    let amount = api_try!(emu, call.arg(emu, 0));
-    trace(emu, &format!("{}({}) -> 0 (skipped)", name, amount));
+    let duration = match name {
+        "sleep" => Duration::from_secs(api_try!(emu, call.arg_u32(emu, 0)) as u64),
+        "usleep" => Duration::from_micros(api_try!(emu, call.arg_u32(emu, 0)) as u64),
+        _ => {
+            let request = api_try!(emu, call.arg(emu, 0));
+            let Some((secs, nanos)) = emu
+                .maps
+                .read_qword(request)
+                .zip(request.checked_add(8).and_then(|p| emu.maps.read_qword(p)))
+            else {
+                return time_error(emu, EFAULT);
+            };
+            if (secs as i64) < 0 || nanos >= 1_000_000_000 {
+                return time_error(emu, EINVAL);
+            }
+            Duration::new(secs, nanos as u32)
+        }
+    };
+    trace(emu, &format!("{name}({duration:?})"));
+    if !duration.is_zero() {
+        emu.sleep_guest_thread(duration);
+    }
     call.set_return(emu, 0);
 }
 
-fn host_now() -> std::time::Duration {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
+fn time_error(emu: &mut Emu, error: u32) {
+    if let Some(address) = errno_address(emu) {
+        emu.maps.write_dword(address, error);
+    }
+    let call = UnixApi;
+    call.set_return(emu, u64::MAX);
 }
 
 /// struct timeval on Darwin: { long tv_sec; int tv_usec; }
 fn api_gettimeofday(emu: &mut Emu) {
     let call = UnixApi;
     let tv = api_try!(emu, call.arg(emu, 0));
-    let now = host_now();
+    let now = emu.guest_unix_time();
     if tv != 0 {
         emu.maps.write_qword(tv, now.as_secs());
         emu.maps.write_dword(tv + 8, now.subsec_micros());
@@ -205,12 +238,22 @@ fn api_gettimeofday(emu: &mut Emu) {
 /// struct timespec: { long tv_sec; long tv_nsec; }
 fn api_clock_gettime(emu: &mut Emu) {
     let call = UnixApi;
+    let id = api_try!(emu, call.arg_u32(emu, 0));
     let ts = api_try!(emu, call.arg(emu, 1));
-    let now = host_now();
-    if ts != 0 {
-        emu.maps.write_qword(ts, now.as_secs());
-        emu.maps.write_qword(ts + 8, now.subsec_nanos() as u64);
+    let now = match id {
+        CLOCK_REALTIME => emu.guest_unix_time(),
+        CLOCK_MONOTONIC
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_MONOTONIC_RAW_APPROX
+        | CLOCK_UPTIME_RAW
+        | CLOCK_UPTIME_RAW_APPROX => emu.guest_elapsed(),
+        _ => return time_error(emu, EINVAL),
+    };
+    if !emu.maps.validate_write_range(ts, 16) {
+        return time_error(emu, EFAULT);
     }
+    emu.maps.write_qword(ts, now.as_secs());
+    emu.maps.write_qword(ts + 8, now.subsec_nanos() as u64);
     trace(emu, &format!("clock_gettime() -> {}", now.as_secs()));
     call.set_return(emu, 0);
 }

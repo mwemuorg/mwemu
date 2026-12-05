@@ -1,7 +1,7 @@
-use crate::arch::Arch;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::api::abi::unix::LinuxSyscall;
+use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::syscall::linux::constants::errors::{EFAULT, EINVAL, EOPNOTSUPP, EOVERFLOW};
 
@@ -19,18 +19,11 @@ pub(super) enum Timespec {
     Time64,
 }
 
-fn realtime(emu: &Emu) -> Result<Duration, u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|t| t + emu.processes.clock_offset)
-        .map_err(|_| EOVERFLOW)
-}
-
 fn stamp(emu: &Emu, id: u32) -> Result<Duration, u64> {
     match id {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => realtime(emu),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(emu.guest_unix_time()),
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => {
-            Ok(emu.now.elapsed() + emu.processes.clock_offset)
+            Ok(emu.guest_elapsed())
         }
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => Err(EOPNOTSUPP),
         _ => Err(EINVAL),
@@ -77,15 +70,18 @@ pub(super) fn clock_gettime(emu: &mut Emu, arch: Arch, layout: Timespec) {
 pub(super) fn gettimeofday(emu: &mut Emu, arch: Arch, layout: Timespec) {
     let call = LinuxSyscall;
     let [tv, tz, ..] = call.args_for(emu, arch);
-    let value = realtime(emu).and_then(|t| {
-        if tv != 0 {
-            write_pair(emu, tv, t.as_secs(), t.subsec_micros(), layout)?;
-        }
-        if tz != 0 && !(emu.maps.validate_write_range(tz, 8) && emu.maps.write_qword(tz, 0)) {
-            return Err(EFAULT);
-        }
+    let t = emu.guest_unix_time();
+    let mut value = if tv == 0 {
         Ok(())
-    });
+    } else {
+        write_pair(emu, tv, t.as_secs(), t.subsec_micros(), layout)
+    };
+    if value.is_ok()
+        && tz != 0
+        && !(emu.maps.validate_write_range(tz, 8) && emu.maps.write_qword(tz, 0))
+    {
+        value = Err(EFAULT);
+    }
     log::trace!(
         "{} syscall gettimeofday({tv:#x}, {tz:#x}): {value:?}",
         emu.pos

@@ -25,6 +25,16 @@ The scheduler (`threading/scheduler.rs`) implements instruction-level
 round-robin with `is_runnable()` checks (suspended, wake_tick, blocked_on_cs,
 exit_value, joining, blocked_on_lock, cond_wait).
 
+## Guest time
+
+`Emu::guest_elapsed()` returns the time since guest boot. Each emulated instruction advances this clock by one microsecond. A bulk x86 REP advances it by one microsecond per iteration. Calendar time starts at 2024-01-01 00:00:00 UTC. The execution watchdog still measures elapsed time on the host.
+
+With thread scheduling enabled, a positive sleep interval normally gives the caller a wake deadline. Other runnable threads keep executing. When all threads are blocked, the scheduler advances to the earliest deadline that can make a thread runnable. Thread deadlines round up to whole milliseconds. A single-thread sleep advances guest time directly.
+
+The x86 timestamp counter and the AArch64 generic timer count guest nanoseconds. Windows performance counters report the same interval at 10 MHz. Windows updates the clock fields in `KUSER_SHARED_DATA` when the guest millisecond changes. Linux and macOS expose guest time through their modeled clock calls. Native snapshots preserve fractional milliseconds along with the scheduler tick.
+
+Windows retains its timing options. With `short_circuit_sleep`, a Win32 `Sleep` advances the clock by one millisecond and returns immediately. By default, each `GetTickCount` or `GetTickCount64` read advances time by one millisecond. With `--realistic-tick`, these reads report the last 64 Hz tick and leave the clock alone.
+
 ## What already works
 
 - `CreateThread` (32-bit and 64-bit) creates a real `ThreadContext` with its

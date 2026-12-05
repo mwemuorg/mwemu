@@ -69,6 +69,7 @@ pub const NRA64_EXIT: u64 = 93;
 pub const NRA64_EXIT_GROUP: u64 = 94;
 pub const NRA64_SET_TID_ADDRESS: u64 = 96;
 pub const NRA64_FUTEX: u64 = 98;
+pub const NRA64_NANOSLEEP: u64 = 101;
 pub const NRA64_CLOCK_GETTIME: u64 = 113;
 pub const NRA64_RT_SIGACTION: u64 = 134;
 pub const NRA64_RT_SIGPROCMASK: u64 = 135;

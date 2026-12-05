@@ -1815,7 +1815,9 @@ pub extern "C" fn mwemu_serialize(emu: *mut MwemuEmu, out_len: *mut usize) -> *m
 pub extern "C" fn mwemu_dump_to_file(emu: *mut MwemuEmu, filename: *const c_char) {
     let e = emu!(emu, ());
     let f = cstr!(filename, ());
-    libmwemu::serialization::Serialization::dump_to_file(e, f);
+    if let Err(e) = libmwemu::serialization::Serialization::dump_to_file(e, f) {
+        set_error(format!("dump_to_file failed: {e}"));
+    }
 }
 
 /// Serialize the state to a minidump file (load with `mwemu_load_from_minidump`).
@@ -1823,7 +1825,9 @@ pub extern "C" fn mwemu_dump_to_file(emu: *mut MwemuEmu, filename: *const c_char
 pub extern "C" fn mwemu_dump_to_minidump(emu: *mut MwemuEmu, filename: *const c_char) {
     let e = emu!(emu, ());
     let f = cstr!(filename, ());
-    let _ = libmwemu::serialization::Serialization::dump_to_minidump(e, f);
+    if let Err(e) = libmwemu::serialization::Serialization::dump_to_minidump(e, f) {
+        set_error(format!("dump_to_minidump failed: {e}"));
+    }
 }
 
 /// Serialize the state to a file (load with `mwemu_load`).
@@ -1831,7 +1835,9 @@ pub extern "C" fn mwemu_dump_to_minidump(emu: *mut MwemuEmu, filename: *const c_
 pub extern "C" fn mwemu_dump(emu: *mut MwemuEmu, filename: *const c_char) {
     let e = emu!(emu, ());
     let f = cstr!(filename, ());
-    libmwemu::serialization::Serialization::dump(e, f);
+    if let Err(e) = libmwemu::serialization::Serialization::dump(e, f) {
+        set_error(format!("dump failed: {e}"));
+    }
 }
 
 // ---------------------------------------------------------------------------

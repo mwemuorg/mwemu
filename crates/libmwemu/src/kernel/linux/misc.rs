@@ -75,9 +75,8 @@ pub const fn handlers() -> HandlerRegistry {
         | "ktime_get_real"
         | "ktime_get_boottime"
         | "ktime_get_ns"
-        | "ktime_get_real_ns"
-        | "ktime_get_coarse_real_ts64" => time_stub,
-        "ktime_get_real_ts64" | "ktime_get_ts64" | "getnstimeofday64" => ktime_get_real_ts64,
+        | "ktime_get_real_ns" => ktime_get,
+        "ktime_get_coarse_real_ts64" | "ktime_get_real_ts64" | "ktime_get_ts64" | "getnstimeofday64" => ktime_get_ts64,
         "jiffies_to_msecs" | "msecs_to_jiffies" => jiffies_to_msecs,
 
         // --- randomness and identity ------------------------------------------------
@@ -214,21 +213,31 @@ fn task_stub(emu: &mut Emu, symbol: &str) {
 
 fn delay_stub(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
-    emu.tick += 1;
+    emu.tick = emu.tick.saturating_add(1);
     call.set_return(emu, 0);
 }
 
-fn time_stub(emu: &mut Emu, _symbol: &str) {
+fn ktime_get(emu: &mut Emu, symbol: &str) {
     let call = UnixApi;
-    emu.tick += 1;
-    call.set_return(emu, (emu.tick as u64) * 1_000_000);
+    let time = match symbol {
+        "ktime_get_real" | "ktime_get_real_ns" => emu.guest_unix_time(),
+        _ => emu.guest_elapsed(),
+    };
+    call.set_return(emu, time.as_nanos() as u64);
 }
 
-fn ktime_get_real_ts64(emu: &mut Emu, _symbol: &str) {
+fn ktime_get_ts64(emu: &mut Emu, symbol: &str) {
     let call = UnixApi;
     let ts = api_try!(emu, call.arg(emu, 0));
-    emu.maps.write_qword(ts, emu.tick as u64);
-    emu.maps.write_qword(ts + 8, 0);
+    let time = if symbol == "ktime_get_ts64" {
+        emu.guest_elapsed()
+    } else {
+        emu.guest_unix_time()
+    };
+    if emu.maps.validate_write_range(ts, 16) {
+        emu.maps.write_qword(ts, time.as_secs());
+        emu.maps.write_qword(ts + 8, time.subsec_nanos() as u64);
+    }
     call.set_return(emu, 0);
 }
 

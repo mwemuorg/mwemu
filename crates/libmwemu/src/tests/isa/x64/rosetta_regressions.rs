@@ -274,20 +274,28 @@ fn rep_terminates_when_the_decoded_block_ends_on_it() {
     assert!(emu.flags_snapshot().f_zf);
 }
 
-/// `step()` must execute a REP string instruction completely, like the CPU
-/// does for a single instruction, instead of one element with RCX untouched.
 #[test]
-fn step_runs_the_whole_rep_instruction() {
-    let code = [0xf2, 0xae, 0xf4]; // repne scasb ; hlt
-    let mut emu = emu_with_buffer(&code, b"ab\0defgh");
-    let base = emu.regs().rip;
-    emu.regs_mut().rax = 0;
-    emu.regs_mut().rdi = BUF;
-    emu.regs_mut().rcx = 8;
-    assert!(emu.step());
-    assert_eq!(emu.regs().rcx, 5, "stopped at the NUL in position 2");
-    assert_eq!(emu.regs().rdi, BUF + 3);
-    assert_eq!(emu.regs().rip, base + 2, "rip is past the instruction");
+fn stepped_and_bulk_rep_charge_only_completed_iterations_on_early_match() {
+    use std::time::Duration;
+
+    let code = [0xf2, 0xae, 0xf4]; // repne scasb; hlt
+    for step in [true, false] {
+        let mut emu = emu_with_buffer(&code, b"ab\0defgh");
+        let end = emu.pc() + 2;
+        emu.regs_mut().rax = 0;
+        emu.regs_mut().rdi = BUF;
+        emu.regs_mut().rcx = 32;
+        let start = emu.guest_elapsed();
+        if step {
+            assert!(emu.step());
+        } else {
+            assert_eq!(emu.run(Some(end)).unwrap(), end);
+        }
+        assert_eq!(emu.regs().rcx, 29, "stopped at the NUL in position 2");
+        assert_eq!(emu.regs().rdi, BUF + 3);
+        assert_eq!(emu.pc(), end);
+        assert_eq!(emu.guest_elapsed() - start, Duration::from_micros(3));
+    }
 }
 
 /// `xlatb` loads AL from the byte table at RBX indexed by AL.

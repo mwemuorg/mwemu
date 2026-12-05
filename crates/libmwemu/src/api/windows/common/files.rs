@@ -31,6 +31,7 @@ use crate::winapi::helper;
 use crate::windows::constants::time::{
     FILETIME_TICKS_PER_SECOND, NANOSECONDS_PER_FILETIME_TICK, UNIX_EPOCH_AS_FILETIME,
 };
+use crate::windows::time::filetime_ticks;
 use std::fs::Metadata;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,8 +82,7 @@ pub(crate) fn to_filetime(time: SystemTime) -> u64 {
     let delta = time.duration_since(UNIX_EPOCH);
     let after_epoch = delta.is_ok();
     let duration = delta.unwrap_or_else(|before| before.duration());
-    let ticks = u64::try_from(duration.as_nanos() / u128::from(NANOSECONDS_PER_FILETIME_TICK))
-        .unwrap_or(u64::MAX);
+    let ticks = filetime_ticks(duration);
     if after_epoch {
         UNIX_EPOCH_AS_FILETIME.saturating_add(ticks)
     } else {

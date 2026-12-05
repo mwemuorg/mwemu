@@ -1,5 +1,3 @@
-use std::convert::TryInto;
-
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum ScalarKind {
     Byte,
@@ -56,7 +54,7 @@ impl ScalarTrace {
     }
 }
 
-pub(crate) trait LittleEndianScalar: Copy {
+pub(crate) trait LittleEndianScalar: Copy + Default {
     const SIZE: usize;
 
     fn from_le_slice(bytes: &[u8]) -> Self;
@@ -75,7 +73,9 @@ macro_rules! impl_little_endian_scalar {
             const SIZE: usize = $size;
 
             fn from_le_slice(bytes: &[u8]) -> Self {
-                let arr: [u8; $size] = bytes.try_into().expect("incorrect length");
+                let Ok(arr) = <[u8; $size]>::try_from(bytes) else {
+                    return <$ty>::default();
+                };
                 <$ty>::from_le_bytes(arr)
             }
 

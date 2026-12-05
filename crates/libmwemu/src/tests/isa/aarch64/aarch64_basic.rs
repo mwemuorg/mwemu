@@ -252,6 +252,18 @@ fn thread_pointer_survives_system_register_roundtrip() {
 }
 
 #[test]
+fn generic_timer_counts_guest_nanoseconds() {
+    use super::{emu_with, step_ok};
+
+    // MRS X0, CNTFRQ_EL0; MRS X1, CNTPCT_EL0; MRS X2, CNTVCT_EL0.
+    let mut emu = emu_with(&[0xd53b_e000, 0xd53b_e021, 0xd53b_e042]);
+    step_ok(&mut emu);
+    step_ok(&mut emu);
+    step_ok(&mut emu);
+    assert_eq!(emu.regs_aarch64().x[..3], [1_000_000_000, 2_000, 3_000]);
+}
+
+#[test]
 fn cache_maintenance_observes_mapped_lines() {
     use super::{data_map, emu_with, step_ok};
 

@@ -271,7 +271,7 @@ fn api_cond_wait(emu: &mut Emu) {
 }
 
 /// Timed wait: release, then retake the mutex. Returns ETIMEDOUT once the
-/// host clock passes `abstime`, otherwise 0 (a spurious wakeup, which
+/// guest clock passes `abstime`, otherwise 0 (a spurious wakeup, which
 /// callers must already handle), so it can never deadlock.
 fn api_cond_timedwait(emu: &mut Emu) {
     let call = UnixApi;
@@ -282,10 +282,7 @@ fn api_cond_timedwait(emu: &mut Emu) {
     }
     let deadline = emu.maps.read_qword(abstime).unwrap_or(0) as u128 * 1_000_000_000
         + emu.maps.read_qword(abstime + 8).unwrap_or(0) as u128;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let now = emu.guest_unix_time().as_nanos();
     let ret = if now >= deadline { ETIMEDOUT } else { 0 };
     trace(emu, &format!("pthread_cond_timedwait() -> {}", ret));
 

@@ -669,7 +669,8 @@ pub(super) fn dispatch(emu: &mut emu::Emu) {
                 }
             };
 
-            emu.maps.write_string(buff, sym_link_dest.to_str().unwrap());
+            emu.maps
+                .write_string(buff, sym_link_dest.to_str().unwrap_or_default());
 
             emu.regs_mut().rax = sym_link_dest.as_os_str().len() as u64;
         }

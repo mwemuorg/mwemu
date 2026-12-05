@@ -359,7 +359,7 @@ impl O1Heap {
 
             if smallest_bin_index < NUM_BINS_MAX {
                 // Get fragment from bin
-                let frag_rc = self.bins[smallest_bin_index].take().unwrap();
+                let frag_rc = self.bins[smallest_bin_index].take()?;
                 self.unbin(&frag_rc);
 
                 let frag_size = frag_rc.borrow().size;
@@ -531,8 +531,12 @@ impl O1Heap {
 
         if join_left && join_right {
             // [ prev ][ this ][ next ] => [ ------- prev ------- ]
-            let prev_rc = frag_rc.borrow().prev.as_ref().unwrap().upgrade().unwrap();
-            let next_rc = frag_rc.borrow().next.as_ref().unwrap().clone();
+            let Some(prev_rc) = frag_rc.borrow().prev.as_ref().and_then(|w| w.upgrade()) else {
+                return;
+            };
+            let Some(next_rc) = frag_rc.borrow().next.clone() else {
+                return;
+            };
 
             self.unbin(&prev_rc);
             self.unbin(&next_rc);
@@ -551,7 +555,9 @@ impl O1Heap {
             self.rebin(prev_rc);
         } else if join_left {
             // [ prev ][ this ][ next ] => [ --- prev --- ][ next ]
-            let prev_rc = frag_rc.borrow().prev.as_ref().unwrap().upgrade().unwrap();
+            let Some(prev_rc) = frag_rc.borrow().prev.as_ref().and_then(|w| w.upgrade()) else {
+                return;
+            };
 
             self.unbin(&prev_rc);
 
@@ -568,7 +574,9 @@ impl O1Heap {
             self.rebin(prev_rc);
         } else if join_right {
             // [ prev ][ this ][ next ] => [ prev ][ --- this --- ]
-            let next_rc = frag_rc.borrow().next.as_ref().unwrap().clone();
+            let Some(next_rc) = frag_rc.borrow().next.clone() else {
+                return;
+            };
 
             self.unbin(&next_rc);
 
@@ -691,7 +699,7 @@ impl O1Heap {
                 }
                 self.diagnostics.allocated -= leftover;
                 let next_next = if next_free {
-                    let next = next_rc.as_ref().unwrap();
+                    let next = next_rc.as_ref()?;
                     self.unbin(next);
                     let next_offset = next.borrow().offset;
                     let next_next = next.borrow().next.clone();
@@ -730,7 +738,7 @@ impl O1Heap {
         // right, then either split its remainder into a new free tail or
         // absorb it completely. No guest-byte copy is needed.
         if next_free && (frag_size + next_size) >= new_frag_size {
-            let next = next_rc.as_ref().unwrap();
+            let next = next_rc.as_ref()?;
             self.unbin(next);
             let next_offset = next.borrow().offset;
             let next_next = next.borrow().next.clone();
@@ -774,14 +782,14 @@ impl O1Heap {
         // consuming the free successor too. Metadata is rebuilt before the
         // caller moves the old payload backward to `prev_offset`.
         if prev_free && (prev_size + frag_size + next_size) >= new_frag_size {
-            let prev = prev_rc.as_ref().unwrap();
+            let prev = prev_rc.as_ref()?;
             self.unbin(prev);
             let prev_offset = prev.borrow().offset;
             if next_free {
-                self.unbin(next_rc.as_ref().unwrap());
+                self.unbin(next_rc.as_ref()?);
             }
             let after = if next_free {
-                next_rc.as_ref().unwrap().borrow().next.clone()
+                next_rc.as_ref()?.borrow().next.clone()
             } else {
                 frag.borrow().next.clone()
             };
@@ -814,8 +822,7 @@ impl O1Heap {
             frag.borrow_mut().used = false;
             frag.borrow_mut().size = 0;
             self.hashes.remove(&offset);
-            if next_free {
-                let next = next_rc.as_ref().unwrap();
+            if let Some(next) = next_rc.as_ref().filter(|_| next_free) {
                 let next_offset = next.borrow().offset;
                 next.borrow_mut().size = 0;
                 self.hashes.remove(&next_offset);

@@ -332,8 +332,13 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
         } = serialized;
 
         let trace_file = if let Some(trace_filename) = &cfg.trace_filename {
-            let file = File::open(trace_filename.clone()).unwrap();
-            Some(file)
+            match File::open(trace_filename.clone()) {
+                Ok(file) => Some(file),
+                Err(e) => {
+                    log::error!("cannot reopen trace file '{}': {}", trace_filename, e);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -373,6 +378,7 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
             max_pos,
             tick,
             is_running: Arc::new(atomic::AtomicU32::new(is_running)),
+            submillis_ns: 0,
             ctrlc_console: Arc::new(atomic::AtomicU32::new(0)),
             now: now.to_instant(),
             force_break,

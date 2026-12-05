@@ -264,6 +264,7 @@ fn i386_gettimeofday_writes_two_guest_words() {
 #[test]
 fn linux_shared_file_views_follow_descriptor_io_and_private_copies() {
     use crate::maps::virtual_memory::PAGE_SIZE;
+    use crate::maps::writes::WriteOrigin;
 
     const BUF: u64 = 0x60000;
     const MAP_SHARED: u64 = 1;
@@ -317,8 +318,18 @@ fn linux_shared_file_views_follow_descriptor_io_and_private_copies() {
         PAGE_SIZE
     );
     emu.maps.write_byte(BUF, b'y');
+    let mut cursor = emu.maps.observe_writes();
     assert_eq!(syscall(&mut emu, NR64_WRITE, &[fd, BUF, 1]), 1);
     assert_eq!(emu.maps.read_byte(alias), Some(b'y'));
+    let published = cursor.read().writes;
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].origin, WriteOrigin::FileSync);
+    assert_eq!(
+        Some(published[0].backing),
+        cursor.location(&emu.maps, alias)
+    );
+    assert_eq!(published[0].len, 1);
+    assert!(emu.maps.has_code_writes());
     let rx = Permission::READ_EXECUTE.bits() as u64;
     assert_eq!(
         syscall(

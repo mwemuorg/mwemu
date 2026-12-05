@@ -215,6 +215,7 @@ impl Emu {
         self.rep = None;
         self.pos += processed;
         self.instruction_count += processed;
+        self.account_guest_instructions(processed);
         self.regs_mut().rip += size as u64;
         true
     }

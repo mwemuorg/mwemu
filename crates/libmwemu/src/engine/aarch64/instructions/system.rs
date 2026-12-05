@@ -5,6 +5,10 @@ use yaxpeax_arm::armv8::a64::{Instruction, Operand, SysOps};
 
 const TPIDR_EL0: u16 = 0x5e82;
 const CTR_EL0: u16 = 0x5801;
+const CNTFRQ_EL0: u16 = 0x5f00;
+const CNTPCT_EL0: u16 = 0x5f01;
+const CNTVCT_EL0: u16 = 0x5f02;
+
 // CTR_EL0 encodes log2(words per line) in DminLine and IminLine.
 const LOG2_CACHE_LINE_WORDS: u32 = 4;
 const CACHE_LINE_BYTES: u64 = 4 << LOG2_CACHE_LINE_WORDS;
@@ -14,6 +18,8 @@ pub fn read(emu: &mut Emu, ins: &Instruction) -> bool {
     let value = match ins.operands[1] {
         Operand::SystemReg(TPIDR_EL0) => emu.regs_aarch64().tpidr_el0,
         Operand::SystemReg(CTR_EL0) => CACHE_TYPE,
+        Operand::SystemReg(CNTFRQ_EL0) => Emu::GUEST_COUNTER_HZ,
+        Operand::SystemReg(CNTPCT_EL0 | CNTVCT_EL0) => emu.guest_counter(),
         _ => 0,
     };
     write_reg(emu, &ins.operands[0], value);

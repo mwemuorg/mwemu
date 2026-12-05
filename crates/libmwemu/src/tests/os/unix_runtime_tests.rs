@@ -493,6 +493,7 @@ fn amd64_fork_resumes_the_parent_and_reaps_the_child_once() {
 
 #[test]
 fn i386_parent_reaps_child_that_execs_an_amd64_image() {
+    use crate::maps::writes::WriteOrigin;
     use crate::syscall::linux::constants::syscalls::{
         NR32_EXECVE, NR32_EXIT, NR32_FORK, NR32_WAITPID, NR64_EXIT,
     };
@@ -500,7 +501,7 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
     use byteorder::{LittleEndian as LE, WriteBytesExt};
     use goblin::elf::{
         header::{ELFCLASS64, ELFDATA2LSB, ELFMAG, EM_X86_64, ET_EXEC},
-        program_header::{PF_R, PF_X, PT_LOAD},
+        program_header::{PF_R, PF_W, PF_X, PT_LOAD},
     };
 
     const CHILD_STATUS: u8 = 37;
@@ -517,10 +518,13 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
         0x41, 0xb8, CHILD_STATUS, 0, 0, 0,   // mov r8d, CHILD_STATUS
         0xb8, NR64_EXIT as u8, 0, 0, 0,      // mov eax, SYS_exit
         0x44, 0x89, 0xc7,                    // mov edi, r8d
+        0xc6, 0x05, 2, 0, 0, 0, 1,           // mov byte ptr [rip + 2], 1
         0x0f, 0x05,                          // syscall
+        0,                                   // byte written by the child
     ];
     let entry_offset = (EHDR + PHDR) as u64;
     let size = entry_offset + CHILD_CODE.len() as u64;
+    let child_output = CHILD_BASE + size - 1;
     let mut image = ELFMAG.to_vec();
     image.extend_from_slice(&[ELFCLASS64, ELFDATA2LSB, 1]);
     image.resize(16, 0);
@@ -535,7 +539,7 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
         image.write_u16::<LE>(value).unwrap();
     }
     image.write_u32::<LE>(PT_LOAD).unwrap();
-    image.write_u32::<LE>(PF_R | PF_X).unwrap();
+    image.write_u32::<LE>(PF_R | PF_W | PF_X).unwrap();
     for value in [0, CHILD_BASE, CHILD_BASE, size, size, 4096] {
         image.write_u64::<LE>(value).unwrap();
     }
@@ -585,9 +589,18 @@ fn i386_parent_reaps_child_that_execs_an_amd64_image() {
     [regs.rbx, regs.rcx, regs.rdx, regs.rsi] = [PATH, 0, 0, STATUS];
     emu.set_pc(PARENT_BASE);
     let parent = emu.processes.pid;
+    let mut cursor = emu.maps.observe_writes();
 
     emu.run(None).unwrap();
 
+    let writes = cursor.read().writes;
+    assert!(
+        writes
+            .iter()
+            .any(|w| w.origin == WriteOrigin::Mapped(child_output) && w.len == 1 && w.changed)
+    );
+    let status = cursor.location(&emu.maps, STATUS).unwrap();
+    assert!(writes.iter().any(|w| w.overlaps(status, 4)));
     assert_eq!(emu.fault_count, 0);
     assert_eq!(emu.cfg.arch, Arch::X86);
     assert_eq!(emu.processes.pid, parent);
@@ -668,6 +681,52 @@ fn i386_waitpid_resumes_a_sleeping_child_before_reaping_it() {
         raw_linux_syscall(&mut emu, NR32_WAITPID, [child, STATUS, 0]),
         ECHILD
     );
+}
+
+#[test]
+fn nanosleep_advances_linux_realtime_and_monotonic_clocks_by_the_same_interval() {
+    use crate::syscall::linux::constants::errors::{EFAULT, EINVAL};
+    use crate::syscall::linux::constants::syscalls::*;
+
+    const DATA: u64 = 0x500000;
+    const STAMP: u64 = DATA + 32;
+    const NANOS: u64 = 987_654;
+    for (mut emu, sleep, clock) in [
+        (emu32(), NR32_NANOSLEEP, NR32_CLOCK_GETTIME64),
+        (emu64(), NR64_NANOSLEEP, NR64_CLOCK_GETTIME),
+        (emu_aarch64(), NRA64_NANOSLEEP, NRA64_CLOCK_GETTIME),
+    ] {
+        emu.os = OperatingSystem::Linux;
+        emu.maps
+            .create_map("timespec", DATA, 4096, Permission::READ_WRITE)
+            .unwrap();
+        let clock_pair = |emu: &mut Emu, id| {
+            assert_eq!(raw_linux_syscall(emu, clock, [id, STAMP, 0]), 0);
+            (
+                emu.maps.read_qword(STAMP).unwrap(),
+                emu.maps.read_qword(STAMP + 8).unwrap(),
+            )
+        };
+        let (epoch, fraction) = clock_pair(&mut emu, 0);
+        assert_eq!(fraction, 0);
+        assert_eq!(clock_pair(&mut emu, 1), (0, 0));
+        assert_eq!(raw_linux_syscall(&mut emu, sleep, [0, 0, 0]), EFAULT);
+        let write_interval = |emu: &mut Emu, nanos: u64| {
+            if emu.cfg.arch == Arch::X86 {
+                emu.maps.write_dword(DATA, 2);
+                emu.maps.write_dword(DATA + 4, nanos as u32);
+            } else {
+                emu.maps.write_qword(DATA, 2);
+                emu.maps.write_qword(DATA + 8, nanos);
+            }
+        };
+        write_interval(&mut emu, 1_000_000_000);
+        assert_eq!(raw_linux_syscall(&mut emu, sleep, [DATA, 0, 0]), EINVAL);
+        write_interval(&mut emu, NANOS);
+        assert_eq!(raw_linux_syscall(&mut emu, sleep, [DATA, 0, 0]), 0);
+        assert_eq!(clock_pair(&mut emu, 1), (2, NANOS));
+        assert_eq!(clock_pair(&mut emu, 0), (epoch + 2, NANOS));
+    }
 }
 
 #[test]

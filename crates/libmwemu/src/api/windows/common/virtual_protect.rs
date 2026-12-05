@@ -81,9 +81,12 @@ pub(crate) fn protect_winapi(
     }
     match validate(&emu.maps, address, size, protection) {
         Ok(old) => {
-            // All output/range checks precede mutation, including when OldProtect aliases the range.
             emu.maps.write_dword(old_pointer, old);
-            protect(&mut emu.maps, address, size, protection).expect("validated protection range");
+            if protect(&mut emu.maps, address, size, protection).is_err() {
+                emu.set_last_error(ERROR_INVALID_PARAMETER);
+                call.set_return(emu, 0);
+                return false;
+            }
             call.set_return(emu, 1);
             true
         }

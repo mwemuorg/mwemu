@@ -14,7 +14,9 @@ impl From<Instant> for SerializableInstant {
     fn from(instant: Instant) -> Self {
         // Convert Instant to duration since UNIX_EPOCH
         let duration = instant.duration_since(Instant::now())
-            + SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            + SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
 
         SerializableInstant {
             timestamp: duration.as_secs(),
@@ -31,7 +33,7 @@ impl SerializableInstant {
         instant_now
             - system_now
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .saturating_sub(std::time::Duration::from_secs(self.timestamp))
     }
 }

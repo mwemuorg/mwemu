@@ -45,8 +45,9 @@ impl Emu {
 
             if self.cfg.dump_on_exit
                 && let Some(ref fname) = self.cfg.dump_filename
+                && let Err(e) = serialization::Serialization::dump(self, fname)
             {
-                serialization::Serialization::dump(self, fname);
+                log::error!("dump failed: {e}");
             }
 
             if self.cfg.trace_regs
@@ -297,8 +298,9 @@ impl Emu {
 
                         if self.cfg.dump_on_exit
                             && let Some(ref fname) = self.cfg.dump_filename
+                            && let Err(e) = serialization::Serialization::dump(self, fname)
                         {
-                            serialization::Serialization::dump(self, fname);
+                            log::error!("dump failed: {e}");
                         }
 
                         if self.cfg.trace_regs
@@ -578,6 +580,9 @@ impl Emu {
                             // keep emulating so we maximize coverage.
                         } else if self.cfg.console_enabled {
                             Console::spawn_console(self);
+                            if self.process_terminated {
+                                return Ok(self.pc());
+                            }
                         } else if self.running_script {
                             return Ok(self.pc());
                         } else {

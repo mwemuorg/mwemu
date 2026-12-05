@@ -6,6 +6,7 @@ use crate::syscall::windows::syscall64::wnf::WnfSubscriptions;
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use crate::api::unix::{ApiState, MemoryFault};
 use crate::api::windows::policy::ApiPolicy;
@@ -127,6 +128,7 @@ struct ThreadState {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NativeSnapshotUnstable {
+    submillis_ns: u32,
     linux_files: Option<LinuxFiles>,
     state: NativeSnapshotV5,
     threads: Vec<ThreadState>,
@@ -171,6 +173,7 @@ pub(crate) struct NativeSnapshotUnstable {
 impl From<&Emu> for NativeSnapshotUnstable {
     fn from(emu: &Emu) -> Self {
         Self {
+            submillis_ns: emu.submillis_ns,
             linux_files: emu.linux_files.clone(),
             state: NativeSnapshotV5::from(emu),
             threads: emu
@@ -247,6 +250,7 @@ impl From<NativeSnapshotUnstable> for Emu {
         emu.handle_management
             .restore_windows_snapshot(snapshot.windows_handles);
         emu.linux_files = snapshot.linux_files;
+        emu.advance_guest_time(Duration::from_nanos(snapshot.submillis_ns as u64));
         if let Some(files) = &mut emu.linux_files {
             files.restore_mappings(&emu.maps);
         }

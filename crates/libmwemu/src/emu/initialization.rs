@@ -156,6 +156,7 @@ impl Emu {
             memory_operations: vec![],
             rep: None,
             tick: 0,
+            submillis_ns: 0,
             trace_file: None,
             api_call_log: std::collections::VecDeque::new(),
             base: 0,
@@ -601,12 +602,19 @@ impl Emu {
                     log::error!("cannot init heap management: {}", e);
                     match O1Heap::new(base, O1Heap::MIN_ARENA_SIZE as u32) {
                         Ok(heap) => self.heap_arenas.push(Box::new(heap)),
-                        Err(_) => panic!("fatal: cannot initialize any heap arena"),
+                        Err(e2) => {
+                            log::error!("fatal: cannot initialize any heap arena: {}", e2);
+                        }
                     }
                 }
             }
         }
-        self.heap_arenas.first_mut().unwrap()
+        // SAFETY: all success paths above push at least one arena; the only way
+        // heap_arenas is still empty is if O1Heap::new failed twice, which should
+        // not happen with a valid memory range.
+        self.heap_arenas
+            .first_mut()
+            .expect("heap arena init failed")
     }
 
     /// Create a fresh private O1Heap arena for `HeapCreate`. Ensures entry 0

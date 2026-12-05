@@ -131,6 +131,7 @@ mod flags;
 mod fls;
 mod fpu;
 mod fs;
+mod guest_time;
 mod initialization;
 mod instruction_pointer;
 mod iso;
@@ -180,6 +181,7 @@ pub struct Emu {
     pub pos: u64, // current instruction position counter (incremented each step)
     pub(crate) max_pos: Option<u64>, // optional execution position limit
     pub(crate) tick: usize, // global tick counter, used for thread scheduling
+    pub(crate) submillis_ns: u32,
     pub(crate) is_running: Arc<AtomicU32>, // thread-safe flag for emulation running state
     pub(crate) ctrlc_console: Arc<AtomicU32>, // set by the Ctrl-C handler (--handle) to request dropping into the console at the next clean instruction boundary
     pub(crate) now: Instant,                  // timestamp of emulation start (wall-clock timing)
