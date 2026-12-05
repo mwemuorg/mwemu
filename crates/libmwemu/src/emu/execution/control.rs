@@ -7,6 +7,23 @@ use crate::err::MwemuError;
 use super::Emu;
 
 impl Emu {
+    /// Report a guest backing allocation refused during the current operation.
+    pub fn check_guest_memory_limit(&self) -> Result<(), MwemuError> {
+        match self.maps.guest_memory_limit_exceeded() {
+            Some(stop) => Err(stop.into()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn check_execution_stop(&self) -> Result<(), MwemuError> {
+        self.check_guest_memory_limit()?;
+        self.check_api_stop()
+    }
+
+    pub(crate) fn execution_stopped(&self) -> bool {
+        self.maps.guest_memory_limit_exceeded().is_some() || self.api_stopped()
+    }
+
     pub(crate) fn ensure_run_start_pc_mapped(&self, pc: u64) -> Result<(), MwemuError> {
         if self.maps.get_mem_by_addr(pc).is_some() {
             return Ok(());
@@ -86,10 +103,16 @@ impl Emu {
         Ok(false)
     }
 
-    pub(crate) fn trace_pre_step_state(&mut self, pos: u64) {
-        if self.cfg.trace_regs && self.cfg.trace_filename.is_some() && pos >= self.cfg.trace_start {
+    pub(super) fn trace_pre_step_state(
+        &mut self,
+        pos: u64,
+        address: u64,
+        size: usize,
+    ) -> Option<crate::emu::trace::InstructionTrace> {
+        let trace = self.trace_file_enabled_at(pos).then(|| {
             self.capture_pre_op();
-        }
+            crate::emu::trace::InstructionTrace::capture(self, pos, address, size)
+        });
 
         if self.cfg.trace_reg {
             for reg in &self.cfg.reg_names {
@@ -104,6 +127,7 @@ impl Emu {
         if self.cfg.trace_string {
             self.trace_string();
         }
+        trace
     }
 
     pub(crate) fn check_runtime_limits(&mut self, pc: u64) -> Option<u64> {

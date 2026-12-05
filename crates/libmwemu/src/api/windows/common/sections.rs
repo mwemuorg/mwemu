@@ -74,6 +74,10 @@ pub(crate) fn create(
     let size = align_up(length, PAGE_SIZE)
         .filter(|&n| n <= emu.maps.max_alloc_size)
         .ok_or(STATUS_NO_MEMORY)?;
+    emu.maps
+        .budget
+        .check_growth(size)
+        .map_err(|_| STATUS_NO_MEMORY)?;
     let bytes = if let Some(handle) = file {
         emu.handle_management
             .get_mut_file_handle(handle as u32)
@@ -88,7 +92,10 @@ pub(crate) fn create(
         bytes.resize(size as usize, 0);
         bytes
     };
-    let storage = emu.maps.create_shared_storage(bytes);
+    let storage = emu
+        .maps
+        .create_shared_storage(bytes)
+        .map_err(|_| STATUS_NO_MEMORY)?;
     if reserved && file.is_none() {
         emu.maps
             .section_commitments

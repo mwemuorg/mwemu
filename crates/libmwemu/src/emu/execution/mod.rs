@@ -74,15 +74,15 @@ impl Emu {
     }
 
     #[inline]
-    fn needs_trace_file_instruction(&self) -> bool {
-        self.cfg.trace_regs && self.cfg.trace_filename.is_some() && self.pos >= self.cfg.trace_start
+    fn trace_file_enabled_at(&self, pos: u64) -> bool {
+        self.cfg.trace_regs && self.cfg.trace_filename.is_some() && pos >= self.cfg.trace_start
     }
 
     #[inline]
     pub(crate) fn needs_decoded_instruction_for_observers(&self) -> bool {
         self.hooks.hook_on_pre_instruction.is_some()
             || self.hooks.hook_on_post_instruction.is_some()
-            || self.needs_trace_file_instruction()
+            || self.trace_file_enabled_at(self.pos)
             || self.cfg.verbose >= 2
     }
 
@@ -194,12 +194,28 @@ impl Emu {
     /// delegates via the scheduler which itself calls the arch-dispatched
     /// `decode_and_execute` / `advance_pc` on `Emu`.
     pub fn step_multi_threaded(&mut self) -> bool {
-        self.select_runnable_thread() && self.step_scheduled_thread()
+        !self.execution_stopped()
+            && self.select_runnable_thread()
+            && self.step_scheduled_thread()
+            && !self.execution_stopped()
     }
 
     fn select_runnable_thread(&mut self) -> bool {
         ThreadScheduler::schedule_next_thread(self);
         self.threads[self.current_thread_id].is_runnable(self.tick)
+    }
+
+    fn trace_scheduled_step(&mut self, next_pos: u64, address: u64, size: usize) -> bool {
+        let trace = self.trace_pre_step_state(next_pos, address, size);
+        if trace.is_some() {
+            // A step can stop before decoding, including on an exit-position limit.
+            self.clear_last_decoded_instruction();
+        }
+        let result = self.step_scheduled_thread();
+        if trace.is_some() && self.last_decoded_addr == address && self.last_decoded.is_some() {
+            self.trace_post_step_state(trace, self.last_decoded);
+        }
+        result
     }
 
     fn step_scheduled_thread(&mut self) -> bool {
@@ -244,11 +260,13 @@ impl Emu {
     #[inline]
     pub fn run(&mut self, end_addr: Option<u64>) -> Result<u64, MwemuError> {
         emu_context::set_mem_trace(self.cfg.trace_mem);
-        if self.cfg.arch.is_aarch64() {
+        let result = if self.cfg.arch.is_aarch64() {
             self.run_aarch64(end_addr)
         } else {
             self.run_x86(end_addr)
-        }
+        };
+        self.check_guest_memory_limit()?;
+        result
     }
 
     /// Reset the instruction cache for the currently-configured architecture.
@@ -261,7 +279,7 @@ impl Emu {
     /// both x86 and AArch64 entry points. Caller must have already validated
     /// the architecture.
     pub(crate) fn run_preflight(&mut self) -> Result<(), MwemuError> {
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         self.apply_cfg_seed();
         if self.cfg.emulate_winapi {
             self.invalidate_shim_table();
@@ -273,7 +291,7 @@ impl Emu {
         {
             peb64::ensure_peb_system_dependent_07(self);
         }
-        Ok(())
+        self.check_guest_memory_limit()
     }
 
     /// Shared ISA-agnostic step body: preflight, threading dispatch, exit
@@ -282,7 +300,7 @@ impl Emu {
     /// respect the configured architecture at runtime.
     #[allow(deprecated)]
     pub(crate) fn step_isa(&mut self) -> bool {
-        if self.process_terminated || self.api_stopped() {
+        if self.process_terminated || self.execution_stopped() {
             return false;
         }
 
@@ -334,7 +352,7 @@ impl Emu {
 
         // Decode and execute (arch-dispatched)
         let (sz, result_ok) = self.decode_and_execute();
-        if self.api_stopped() {
+        if self.execution_stopped() {
             return false;
         }
         // Advance PC

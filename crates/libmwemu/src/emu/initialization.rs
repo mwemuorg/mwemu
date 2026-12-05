@@ -183,6 +183,7 @@ impl Emu {
             is_break_on_api: false,
             instruction_count: 0,
             fault_count: 0,
+            last_exception: None,
             handle_management: HandleManagement::new(),
             library_loaded: false,
             section_handles: HashMap::new(),
@@ -483,7 +484,7 @@ impl Emu {
             self.init_win32_process_maps();
             self.init_stack32();
         }
-        Ok(())
+        self.check_guest_memory_limit()
     }
 
     pub(super) fn init_windows_environment(
@@ -547,9 +548,10 @@ impl Emu {
             // 32bits
             self.maps.is_64bits = false;
             self.regs_mut().sanitize32();
-            self.init_win32_fixed_maps();
+            self.init_win32_fixed_maps()?;
         }
 
+        self.check_guest_memory_limit()?;
         // Load banzai metadata only when 32-bit skip-unimplemented mode needs it.
         if !self.cfg.arch.is_64bits() && self.cfg.skip_unimplemented {
             self.banzai.load(&self.cfg.get_maps_folder("banzai.csv"));
@@ -1076,14 +1078,16 @@ impl Emu {
         self.regs_mut().fs = tcb_addr;
     }
 
-    pub fn init_win32_mem32(&mut self) {
-        self.init_win32_fixed_maps();
+    pub fn init_win32_mem32(&mut self) -> Result<(), MwemuError> {
+        self.init_win32_fixed_maps()?;
         self.init_win32_process_maps();
+        self.check_guest_memory_limit()
     }
 
-    fn init_win32_fixed_maps(&mut self) {
+    fn init_win32_fixed_maps(&mut self) -> Result<(), MwemuError> {
         self.maps.is_64bits = self.cfg.arch.is_64bits();
-        kuser_shared::init_kuser_shared_data(self);
+        kuser_shared::init_kuser_shared_data(self)?;
+        Ok(())
     }
 
     pub(super) fn init_win32_process_maps(&mut self) {
@@ -1209,7 +1213,8 @@ impl Emu {
             peb64::refresh_exe_name_from_filename(self);
             // Empty PEB + TEB only; `ntdll!LdrInitializeThunk` is expected to initialize loader state.
             peb64::init_peb_teb_empty(self);
-            kuser_shared::init_kuser_shared_data(self);
+            self.check_guest_memory_limit()?;
+            kuser_shared::init_kuser_shared_data(self)?;
 
             // ntdll must be pre-mapped so we can resolve and call
             // `LdrInitializeThunk`.
@@ -1554,7 +1559,8 @@ impl Emu {
         // Update exe_name from the real EXE basename before PEB init writes it.
         peb64::refresh_exe_name_from_filename(self);
         peb64::init_peb(self);
-        kuser_shared::init_kuser_shared_data(self);
+        self.check_guest_memory_limit()?;
+        kuser_shared::init_kuser_shared_data(self)?;
 
         let mut metadata = Vec::new();
         let core_libraries = ["ntdll.dll", "kernel32.dll", "kernelbase.dll"];

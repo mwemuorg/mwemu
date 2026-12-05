@@ -33,6 +33,9 @@ impl Emu {
     )]
     pub fn step_single_threaded(&mut self) -> bool {
         super::assert_x86_arch(self, "step_single_threaded");
+        if self.execution_stopped() {
+            return false;
+        }
 
         self.pos += 1;
 
@@ -88,6 +91,9 @@ impl Emu {
             let rip = self.regs().rip;
             let skip = !hook_fn(self, rip, &decoded, sz);
             self.hooks.hook_on_pre_instruction = Some(hook_fn);
+            if self.execution_stopped() {
+                return false;
+            }
             if skip {
                 // update eip/rip
                 self.advance_pc_x86(sz);
@@ -104,6 +110,9 @@ impl Emu {
         };
         //tracing::trace_instruction(self, self.pos);
         self.last_instruction_size = sz;
+        if self.execution_stopped() {
+            return false;
+        }
 
         // Run post-instruction hook
         if let Some(mut hook_fn) = self.hooks.hook_on_post_instruction.take() {
@@ -115,6 +124,9 @@ impl Emu {
             let rip = self.regs().rip;
             hook_fn(self, rip, &decoded, sz, result_ok);
             self.hooks.hook_on_post_instruction = Some(hook_fn);
+            if self.execution_stopped() {
+                return false;
+            }
         }
 
         // update eip/rip
@@ -132,7 +144,7 @@ impl Emu {
     pub fn run_single_threaded_x86(&mut self, end_addr: Option<u64>) -> Result<u64, MwemuError> {
         super::assert_x86_arch(self, "run_single_threaded_x86");
 
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         if self.process_terminated {
             return Err(MwemuError::new("process terminated (NtTerminateProcess)"));
         }
@@ -151,7 +163,6 @@ impl Emu {
             || self.cfg.trace_reg
             || self.cfg.trace_flags
             || self.cfg.trace_string;
-        let has_post_trace = self.cfg.inspect || self.cfg.trace_regs;
         let has_execution_breakpoints = self.exp != u64::MAX
             || self.cfg.console2
             || !self.bp.addr.is_empty()
@@ -465,9 +476,11 @@ impl Emu {
                     }
 
                     // --- Pre-instruction tracing ---
-                    if has_pre_trace {
-                        self.trace_pre_step_state(self.pos);
-                    }
+                    let trace = if has_pre_trace {
+                        self.trace_pre_step_state(self.pos, addr, sz)
+                    } else {
+                        None
+                    };
 
                     // --- Pre-instruction hook ---
                     if let Some(mut hook_fn) = self.hooks.hook_on_pre_instruction.take() {
@@ -475,6 +488,7 @@ impl Emu {
                         let hook_pc = self.pc();
                         let skip = !hook_fn(self, hook_pc, &decoded, sz);
                         self.hooks.hook_on_pre_instruction = Some(hook_fn);
+                        self.check_execution_stop()?;
                         if skip {
                             self.rep = None;
                             self.advance_pc_x86(sz);
@@ -515,9 +529,11 @@ impl Emu {
                     let emulation_ok =
                         !debug_fault && engine::emulate_instruction(self, &x86_ins, sz, false);
                     self.last_instruction_size = sz;
-                    self.check_api_stop()?;
-
-                    if self.is_running.load(atomic::Ordering::Relaxed) == 0 {
+                    let stop_status = self.check_execution_stop();
+                    if stop_status.is_err() || self.is_running.load(atomic::Ordering::Relaxed) == 0
+                    {
+                        self.trace_post_step_state(trace, decoded);
+                        stop_status?;
                         return Ok(self.pc());
                     }
 
@@ -534,22 +550,14 @@ impl Emu {
                         let hook_pc = self.pc();
                         hook_fn(self, hook_pc, &decoded, sz, emulation_ok);
                         self.hooks.hook_on_post_instruction = Some(hook_fn);
+                        self.check_execution_stop()?;
                     }
 
                     // --- Post-execution tracing ---
-                    if has_post_trace {
-                        if self.cfg.inspect {
-                            self.trace_memory_inspection();
-                        }
-
-                        if self.cfg.trace_regs
-                            && self.cfg.trace_filename.is_some()
-                            && self.pos >= self.cfg.trace_start
-                        {
-                            self.capture_post_op();
-                            self.write_to_trace_file();
-                        }
+                    if self.cfg.inspect {
+                        self.trace_memory_inspection();
                     }
+                    self.trace_post_step_state(trace, decoded);
 
                     // --- Failure handling ---
                     if !emulation_ok {
@@ -624,7 +632,7 @@ impl Emu {
                 }
             } // end running loop
 
-            self.check_api_stop()?;
+            self.check_execution_stop()?;
             if self.is_break_on_api {
                 return Ok(0);
             }

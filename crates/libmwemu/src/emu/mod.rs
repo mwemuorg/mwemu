@@ -286,6 +286,7 @@ pub struct Emu {
     pub api_call_log: VecDeque<ApiCallLogEntry>, // resolved calls seen while cfg.trace_calls is on (bounded, see API_CALL_LOG_CAP)
     pub instruction_count: u64,                  // total instructions executed
     pub fault_count: u32,                        // page faults / exceptions encountered
+    pub(crate) last_exception: Option<crate::debug::crashlog::GuestException>,
     pub(crate) entropy: f64, // entropy measurement for polymorphic code detection
     pub(crate) last_error: u64, // Win32 GetLastError value
     pub(crate) count_read: u32, // ReadFile call counter

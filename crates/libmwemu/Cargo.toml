@@ -30,6 +30,7 @@ log = "0.4.22"
 serde = { version = "1.0.217", features = ["derive"] }
 bitcode = { version = "0.6.3", features = ["std", "serde"] }
 ahash = { version = "0.8.12", features = ["serde"] }
+base64 = "0.22"
 bitfield = "0.19.1"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
 serde_arrays = "0.2.0"

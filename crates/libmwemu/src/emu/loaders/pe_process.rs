@@ -35,6 +35,7 @@ impl FormatLoader for Pe32 {
         // Claim the image before the PEB, loader lists and command line choose addresses.
         let mapped = emu.map_pe32_image(input.path, true, 0)?;
         emu.init_win32_process_maps();
+        emu.check_guest_memory_limit()?;
         let base = emu.bind_pe32_image(input.path, true, mapped).base as u32;
         let image = emu
             .pe32

@@ -471,8 +471,11 @@ impl Emu {
     /// load_binary() already calls init_linux64() if its ELF
     /// if you dont use load_binary and need the linux simulation
     /// then call this to have libc etc loaded.
-    fn init_linux64(&mut self, dynamic: bool) {
+    fn init_linux64(&mut self, dynamic: bool) -> PyResult<()> {
         self.emu.init_linux64(dynamic);
+        self.emu
+            .check_guest_memory_limit()
+            .map_err(|e| PyRuntimeError::new_err(e.message))
     }
 
     /// Load the binary to be emulated.
@@ -492,16 +495,26 @@ impl Emu {
     /// allocate a buffer on the emulated process address space. (permission defaults to RWX)
     #[pyo3(signature = (name, size, permission=None))]
     fn alloc(&mut self, name: &str, size: u64, permission: Option<PyPermission>) -> PyResult<u64> {
-        Ok(self.emu.alloc(
+        let base = self.emu.alloc(
             name,
             size,
             permission.map_or(Permission::READ_WRITE_EXECUTE, |p| p.0),
-        ))
+        );
+        if let Some(stop) = self.emu.maps.guest_memory_limit_exceeded() {
+            return Err(PyValueError::new_err(stop.to_string()));
+        }
+        Ok(base)
     }
 
     /// allocate at specific address (permission defaults to RWX)
     #[pyo3(signature = (name, addr, size, permission=None))]
-    fn alloc_at(&mut self, name: &str, addr: u64, size: u64, permission: Option<PyPermission>) {
+    fn alloc_at(
+        &mut self,
+        name: &str,
+        addr: u64,
+        size: u64,
+        permission: Option<PyPermission>,
+    ) -> PyResult<()> {
         self.emu
             .maps
             .create_map(
@@ -510,17 +523,16 @@ impl Emu {
                 size,
                 permission.map_or(Permission::READ_WRITE_EXECUTE, |p| p.0),
             )
-            .expect("pymwemu alloc_at out of memory");
+            .map(|_| ())
+            .map_err(PyValueError::new_err)
     }
 
     /// load an aditional blob to the memory layout.
-    fn load_map(&mut self, name: &str, filename: &str, base_addr: u64) {
-        let map = self
-            .emu
+    fn load_map(&mut self, name: &str, filename: &str, base_addr: u64) -> PyResult<()> {
+        self.emu
             .maps
-            .create_map(name, base_addr, 1, Permission::READ_WRITE_EXECUTE)
-            .expect("pymwemu load_map out of memory");
-        map.load(filename);
+            .load_file_map(name, filename, base_addr)
+            .map_err(PyValueError::new_err)
     }
 
     /// link library
@@ -1371,6 +1383,33 @@ impl Emu {
 
     // -- CFG getters/setters --
     // execution limits
+    #[setter]
+    pub fn set_guest_memory_limit(&mut self, bytes: Option<u64>) -> PyResult<()> {
+        self.emu
+            .maps
+            .set_guest_memory_limit(bytes)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[getter]
+    pub fn get_guest_memory_limit(&self) -> Option<u64> {
+        self.emu.maps.guest_memory_limit()
+    }
+
+    #[getter]
+    pub fn get_backing_bytes_used(&self) -> u64 {
+        self.emu.maps.backing_bytes_used()
+    }
+
+    /// First refusal as (limit, used, additional bytes).
+    #[getter]
+    pub fn get_guest_memory_limit_exceeded(&self) -> Option<(u64, u64, u64)> {
+        self.emu
+            .maps
+            .guest_memory_limit_exceeded()
+            .map(|s| (s.limit, s.used, s.requested))
+    }
+
     #[setter]
     pub fn set_max_instructions(&mut self, max: Option<u64>) {
         self.emu.cfg.max_instructions = max;

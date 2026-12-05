@@ -154,6 +154,11 @@ pub(crate) fn map(emu: &mut Emu, arch: Arch, args: [u64; 6]) -> Result<u64, u64>
     } else {
         return Err(EBADF);
     };
+    if shared.is_none() {
+        emu.maps
+            .check_mapping_budget(base, size, fixed)
+            .map_err(|_| ENOMEM)?;
+    }
     if fixed {
         emu.maps.unmap_range(base, size);
         emu.instruction_cache().invalidate_all();

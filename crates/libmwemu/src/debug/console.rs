@@ -146,6 +146,7 @@ impl Console {
         log::trace!("mdda ................... memory dump all allocations to disk");
         log::trace!("mt ..................... memory test");
         log::trace!("r2 [addr] .............. open radare2 on live memory (default: pc)");
+        log::trace!("crashlog <dir> ......... save a report and radare2 annotations");
         log::trace!("gdb [port] ............. serve live memory/registers (default: 9001)");
         log::trace!("ss ..................... search string in a specific map");
         log::trace!("sb ..................... search bytes in a specific map");
@@ -191,13 +192,16 @@ impl Console {
             emu.pos -= 1;
         }
         loop {
-            let cmd: String;
-
-            if let Some(pcmd) = &emu.cfg.command {
-                cmd = pcmd.to_string();
+            let input = if let Some(pcmd) = &emu.cfg.command {
+                pcmd.clone()
             } else {
-                cmd = con.prompt()?.to_lowercase();
-            }
+                con.prompt()?
+            };
+            let cmd = if emu.cfg.command.is_some() {
+                input.clone()
+            } else {
+                input.to_lowercase()
+            };
 
             match cmd.as_str() {
                 "q" => {
@@ -1087,6 +1091,26 @@ impl Console {
                         match address {
                             Some(address) => Console::spawn_radare2(address, emu),
                             None => log::error!("usage: r2 [hex-address]"),
+                        }
+                    } else if cmd.split_whitespace().next() == Some("crashlog") {
+                        let directory = input
+                            .trim_start()
+                            .split_once(char::is_whitespace)
+                            .map_or("", |(_, path)| path.trim());
+                        if directory.is_empty() {
+                            log::error!("usage: crashlog <new-directory>");
+                        } else {
+                            let reason = super::crashlog::automatic_reason(emu)
+                                .unwrap_or_else(|| "Debugger stop".into());
+                            match super::crashlog::write(
+                                emu,
+                                std::path::Path::new(directory),
+                                &reason,
+                                &[],
+                            ) {
+                                Ok(()) => log::info!("Crash report saved in {directory}"),
+                                Err(error) => log::error!("Crash report for {directory}: {error}"),
+                            }
                         }
                     } else if cmd == "gdb" || cmd.starts_with("gdb ") {
                         let parts: Vec<&str> = cmd.split_whitespace().collect();

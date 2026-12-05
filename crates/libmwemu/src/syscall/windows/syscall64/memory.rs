@@ -983,12 +983,19 @@ pub fn nt_open_section(emu: &mut Emu) {
         let section = if let Some(section) = emu.handle_management.named_section(&name) {
             section.clone()
         } else if let Some(map) = emu.maps.get_map_by_name("peb_ro_shared") {
+            if emu.maps.budget.check_growth(map.size() as u64).is_err() {
+                return call.set_return(emu, STATUS_NO_MEMORY);
+            }
             let bytes = map.get_bytes().into_owned();
+            let max_size = bytes.len() as u64;
+            let Ok(storage) = emu.maps.create_shared_storage(bytes) else {
+                return call.set_return(emu, STATUS_NO_MEMORY);
+            };
             SectionHandle {
                 name,
-                max_size: bytes.len() as u64,
+                max_size,
                 protection: PAGE_READONLY,
-                storage: emu.maps.create_shared_storage(bytes),
+                storage,
                 access: Some(Permission::READ),
             }
         } else {

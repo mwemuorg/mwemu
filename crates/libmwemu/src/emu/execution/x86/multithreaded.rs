@@ -5,7 +5,7 @@ use crate::debug::console::Console;
 use crate::emu::Emu;
 use crate::err::MwemuError;
 
-use super::assert_x86_arch;
+use super::{assert_x86_arch, decode::MAX_X86_INSTRUCTION_LEN};
 
 impl Emu {
     /// x86-family multi-threaded scheduler loop. Uses `pc()` (which reads
@@ -24,7 +24,7 @@ impl Emu {
     ) -> Result<u64, MwemuError> {
         assert_x86_arch(self, "run_multi_threaded_x86");
 
-        self.check_api_stop()?;
+        self.check_execution_stop()?;
         if self.process_terminated {
             return Err(MwemuError::new("process terminated (NtTerminateProcess)"));
         }
@@ -90,10 +90,8 @@ impl Emu {
                     return Ok(self.pc());
                 }
 
-                self.trace_pre_step_state(next_pos);
-
-                let step_ok = self.step_scheduled_thread();
-                self.check_api_stop()?;
+                let step_ok = self.trace_scheduled_step(next_pos, rip, MAX_X86_INSTRUCTION_LEN);
+                self.check_execution_stop()?;
 
                 self.instruction_count = self.instruction_count.saturating_add(1);
 
@@ -110,15 +108,6 @@ impl Emu {
 
                 if self.cfg.entropy && self.instruction_count.is_multiple_of(10000) {
                     self.update_entropy();
-                }
-
-                if self.cfg.trace_regs
-                    && self.cfg.trace_filename.is_some()
-                    && self.pos >= self.cfg.trace_start
-                    && self.x86_instruction().is_some()
-                {
-                    self.capture_post_op();
-                    self.write_to_trace_file();
                 }
 
                 if self.cfg.inspect {
@@ -169,7 +158,7 @@ impl Emu {
                 }
             }
 
-            self.check_api_stop()?;
+            self.check_execution_stop()?;
             if self.is_break_on_api {
                 return Ok(0);
             }

@@ -28,6 +28,13 @@
 // Opaque handle to an emulator instance. Treat as `void*`; never dereference.
 typedef struct MwemuEmu MwemuEmu;
 
+// First guest backing allocation refused by the guest memory limit, in bytes.
+typedef struct MwemuGuestMemoryLimitExceeded {
+    uint64_t limit;
+    uint64_t used;
+    uint64_t requested;
+} MwemuGuestMemoryLimitExceeded;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -538,6 +545,20 @@ void mwemu_dump_to_minidump(struct MwemuEmu *emu, const char *filename);
 
 // Serialize the state to a file (load with `mwemu_load`).
 void mwemu_dump(struct MwemuEmu *emu, const char *filename);
+
+// Set the guest backing limit in bytes. Zero for `has_value` clears the limit.
+// Returns 0 and sets the last error if the requested limit is below current usage.
+int32_t mwemu_set_guest_memory_limit(struct MwemuEmu *emu, int32_t has_value, uint64_t bytes);
+
+// Return 1 when a limit is set and optionally write its value.
+int32_t mwemu_get_guest_memory_limit(struct MwemuEmu *emu, uint64_t *out);
+
+// Current guest backing bytes across the process tree.
+uint64_t mwemu_backing_bytes_used(struct MwemuEmu *emu);
+
+// Return 1 and optionally write the first refusal when the guest memory limit stopped the guest.
+int32_t mwemu_get_guest_memory_limit_exceeded(struct MwemuEmu *emu,
+                                              struct MwemuGuestMemoryLimitExceeded *out);
 
 // Set max instructions; `has_value` 0 clears the limit.
 void mwemu_set_max_instructions(struct MwemuEmu *emu, int32_t has_value, uint64_t value);

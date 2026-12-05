@@ -1,3 +1,4 @@
+mod budget;
 pub mod buffers;
 pub mod heap_allocation;
 pub(crate) mod image;
@@ -17,19 +18,25 @@ use crate::maps::shared::SharedStorage;
 use crate::maps::tlb::LPF_OF;
 use crate::maps::virtual_memory::{Allocation, MemoryKind, PAGE_SIZE, align_up};
 use crate::windows::constants::memory::*;
+pub use budget::GuestMemoryLimitExceeded;
+use budget::MemoryBudget;
 
 use ahash::AHashMap;
 use mem64::Mem64;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use slab::Slab;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::convert::TryInto;
+use std::fs::File;
 use tlb::TLB;
 
 /// Memory map manager: owns all memory regions, handles allocation, read/write, and address lookup.
 #[derive(Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Maps {
+    #[serde(skip)]
+    pub(crate) budget: MemoryBudget,
     // The unstable native format saves these alongside the released Maps layout.
     #[serde(skip)]
     pub(crate) section_commitments: BTreeMap<u64, Vec<bool>>,
@@ -58,9 +65,24 @@ pub struct Maps {
     code_writes: RefCell<Vec<(u64, u64)>>,
 }
 
+impl Serialize for Maps {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Maps {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut maps = Self::deserialize(deserializer)?;
+        maps.attach_backings();
+        Ok(maps)
+    }
+}
+
 impl Default for Maps {
     fn default() -> Self {
         Maps {
+            budget: MemoryBudget::default(),
             section_commitments: BTreeMap::new(),
             shared_stores: BTreeMap::new(),
             buffers: BTreeMap::new(),
@@ -89,7 +111,8 @@ impl Maps {
         banzai: bool,
         tlb: RefCell<TLB>,
     ) -> Maps {
-        Maps {
+        let mut result = Maps {
+            budget: MemoryBudget::default(),
             section_commitments: BTreeMap::new(),
             shared_stores: BTreeMap::new(),
             buffers: BTreeMap::new(),
@@ -102,7 +125,53 @@ impl Maps {
             tlb,
             max_alloc_size: 0xffffff,
             code_writes: RefCell::new(Vec::new()),
-        }
+        };
+        result.attach_backings();
+        result
+    }
+
+    /// Set a host policy for guest backing bytes, or remove it with `None`.
+    /// A successful call clears any previous limit refusal.
+    pub fn set_guest_memory_limit(
+        &mut self,
+        bytes: Option<u64>,
+    ) -> Result<(), GuestMemoryLimitExceeded> {
+        self.budget.set_limit(bytes)
+    }
+
+    pub fn backing_bytes_used(&self) -> u64 {
+        self.budget.used()
+    }
+
+    pub fn guest_memory_limit(&self) -> Option<u64> {
+        self.budget.limit()
+    }
+
+    /// Bytes of private backing released by replacing this virtual range.
+    pub(crate) fn check_mapping_budget(
+        &self,
+        base: u64,
+        size: u64,
+        replace: bool,
+    ) -> Result<(), GuestMemoryLimitExceeded> {
+        let credit = if replace && self.guest_memory_limit().is_some() {
+            let end = base + size;
+            self.mem_slab
+                .iter()
+                .filter(|(_, mem)| mem.shared_view().is_none())
+                .map(|(_, mem)| {
+                    end.min(mem.get_bottom())
+                        .saturating_sub(base.max(mem.get_base()))
+                })
+                .sum()
+        } else {
+            0
+        };
+        self.budget.check_growth(size.saturating_sub(credit))
+    }
+
+    pub fn guest_memory_limit_exceeded(&self) -> Option<GuestMemoryLimitExceeded> {
+        self.budget.stop()
     }
 
     /// Past this many undrained writes the log collapses to "everything"; the
@@ -275,10 +344,10 @@ impl Maps {
         }
 
         let mut mem = Mem64::default();
+        mem.attach_budget(&self.budget);
         mem.set_name(name);
         mem.set_base(base);
-        mem.try_set_size(size)
-            .map_err(|_| "cannot allocate backing memory".to_string())?;
+        mem.try_set_size(size)?;
         mem.set_permission(permission);
 
         let base_key = self.mem_slab.insert(mem);
@@ -825,6 +894,19 @@ impl Maps {
         }
     }
 
+    /// Load a file as a private map. Discard its provisional mapping on failure.
+    pub fn load_file_map(&mut self, name: &str, path: &str, base: u64) -> Result<(), String> {
+        let report = |e| format!("cannot load map from {path}: {e}");
+        let mut file = File::open(path).map_err(report)?;
+        let size = file.metadata().map_err(report)?.len();
+        let map = self.create_map(name, base, size, Permission::READ_WRITE_EXECUTE)?;
+        if let Err(error) = map.read_private_file(&mut file) {
+            self.free(name);
+            return Err(report(error));
+        }
+        Ok(())
+    }
+
     /// Free (unmap) a memory region by name.
     pub fn free(&mut self, name: &str) {
         if let Some(mem) = self.get_map_by_name(name) {
@@ -902,23 +984,26 @@ impl Maps {
                 let mem = &mut self.mem_slab[key];
                 let permissions = mem.permission_runs(end, bottom - end);
                 let shared = mem.shared_tail(end);
-                let tail = mem.split_off(end);
+                let tail = if shared.is_some() {
+                    Vec::new()
+                } else {
+                    mem.split_off(end)
+                };
                 mem.truncate((addr - base) as usize);
                 let perm = mem.permission();
-                let name = format!("{}_{:x}", mem.get_name(), end);
-                match self.create_backing_map(&name, end, tail.len() as u64, perm) {
-                    Ok(m) => {
-                        if let Some((view, storage)) = shared {
-                            m.bind_shared(view, storage);
-                        } else {
-                            m.force_write_bytes(end, &tail);
-                        }
-                        for (addr, len, permission) in permissions {
-                            m.set_permission_range(addr, len, permission);
-                        }
-                    }
-                    Err(e) => log::error!("unmap_range: cannot re-create tail: {e}"),
+                let prefix = format!("{}_{:x}", mem.get_name(), end);
+                let name = self.unique_map_name(&prefix);
+                let mut tail = Mem64::new(name.clone(), end, bottom, tail, perm);
+                if let Some((view, storage)) = shared {
+                    tail.bind_shared(view, storage);
                 }
+                tail.attach_budget(&self.budget);
+                for (addr, len, permission) in permissions {
+                    tail.set_permission_range(addr, len, permission);
+                }
+                let key = self.mem_slab.insert(tail);
+                self.maps.insert(end, key);
+                self.name_map.insert(name, key);
             }
         }
         self.tlb.borrow_mut().flush();

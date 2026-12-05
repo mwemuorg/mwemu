@@ -135,7 +135,7 @@ fn unix_process_identity_tracks_fork_and_parent_restoration() {
         let grandparent = emu.processes.ppid;
         assert_eq!(unix_export(&mut emu, "getpid"), parent);
         assert_eq!(unix_export(&mut emu, "getppid"), grandparent);
-        let child = emu.fork_begin();
+        let child = emu.fork_begin().unwrap();
         assert_ne!(child, parent);
         assert_eq!(unix_export(&mut emu, "getpid"), child);
         assert_eq!(unix_export(&mut emu, "getppid"), parent);
@@ -190,7 +190,7 @@ fn linux_identity_matches_process_threads_and_clear_tid_registration() {
                 assert_eq!(emu.maps.read_dword(TID_ADDRESS), Some(0xfeed_beef));
             }
         }
-        let child = emu.fork_begin();
+        let child = emu.fork_begin().unwrap();
         assert_eq!(linux_identity(&mut emu, IdentityCall::Process, 0), child);
         assert_eq!(linux_identity(&mut emu, IdentityCall::Thread, 0), child);
         assert_eq!(linux_identity(&mut emu, IdentityCall::Parent, 0), pid);
@@ -392,6 +392,50 @@ fn raw_linux_syscall(emu: &mut Emu, number: u64, args: [u64; 3]) -> u64 {
             syscall_aarch64::gateway(emu);
             emu.regs_aarch64().x[0]
         }
+    }
+}
+
+#[test]
+fn refused_linux_fork_retries_after_raising_the_memory_limit() {
+    use crate::syscall::linux::constants::syscalls::{NR32_FORK, NR64_FORK};
+
+    const CODE: u64 = 0x400000;
+    const INT_80: &[u8] = &[0xcd, 0x80];
+    const PREFIXED_SYSCALL: &[u8] = &[0x48, 0x0f, 0x05];
+    // The i386 gateway reads EAX. A refused fork must preserve the full saved register.
+    let i386_accumulator = (1_u64 << u32::BITS) | NR32_FORK;
+    for (arch, accumulator, instruction) in [
+        (Arch::X86, i386_accumulator, INT_80),
+        (Arch::X86_64, NR64_FORK, PREFIXED_SYSCALL),
+    ] {
+        let mut emu = Emu::new(arch);
+        emu.os = OperatingSystem::Linux;
+        let size = instruction.len() as u64;
+        emu.maps.set_guest_memory_limit(Some(size)).unwrap();
+        emu.maps
+            .create_map("syscall", CODE, size, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+        assert!(emu.maps.write_bytes(CODE, instruction));
+        emu.set_pc(CODE);
+        emu.regs_mut().rax = accumulator;
+        let parent = emu.processes.pid;
+
+        assert!(!emu.step(), "{arch:?}");
+        assert!(emu.maps.guest_memory_limit_exceeded().is_some(), "{arch:?}");
+        assert_eq!(emu.regs().rax, accumulator, "{arch:?}");
+        assert_eq!((emu.pc(), emu.processes.pid), (CODE, parent), "{arch:?}");
+        assert!(!emu.processes.in_child());
+
+        emu.maps.set_guest_memory_limit(Some(2 * size)).unwrap();
+        assert!(emu.step(), "{arch:?}");
+        let child = emu.processes.pid;
+        let next_pc = CODE + size;
+        assert_ne!(child, parent, "{arch:?}");
+        assert_eq!((emu.pc(), emu.regs().rax), (next_pc, 0), "{arch:?}");
+
+        assert_eq!(emu.process_exit(0), Some(child), "{arch:?}");
+        assert_eq!(emu.processes.pid, parent, "{arch:?}");
+        assert_eq!((emu.pc(), emu.regs().rax), (next_pc, child), "{arch:?}");
     }
 }
 

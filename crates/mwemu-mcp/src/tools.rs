@@ -131,6 +131,11 @@ fn t_status(s: &mut Server, _a: &Value) -> Result<Value, String> {
             "sp": hx(e.sp()),
             "pos": e.pos,
             "instruction_count": e.instruction_count,
+            "guest_memory_limit": e.maps.guest_memory_limit(),
+            "backing_bytes_used": e.maps.backing_bytes_used(),
+            "guest_memory_limit_exceeded": e.maps.guest_memory_limit_exceeded().map(|stop| json!({
+                "limit": stop.limit, "used": stop.used, "requested": stop.requested,
+            })),
             "maps_folder": if e.cfg.maps_folder.is_empty() { Value::Null } else { json!(e.cfg.maps_folder) },
         })),
     }
@@ -154,6 +159,16 @@ fn t_config(s: &mut Server, a: &Value) -> Result<Value, String> {
     }
     if let Some(x) = opt_u64(a, "verbose")? {
         e.cfg.verbose = x as u32;
+    }
+    if let Some(value) = a.get("guest_memory_limit") {
+        let limit = if value.is_null() {
+            None
+        } else {
+            Some(parse_u64(value)?)
+        };
+        e.maps
+            .set_guest_memory_limit(limit)
+            .map_err(|error| error.to_string())?;
     }
     if let Some(v) = a.get("max_instructions") {
         e.cfg.max_instructions = if v.is_null() {
@@ -201,6 +216,7 @@ fn t_config(s: &mut Server, a: &Value) -> Result<Value, String> {
             "entry_point": hx(e.cfg.entry_point),
             "verbose": e.cfg.verbose,
             "max_instructions": e.cfg.max_instructions,
+            "guest_memory_limit": e.maps.guest_memory_limit(),
             "timeout_secs": e.cfg.timeout_secs,
             "max_faults": e.cfg.max_faults,
             "trace_mem": e.cfg.trace_mem,
@@ -267,6 +283,7 @@ fn t_init_linux64(s: &mut Server, a: &Value) -> Result<Value, String> {
     let dynamic = opt_bool(a, "dynamic", false);
     let e = s.emu_mut()?;
     e.init_linux64(dynamic);
+    e.check_guest_memory_limit().map_err(|err| err.message)?;
     Ok(json!({ "ok": true, "dynamic": dynamic }))
 }
 
@@ -283,6 +300,9 @@ fn t_alloc(s: &mut Server, a: &Value) -> Result<Value, String> {
         }
         None => e.alloc(&name, size, perm),
     };
+    if let Some(stop) = e.maps.guest_memory_limit_exceeded() {
+        return Err(stop.to_string());
+    }
     Ok(json!({
         "ok": true,
         "name": name,
@@ -835,6 +855,7 @@ fn sc_config() -> Value {
             "entry_point": { "type": ["string","integer"] },
             "verbose": { "type": "integer", "description": "0..3; output goes to stderr" },
             "max_instructions": { "type": ["string","integer","null"] },
+            "guest_memory_limit": { "type": ["string","integer","null"], "description": "Limit total backing bytes for guest memory across the emulated process tree. Shared views count once. Null removes the limit." },
             "timeout_secs": { "type": ["number","null"] },
             "max_faults": { "type": ["integer","null"] },
             "trace_mem": { "type": "boolean" },
@@ -1080,7 +1101,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "mwemu_config",
-        description: "Configure the open session: base/stack/entry addresses, verbosity, execution limits (max_instructions, timeout_secs, max_faults), tracing and banzai. All fields optional.",
+        description: "Configure the open session: addresses, verbosity, execution limits (max_instructions, timeout_secs, max_faults, guest_memory_limit), tracing and banzai. All fields optional.",
         schema: sc_config,
         handler: t_config,
     },
