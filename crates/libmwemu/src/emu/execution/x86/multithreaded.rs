@@ -135,6 +135,9 @@ impl Emu {
                     }
                     if self.cfg.console_enabled {
                         Console::spawn_console(self);
+                        if self.process_terminated {
+                            return Ok(self.regs().rip);
+                        }
                     } else if self.running_script {
                         return Ok(self.regs().rip);
                     } else {

@@ -29,13 +29,15 @@ lazy_static! {
 }
 
 pub fn handler_reset() {
-    let mut handles = HANDLERS.lock().unwrap();
-    handles.clear();
+    if let Ok(mut handles) = HANDLERS.lock() {
+        handles.clear();
+    }
 }
 
 pub fn socket_reset() {
-    let mut sockets = SOCKETS.lock().unwrap();
-    sockets.clear();
+    if let Ok(mut sockets) = SOCKETS.lock() {
+        sockets.clear();
+    }
 }
 
 /// Allocate a Linux pipe, event, or socket alongside the process's virtual files.
@@ -62,11 +64,10 @@ pub(crate) fn linux_descriptor(
 }
 
 pub fn handler_create(uri: &str) -> u64 {
-    let mut handles = HANDLERS.lock().unwrap();
+    let Ok(mut handles) = HANDLERS.lock() else {
+        return 0;
+    };
 
-    // Start at 3 so allocated file descriptors never collide with the standard
-    // streams (0=stdin, 1=stdout, 2=stderr) on the Linux syscall path; harmless
-    // for Windows handles, which carry no special meaning at 1/2.
     let new_id: u64 = if handles.is_empty() {
         3
     } else {
@@ -81,7 +82,9 @@ pub fn handler_create(uri: &str) -> u64 {
 }
 
 pub fn handler_close(handle: u64) -> bool {
-    let mut handles = HANDLERS.lock().unwrap();
+    let Ok(mut handles) = HANDLERS.lock() else {
+        return false;
+    };
     let idx = match handles.iter().position(|h| h.id == handle) {
         Some(i) => i,
         None => return false,
@@ -91,26 +94,34 @@ pub fn handler_close(handle: u64) -> bool {
 }
 
 pub fn handler_print() {
-    let handles = HANDLERS.lock().unwrap();
+    let Ok(handles) = HANDLERS.lock() else {
+        return;
+    };
     for h in handles.iter() {
         log::trace!("{:x} {}", h.id, h.uri);
     }
 }
 
 pub fn handler_exist(handle: u64) -> bool {
-    let handles = HANDLERS.lock().unwrap();
-    handles.iter().position(|h| h.id == handle).is_some()
+    let Ok(handles) = HANDLERS.lock() else {
+        return false;
+    };
+    handles.iter().any(|h| h.id == handle)
 }
 
 pub fn handler_put_bytes(handle: u64, data: &[u8]) {
-    let mut handles = HANDLERS.lock().unwrap();
+    let Ok(mut handles) = HANDLERS.lock() else {
+        return;
+    };
     if let Some(idx) = handles.iter().position(|h| h.id == handle) {
         handles[idx].data = data.to_vec()
     }
 }
 
 pub fn handler_get_uri(handle: u64) -> String {
-    let handles = HANDLERS.lock().unwrap();
+    let Ok(handles) = HANDLERS.lock() else {
+        return String::new();
+    };
     match handles.iter().position(|h| h.id == handle) {
         Some(idx) => handles[idx].uri.clone(),
         None => String::new(),
@@ -118,12 +129,14 @@ pub fn handler_get_uri(handle: u64) -> String {
 }
 
 pub fn handler_find_by_uri(uri: &str) -> Option<u64> {
-    let handles = HANDLERS.lock().unwrap();
+    let handles = HANDLERS.lock().ok()?;
     handles.iter().find(|h| h.uri == uri).map(|h| h.id)
 }
 
 pub fn handler_seek(handle: u64, offset: i64, origin: u32) -> i64 {
-    let mut handles = HANDLERS.lock().unwrap();
+    let Ok(mut handles) = HANDLERS.lock() else {
+        return -1;
+    };
     if let Some(h) = handles.iter_mut().find(|h| h.id == handle) {
         let new_pos = match origin {
             0 => offset,                       // SEEK_SET
@@ -140,7 +153,9 @@ pub fn handler_seek(handle: u64, offset: i64, origin: u32) -> i64 {
 }
 
 pub fn handler_tell(handle: u64) -> i64 {
-    let handles = HANDLERS.lock().unwrap();
+    let Ok(handles) = HANDLERS.lock() else {
+        return -1;
+    };
     handles
         .iter()
         .find(|h| h.id == handle)
@@ -149,7 +164,9 @@ pub fn handler_tell(handle: u64) -> i64 {
 }
 
 pub fn handler_eof(handle: u64) -> bool {
-    let handles = HANDLERS.lock().unwrap();
+    let Ok(handles) = HANDLERS.lock() else {
+        return true;
+    };
     handles
         .iter()
         .find(|h| h.id == handle)
@@ -158,14 +175,18 @@ pub fn handler_eof(handle: u64) -> bool {
 }
 
 pub fn handler_set_eof(handle: u64) {
-    let mut handles = HANDLERS.lock().unwrap();
+    let Ok(mut handles) = HANDLERS.lock() else {
+        return;
+    };
     if let Some(h) = handles.iter_mut().find(|h| h.id == handle) {
         h.eof = true;
     }
 }
 
 pub fn handler_get_bytes(handle: u64) -> Vec<u8> {
-    let handles = HANDLERS.lock().unwrap();
+    let Ok(handles) = HANDLERS.lock() else {
+        return vec![];
+    };
     match handles.iter().position(|h| h.id == handle) {
         Some(idx) => handles[idx].data.clone(),
         None => vec![],
@@ -173,7 +194,9 @@ pub fn handler_get_bytes(handle: u64) -> Vec<u8> {
 }
 
 pub fn handler_read_bytes(handle: u64, count: usize) -> Vec<u8> {
-    let mut handles = HANDLERS.lock().unwrap();
+    let Ok(mut handles) = HANDLERS.lock() else {
+        return vec![];
+    };
     if let Some(idx) = handles.iter().position(|h| h.id == handle) {
         let pos = handles[idx].pos as usize;
         let end = (pos + count).min(handles[idx].data.len());
@@ -193,7 +216,9 @@ pub fn handler_read_bytes(handle: u64, count: usize) -> Vec<u8> {
 }
 
 pub fn handler_write_bytes(handle: u64, data: &[u8]) {
-    let mut handles = HANDLERS.lock().unwrap();
+    let Ok(mut handles) = HANDLERS.lock() else {
+        return;
+    };
     if let Some(idx) = handles.iter().position(|h| h.id == handle) {
         let pos = handles[idx].pos as usize;
         let needed = pos + data.len();
@@ -206,7 +231,9 @@ pub fn handler_write_bytes(handle: u64, data: &[u8]) {
 }
 
 pub fn handler_size(handle: u64) -> i64 {
-    let handles = HANDLERS.lock().unwrap();
+    let Ok(handles) = HANDLERS.lock() else {
+        return -1;
+    };
     match handles.iter().position(|h| h.id == handle) {
         Some(idx) => handles[idx].data.len() as i64,
         None => -1,
@@ -214,7 +241,9 @@ pub fn handler_size(handle: u64) -> i64 {
 }
 
 pub fn socket_create() -> u64 {
-    let mut sockets = SOCKETS.lock().unwrap();
+    let Ok(mut sockets) = SOCKETS.lock() else {
+        return 0;
+    };
 
     let new_socket: u64 = if sockets.is_empty() {
         sockets.push(0); // stdin
@@ -231,7 +260,9 @@ pub fn socket_create() -> u64 {
 }
 
 pub fn socket_close(sock: u64) -> bool {
-    let mut sockets = SOCKETS.lock().unwrap();
+    let Ok(mut sockets) = SOCKETS.lock() else {
+        return false;
+    };
     let idx = match sockets.iter().position(|s| *s == sock) {
         Some(i) => i,
         None => return false,
@@ -241,8 +272,10 @@ pub fn socket_close(sock: u64) -> bool {
 }
 
 pub fn socket_exist(sock: u64) -> bool {
-    let sockets = SOCKETS.lock().unwrap();
-    sockets.iter().position(|s| *s == sock).is_some()
+    let Ok(sockets) = SOCKETS.lock() else {
+        return false;
+    };
+    sockets.contains(&sock)
 }
 
 /// Milliseconds returned by GetTickCount[64].

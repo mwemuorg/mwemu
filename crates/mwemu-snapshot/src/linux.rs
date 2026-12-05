@@ -301,7 +301,10 @@ pub fn main() {
                 emu.regs().rip,
                 emu.regs().rsp
             );
-            Serialization::dump(&emu, &out_path);
+            if let Err(e) = Serialization::dump(&emu, &out_path) {
+                eprintln!("mwemu-snapshot: dump failed: {e}");
+                return;
+            }
             eprintln!(
                 "mwemu-snapshot: saved to {out_path} (reopen with: mwemu -f <any same-arch file> -d {out_path} -v)"
             );

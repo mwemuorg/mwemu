@@ -690,8 +690,7 @@ impl Mem64 {
                 log::trace!("FAILED doesn't have permission: read_from: 0x{:x?}", addr);
             }
             log::warn!("mem: read w/o permission at 0x{:x}, returning 0", addr);
-            let zeros = vec![0u8; T::SIZE];
-            return read_le(&zeros).expect("incorrect length");
+            return T::default();
         }
 
         // Bounds check: callers via `Maps::read_scalar` already verify this, but
@@ -709,11 +708,10 @@ impl Mem64 {
                 self.size(),
                 trace.label()
             );
-            let zeros = vec![0u8; T::SIZE];
-            return read_le(&zeros).expect("incorrect length");
+            return T::default();
         }
-        let r: T = self
-            .with_backing(|bytes| read_le(&bytes[idx..idx + T::SIZE]).expect("incorrect length"));
+        let r: T =
+            self.with_backing(|bytes| read_le(&bytes[idx..idx + T::SIZE]).unwrap_or_default());
         if cfg!(feature = "log_mem_read") && emu_context::mem_trace_enabled() {
             log::trace!(
                 "mem_trace: {}: 0x{:x?} = 0x{:x}",

@@ -332,8 +332,13 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
         } = serialized;
 
         let trace_file = if let Some(trace_filename) = &cfg.trace_filename {
-            let file = File::open(trace_filename.clone()).unwrap();
-            Some(file)
+            match File::open(trace_filename.clone()) {
+                Ok(file) => Some(file),
+                Err(e) => {
+                    log::error!("cannot reopen trace file '{}': {}", trace_filename, e);
+                    None
+                }
+            }
         } else {
             None
         };

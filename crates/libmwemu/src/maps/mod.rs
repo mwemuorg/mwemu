@@ -203,7 +203,7 @@ impl Maps {
         (1..)
             .map(|n| format!("{prefix}_{n}"))
             .find(|name| !self.exists_mapname(name))
-            .expect("unbounded range")
+            .unwrap_or_else(|| format!("{prefix}_0"))
     }
 
     pub fn exists_mapname(&self, name: &str) -> bool {
@@ -291,10 +291,9 @@ impl Maps {
         if permission.can_execute() {
             self.note_code_write(base, size);
         }
-        Ok(self
-            .mem_slab
+        self.mem_slab
             .get_mut(base_key)
-            .expect("just-inserted slab key missing"))
+            .ok_or_else(|| "just-inserted slab key missing".to_string())
     }
 
     fn read_scalar<T: LittleEndianScalar>(&self, addr: u64, kind: ScalarKind) -> Option<T> {

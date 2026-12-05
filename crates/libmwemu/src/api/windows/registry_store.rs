@@ -116,20 +116,21 @@ fn seed() -> Vec<Key> {
     for path in STANDARD_KEYS {
         insert_path(&mut keys, path);
     }
-    let version = find_mut(&mut keys, NT_CURRENT_VERSION).unwrap();
-    for (name, value) in [
-        ("ProductName", sz("Windows 10 Pro")),
-        ("EditionID", sz("Professional")),
-        ("InstallationType", sz("Client")),
-        ("CurrentVersion", sz("6.3")),
-        ("CurrentBuild", sz("26100")),
-        ("CurrentBuildNumber", sz("26100")),
-        ("DisplayVersion", sz("24H2")),
-        ("CurrentMajorVersionNumber", dword(10)),
-        ("CurrentMinorVersionNumber", dword(0)),
-        ("SystemRoot", sz("C:\\Windows")),
-    ] {
-        version.values.push((name.to_string(), value));
+    if let Some(version) = find_mut(&mut keys, NT_CURRENT_VERSION) {
+        for (name, value) in [
+            ("ProductName", sz("Windows 10 Pro")),
+            ("EditionID", sz("Professional")),
+            ("InstallationType", sz("Client")),
+            ("CurrentVersion", sz("6.3")),
+            ("CurrentBuild", sz("26100")),
+            ("CurrentBuildNumber", sz("26100")),
+            ("DisplayVersion", sz("24H2")),
+            ("CurrentMajorVersionNumber", dword(10)),
+            ("CurrentMinorVersionNumber", dword(0)),
+            ("SystemRoot", sz("C:\\Windows")),
+        ] {
+            version.values.push((name.to_string(), value));
+        }
     }
     keys
 }

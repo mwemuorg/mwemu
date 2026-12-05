@@ -259,11 +259,11 @@ impl ThreadScheduler {
 
     /// Handle emulator exit
     fn handle_exit(emu: &mut Emu) {
-        if emu.cfg.dump_on_exit && emu.cfg.dump_filename.is_some() {
-            crate::serialization::Serialization::dump(
-                emu,
-                emu.cfg.dump_filename.as_deref().unwrap_or("mwemu_dump.bin"),
-            );
+        if emu.cfg.dump_on_exit
+            && let Some(fname) = emu.cfg.dump_filename.as_deref()
+            && let Err(e) = crate::serialization::Serialization::dump(emu, fname)
+        {
+            log::error!("dump failed: {e}");
         }
 
         if emu.cfg.trace_regs

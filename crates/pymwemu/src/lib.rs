@@ -1353,17 +1353,20 @@ impl Emu {
     }
 
     /// serialize the whole emulator state to a file, which can be loaded later with deserialize_dump
-    pub fn dump_to_file(&self, filename: &str) {
-        libmwemu::serialization::Serialization::dump_to_file(&self.emu, filename);
+    pub fn dump_to_file(&self, filename: &str) -> PyResult<()> {
+        libmwemu::serialization::Serialization::dump_to_file(&self.emu, filename)
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
 
     /// serialize the whole emulator state to a minidump file, which can be loaded later with load_from_minidump
-    pub fn dump_to_minidump(&self, filename: &str) {
-        let _ = libmwemu::serialization::Serialization::dump_to_minidump(&self.emu, filename);
+    pub fn dump_to_minidump(&self, filename: &str) -> PyResult<()> {
+        libmwemu::serialization::Serialization::dump_to_minidump(&self.emu, filename)
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
 
-    pub fn dump(&self, filename: &str) {
-        libmwemu::serialization::Serialization::dump(&self.emu, filename);
+    pub fn dump(&self, filename: &str) -> PyResult<()> {
+        libmwemu::serialization::Serialization::dump(&self.emu, filename)
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
 
     // -- CFG getters/setters --

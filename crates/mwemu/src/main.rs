@@ -782,7 +782,9 @@ fn main() -> process::ExitCode {
             if emu.cfg.dump_on_exit
                 && let Some(dump_filename) = emu.cfg.dump_filename.as_ref()
             {
-                serialization::Serialization::dump(&emu, dump_filename);
+                if let Err(e) = serialization::Serialization::dump(&emu, dump_filename) {
+                    eprintln!("[mwemu] dump failed: {e}");
+                }
             }
             log::logger().flush();
             panic::resume_unwind(payload)

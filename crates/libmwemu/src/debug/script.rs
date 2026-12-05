@@ -39,7 +39,13 @@ impl Script {
 
     pub fn load(&mut self, filename: &str) {
         // log::trace!("loading script: {}", filename);
-        let file = File::open(filename).unwrap();
+        let file = match File::open(filename) {
+            Ok(f) => f,
+            Err(e) => {
+                log::error!("cannot open script '{}': {}", filename, e);
+                return;
+            }
+        };
         let buf = BufReader::new(file);
 
         for line in buf.lines().map_while(Result::ok) {

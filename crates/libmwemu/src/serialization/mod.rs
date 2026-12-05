@@ -39,15 +39,33 @@ fn decode_native<T: DeserializeOwned + Into<Emu>>(payload: &[u8]) -> io::Result<
 }
 
 impl Serialization {
-    pub fn serialize(emu: &Emu) -> Vec<u8> {
+    pub fn try_serialize(emu: &Emu) -> io::Result<Vec<u8>> {
         let serialized = NativeSnapshotUnstable::from(emu);
         let mut data = NATIVE_UNSTABLE_MAGIC.to_vec();
-        data.extend(bitcode::serialize(&serialized).unwrap());
-        data
+        let encoded = bitcode::serialize(&serialized)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        data.extend(encoded);
+        Ok(data)
+    }
+
+    pub fn serialize(emu: &Emu) -> Vec<u8> {
+        match Self::try_serialize(emu) {
+            Ok(data) => data,
+            Err(e) => {
+                log::error!("serialize failed: {e}");
+                Vec::new()
+            }
+        }
     }
 
     pub fn deserialize(data: &[u8]) -> Emu {
-        Self::try_deserialize(data).expect("cannot decode native snapshot")
+        match Self::try_deserialize(data) {
+            Ok(emu) => emu,
+            Err(e) => {
+                log::error!("deserialize failed: {e}");
+                Emu::default()
+            }
+        }
     }
 
     pub fn try_deserialize(data: &[u8]) -> io::Result<Emu> {
@@ -90,26 +108,32 @@ impl Serialization {
             .unwrap_or_else(|| ".".to_string())
     }
 
-    pub fn dump_to_file(emu: &Emu, filename: &str) {
+    pub fn dump_to_file(emu: &Emu, filename: &str) -> io::Result<()> {
         let dump_dir = Self::dump_dir(filename);
-        std::fs::create_dir_all(&dump_dir).unwrap();
+        std::fs::create_dir_all(&dump_dir)?;
 
-        let data = Self::serialize(emu);
-        let mut file = File::create(filename).unwrap();
-        file.write_all(&data).unwrap();
-        file.flush().unwrap();
+        let data = Self::try_serialize(emu)?;
+        let mut file = File::create(filename)?;
+        file.write_all(&data)?;
+        file.flush()?;
         drop(file);
 
         // for binary analysis
         emu.maps.save_all(dump_dir);
+        Ok(())
     }
 
     pub fn load_from_file(filename: &str) -> Emu {
-        let data = std::fs::read(filename).unwrap();
-        Self::deserialize(&data)
+        match Self::try_load(filename) {
+            Ok(emu) => emu,
+            Err(e) => {
+                log::error!("load_from_file failed: {e}");
+                Emu::default()
+            }
+        }
     }
 
-    pub fn dump_to_minidump(emu: &Emu, filename: &str) -> std::io::Result<()> {
+    pub fn dump_to_minidump(emu: &Emu, filename: &str) -> io::Result<()> {
         let dump_dir = Self::dump_dir(filename);
         std::fs::create_dir_all(&dump_dir)?;
         minidump::dump_to_minidump(emu, filename)?;
@@ -120,20 +144,31 @@ impl Serialization {
     }
 
     pub fn load_from_minidump(filename: &str) -> Emu {
-        let serializable = minidump::load_from_minidump(filename).unwrap();
-        serializable.into()
+        match minidump::load_from_minidump(filename) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                log::error!("load_from_minidump failed: {e}");
+                Emu::default()
+            }
+        }
     }
 
-    pub fn dump(emu: &Emu, filename: &str) {
+    pub fn dump(emu: &Emu, filename: &str) -> io::Result<()> {
         if minidump::is_minidump_path(filename) {
-            Self::dump_to_minidump(emu, filename).unwrap();
+            Self::dump_to_minidump(emu, filename)
         } else {
-            Self::dump_to_file(emu, filename);
+            Self::dump_to_file(emu, filename)
         }
     }
 
     pub fn load(filename: &str) -> Emu {
-        Self::try_load(filename).expect("cannot load snapshot")
+        match Self::try_load(filename) {
+            Ok(emu) => emu,
+            Err(e) => {
+                log::error!("load failed: {e}");
+                Emu::default()
+            }
+        }
     }
 
     pub fn try_load(filename: &str) -> io::Result<Emu> {

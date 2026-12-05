@@ -379,10 +379,9 @@ fn tdes_decrypt_ecb(key: &[u8], data: &mut [u8]) {
 }
 
 fn aes128_encrypt_ecb(key: &[u8], data: &mut [u8]) {
-    if key.len() < 16 {
+    let Ok(cipher) = Aes128::new_from_slice(key.get(..16).unwrap_or_default()) else {
         return;
-    }
-    let cipher = Aes128::new_from_slice(&key[..16]).unwrap();
+    };
     for chunk in data.chunks_mut(16) {
         if chunk.len() == 16 {
             let block = aes::Block::from_mut_slice(chunk);
@@ -392,10 +391,9 @@ fn aes128_encrypt_ecb(key: &[u8], data: &mut [u8]) {
 }
 
 fn aes128_decrypt_ecb(key: &[u8], data: &mut [u8]) {
-    if key.len() < 16 {
+    let Ok(cipher) = Aes128::new_from_slice(key.get(..16).unwrap_or_default()) else {
         return;
-    }
-    let cipher = Aes128::new_from_slice(&key[..16]).unwrap();
+    };
     for chunk in data.chunks_mut(16) {
         if chunk.len() == 16 {
             let block = aes::Block::from_mut_slice(chunk);
@@ -405,10 +403,9 @@ fn aes128_decrypt_ecb(key: &[u8], data: &mut [u8]) {
 }
 
 fn aes256_encrypt_ecb(key: &[u8], data: &mut [u8]) {
-    if key.len() < 32 {
+    let Ok(cipher) = Aes256::new_from_slice(key.get(..32).unwrap_or_default()) else {
         return;
-    }
-    let cipher = Aes256::new_from_slice(&key[..32]).unwrap();
+    };
     for chunk in data.chunks_mut(16) {
         if chunk.len() == 16 {
             let block = aes::Block::from_mut_slice(chunk);
@@ -418,10 +415,9 @@ fn aes256_encrypt_ecb(key: &[u8], data: &mut [u8]) {
 }
 
 fn aes256_decrypt_ecb(key: &[u8], data: &mut [u8]) {
-    if key.len() < 32 {
+    let Ok(cipher) = Aes256::new_from_slice(key.get(..32).unwrap_or_default()) else {
         return;
-    }
-    let cipher = Aes256::new_from_slice(&key[..32]).unwrap();
+    };
     for chunk in data.chunks_mut(16) {
         if chunk.len() == 16 {
             let block = aes::Block::from_mut_slice(chunk);
@@ -440,7 +436,9 @@ pub fn dpapi_protect(data: &[u8]) -> Vec<u8> {
     let mut padded = vec![0u8; padded_len + 4];
     padded[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
     padded[4..4 + data.len()].copy_from_slice(data);
-    let cipher = Aes256::new_from_slice(&DPAPI_KEY).unwrap();
+    let Ok(cipher) = Aes256::new_from_slice(&DPAPI_KEY) else {
+        return padded;
+    };
     for chunk in padded[4..].chunks_mut(16) {
         if chunk.len() == 16 {
             let block = aes::Block::from_mut_slice(chunk);
@@ -456,7 +454,9 @@ pub fn dpapi_unprotect(data: &[u8]) -> Vec<u8> {
     }
     let orig_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
     let mut decrypted = data[4..].to_vec();
-    let cipher = Aes256::new_from_slice(&DPAPI_KEY).unwrap();
+    let Ok(cipher) = Aes256::new_from_slice(&DPAPI_KEY) else {
+        return data.to_vec();
+    };
     for chunk in decrypted.chunks_mut(16) {
         if chunk.len() == 16 {
             let block = aes::Block::from_mut_slice(chunk);

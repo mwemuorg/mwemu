@@ -434,11 +434,15 @@ impl Macho64 {
                 }
 
                 // dyld_chained_fixups_header
-                let starts_offset = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-                let imports_offset = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-                let symbols_offset = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-                let imports_count = u32::from_le_bytes(data[16..20].try_into().unwrap());
-                let imports_format = u32::from_le_bytes(data[20..24].try_into().unwrap());
+                let starts_offset =
+                    u32::from_le_bytes(data[4..8].try_into().unwrap_or_default()) as usize;
+                let imports_offset =
+                    u32::from_le_bytes(data[8..12].try_into().unwrap_or_default()) as usize;
+                let symbols_offset =
+                    u32::from_le_bytes(data[12..16].try_into().unwrap_or_default()) as usize;
+                let imports_count = u32::from_le_bytes(data[16..20].try_into().unwrap_or_default());
+                let imports_format =
+                    u32::from_le_bytes(data[20..24].try_into().unwrap_or_default());
 
                 // Parse import table
                 for i in 0..imports_count {
@@ -450,7 +454,9 @@ impl Macho64 {
                                 log::warn!("macho64: import entry out of bounds at offset {}", off);
                                 break;
                             }
-                            let raw = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                            let raw = u32::from_le_bytes(
+                                data[off..off + 4].try_into().unwrap_or_default(),
+                            );
                             let lib_ordinal = (raw & 0xFF) as i8;
                             let weak = (raw >> 8) & 1 != 0;
                             let name_offset = (raw >> 9) as usize;
@@ -479,15 +485,17 @@ impl Macho64 {
                 }
 
                 // Parse starts_in_image to walk chains and find BIND entries
-                let seg_count =
-                    u32::from_le_bytes(data[starts_offset..starts_offset + 4].try_into().unwrap())
-                        as usize;
+                let seg_count = u32::from_le_bytes(
+                    data[starts_offset..starts_offset + 4]
+                        .try_into()
+                        .unwrap_or_default(),
+                ) as usize;
 
                 for seg_idx in 0..seg_count {
                     let seg_info_off = u32::from_le_bytes(
                         data[starts_offset + 4 + seg_idx * 4..starts_offset + 8 + seg_idx * 4]
                             .try_into()
-                            .unwrap(),
+                            .unwrap_or_default(),
                     );
                     if seg_info_off == 0 {
                         continue;
@@ -502,11 +510,13 @@ impl Macho64 {
                     }
 
                     let page_size =
-                        u16::from_le_bytes(data[si + 4..si + 6].try_into().unwrap()) as usize;
+                        u16::from_le_bytes(data[si + 4..si + 6].try_into().unwrap_or_default())
+                            as usize;
                     let pointer_format =
-                        u16::from_le_bytes(data[si + 6..si + 8].try_into().unwrap());
+                        u16::from_le_bytes(data[si + 6..si + 8].try_into().unwrap_or_default());
                     let page_count =
-                        u16::from_le_bytes(data[si + 20..si + 22].try_into().unwrap()) as usize;
+                        u16::from_le_bytes(data[si + 20..si + 22].try_into().unwrap_or_default())
+                            as usize;
 
                     // Get segment vmaddr and fileoff from goblin's segment list
                     let (seg_vmaddr, seg_fileoff) = macho
@@ -521,8 +531,9 @@ impl Macho64 {
                             log::warn!("macho64: page_start out of bounds at page {}", p);
                             break;
                         }
-                        let page_start =
-                            u16::from_le_bytes(data[ps_off..ps_off + 2].try_into().unwrap());
+                        let page_start = u16::from_le_bytes(
+                            data[ps_off..ps_off + 2].try_into().unwrap_or_default(),
+                        );
                         if page_start == 0xFFFF {
                             continue;
                         }
