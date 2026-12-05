@@ -498,16 +498,6 @@ impl Emu {
                     .map(|pe| pe.import_addr_to_dll_and_name(addr as u32))
                     .unwrap_or_default();
                 return if !api_name.is_empty() {
-                    // winapi emulation case
-                    if self.cfg.emulate_winapi {
-                        let api_name = winapi32::kernel32::guess_api_name(self, addr as u32);
-                        if self.cfg.verbose >= 1 {
-                            log_red!(self, "emulating {}", api_name);
-                        }
-                        self.regs_mut().set_eip(addr);
-                        return true;
-                    }
-
                     let (dll, api) = api_name.split_once('!').unwrap_or(("unknown", &api_name));
                     policy::begin_call(self, dll, api, addr, ApiRoute::Import);
                     if !policy::consume_return(self) {

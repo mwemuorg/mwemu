@@ -1,6 +1,8 @@
 use super::Maps;
 use crate::maps::mem64::Permission;
 use std::borrow::Cow;
+use std::fs::File;
+use std::io::{self, Read};
 use std::sync::LazyLock;
 
 // Shared zero buffer for failed reads in [`Maps::read_bytes`]. The previous
@@ -29,6 +31,42 @@ fn zero_slice(sz: usize) -> &'static [u8] {
 }
 
 impl Maps {
+    pub(crate) fn load_file_into_map(
+        &mut self,
+        name: &str,
+        path: &str,
+        offset: u64,
+    ) -> io::Result<()> {
+        let map = self
+            .get_map_by_name(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown map"))?;
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > map.size() as u64)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file exceeds map bounds",
+            ));
+        }
+        let addr = map.get_base() + offset;
+        let len = len as usize;
+        if !self.can_access_range(addr, len, Permission::WRITE) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "map range is read-only",
+            ));
+        }
+        let mut bytes = bytemuck::try_zeroed_vec(len).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        file.read_exact(&mut bytes)?;
+        if !self.write_bytes(addr, &bytes) {
+            return Err(io::Error::other("could not write map range"));
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn memset(&mut self, addr: u64, byte: u8, amount: usize) {
         if !self.fill_range(addr, byte, amount) {

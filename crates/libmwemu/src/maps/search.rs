@@ -1,146 +1,109 @@
+use std::ops::Range;
+
+use memchr::memchr_iter;
+
 use super::Maps;
+#[cfg(feature = "log_mem_read")]
+use crate::emu::emu_context;
 use crate::maps::mem64::Mem64;
+
+const ALL_BYTES_SEARCH_END: u64 = 0x7000_0000;
+const ALL_STRINGS_MAP_BASE_END: u64 = 0x0700_0000;
+
+enum Matches<'a> {
+    First,
+    Last,
+    All(&'a mut Vec<u64>),
+}
+
+impl Matches<'_> {
+    fn select(&mut self, mut addresses: impl DoubleEndedIterator<Item = u64>) -> Option<u64> {
+        match self {
+            Self::First => addresses.next(),
+            Self::Last => addresses.next_back(),
+            Self::All(found) => {
+                found.extend(addresses);
+                None
+            }
+        }
+    }
+
+    fn search(&mut self, map: &Mem64, starts: Range<u64>, pattern: &[u8]) -> Option<u64> {
+        let (&first, tail) = pattern.split_first()?;
+        if starts.is_empty() {
+            return None;
+        }
+        #[cfg(feature = "log_mem_read")]
+        if emu_context::mem_trace_enabled() {
+            return self.select(starts.filter(|&addr| {
+                map.can_read_range(addr, pattern.len())
+                    && pattern
+                        .iter()
+                        .enumerate()
+                        .all(|(i, b)| map.read_byte(addr + i as u64) == *b)
+            }));
+        }
+
+        // The last candidate may extend past the last permitted start address.
+        let end = starts
+            .end
+            .saturating_add(tail.len() as u64)
+            .min(map.get_bottom());
+        let runs = map.permission_runs(starts.start, end - starts.start);
+        map.with_backing(|backing| {
+            let readable = runs
+                .chunk_by(|a, b| a.2.can_read() == b.2.can_read())
+                .filter(|run| run[0].2.can_read());
+            self.select(readable.flat_map(|run| {
+                let base = run[0].0;
+                let (last, len, _) = run[run.len() - 1];
+                let offset = (base - map.get_base()) as usize;
+                let bytes = &backing[offset..offset + (last + len - base) as usize];
+                let candidates = &bytes[..bytes.len().saturating_sub(tail.len())];
+                memchr_iter(first, candidates)
+                    .filter(move |&i| bytes[i + 1..i + pattern.len()] == *tail)
+                    .map(move |i| base + i as u64)
+            }))
+        })
+    }
+}
 
 impl Maps {
     pub fn search_string(&self, kw: &str, map_name: &str) -> Option<Vec<u64>> {
-        /*
-        TODO: We can use AVX2 instructions to speed up the comparision but I don't know how to do it in rust
-        reference: https://github.com/0x1F9F1/mem/blob/master/include/mem/simd_scanner.h
-        maybe using https://github.com/greaka/patterns
-         */
-        let Some(mem) = self.get_map_by_name(map_name) else {
-            log::trace!("map not found");
-            return None;
-        };
-        let bkw = kw.as_bytes();
-
-        let mut found: Vec<u64> = Vec::new();
-        for addr in mem.get_base()..mem.get_bottom() {
-            let mut c = 0;
-
-            for (i, bkwi) in bkw.iter().enumerate() {
-                let b = mem.read_byte(addr + (i as u64));
-
-                if b == *bkwi {
-                    c += 1;
-                } else {
-                    break;
-                }
-            }
-
-            if c == kw.len() {
-                found.push(addr);
-            }
-        }
-
-        if !found.is_empty() {
-            Some(found)
-        } else {
-            log::trace!("map not found");
-            None
-        }
+        let matches = self.search_map(kw.as_bytes(), map_name);
+        (!matches.is_empty()).then_some(matches)
     }
 
     pub fn write_spaced_bytes(&mut self, addr: u64, sbs: &str) -> bool {
-        let bs: Vec<&str> = sbs.split(' ').collect();
-        for (waddr, bsi) in (addr..).zip(bs.iter()) {
-            let Ok(b) = u8::from_str_radix(bsi, 16) else {
-                log::warn!("write_spaced_bytes: bad hex byte '{}'", bsi);
-                return false;
-            };
-            if !self.write_byte(waddr, b) {
-                return false;
-            }
-        }
-        true
+        let bytes = self.spaced_bytes_to_bytes(sbs);
+        !bytes.is_empty() && self.write_bytes(addr, &bytes)
     }
 
     pub fn spaced_bytes_to_bytes(&self, sbs: &str) -> Vec<u8> {
-        let bs: Vec<&str> = sbs.split(' ').collect();
-        let mut bytes: Vec<u8> = Vec::new();
-        for bsi in bs.iter() {
-            let b = match u8::from_str_radix(bsi, 16) {
-                Ok(b) => b,
-                Err(_) => {
-                    log::trace!("bad hex bytes");
-                    return bytes;
-                }
-            };
-            bytes.push(b);
-        }
-        bytes
+        sbs.split_whitespace()
+            .map(|byte| u8::from_str_radix(byte, 16))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_default()
     }
 
-    #[inline]
-    fn is_pattern_match_at(memory: &Mem64, address: u64, pattern: &[u8]) -> bool {
-        for (i, &pattern_byte) in pattern.iter().enumerate() {
-            let current_addr = address + (i as u64);
-
-            // If we reach the end of the memory region, the pattern doesn't match
-            if current_addr >= memory.get_bottom() {
-                return false;
-            }
-
-            // If the byte doesn't match, the pattern doesn't match
-            if memory.read_byte(current_addr) != pattern_byte {
-                return false;
-            }
-        }
-
-        // All bytes matched
-        true
-    }
-
-    // search only one occurence from specific address
-    pub fn search_spaced_bytes_from(&self, sbs: &str, saddr: u64) -> u64 {
-        let byte_pattern = self.spaced_bytes_to_bytes(sbs);
-
-        // Find the memory region containing the start address
-        for (_, memory) in self.mem_slab.iter() {
-            // Skip memory regions that don't contain the start address
-            if saddr < memory.get_base() || saddr >= memory.get_bottom() {
-                continue;
-            }
-
-            // Search backwards from start_address to base address
-            for current_addr in memory.get_base()..=saddr {
-                if Maps::is_pattern_match_at(memory, current_addr, &byte_pattern) {
-                    return current_addr;
-                }
-            }
-
-            // If we searched the entire memory region and didn't find a match, return 0
+    pub fn search_spaced_bytes_from(&self, sbs: &str, start: u64) -> u64 {
+        let pattern = self.spaced_bytes_to_bytes(sbs);
+        let Some(map) = self.get_mem_by_addr(start) else {
             return 0;
-        }
-
-        // No matching memory region found
-        0
+        };
+        Matches::First
+            .search(map, start..map.get_bottom(), &pattern)
+            .unwrap_or(0)
     }
 
-    // search only one occurence from specific address backward
-    pub fn search_spaced_bytes_from_bw(&self, spaced_bytes: &str, start_address: u64) -> u64 {
-        let byte_pattern = self.spaced_bytes_to_bytes(spaced_bytes);
-
-        // Find the memory region containing the start address
-        for (_, memory) in self.mem_slab.iter() {
-            // Skip memory regions that don't contain the start address
-            if start_address < memory.get_base() || start_address >= memory.get_bottom() {
-                continue;
-            }
-
-            // Search backwards from start_address to base address
-            for current_addr in (memory.get_base()..=start_address).rev() {
-                if Maps::is_pattern_match_at(memory, current_addr, &byte_pattern) {
-                    return current_addr;
-                }
-            }
-
-            // If we searched the entire memory region and didn't find a match, return 0
+    pub fn search_spaced_bytes_from_bw(&self, sbs: &str, start: u64) -> u64 {
+        let pattern = self.spaced_bytes_to_bytes(sbs);
+        let Some(map) = self.get_mem_by_addr(start) else {
             return 0;
-        }
-
-        // No matching memory region found
-        0
+        };
+        Matches::Last
+            .search(map, map.get_base()..start + 1, &pattern)
+            .unwrap_or(0)
     }
 
     pub fn search_spaced_bytes(&self, sbs: &str, map_name: &str) -> Vec<u64> {
@@ -150,33 +113,14 @@ impl Maps {
 
     pub fn search_spaced_bytes_in_all(&self, sbs: &str) -> Vec<u64> {
         let bytes = self.spaced_bytes_to_bytes(sbs);
-        let mut found: Vec<u64> = Vec::new();
-
-        for (_, mem) in self.mem_slab.iter() {
-            for addr in mem.get_base()..mem.get_bottom() {
-                if addr < 0x70000000 {
-                    let mut c = 0;
-                    for (i, bi) in bytes.iter().enumerate() {
-                        let addri = addr + (i as u64);
-                        if !mem.inside(addri) {
-                            break;
-                        }
-
-                        let b = mem.read_byte(addri);
-                        if b == *bi {
-                            c += 1;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    if c == bytes.len() {
-                        found.push(addr);
-                    }
-                }
-            }
+        let mut found = Vec::new();
+        if bytes.is_empty() {
+            return found;
         }
-
+        for (_, mem) in self.mem_slab.iter() {
+            let end = mem.get_bottom().min(ALL_BYTES_SEARCH_END);
+            Matches::All(&mut found).search(mem, mem.get_base()..end, &bytes);
+        }
         found
     }
 
@@ -184,7 +128,7 @@ impl Maps {
     pub fn search_string_in_all(&self, kw: String) {
         let mut found = false;
         for (_, mem) in self.mem_slab.iter() {
-            if mem.get_base() >= 0x7000000 {
+            if mem.get_base() >= ALL_STRINGS_MAP_BASE_END {
                 continue;
             }
 
@@ -215,33 +159,14 @@ impl Maps {
     }
 
     pub fn search_bytes(&self, bkw: Vec<u8>, map_name: &str) -> Vec<u64> {
-        let mut addrs: Vec<u64> = Vec::new();
+        self.search_map(&bkw, map_name)
+    }
 
-        for (_, mem) in self.mem_slab.iter() {
-            if mem.get_name() == map_name {
-                for addr in mem.get_base()..mem.get_bottom() {
-                    let mut c = 0;
-
-                    for (i, bkwn) in bkw.iter().enumerate() {
-                        if addr + i as u64 >= mem.get_bottom() {
-                            break;
-                        }
-                        let b = mem.read_byte(addr + (i as u64));
-                        if b == *bkwn {
-                            c += 1;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    if c == bkw.len() {
-                        addrs.push(addr);
-                    }
-                }
-
-                return addrs;
-            }
+    fn search_map(&self, pattern: &[u8], name: &str) -> Vec<u64> {
+        let mut found = Vec::new();
+        if let Some(map) = self.get_map_by_name(name) {
+            Matches::All(&mut found).search(map, map.get_base()..map.get_bottom(), pattern);
         }
-        addrs
+        found
     }
 }

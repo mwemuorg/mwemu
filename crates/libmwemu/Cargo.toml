@@ -27,6 +27,7 @@ ctrlc = "3.2.2"
 csv = "1.3.0"
 chrono = { version = "0.4", features = ["serde"] }
 log = "0.4.22"
+memchr = "2.8"
 serde = { version = "1.0.217", features = ["derive"] }
 bitcode = { version = "0.6.3", features = ["std", "serde"] }
 ahash = { version = "0.8.12", features = ["serde"] }

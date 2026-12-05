@@ -6,8 +6,8 @@
 ; target/release/mwemu -f ~/samples/danabot/2023-02-20/unpacked/stage2_e0000.bin -b 0xe0000 -a 0xe115c -vv -x script_examples/test.mwemu 
 
 
-; most of addresses and values has to be numbers like 0x123 or registers or the result varible
-; except for sizes or amounts
+; addresses and values accept a hex literal such as 0x123, a register, or result.
+; sizes, counts, and file offsets accept decimal or 0x-prefixed hex.
 
 
 ; print the result variable
@@ -105,7 +105,7 @@ fz
 ; toggle sign flag.
 sf
 
-; create a memory map, using the automatic allocator, the variable result get the address.
+; allocate a map and store its address in result.
 mc <mapname> <size>
 mc mymap 1024
 
@@ -113,8 +113,8 @@ mc mymap 1024
 mca <mapname> <addr> <size>
 mca mymap 0x120000 1024
 
-; load a file to a map
-ml <mapname> <filename>
+; copy a file into an existing writable map. The offset defaults to zero. The whole file must fit.
+ml <mapname> <filename> [offset]
 ml mymap /tmp/file
 
 ; guess in chich map is located an address

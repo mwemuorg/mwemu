@@ -1036,17 +1036,17 @@ fn execute(
     }
 
     // script
-    if matches.is_present("script") {
+    if let Some(path) = matches.value_of("script") {
         emu.disable_ctrlc();
         let mut script = libmwemu::script::Script::new();
-        script.load(
-            matches
-                .value_of("script")
-                .expect("select a script filename"),
-        );
-
-        // Run script
-        script.run(emu);
+        if let Err(error) = script.load(path) {
+            eprintln!("[mwemu] {path}: {error}");
+            return process::ExitCode::FAILURE;
+        }
+        if let Err(error) = script.run(emu) {
+            eprintln!("[mwemu] {path}: {error}");
+            return process::ExitCode::FAILURE;
+        }
     } else if matches.is_present("gdb") {
         // GDB server mode
         let port: u16 = matches
