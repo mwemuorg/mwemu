@@ -378,6 +378,7 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
             max_pos,
             tick,
             is_running: Arc::new(atomic::AtomicU32::new(is_running)),
+            submillis_ns: 0,
             ctrlc_console: Arc::new(atomic::AtomicU32::new(0)),
             now: now.to_instant(),
             force_break,

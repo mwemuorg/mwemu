@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::api::abi::windows::{
     ArgumentError, CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi,
 };
@@ -6,6 +8,7 @@ use crate::emu::object_handle::NativeObject;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::{memory, nt_api, process, threads};
 use crate::winapi::environment_store::Encoding;
+use crate::winapi::libraries::kernel32::file_time::native_delay;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::*;
@@ -16,13 +19,13 @@ use crate::windows::constants::system::{
     TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_IR_TIMER, TIMER2_ATTRIBUTE_KNOWN_MASK,
     TIMER2_ATTRIBUTE_NOTIFICATION,
 };
+use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
 use serde::{Deserialize, Serialize};
 
 const MAXIMUM_WAIT_OBJECTS: usize = 64;
 const INFINITE: u32 = u32::MAX;
 const MANUAL_RESET: u32 = 1;
 const INITIALLY_SIGNALED: u32 = 2;
-const HUNDRED_NS_PER_MS: u64 = 10_000;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct WaitObject {
@@ -58,7 +61,8 @@ impl Timer {
     }
 
     fn arm_relative(&mut self, now: u64, due: i64, period: u32) {
-        self.deadline = Some(now.saturating_add(due.unsigned_abs().div_ceil(HUNDRED_NS_PER_MS)));
+        self.deadline =
+            Some(now.saturating_add(due.unsigned_abs().div_ceil(FILETIME_TICKS_PER_MILLISECOND)));
         self.period = period;
         self.signaled = false;
     }
@@ -479,7 +483,7 @@ fn wait(emu: &mut Emu, handles: &[u64], all: bool, timeout: Option<u64>) -> Resu
                         .acquire(tid);
                 }
             }
-            emu.tick = now as usize;
+            emu.advance_to_guest_tick(usize::try_from(now).unwrap_or(usize::MAX));
             return Ok(if all {
                 WAIT_OBJECT_0
             } else {
@@ -502,7 +506,7 @@ fn wait(emu: &mut Emu, handles: &[u64], all: bool, timeout: Option<u64>) -> Resu
         }
         if let Some(end) = end {
             if !emu.cfg.short_circuit_sleep {
-                emu.tick = end as usize;
+                emu.advance_guest_time(Duration::from_millis(end - start));
             }
             return Ok(WAIT_TIMEOUT);
         }
@@ -921,7 +925,9 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
                     Ok(None)
                 } else {
                     match emu.maps.read_qword(time).map(|v| v as i64) {
-                        Some(v) if v <= 0 => Ok(Some(v.unsigned_abs().div_ceil(HUNDRED_NS_PER_MS))),
+                        Some(v) if v <= 0 => Ok(Some(
+                            v.unsigned_abs().div_ceil(FILETIME_TICKS_PER_MILLISECOND),
+                        )),
                         Some(_) => Err(WaitError::WouldBlock),
                         None => Err(WaitError::Win(ERROR_NOACCESS)),
                     }
@@ -1051,6 +1057,7 @@ pub(crate) fn dispatch_nt(api: &str, emu: &mut Emu, call: WindowsAbi) -> bool {
     let normalized = nt_api::normalize(api);
     let name = normalized.as_ref();
     match name {
+        "NtDelayExecution" => native_delay(emu, call),
         "NtCreateIoCompletion" => {
             create_completion_stub(emu, call, api, NativeObject::IoCompletion, 4)
         }
@@ -1149,7 +1156,7 @@ pub(crate) fn address_wait(emu: &mut Emu, library: &str, api: &str) {
             return Ok(None);
         }
         if !emu.cfg.short_circuit_sleep {
-            emu.tick = emu.tick.saturating_add(timeout as usize);
+            emu.advance_guest_time(Duration::from_millis(timeout as u64));
         }
         Err(ERROR_TIMEOUT)
     })();

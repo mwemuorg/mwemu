@@ -19,8 +19,6 @@ pub use heap::{RtlAllocateHeap, RtlReAllocateHeap};
 pub use memory::{NtCreateSection, NtFreeVirtualMemory, NtMapViewOfSection, NtUnmapViewOfSection};
 #[cfg(test)]
 pub use misc::{NtQuerySystemInformation, RtlDecompressBuffer};
-#[cfg(test)]
-pub use sync::NtDelayExecution;
 
 pub fn try_dispatch(api: &str, emu: &mut emu::Emu) -> bool {
     let call = WinApi(Stdcall);

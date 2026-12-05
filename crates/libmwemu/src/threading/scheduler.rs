@@ -79,22 +79,22 @@ impl ThreadScheduler {
     /// Returns true if time was advanced, false if no threads are waiting
     fn advance_to_next_wake(emu: &mut Emu) -> bool {
         let current_tick = emu.tick;
-        let mut next_wake = usize::MAX;
+        let next_wake = emu
+            .threads
+            .iter()
+            .filter(|thread| {
+                thread.wake_tick > current_tick && thread.is_runnable(thread.wake_tick)
+            })
+            .map(|thread| thread.wake_tick)
+            .min();
 
-        // Find the earliest wake time among suspended threads
-        for thread in &emu.threads {
-            if thread.wake_tick > current_tick && thread.is_runnable(thread.wake_tick) {
-                next_wake = next_wake.min(thread.wake_tick);
-            }
-        }
-
-        if next_wake != usize::MAX && next_wake > current_tick {
+        if let Some(next_wake) = next_wake {
             log::trace!(
                 "⏰ Advancing tick from {} to {} (all threads sleeping)",
                 current_tick,
                 next_wake
             );
-            emu.tick = next_wake;
+            emu.advance_to_guest_tick(next_wake);
             return true;
         }
 

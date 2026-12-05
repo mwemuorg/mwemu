@@ -75,7 +75,7 @@ fn live_threads(emu: &emu::Emu) -> usize {
 pub(super) fn yield_current(emu: &mut emu::Emu) {
     if live_threads(emu) > 1 {
         let tick = emu.tick;
-        emu.threads[emu.current_thread_id].wake_tick = tick + 1;
+        emu.threads[emu.current_thread_id].wake_tick = tick.saturating_add(1);
     }
 }
 

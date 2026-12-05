@@ -16,6 +16,8 @@ use crate::api::dispatch_api;
 use crate::api::windows::policy::api_try;
 use crate::kernel::heap::Region;
 use crate::kernel::{DeferredCall, HandlerRegistry, kernel_handlers, return_one, return_zero};
+use crate::windows::constants::time::{FILETIME_TICKS_PER_SECOND, SYSTEM_TIME_INCREMENT};
+use crate::windows::time::{guest_file_time, performance_count};
 
 fn dpc_routine(emu: &Emu, dpc: u64) -> (u64, u64) {
     (
@@ -698,24 +700,24 @@ fn KeQueryPerformanceCounter(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let freq = api_try!(emu, call.arg(emu, 0));
     if freq != 0 {
-        emu.maps.write_qword(freq, 10_000_000);
+        emu.maps.write_qword(freq, FILETIME_TICKS_PER_SECOND);
     }
-    call.set_return(emu, emu.pos.wrapping_mul(10));
+    call.set_return(emu, performance_count(emu));
 }
 
 fn KeQuerySystemTime(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
-    let t = system_time_now();
+    let t = guest_file_time(emu);
     write_out_qword(emu, out, t);
     call.set_return(emu, 0);
 }
 
 fn KeQueryInterruptTime(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
-    let t = emu.pos.wrapping_mul(100);
-    let out = api_try!(emu, call.arg(emu, 0));
+    let t = performance_count(emu);
     if symbol.ends_with("Precise") {
+        let out = api_try!(emu, call.arg(emu, 0));
         write_out_qword(emu, out, t);
     }
     call.set_return(emu, t);
@@ -724,13 +726,13 @@ fn KeQueryInterruptTime(emu: &mut Emu, symbol: &str) {
 fn KeQueryTickCount(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
-    write_out_qword(emu, out, emu.pos / 1000);
+    write_out_qword(emu, out, performance_count(emu) / SYSTEM_TIME_INCREMENT);
     call.set_return(emu, 0);
 }
 
 fn KeQueryTimeIncrement(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    call.set_return(emu, 156_250);
+    call.set_return(emu, SYSTEM_TIME_INCREMENT);
 }
 
 fn KeGetCurrentThread(emu: &mut Emu, _symbol: &str) {

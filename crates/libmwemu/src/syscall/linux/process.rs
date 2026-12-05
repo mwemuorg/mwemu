@@ -59,6 +59,9 @@ pub(super) fn exit(emu: &mut Emu) {
 
 fn next_instruction(emu: &Emu) -> Option<u64> {
     let pc = emu.pc();
+    if emu.cfg.arch == Arch::Aarch64 {
+        return pc.checked_add(size_of::<u32>() as u64);
+    }
     let bytes = emu
         .maps
         .get_mem_by_addr(pc)?
@@ -68,14 +71,20 @@ fn next_instruction(emu: &Emu) -> Option<u64> {
     (!ins.is_invalid()).then(|| ins.next_ip())
 }
 
-pub(super) fn nanosleep(emu: &mut Emu) {
+pub(super) fn nanosleep(emu: &mut Emu, arch: Arch) {
     let call = LinuxSyscall;
-    let [request, ..] = call.args_for(emu, Arch::X86);
-    let Some((sec, nsec)) = emu
-        .maps
-        .read_qword(request)
-        .map(|ts| (ts as i32, (ts >> 32) as i32))
-    else {
+    let [request, ..] = call.args_for(emu, arch);
+    let pair = if arch == Arch::X86 {
+        emu.maps
+            .read_qword(request)
+            .map(|ts| (ts as i32 as i64, (ts >> 32) as i32 as i64))
+    } else {
+        emu.maps
+            .read_qword(request)
+            .zip(request.checked_add(8).and_then(|p| emu.maps.read_qword(p)))
+            .map(|(sec, nsec)| (sec as i64, nsec as i64))
+    };
+    let Some((sec, nsec)) = pair else {
         call.set_return(emu, EFAULT);
         return;
     };

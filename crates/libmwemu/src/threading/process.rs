@@ -76,7 +76,6 @@ pub struct ProcessTable {
     frames: Vec<ForkFrame>,
     zombies: Vec<Zombie>,
     sleeping: Vec<SleepingProcess>,
-    pub(crate) clock_offset: Duration,
 }
 
 impl Default for ProcessTable {
@@ -96,7 +95,6 @@ impl ProcessTable {
             frames: Vec::new(),
             zombies: Vec::new(),
             sleeping: Vec::new(),
-            clock_offset: Duration::ZERO,
         }
     }
 
@@ -282,14 +280,14 @@ impl Emu {
 
     pub(crate) fn sleep_linux_process(&mut self, duration: Duration) {
         if let Some(mut context) = self.processes.frames.pop() {
-            let deadline = self.now.elapsed() + self.processes.clock_offset + duration;
+            let deadline = self.guest_elapsed().saturating_add(duration);
             self.switch_process(&mut context, true);
             self.processes
                 .sleeping
                 .push(SleepingProcess { deadline, context });
             self.force_reload = true;
         } else {
-            self.processes.clock_offset += duration;
+            self.sleep_guest_thread(duration);
         }
     }
 
@@ -300,8 +298,7 @@ impl Emu {
             deadline,
             mut context,
         } = self.processes.sleeping.swap_remove(index);
-        let now = self.now.elapsed() + self.processes.clock_offset;
-        self.processes.clock_offset += deadline.saturating_sub(now);
+        self.advance_guest_time(deadline.saturating_sub(self.guest_elapsed()));
         self.switch_process(&mut context, true);
         self.processes.frames.push(context);
         self.force_reload = true;
@@ -311,12 +308,15 @@ impl Emu {
         if self.processes.sleeping.is_empty() {
             return false;
         }
-        let now = self.now.elapsed() + self.processes.clock_offset;
+        let now = self.guest_elapsed();
         let Some(index) = self
             .processes
             .sleeping
             .iter()
-            .position(|task| task.deadline <= now)
+            .enumerate()
+            .filter(|(_, task)| task.deadline <= now)
+            .min_by_key(|(_, task)| task.deadline)
+            .map(|(index, _)| index)
         else {
             return false;
         };

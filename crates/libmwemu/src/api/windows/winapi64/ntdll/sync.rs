@@ -3,7 +3,6 @@ use crate::api::dispatch_api;
 use crate::emu;
 use crate::winapi::common::critical_section::critical_section;
 use crate::winapi::common::threads;
-use crate::winapi::libraries::kernel32::file_time::native_delay;
 use crate::winapi::policy;
 use crate::winapi::policy::api_try;
 
@@ -23,7 +22,6 @@ pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
         "RtlTlsFree" => threads::tls(emu, api),
         "RtlTlsGetValue" => threads::tls(emu, api),
         "RtlTlsSetValue" => threads::tls(emu, api),
-        "NtDelayExecution" => NtDelayExecution(emu),
         "RtlInitializeSListHead" => RtlInitializeSListHead(emu),
     },
         handled(()) => true,
@@ -39,8 +37,4 @@ fn RtlInitializeSListHead(emu: &mut emu::Emu) {
         emu.maps.write_qword(head, 0);
         emu.maps.write_qword(head + size_of::<u64>() as u64, 0);
     }
-}
-
-pub fn NtDelayExecution(emu: &mut emu::Emu) {
-    native_delay(emu);
 }

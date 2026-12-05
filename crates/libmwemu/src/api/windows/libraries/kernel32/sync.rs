@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
@@ -161,10 +163,9 @@ pub(crate) fn sleep(emu: &mut Emu, library: &str, api: &str) {
         return;
     }
     if emu.cfg.short_circuit_sleep || millis == 0 {
-        emu.tick = emu.tick.saturating_add(1);
+        emu.advance_guest_time(Duration::from_millis(1));
     } else {
-        emu.tick = emu.tick.saturating_add(millis as usize);
-        emu.current_thread_mut().wake_tick = emu.tick;
+        emu.sleep_guest_thread(Duration::from_millis(millis as u64));
     }
     if extended {
         call.set_return(emu, 0);
