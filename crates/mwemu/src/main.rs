@@ -50,6 +50,7 @@ impl Filter for DropNoisyDepsFilter {
         const NOISY: &[&str] = &[
             "goblin",
             "gdbstub",
+            "rustyline",
             "ureq",
             "rustls",
             "webpki",

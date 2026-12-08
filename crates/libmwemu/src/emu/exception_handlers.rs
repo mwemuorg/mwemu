@@ -388,7 +388,7 @@ impl Emu {
             return;
         }
         if !self.running_script {
-            let console = Console::new();
+            let mut console = Console::new();
             console.print("jump the exception pointer (y/n)?");
             if console.cmd() != "y" {
                 return;

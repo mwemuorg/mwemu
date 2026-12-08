@@ -10,9 +10,12 @@ use std::num::ParseIntError;
 use std::sync::atomic;
 
 use crate::maps::mem64::Permission;
+use rustyline::error::ReadlineError;
 use std::io;
 
-pub struct Console {}
+pub struct Console {
+    editor: rustyline::DefaultEditor,
+}
 
 impl Default for Console {
     fn default() -> Self {
@@ -23,7 +26,15 @@ impl Default for Console {
 impl Console {
     pub fn new() -> Console {
         log::trace!("--- console ---");
-        Console {}
+        let config = rustyline::Config::builder()
+            .behavior(rustyline::Behavior::PreferTerm)
+            .build();
+        let editor = rustyline::DefaultEditor::with_config(config).unwrap_or_else(|e| {
+            log::error!("rustyline init failed: {e}, falling back to defaults");
+            rustyline::DefaultEditor::with_config(rustyline::Config::builder().build())
+                .unwrap_or_else(|_| unreachable!())
+        });
+        Console { editor }
     }
 
     pub fn print(&self, msg: &str) {
@@ -48,19 +59,28 @@ impl Console {
         Ok(Some(line))
     }
 
-    fn prompt(&self) -> Option<String> {
-        self.print("=>");
-        Self::read_line(io::stdin().lock()).unwrap_or_else(|error| {
-            log::error!("console input: {error}");
-            None
-        })
+    fn prompt(&mut self) -> Option<String> {
+        log::logger().flush();
+        match self.editor.readline("=>") {
+            Ok(line) => {
+                if !line.trim().is_empty() {
+                    let _ = self.editor.add_history_entry(&line);
+                }
+                Some(line)
+            }
+            Err(ReadlineError::Eof | ReadlineError::Interrupted) => None,
+            Err(e) => {
+                log::error!("console input: {e}");
+                None
+            }
+        }
     }
 
-    pub fn cmd(&self) -> String {
+    pub fn cmd(&mut self) -> String {
         self.cmd2().to_lowercase()
     }
 
-    pub fn cmd2(&self) -> String {
+    pub fn cmd2(&mut self) -> String {
         self.prompt().unwrap_or_default()
     }
 
@@ -72,23 +92,23 @@ impl Console {
             .unwrap_or(input)
     }
 
-    fn read_hex32(&self) -> Option<Result<u32, ParseIntError>> {
+    fn read_hex32(&mut self) -> Option<Result<u32, ParseIntError>> {
         Some(u32::from_str_radix(Self::hex_digits(&self.prompt()?), 16))
     }
 
-    fn read_hex64(&self) -> Option<Result<u64, ParseIntError>> {
+    fn read_hex64(&mut self) -> Option<Result<u64, ParseIntError>> {
         Some(u64::from_str_radix(Self::hex_digits(&self.prompt()?), 16))
     }
 
-    pub fn cmd_hex32(&self) -> Result<u32, ParseIntError> {
+    pub fn cmd_hex32(&mut self) -> Result<u32, ParseIntError> {
         u32::from_str_radix(Self::hex_digits(&self.cmd2()), 16)
     }
 
-    pub fn cmd_hex64(&self) -> Result<u64, ParseIntError> {
+    pub fn cmd_hex64(&mut self) -> Result<u64, ParseIntError> {
         u64::from_str_radix(Self::hex_digits(&self.cmd2()), 16)
     }
 
-    pub fn cmd_num(&self) -> Result<u64, ParseIntError> {
+    pub fn cmd_num(&mut self) -> Result<u64, ParseIntError> {
         self.cmd2().parse()
     }
 
@@ -187,7 +207,7 @@ impl Console {
     }
 
     fn command_loop(emu: &mut Emu) -> Option<()> {
-        let con = Console::new();
+        let mut con = Console::new();
         if emu.pos > 0 {
             emu.pos -= 1;
         }
