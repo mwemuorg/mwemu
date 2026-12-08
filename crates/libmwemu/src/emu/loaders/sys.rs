@@ -273,6 +273,74 @@ impl Emu {
             }
         }
 
+        // COFF symbol table — debug builds and many drivers carry it
+        #[allow(clippy::collapsible_if)]
+        if image.fh.pointer_to_symbol_table != 0 && image.fh.number_of_symbols != 0 {
+            if let Ok(Some(sym_table)) = goblin::pe::header::CoffHeader::symbols(
+                &goblin::pe::header::CoffHeader {
+                    machine: image.fh.machine,
+                    number_of_sections: image.fh.number_of_sections,
+                    time_date_stamp: image.fh.time_date_stamp,
+                    pointer_to_symbol_table: image.fh.pointer_to_symbol_table,
+                    number_of_symbol_table: image.fh.number_of_symbols,
+                    size_of_optional_header: image.fh.size_of_optional_header,
+                    characteristics: image.fh.characteristics,
+                },
+                &raw,
+            ) {
+                let strtab = goblin::pe::header::CoffHeader::strings(
+                    &goblin::pe::header::CoffHeader {
+                        machine: image.fh.machine,
+                        number_of_sections: image.fh.number_of_sections,
+                        time_date_stamp: image.fh.time_date_stamp,
+                        pointer_to_symbol_table: image.fh.pointer_to_symbol_table,
+                        number_of_symbol_table: image.fh.number_of_symbols,
+                        size_of_optional_header: image.fh.size_of_optional_header,
+                        characteristics: image.fh.characteristics,
+                    },
+                    &raw,
+                )
+                .ok()
+                .flatten();
+                let have: std::collections::HashSet<String> =
+                    symbols.iter().map(|s| s.name.clone()).collect();
+                for (_idx, inline_name, sym) in sym_table.iter() {
+                    if sym.section_number < 1 || sym.value == 0 {
+                        continue;
+                    }
+                    let is_func = sym.typ == 0x20;
+                    let is_external = sym.storage_class == 2;
+                    if !is_func && !is_external {
+                        continue;
+                    }
+                    let name = inline_name
+                        .map(String::from)
+                        .or_else(|| {
+                            strtab
+                                .as_ref()
+                                .and_then(|st| sym.name(st).ok())
+                                .map(String::from)
+                        })
+                        .unwrap_or_default();
+                    if name.is_empty() || have.contains(&name) {
+                        continue;
+                    }
+                    let sec_idx = (sym.section_number - 1) as usize;
+                    let addr = sections
+                        .get(sec_idx)
+                        .map(|s| s.addr + sym.value as u64)
+                        .unwrap_or(base + sym.value as u64);
+                    symbols.push(RelSymbol {
+                        name,
+                        addr,
+                        size: 0,
+                        is_func,
+                        is_global: is_external,
+                    });
+                }
+            }
+        }
+
         log::info!(
             "loaded driver '{}' at 0x{:x} ({} bytes, {} sections, {} imports, DriverEntry 0x{:x})",
             stem,

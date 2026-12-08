@@ -25,10 +25,12 @@ fn run(emu: &mut Emu, address: u64, command: &mut Command) -> io::Result<()> {
     };
     let mut annotations = tempfile::NamedTempFile::new()?;
     super::crashlog::write_live_annotations(emu, annotations.as_file_mut())?;
+    write_binary_symbols(emu, annotations.as_file_mut())?;
     annotations.as_file_mut().flush()?;
     let mut child = command
         .args([
             "-n",
+            "-N",
             "-d",
             "-a",
             arch,
@@ -88,6 +90,97 @@ fn accept_child(listener: &TcpListener, child: &mut Child) -> io::Result<TcpStre
     }
 }
 
+fn write_binary_symbols(emu: &Emu, mut out: impl Write) -> io::Result<()> {
+    write_binary_symbols_inner(emu, &mut out)
+}
+
+fn write_binary_symbols_inner(emu: &Emu, out: &mut dyn Write) -> io::Result<()> {
+    if let Some(kernel) = &emu.kernel {
+        let module = &kernel.module;
+
+        let total: u64 = module.sections.iter().map(|s| s.size).sum();
+        let has_sections = total > 0
+            && module
+                .sections
+                .iter()
+                .any(|s| s.size > 0 && emu.maps.try_read_bytes(s.addr, s.size as usize).is_some());
+        if has_sections {
+            writeln!(out, "e io.cache=true")?;
+            writeln!(out, "om-*")?;
+            writeln!(out, "on malloc://{total}")?;
+            for sec in &module.sections {
+                if sec.size == 0 {
+                    continue;
+                }
+                if let Some(bytes) = emu.maps.try_read_bytes(sec.addr, sec.size as usize) {
+                    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    let perm = format!(
+                        "{}{}{}",
+                        if sec.perm.read { "r" } else { "" },
+                        if sec.perm.write { "w" } else { "" },
+                        if sec.perm.execute { "x" } else { "" },
+                    );
+                    let name = sec
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == '_' || c == '.' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect::<String>();
+                    writeln!(
+                        out,
+                        "omu 4 0x{:x} 0x{:x} 0x0 {perm} {name}",
+                        sec.addr, sec.size
+                    )?;
+                    writeln!(out, "wx {hex} @ 0x{:x}", sec.addr)?;
+                }
+            }
+        }
+
+        writeln!(out, "fs symbols")?;
+        let mut funcs: Vec<(u64, String)> = Vec::new();
+        for sym in &module.symbols {
+            if sym.addr == 0 {
+                continue;
+            }
+            let name: String = sym
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let prefix = if sym.is_func { "sym" } else { "obj" };
+            writeln!(out, "f {prefix}.{name} 1 0x{:x}", sym.addr)?;
+            if sym.is_func {
+                funcs.push((sym.addr, name));
+            }
+        }
+        if let Some(init) = module.init {
+            writeln!(out, "f entry0 1 0x{init:x}")?;
+        }
+        writeln!(out, "fs *")?;
+
+        writeln!(out, "e anal.jmptbl=true")?;
+        for (addr, name) in &funcs {
+            writeln!(out, "af {name} 0x{addr:x}")?;
+        }
+
+        if has_sections {
+            writeln!(out, "om+ 3")?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +200,109 @@ mod tests {
         let mut emu = crate::emu64();
         let result = run(&mut emu, 0x1000, &mut Command::new("true"));
         assert!(matches!(result, Err(error) if error.to_string().contains("before connecting")));
+    }
+
+    #[test]
+    #[ignore = "requires radare2 and the driver fixture"]
+    fn radare2_finds_driver_functions_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
+        let driver = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../drivers/windows/tlm/tlm.sys"
+        );
+        if !std::path::Path::new(driver).exists() {
+            eprintln!("skip: {driver} not found");
+            return Ok(());
+        }
+        let mut emu = crate::emu64();
+        emu.load_sys_driver(driver)?;
+        emu.enable_console();
+
+        let script = "s 0xfffff80000401200; afi~name; s 0xfffff8000040137e; afi~name; sf.; s 0xfffff8000040166d; afi~name; sf.; afl; :detach; q!";
+        let mut command = Command::new("radare2");
+        command.args(["-q", "-c", script]);
+
+        // Capture r2 stdout
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let (arch_name, bits) = ("x86", "64");
+        let pc = emu.pc();
+
+        let mut annotations = tempfile::NamedTempFile::new()?;
+        super::super::crashlog::write_live_annotations(&emu, annotations.as_file_mut())?;
+        super::write_binary_symbols(&emu, annotations.as_file_mut())?;
+        annotations.as_file_mut().flush()?;
+
+        let mut child = command
+            .args([
+                "-n",
+                "-N",
+                "-d",
+                "-a",
+                arch_name,
+                "-b",
+                bits,
+                "-s",
+                &format!("0x{pc:x}"),
+                "-e",
+                "dbg.exitkills=false",
+                "-e",
+                "cfg.fortunes=false",
+            ])
+            .arg("-i")
+            .arg(annotations.path())
+            .arg(format!("gdb://127.0.0.1:{port}"))
+            .spawn()?;
+
+        // Accept and serve GDB connection
+        let connection = super::accept_child(&listener, &mut child);
+        drop(listener);
+        let _ = connection.and_then(|stream| {
+            crate::debug::gdb::GdbServer::new(port, emu.cfg.arch)
+                .serve_connection(&mut emu, stream)
+                .map_err(io::Error::other)
+        });
+
+        let output = child.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("r2 stdout:\n{stdout}");
+        eprintln!("r2 stderr:\n{stderr}");
+
+        // afi at 0x401200 should find the dispatch function (sf/afi test)
+        assert!(
+            stdout.contains("name: tlm_dispatch") || stdout.contains("name: IRP_MJ_DEVICE_CONTROL"),
+            "afi did not resolve function at mid-address"
+        );
+
+        // Check that key functions appear in afl output
+        assert!(
+            stdout.contains("tlm_dispatch") || stdout.contains("IRP_MJ_DEVICE_CONTROL"),
+            "tlm_dispatch not found in afl"
+        );
+        assert!(
+            stdout.contains("DriverEntry"),
+            "DriverEntry not found in afl"
+        );
+
+        // Check tlm_dispatch has >500 bytes (should be ~1187, not 184)
+        for line in stdout.lines() {
+            if line.contains("tlm_dispatch") || line.contains("IRP_MJ_DEVICE_CONTROL") {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if let Some(size_str) = parts.get(2) {
+                    let size: usize = size_str.parse().unwrap_or(0);
+                    eprintln!("tlm_dispatch size: {size}");
+                    assert!(
+                        size > 500,
+                        "tlm_dispatch too small: {size} (expected ~1187)"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

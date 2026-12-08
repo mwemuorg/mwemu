@@ -99,7 +99,7 @@ fn remote_memory_and_registers_are_live_on_all_architectures()
             for command in ["M1006,4:ffffffff", "M3000,1:ff", "M4000,1:ff"] {
                 assert!(request(&mut client, command)?.starts_with('E'));
             }
-            assert!(request(&mut client, "m1006,4")?.starts_with('E'));
+            assert_eq!(request(&mut client, "m1006,4")?, "0708");
             assert_eq!(request(&mut client, "m1006,2")?, "0708");
             assert!(request(&mut client, "m4000,1")?.starts_with('E'));
             let value = if arch == Arch::X86 {
@@ -164,6 +164,131 @@ fn remote_memory_rejects_overflow_and_preserves_permissions()
             .is_ok()
     );
     assert!(emu.maps.has_code_writes());
+    Ok(())
+}
+
+#[test]
+fn driver_text_section_fully_readable_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../drivers/windows/tlm/tlm.sys"
+    );
+    if !std::path::Path::new(driver).exists() {
+        eprintln!("skipping: {driver} not found");
+        return Ok(());
+    }
+    let mut emu = crate::emu64();
+    emu.load_sys_driver(driver)?;
+    let text = emu
+        .kernel
+        .as_ref()
+        .and_then(|k| k.module.sections.iter().find(|s| s.perm.execute))
+        .expect(".text section");
+    let addr = text.addr;
+    let size = text.size as usize;
+    assert!(size > 0, ".text has no bytes");
+
+    let (mut client, server) = connection_pair()?;
+    let peer = std::thread::spawn(move || -> io::Result<(usize, usize)> {
+        let resp = request(&mut client, &format!("m{addr:x},{size:x}"))?;
+        let got = resp.len() / 2;
+        let _ = request(&mut client, "D");
+        Ok((got, size))
+    });
+    GdbServer::new(0, Arch::X86_64).serve_connection(&mut emu, server)?;
+    let (got, expected) = peer
+        .join()
+        .map_err(|_| io::Error::other("client panicked"))??;
+    assert_eq!(
+        got, expected,
+        ".text: read {got} bytes but expected {expected}"
+    );
+    eprintln!(
+        "driver .text @ 0x{addr:x}: {got}/{expected} bytes, {} symbols",
+        emu.kernel.as_ref().map_or(0, |k| k.module.symbols.len())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the driver fixture"]
+fn driver_rdata_readable_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../drivers/windows/tlm/tlm.sys"
+    );
+    if !std::path::Path::new(driver).exists() {
+        return Ok(());
+    }
+    let mut emu = crate::emu64();
+    emu.load_sys_driver(driver)?;
+    let rdata = emu
+        .kernel
+        .as_ref()
+        .and_then(|k| k.module.sections.iter().find(|s| s.name == ".rdata"))
+        .expect(".rdata section");
+    let addr = rdata.addr;
+    let size = rdata.size as usize;
+    eprintln!(".rdata @ 0x{addr:x}, size {size}");
+
+    let (mut client, server) = connection_pair()?;
+    let peer = std::thread::spawn(move || -> io::Result<String> {
+        let resp = request(&mut client, &format!("m{addr:x},{size:x}"))?;
+        let _ = request(&mut client, "D");
+        Ok(resp)
+    });
+    GdbServer::new(0, Arch::X86_64).serve_connection(&mut emu, server)?;
+    let resp = peer
+        .join()
+        .map_err(|_| io::Error::other("client panicked"))??;
+    assert!(!resp.starts_with('E'), ".rdata read failed: {resp}");
+    let got = resp.len() / 2;
+    eprintln!(".rdata: read {got}/{size} bytes");
+    assert_eq!(got, size);
+    Ok(())
+}
+
+#[test]
+fn driver_stack_readable_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../drivers/windows/tlm/tlm.sys"
+    );
+    if !std::path::Path::new(driver).exists() {
+        eprintln!("skipping: {driver} not found");
+        return Ok(());
+    }
+    let mut emu = crate::emu64();
+    emu.load_sys_driver(driver)?;
+    let rsp = emu.regs().rsp;
+    eprintln!("rsp = 0x{rsp:x}");
+
+    let direct = emu.maps.try_read_bytes(rsp, 16);
+    eprintln!(
+        "direct read @ rsp: {:?}",
+        direct.map(|b| b
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<Vec<_>>()
+            .join(" "))
+    );
+
+    let (mut client, server) = connection_pair()?;
+    let peer = std::thread::spawn(move || -> io::Result<String> {
+        let resp = request(&mut client, &format!("m{rsp:x},10"))?;
+        let _ = request(&mut client, "D");
+        Ok(resp)
+    });
+    GdbServer::new(0, Arch::X86_64).serve_connection(&mut emu, server)?;
+    let resp = peer
+        .join()
+        .map_err(|_| io::Error::other("client panicked"))??;
+    eprintln!("gdb read @ rsp: {resp}");
+    assert!(!resp.starts_with('E'), "stack read failed: {resp}");
+    assert!(
+        !resp.chars().all(|c| c == 'f' || c == 'F'),
+        "stack reads all 0xFF — GDB not reading real stack data"
+    );
     Ok(())
 }
 

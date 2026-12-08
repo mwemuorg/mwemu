@@ -16,17 +16,17 @@ pub(super) fn read_memory(
     address
         .checked_add(data.len() as u64)
         .ok_or(TargetError::NonFatal)?;
-    if maps
-        .first_inaccessible_address(address, data.len(), Permission::READ)
-        .is_some()
+    let readable_len = match maps.first_inaccessible_address(address, data.len(), Permission::READ)
     {
-        return Err(TargetError::NonFatal);
-    }
+        Some(boundary) if boundary == address => return Err(TargetError::NonFatal),
+        Some(boundary) => (boundary - address) as usize,
+        None => data.len(),
+    };
     let bytes = maps
-        .try_read_bytes(address, data.len())
+        .try_read_bytes(address, readable_len)
         .ok_or(TargetError::NonFatal)?;
-    data.copy_from_slice(&bytes);
-    Ok(data.len())
+    data[..readable_len].copy_from_slice(&bytes);
+    Ok(readable_len)
 }
 
 pub(super) fn write_memory(
