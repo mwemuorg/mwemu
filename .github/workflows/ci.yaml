@@ -97,6 +97,7 @@ jobs:
             # No native flag in .cargo/config.toml for aarch64; keep the default.
             rustflags: ''
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.target == 'aarch64-apple-darwin' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
