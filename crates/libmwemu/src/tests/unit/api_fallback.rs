@@ -13,12 +13,12 @@ use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
-use crate::serialization::Serialization;
+
 use crate::syscall::linux::constants::errors::ENOSYS;
 use crate::syscall::windows::{index_syscall_names, syscall64};
 use crate::tests::helpers::{
     call_winapi32, call_winapi64, invoke_winapi_export, prepare_winapi, register_export_module,
-    setup, win32_maps_folder,
+    roundtrip_snapshot, setup, win32_maps_folder,
 };
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::{winapi32, winapi64};
@@ -542,7 +542,7 @@ fn api_mode_and_stop_survive_native_snapshot() {
     let mut emu = emulator(false, "ntdll", "NtUnknownCall");
     emu.set_api_mode(ApiMode::SimulateFail);
     gateway(&mut emu, "ntdll");
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let mut restored = roundtrip_snapshot(&emu);
     assert_eq!(restored.api_mode(), ApiMode::SimulateFail);
     assert_eq!(
         restored.api_policy.last_outcome,
@@ -1023,7 +1023,7 @@ fn all_simulation_outcomes_survive_snapshots() {
                     ApiDisposition::SimulatedGeneric
                 );
             }
-            let restored = Serialization::deserialize(&Serialization::serialize(&emu));
+            let restored = roundtrip_snapshot(&emu);
             assert_eq!(restored.api_mode(), mode);
             assert_eq!(
                 restored.api_policy.last_outcome,
@@ -1345,7 +1345,7 @@ fn checked_syscall_arguments_record_the_syscall_frame() {
     assert_eq!(emu.maps.read_qword(DATA), Some(0));
     assert_eq!(emu.maps.read_qword(DATA + 16), Some(PAGE_SIZE));
     assert_eq!(emu.get_last_error(), MARKER as u64);
-    let restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let restored = roundtrip_snapshot(&emu);
     assert_eq!(
         restored.api_policy.last_outcome,
         emu.api_policy.last_outcome
@@ -1507,7 +1507,7 @@ fn syscall_frame_faults_stop_step_and_survive_snapshots() {
             outcome.disposition,
             ApiDisposition::Stopped(ApiStopReason::InvalidFrame)
         );
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut restored = roundtrip_snapshot(&emu);
         assert_eq!(
             restored.api_policy.last_outcome,
             emu.api_policy.last_outcome

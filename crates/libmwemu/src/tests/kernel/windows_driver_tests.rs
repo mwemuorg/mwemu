@@ -33,8 +33,8 @@ use crate::kernel::windows::{
     write_unicode_header,
 };
 use crate::maps::mem64::Permission;
-use crate::serialization::Serialization;
-use crate::tests::helpers::{self, LOADER64};
+
+use crate::tests::helpers::{self, LOADER64, roundtrip_snapshot};
 
 const TLM_MAGIC: u32 = 0x544c4d30;
 const TLM_IOC_CREATE: u32 = 0x80002004;
@@ -559,7 +559,7 @@ fn kernel_frame_fault_retains_entry_and_pending_stop() {
     assert_eq!(emu.pc(), POLICY_CODE);
     assert_eq!(emu.sp(), stack);
     assert_eq!(emu.api_policy.last_outcome.as_ref(), Some(&outcome));
-    let restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let restored = roundtrip_snapshot(&emu);
     assert_eq!(restored.api_policy.last_outcome.as_ref(), Some(&outcome));
 }
 

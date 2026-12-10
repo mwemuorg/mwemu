@@ -1,6 +1,6 @@
 use rand_chacha::ChaCha12Rng;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::IsTerminal;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Once};
 use std::time::Instant;
@@ -74,7 +74,8 @@ impl Emu {
                 maps
             },
             hooks: Hooks::new(),
-            exp: 0,
+            exp: u64::MAX,
+            stopped_breakpoint: None,
             break_on_alert: false,
             bp: Breakpoints::new(),
             cfg,
@@ -158,7 +159,7 @@ impl Emu {
             tick: 0,
             submillis_ns: 0,
             trace_file: None,
-            api_call_log: std::collections::VecDeque::new(),
+            api_call_log: VecDeque::new(),
             base: 0,
             heap_addr: 0,
             rng: {
@@ -495,7 +496,7 @@ impl Emu {
     ) -> Result<(), MwemuError> {
         self.pos = 0;
 
-        if !std::io::stdout().is_terminal() {
+        if !io::stdout().is_terminal() {
             self.cfg.nocolors = true;
             self.colors.disable();
             // Auto-disable the interactive console only when the user did NOT

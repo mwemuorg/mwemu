@@ -14,7 +14,7 @@ use rs_header::pe::pe64::PE64;
 
 #[test]
 fn parse_pe64() {
-    let pe = PE64::parse("loader64.exe", LOADER64);
+    let pe = PE64::parse("loader64.exe", LOADER64).expect("valid PE fixture");
 
     assert_eq!(pe.dos.e_magic, 0x5a4d, "MZ signature");
     assert!(pe.num_of_sections() > 0, "should have sections");
@@ -40,7 +40,7 @@ fn parse_pe64() {
 
 #[test]
 fn parse_pe32() {
-    let pe = PE32::parse("loader32.exe", LOADER32);
+    let pe = PE32::parse("loader32.exe", LOADER32).expect("valid PE fixture");
 
     assert_eq!(pe.dos.e_magic, 0x5a4d, "MZ signature");
     assert!(pe.num_of_sections() > 0, "should have sections");
@@ -51,16 +51,13 @@ fn parse_pe32() {
 
 #[test]
 fn pe64_rejects_pe32_and_viceversa_by_magic() {
-    // both loaders are valid PEs; just assert the optional-header magic differs
-    let pe64 = PE64::parse("x", LOADER64);
-    let pe32 = PE32::parse("x", LOADER32);
-    assert_eq!(pe64.opt.magic, 0x20b, "PE32+ optional header magic");
-    assert_eq!(pe32.opt.magic, 0x10b, "PE32 optional header magic");
+    assert!(PE64::parse("loader32.exe", LOADER32).is_err());
+    assert!(PE32::parse("loader64.exe", LOADER64).is_err());
 }
 
 #[test]
 fn pe32_section_raw_data_respects_file_bounds() {
-    let mut pe = PE32::parse("loader32.exe", LOADER32);
+    let mut pe = PE32::parse("loader32.exe", LOADER32).expect("valid PE fixture");
     let raw = b"section!";
     let cases: &[(u32, u32, &[u8])] = &[
         (2, 4, b"ctio"),           // Section ends before EOF.
@@ -87,7 +84,7 @@ fn pe32_section_raw_data_respects_file_bounds() {
 
 #[test]
 fn pe32_section_raw_data_is_empty_without_backing_bytes() {
-    let mut pe = PE32::parse("loader32.exe", LOADER32);
+    let mut pe = PE32::parse("loader32.exe", LOADER32).expect("valid PE fixture");
     for offset in [0, 1, u32::MAX] {
         pe.sect_hdr[0].pointer_to_raw_data = offset;
         pe.sect_hdr[0].size_of_raw_data = u32::MAX;
@@ -97,8 +94,8 @@ fn pe32_section_raw_data_is_empty_without_backing_bytes() {
 
 #[test]
 fn pe_headers_respect_file_bounds() {
-    let mut pe32 = PE32::parse("loader32.exe", LOADER32);
-    let mut pe64 = PE64::parse("loader64.exe", LOADER64);
+    let mut pe32 = PE32::parse("loader32.exe", LOADER32).expect("valid PE fixture");
+    let mut pe64 = PE64::parse("loader64.exe", LOADER64).expect("valid PE fixture");
     let cases: &[(&[u8], u32, &[u8])] = &[
         (b"headers!", 0, b""),
         (b"headers!", 3, b"hea"),

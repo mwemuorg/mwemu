@@ -1,6 +1,9 @@
 use ahash::AHashMap;
 use minidump::format::{MemoryProtection, MemoryState, MemoryType};
 use minidump::*;
+use rs_header::pe::{
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386, pe_machine_type,
+};
 use slab::Slab;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -29,27 +32,6 @@ enum ExtractedContext {
 pub struct MinidumpReader;
 
 impl MinidumpReader {
-    fn get_pe_offset(data: &[u8]) -> Option<usize> {
-        if data.len() < 0x3C + 4 {
-            return None;
-        }
-        let offset = u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]) as usize;
-        if offset < data.len() {
-            Some(offset)
-        } else {
-            None
-        }
-    }
-
-    fn is_pe64(data: &[u8], pe_offset: usize) -> bool {
-        if pe_offset + 24 >= data.len() {
-            return false;
-        }
-        // Check machine type in PE header - 0x8664 = x64
-        let machine = u16::from_le_bytes([data[pe_offset + 4], data[pe_offset + 5]]);
-        machine == 0x8664 || machine == 0xAA64
-    }
-
     fn extract_pe_modules<T: Deref<Target = [u8]>>(
         dump: &minidump::Minidump<'static, T>,
     ) -> Result<(Option<SerializablePE32>, Option<SerializablePE64>), Box<dyn Error>> {
@@ -60,26 +42,36 @@ impl MinidumpReader {
             let memory = dump.get_memory().unwrap_or_default();
 
             for module in modules.iter() {
-                // Try to read the module from memory
-                if let Some(mem_region) = memory.memory_at_address(module.base_address()) {
-                    let raw_data = mem_region.bytes().to_vec();
-
-                    // Basic PE detection - check for MZ header
-                    if raw_data.len() > 0x40 && &raw_data[0..2] == b"MZ" {
-                        // Read PE header to determine 32 vs 64 bit
-                        if let Some(pe_offset) = Self::get_pe_offset(&raw_data) {
-                            if Self::is_pe64(&raw_data, pe_offset) {
-                                pe64 = Some(SerializablePE64 {
-                                    filename: module.name.to_string(),
-                                    raw: raw_data,
-                                });
-                            } else {
-                                pe32 = Some(SerializablePE32 {
-                                    filename: module.name.to_string(),
-                                    raw: raw_data,
-                                });
-                            }
-                        }
+                let Some(region) = memory.memory_at_address(module.base_address()) else {
+                    continue;
+                };
+                let offset = usize::try_from(module.base_address() - region.base_address())?;
+                let Some(raw) = region.bytes().get(offset..) else {
+                    continue;
+                };
+                if !raw.starts_with(b"MZ") {
+                    continue;
+                }
+                let filename = module.name.to_string();
+                match pe_machine_type(raw) {
+                    Some(IMAGE_FILE_MACHINE_I386) => {
+                        pe32 = Some(SerializablePE32 {
+                            filename,
+                            raw: raw.to_vec(),
+                        });
+                    }
+                    Some(IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64) => {
+                        pe64 = Some(SerializablePE64 {
+                            filename,
+                            raw: raw.to_vec(),
+                        });
+                    }
+                    Some(_) => continue,
+                    None => {
+                        return Err(format!(
+                            "invalid PE '{filename}': missing or incomplete NT header"
+                        )
+                        .into());
                     }
                 }
             }

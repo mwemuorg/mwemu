@@ -1,8 +1,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
-use std::io::IoSliceMut;
-use std::process::Command;
+use std::io::{self, IoSliceMut};
+use std::process::{self, Command};
 
 use ahash::AHashMap;
 use nix::sys::ptrace;
@@ -33,7 +34,7 @@ struct MapRegion {
 /// small parser here is more robust than depending on a generic crate that
 /// tries to cover every historical quirk (see: the procfs_core failure this
 /// tool exists to route around).
-fn parse_proc_maps(pid: i32) -> std::io::Result<Vec<MapRegion>> {
+fn parse_proc_maps(pid: i32) -> io::Result<Vec<MapRegion>> {
     let content = fs::read_to_string(format!("/proc/{pid}/maps"))?;
     let mut out = Vec::new();
     for line in content.lines() {
@@ -239,7 +240,9 @@ fn attach_and_capture(pid: i32) -> Result<Emu, String> {
     serializable_emu.os = OperatingSystem::Linux;
     serializable_emu.filename = format!("live-pid-{pid}");
 
-    Ok(serializable_emu.into())
+    serializable_emu
+        .try_into()
+        .map_err(|error: io::Error| error.to_string())
 }
 
 fn usage() -> ! {
@@ -248,11 +251,11 @@ fn usage() -> ! {
          mwemu-snapshot attach <pid> [-o out.mwemu]\n  \
          mwemu-snapshot spawn <command> [args...] [-o out.mwemu]"
     );
-    std::process::exit(1);
+    process::exit(1);
 }
 
 pub fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         usage();
     }
@@ -282,7 +285,7 @@ pub fn main() {
                 .spawn()
                 .unwrap_or_else(|e| {
                     eprintln!("failed to spawn {cmd}: {e}");
-                    std::process::exit(1);
+                    process::exit(1);
                 });
             let pid = child.id() as i32;
             eprintln!("mwemu-snapshot: spawned {cmd} as pid {pid}, attaching...");
@@ -303,7 +306,7 @@ pub fn main() {
             );
             if let Err(e) = Serialization::dump(&emu, &out_path) {
                 eprintln!("mwemu-snapshot: dump failed: {e}");
-                return;
+                process::exit(1);
             }
             eprintln!(
                 "mwemu-snapshot: saved to {out_path} (reopen with: mwemu -f <any same-arch file> -d {out_path} -v)"
@@ -311,7 +314,7 @@ pub fn main() {
         }
         Err(e) => {
             eprintln!("mwemu-snapshot: {e}");
-            std::process::exit(1);
+            process::exit(1);
         }
     }
 }

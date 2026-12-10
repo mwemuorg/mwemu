@@ -1,6 +1,62 @@
+use std::mem;
+
 use crate::{console::Console, emu::Emu};
 
+pub(super) enum BreakpointAction {
+    Execute,
+    Pause,
+    Refetch,
+}
+
 impl Emu {
+    pub(crate) fn clear_breakpoints(&mut self) {
+        self.bp.clear_bp();
+        self.cfg.console2 = false;
+        self.break_on_next_cmp = false;
+        self.break_on_next_return = false;
+        self.exp = u64::MAX;
+        self.stopped_breakpoint = None;
+    }
+
+    pub(super) fn has_execution_breakpoints(&self) -> bool {
+        self.exp != u64::MAX
+            || self.cfg.console2
+            || !self.bp.addr.is_empty()
+            || !self.bp.instruction.is_empty()
+    }
+
+    fn execution_breakpoint_at(&self, pc: u64, position: u64) -> bool {
+        (self.exp != u64::MAX && self.exp == position)
+            || self.bp.is_bp_instruction(position)
+            || self.bp.is_bp(pc)
+            || (self.cfg.console2 && self.cfg.console_addr == pc)
+    }
+
+    pub(super) fn check_execution_breakpoint(&mut self, pc: u64) -> BreakpointAction {
+        let stop = (self.current_thread_id, pc, self.pos);
+        let next = self.pos.saturating_add(1);
+        if self.stopped_breakpoint.take() == Some(stop) || !self.execution_breakpoint_at(pc, next) {
+            return BreakpointAction::Execute;
+        }
+        if self.running_script {
+            self.stopped_breakpoint = Some(stop);
+            return BreakpointAction::Pause;
+        }
+        self.cfg.console2 = false;
+        if self.cfg.verbose >= 2 {
+            log::trace!("breakpoint before instruction {next} at {pc:#x}");
+        }
+        let pos = self.pos;
+        Console::spawn_before_instruction(self);
+        if self.process_terminated {
+            BreakpointAction::Pause
+        } else if mem::take(&mut self.force_break) || self.pc() != pc || self.pos != pos {
+            BreakpointAction::Refetch
+        } else {
+            BreakpointAction::Execute
+        }
+    }
+
     /// Do enable the Control + C handling, for spawning console.
     pub fn enable_ctrlc(&mut self) {
         self.enabled_ctrlc = true;
@@ -27,7 +83,7 @@ impl Emu {
         Console::spawn_console(self);
     }
 
-    /// Spawn a console on the instruction number, ie: 1 after emulating first instruction.
+    /// Stop before the specified one-based instruction number.
     pub fn spawn_console_at(&mut self, exp: u64) {
         self.exp = exp;
     }

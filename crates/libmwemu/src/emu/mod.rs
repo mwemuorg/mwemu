@@ -1,3 +1,4 @@
+use crate::debug::crashlog::GuestException;
 use rand_chacha::ChaCha12Rng;
 use std::collections::BTreeMap;
 use std::{
@@ -279,6 +280,7 @@ pub struct Emu {
     pub(crate) break_on_next_return: bool, // pause before next RET instruction
     pub(crate) enabled_ctrlc: bool,
     pub running_script: bool, // true while executing a debugger script
+    pub(crate) stopped_breakpoint: Option<(usize, u64, u64)>, // thread, PC and instruction position
     pub(crate) exp: u64,      // instruction-count breakpoint: spawn console when pos == exp
     pub(crate) definitions: HashMap<u64, Definition>, // address annotations (duplicated from Config for serialization)
     pub(crate) stored_contexts: HashMap<String, StoredContext>, // named snapshots for breakpoint analysis
@@ -288,7 +290,7 @@ pub struct Emu {
     pub api_call_log: VecDeque<ApiCallLogEntry>, // resolved calls seen while cfg.trace_calls is on (bounded, see API_CALL_LOG_CAP)
     pub instruction_count: u64,                  // total instructions executed
     pub fault_count: u32,                        // page faults / exceptions encountered
-    pub(crate) last_exception: Option<crate::debug::crashlog::GuestException>,
+    pub(crate) last_exception: Option<GuestException>,
     pub(crate) entropy: f64, // entropy measurement for polymorphic code detection
     pub(crate) last_error: u64, // Win32 GetLastError value
     pub(crate) count_read: u32, // ReadFile call counter

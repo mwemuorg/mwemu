@@ -7,7 +7,10 @@ use std::{fs::File, io::Read};
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 use tempfile::TempDir;
 
+use crate::emu::Emu;
 use crate::emu::object_handle::file_handle::init_file_system;
+use crate::maps::mem64::Permission;
+use crate::serialization::Serialization;
 use crate::winapi::{winapi32, winapi64};
 use crate::{emu32, emu64};
 
@@ -18,6 +21,11 @@ pub use pe_fixtures::{LOADER32, LOADER64};
 // The call to MessageBoxA and its return site in exe64win_msgbox.bin.
 pub const MSGBOX64_CALL_RVA: u64 = 0x123f;
 pub const MSGBOX64_RETURN_RVA: u64 = 0x1241;
+
+pub fn roundtrip_snapshot(emu: &Emu) -> Emu {
+    let bytes = Serialization::serialize(emu).expect("serialize test snapshot");
+    Serialization::deserialize(&bytes).expect("restore test snapshot")
+}
 
 static INIT: Once = Once::new();
 
@@ -202,9 +210,6 @@ pub fn shift_counts(bits: u32) -> Vec<u64> {
         127,
     ]
 }
-
-use crate::emu::Emu;
-use crate::maps::mem64::Permission;
 
 /// Make sure `rsp`/`esp` points inside a writable stack region, mapping one on
 /// demand. Used by `call_winapi32`/`call_winapi64` so a bare `emu32()`/`emu64()`

@@ -6,7 +6,7 @@
 ; target/release/mwemu -f ~/samples/danabot/2023-02-20/unpacked/stage2_e0000.bin -b 0xe0000 -a 0xe115c -vv -x script_examples/test.mwemu 
 
 
-; addresses and values accept a hex literal such as 0x123, a register, or result.
+; addresses and values accept decimal, 0x-prefixed hex, a register, or result.
 ; sizes, counts, and file offsets accept decimal or 0x-prefixed hex.
 
 
@@ -27,7 +27,7 @@ r
 r <reg>
 r rax
 
-; register change, values always in hex.
+; change a register.
 rc <reg> <value>
 rc rax 0x1
 
@@ -37,7 +37,7 @@ mr dword ptr [eax + 0x3]
 
 ; memory write.
 mw <value> <operand>
-mw 0x123 drowd ptr [eax + 0x3]
+mw 0x123 dword ptr [eax + 0x3]
 mw rsi dword ptr [eax + 0x3]
 
 ; write spaced bytes.
@@ -53,7 +53,7 @@ b
 ba <addr>
 ba 0x40000000
 
-; set breakpoint on instruction number.
+; stop before the numbered instruction. The first instruction is 1.
 bi <num>
 bi 33
 
@@ -87,10 +87,10 @@ tr <reg>
 ; clear register trace.
 trc
 
-; continue emulation.
+; continue from the current stop. An address breakpoint stays armed for the next visit.
 c
 
-; continue emulation until next return.
+; continue through the next return, or until an earlier breakpoint.
 cr
 
 ; print flags.
@@ -113,7 +113,7 @@ mc mymap 1024
 mca <mapname> <addr> <size>
 mca mymap 0x120000 1024
 
-; copy a file into an existing writable map. The offset defaults to zero. The whole file must fit.
+; copy a file into an existing writable map. The offset is relative to the map base and defaults to zero. The whole file must fit.
 ml <mapname> <filename> [offset]
 ml mymap /tmp/file
 

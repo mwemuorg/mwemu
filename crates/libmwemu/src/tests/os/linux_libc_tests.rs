@@ -8,8 +8,8 @@ use crate::api::linux::libc::gateway;
 use crate::api::unix::{self, ApiStopReason};
 use crate::arch::OperatingSystem;
 use crate::maps::mem64::Permission;
-use crate::serialization::Serialization;
-use crate::tests::helpers::setup;
+
+use crate::tests::helpers::{roundtrip_snapshot, setup};
 use crate::windows::constants::memory::LIBS64_MIN;
 use crate::{emu_aarch64, emu64};
 
@@ -250,7 +250,7 @@ fn invalid_vararg_stops_execution_without_printing_or_returning() {
             }
             assert!(!emu.step());
             assert!(emu.run(None).is_err());
-            let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+            let mut restored = roundtrip_snapshot(&emu);
             assert_eq!(restored.unix_api.fault, emu.unix_api.fault);
             assert!(restored.run(None).is_err());
         }

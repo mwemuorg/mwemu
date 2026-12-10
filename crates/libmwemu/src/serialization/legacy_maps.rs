@@ -141,7 +141,7 @@ mod tests {
             (bitcode::serialize(&v1).unwrap(), Permission::READ_WRITE),
             (tagged, Permission::READ),
         ] {
-            let restored = Serialization::try_deserialize(&bytes).unwrap();
+            let restored = Serialization::deserialize(&bytes).unwrap();
             assert_eq!(restored.regs().rax, 0x1234);
             assert_eq!(restored.maps.maps[&0x500000], key);
             let kept = restored.maps.get_mem("kept");

@@ -173,8 +173,8 @@ OPTIONS:
     -x, --script <SCRIPT>              launch an emulation script, see scripts_examples folder
         --stack_address <ADDRESS>      set stack address
     -s, --string <ADDRESS>             monitor string on a specific address
-    -T, --trace_filename <FILE>        output trace to specified file
-    -S, --trace_start <TRACE_START>    start trace at specified position
+    -T, --trace_filename <FILE>        write an instruction trace in CSV format
+    -S, --trace_start <TRACE_START>    first instruction number to include in the CSV trace (hex)
     -V, --verbose_at <NUMBER>          start displaying assembly at specific position (is like -vv enabled in specific
                                        moment)
 ```

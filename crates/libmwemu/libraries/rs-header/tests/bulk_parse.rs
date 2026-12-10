@@ -22,6 +22,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 use rs_header::elf::elf32::Elf32;
 use rs_header::elf::elf64::Elf64;
@@ -91,30 +92,30 @@ struct Config {
 
 impl Config {
     fn from_env() -> Result<Config, String> {
-        let raw = std::env::var("RS_HEADER_CORPUS_DIR")
+        let raw = env::var("RS_HEADER_CORPUS_DIR")
             .map_err(|_| "RS_HEADER_CORPUS_DIR is not set".to_string())?;
         if raw.trim().is_empty() {
             return Err("RS_HEADER_CORPUS_DIR is empty".to_string());
         }
-        let corpus_dirs: Vec<PathBuf> = std::env::split_paths(&raw)
+        let corpus_dirs: Vec<PathBuf> = env::split_paths(&raw)
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
         if corpus_dirs.is_empty() {
             return Err("RS_HEADER_CORPUS_DIR produced no usable paths".to_string());
         }
 
-        let allow_malformed = match std::env::var("RS_HEADER_ALLOW_MALFORMED") {
+        let allow_malformed = match env::var("RS_HEADER_ALLOW_MALFORMED") {
             Ok(v) => v == "1",
             Err(_) => false,
         };
 
-        let max_file_mb: u64 = match std::env::var("RS_HEADER_MAX_FILE_MB") {
+        let max_file_mb: u64 = match env::var("RS_HEADER_MAX_FILE_MB") {
             Ok(v) => v.parse().unwrap_or(DEFAULT_MAX_FILE_MB),
             Err(_) => DEFAULT_MAX_FILE_MB,
         };
         let max_file_bytes = max_file_mb.saturating_mul(1024 * 1024);
 
-        let limit = match std::env::var("RS_HEADER_LIMIT") {
+        let limit = match env::var("RS_HEADER_LIMIT") {
             Ok(v) => v.parse().ok(),
             Err(_) => None,
         };
@@ -158,7 +159,7 @@ fn walk(
     out: &mut Vec<PathBuf>,
     max_files: Option<u64>,
 ) {
-    let stack = std::fs::read_dir(root);
+    let stack = fs::read_dir(root);
     let entries = match stack {
         Ok(it) => it,
         Err(_) => {
@@ -226,7 +227,7 @@ fn collect_files(cfg: &Config) -> (Vec<PathBuf>, Counts) {
 
 fn read_prefix(path: &Path, len: usize) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = fs::File::open(path).ok()?;
     let mut buf = vec![0u8; len];
     let mut total = 0usize;
     while total < len {
@@ -284,7 +285,17 @@ fn handle_pe32(path: &Path, raw: &[u8], failures: &mut Vec<Failure>, counts: &mu
     let path_display = path.display().to_string();
     let parse_result = catch_unwind(AssertUnwindSafe(|| PE32::parse(&path_display, raw)));
     let pe = match parse_result {
-        Ok(pe) => pe,
+        Ok(Ok(pe)) => pe,
+        Ok(Err(error)) => {
+            counts.malformed += 1;
+            failures.push(Failure {
+                path: path.to_path_buf(),
+                format: "pe32",
+                kind: FailureKind::ParseError,
+                message: error.to_string(),
+            });
+            return;
+        }
         Err(_) => {
             counts.panics += 1;
             failures.push(Failure {
@@ -372,7 +383,17 @@ fn handle_pe64(path: &Path, raw: &[u8], failures: &mut Vec<Failure>, counts: &mu
     let path_display = path.display().to_string();
     let parse_result = catch_unwind(AssertUnwindSafe(|| PE64::parse(&path_display, raw)));
     let pe = match parse_result {
-        Ok(pe) => pe,
+        Ok(Ok(pe)) => pe,
+        Ok(Err(error)) => {
+            counts.malformed += 1;
+            failures.push(Failure {
+                path: path.to_path_buf(),
+                format: "pe64",
+                kind: FailureKind::ParseError,
+                message: error.to_string(),
+            });
+            return;
+        }
         Err(_) => {
             counts.panics += 1;
             failures.push(Failure {
@@ -628,7 +649,7 @@ fn process_file(
     failures: &mut Vec<Failure>,
     counts: &mut Counts,
 ) -> bool {
-    let metadata = match std::fs::metadata(path) {
+    let metadata = match fs::metadata(path) {
         Ok(m) => m,
         Err(_) => {
             counts.skipped_unreadable += 1;
@@ -659,7 +680,7 @@ fn process_file(
         None => return false,
     };
 
-    let raw = match std::fs::read(path) {
+    let raw = match fs::read(path) {
         Ok(b) => b,
         Err(_) => {
             counts.skipped_unreadable += 1;

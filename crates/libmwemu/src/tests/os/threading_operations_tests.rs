@@ -1,3 +1,5 @@
+use std::{thread, time::Duration};
+
 use itertools::iproduct;
 
 use crate::api::windows::common::memory::{read_pointer, write_pointer};
@@ -5,7 +7,7 @@ use crate::context::{context32::Context32, context64::Context64};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::serialization::Serialization;
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::threading::scheduler::ThreadScheduler;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
@@ -143,7 +145,6 @@ fn threading_idempotent_disable() {
 #[test]
 fn sleeping_threads_wake_in_deadline_order_on_guest_time() {
     use helpers::call_winapi_export as call;
-    use std::time::Duration;
 
     fn replay(is64: bool, host_pause: Duration, restore: bool) -> (u64, u64, u64) {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -171,11 +172,11 @@ fn sleeping_threads_wake_in_deadline_order_on_guest_time() {
         assert_eq!(emu.current_thread_id, 1);
         emu.regs_mut().rbx = data;
         call(&mut emu, library, "Sleep", &[5]);
-        std::thread::sleep(host_pause);
+        thread::sleep(host_pause);
         assert!(emu.step());
         assert_eq!((emu.current_thread_id, emu.tick), (1, 5));
         if restore {
-            emu = Serialization::deserialize(&Serialization::serialize(&emu));
+            emu = roundtrip_snapshot(&emu);
         }
         assert!(emu.step());
         let worker_tsc = (emu.regs().rdx << 32) | emu.regs().rax;
@@ -498,7 +499,6 @@ fn ntdll_slist_gateway_clears_only_the_guest_header() {
 
 #[test]
 fn windows_thread_identity_and_suspend_counts_share_handles_and_survive_snapshots() {
-    use crate::serialization::Serialization;
     for (is64, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
         let (mut emu, _) = helpers::prepare_winapi(is64);
         let parent = emu.current_thread().id;
@@ -538,7 +538,7 @@ fn windows_thread_identity_and_suspend_counts_share_handles_and_survive_snapshot
             assert_eq!(emu.threads[1].suspended, suspended);
             assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
         }
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         assert_eq!(
             helpers::call_winapi_export(&mut emu, library, "GetThreadId", &[opened]),
             child
@@ -583,7 +583,7 @@ fn windows_thread_identity_and_suspend_counts_share_handles_and_survive_snapshot
 
 #[test]
 fn windows_thread_error_state_follows_teb_memory_and_survives_snapshots() {
-    use crate::serialization::{Serialization, native::NativeSnapshotV5};
+    use crate::serialization::native::NativeSnapshotV5;
     use iced_x86::{Code, Encoder, Instruction, MemoryOperand, Register};
 
     const CODE_BASE: u64 = 0x600000;
@@ -687,7 +687,7 @@ fn windows_thread_error_state_follows_teb_memory_and_survives_snapshots() {
         );
         assert!(ThreadScheduler::switch_to_thread(&mut emu, 0));
         assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut restored = roundtrip_snapshot(&emu);
         assert_eq!(restored.get_last_error(), ERROR_ACCESS_DENIED);
         assert!(ThreadScheduler::switch_to_thread(&mut restored, 1));
         assert_eq!(restored.get_last_error(), ERROR_INVALID_HANDLE);
@@ -696,7 +696,7 @@ fn windows_thread_error_state_follows_teb_memory_and_survives_snapshots() {
         // Legacy snapshots have only the active thread's error and a boolean suspension state.
         let mut legacy = b"MWEMU\0\x05\0".to_vec();
         legacy.extend(bitcode::serialize(&NativeSnapshotV5::from(&emu)).unwrap());
-        let restored = Serialization::deserialize(&legacy);
+        let restored = Serialization::deserialize(&legacy).expect("restore test snapshot");
         assert_eq!(restored.get_last_error(), ERROR_ACCESS_DENIED);
     }
 }
@@ -719,7 +719,7 @@ fn waits_observe_event_reset_mode_and_consume_semaphore_counts() {
         assert_ne!(event, 0);
         assert_ne!(other, 0);
         assert_ne!(event, other);
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         let semaphore = call(&mut emu, "kernel32.dll", "CreateSemaphoreA", &[0, 1, 2, 0]);
         assert!(write_pointer(&mut emu, data, semaphore));
         assert!(write_pointer(&mut emu, data + width, event));
@@ -1025,7 +1025,7 @@ fn process_tls_and_vectored_handles_survive_thread_switch_and_snapshot() {
             ),
             0
         );
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         assert_eq!(emu.veh_list(), &[callback, callback]);
         assert_eq!(
             call(

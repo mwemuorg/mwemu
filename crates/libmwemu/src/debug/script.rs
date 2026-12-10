@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::io::{self, BufRead};
+use std::sync::atomic::Ordering;
 use std::vec::Vec;
 
 use crate::debug::console::Console;
@@ -58,6 +59,8 @@ impl Script {
             Some(self.result)
         } else if arg.starts_with("0x") || arg.starts_with("0X") {
             self.to_hex(arg)
+        } else if let Ok(value) = arg.parse::<u64>() {
+            Some(value)
         } else if emu.cfg.arch.is_aarch64() {
             emu.regs_aarch64().get_by_name(arg)
         } else if emu.regs().is_reg(arg) {
@@ -348,8 +351,7 @@ impl Script {
                     emu.exp = num;
                 }
                 "bc" => {
-                    emu.bp.clear_bp();
-                    emu.exp = emu.pos + 1;
+                    emu.clear_breakpoints();
                 }
                 "bcmp" => {
                     emu.break_on_next_cmp = true;
@@ -406,15 +408,10 @@ impl Script {
                     log::trace!("pos = 0x{:x}", emu.pos);
                 }
                 "c" => {
-                    emu.is_running
-                        .store(1, std::sync::atomic::Ordering::Relaxed);
-                    emu.run(None);
+                    let _ = emu.run(None);
                 }
                 "cr" => {
-                    emu.break_on_next_return = true;
-                    emu.is_running
-                        .store(1, std::sync::atomic::Ordering::Relaxed);
-                    emu.run(None);
+                    let _ = emu.run_until_ret();
                 }
                 "f" => {
                     if emu.cfg.arch.is_aarch64() {
@@ -1047,8 +1044,7 @@ impl Script {
 
                     emu.set_pc(addr);
 
-                    emu.is_running
-                        .store(1, std::sync::atomic::Ordering::Relaxed);
+                    emu.is_running.store(1, Ordering::Relaxed);
                     emu.run(Some(retaddr));
                 }
                 "set" => {

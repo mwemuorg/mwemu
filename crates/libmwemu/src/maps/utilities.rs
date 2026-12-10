@@ -48,7 +48,10 @@ impl Maps {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "file exceeds map bounds",
+                format!(
+                    "file exceeds map bounds: {len:#x} bytes at map-relative offset {offset:#x}, map size {:#x}",
+                    map.size()
+                ),
             ));
         }
         let addr = map.get_base() + offset;

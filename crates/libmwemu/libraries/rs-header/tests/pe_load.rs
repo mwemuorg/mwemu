@@ -2,6 +2,7 @@
 
 mod fixtures;
 
+use std::array;
 use std::collections::HashMap;
 
 use fixtures::{LOADER32, LOADER64};
@@ -13,7 +14,7 @@ use rs_header::pe::shared::{
     IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64,
     IMAGE_FILE_MACHINE_I386, IMAGE_FILE_RELOCS_STRIPPED, IMAGE_NT_SIGNATURE,
     IMAGE_NUMBEROF_DIRECTORY_ENTRIES, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW,
-    IMAGE_SIZEOF_FILE_HEADER, IMAGE_SIZEOF_SHORT_NAME, ImageImportDescriptor,
+    IMAGE_SIZEOF_FILE_HEADER, IMAGE_SIZEOF_SHORT_NAME, ImageImportDescriptor, SECTION_HEADER_SZ,
 };
 
 const PREFERRED_BASE32: u32 = 0x0040_0000;
@@ -41,6 +42,7 @@ const ORDINAL_FLAG64: u64 = 1 << (u64::BITS - 1);
 const NT_HEADER: usize = 0x80;
 const COFF_HEADER: usize = NT_HEADER + size_of::<u32>();
 const OPTIONAL_HEADER: usize = COFF_HEADER + IMAGE_SIZEOF_FILE_HEADER as usize;
+const COFF_OPTIONAL_SIZE: usize = 16;
 const DIRECTORY_SIZE: usize = size_of::<[u32; 2]>();
 
 #[derive(Clone, Copy)]
@@ -62,7 +64,6 @@ impl Format {
 
     fn image(self, section_name: &[u8], directory: usize, directory_size: usize) -> Vec<u8> {
         const DOS_NT_POINTER: usize = 0x3c;
-        const COFF_OPTIONAL_SIZE: usize = 16;
         const OPTIONAL_ALIGNMENT: usize = 32;
         const OPTIONAL_IMAGE_SIZE: usize = 56;
         const PE32_MAGIC: u16 = 0x10b;
@@ -134,6 +135,56 @@ impl Format {
     }
 }
 
+#[test]
+fn headers_must_fit_the_input_and_the_declared_optional_size() {
+    for format in [Format::Pe32, Format::Pe64] {
+        let parse = |raw: &[u8]| match format {
+            Format::Pe32 => PE32::parse("headers.exe", raw).map(|pe| pe.opt.data_directory),
+            Format::Pe64 => PE64::parse("headers.exe", raw).map(|pe| pe.opt.data_directory),
+        };
+        let mut raw = format.image(b".data", IMAGE_DIRECTORY_ENTRY_IMPORT, 0);
+        let directories = format.directories();
+        let section = directories + IMAGE_NUMBEROF_DIRECTORY_ENTRIES * DIRECTORY_SIZE;
+        let end = section + SECTION_HEADER_SZ;
+        for len in 0..end {
+            assert!(
+                parse(&raw[..len]).is_err(),
+                "accepted {len} of {end} header bytes"
+            );
+        }
+        assert!(parse(&raw[..end]).is_ok());
+
+        let count = directories - size_of::<u32>();
+        put_dwords(&mut raw, count, [u32::MAX]);
+        assert!(parse(&raw).is_err());
+
+        // Undeclared directories do not include optional padding or the first section.
+        put_dwords(&mut raw, count, [0]);
+        raw[directories..section].fill(0xff);
+        assert!(
+            parse(&raw)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.virtual_address == 0)
+        );
+        raw.drain(directories..section);
+        let fixed_size = (directories - OPTIONAL_HEADER) as u16;
+        put(
+            &mut raw,
+            COFF_HEADER + COFF_OPTIONAL_SIZE,
+            &fixed_size.to_le_bytes(),
+        );
+        assert!(
+            parse(&raw)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.virtual_address == 0)
+        );
+        put_dwords(&mut raw, count, [1]);
+        assert!(parse(&raw).is_err());
+    }
+}
+
 fn section_offset(rva: u32) -> usize {
     HEADERS_SIZE + (rva - SECTION_RVA) as usize
 }
@@ -177,7 +228,7 @@ impl Mock {
     }
 
     fn read<const N: usize>(&self, addr: u64) -> [u8; N] {
-        std::array::from_fn(|i| self.mem[&(addr + i as u64)])
+        array::from_fn(|i| self.mem[&(addr + i as u64)])
     }
 
     fn check_ordinals<const WIDTH: usize>(&self, iat: u64) {
@@ -257,8 +308,8 @@ impl PeLoader for Mock {
 
 #[test]
 fn real_images_bind_only_declared_imports() {
-    let mut pe32 = PE32::parse("loader32.exe", LOADER32);
-    let mut pe64 = PE64::parse("loader64.exe", LOADER64);
+    let mut pe32 = PE32::parse("loader32.exe", LOADER32).expect("valid PE fixture");
+    let mut pe64 = PE64::parse("loader64.exe", LOADER64).expect("valid PE fixture");
     let mut mock = Mock::new();
     pe32.iat_binding(LOADER32, &mut mock, REBASED32);
     pe32.delay_load_binding(LOADER32, &mut mock, REBASED32);
@@ -341,12 +392,18 @@ fn ordinal_image(format: Format, table: ImportTable) -> Vec<u8> {
 
 fn pe32_imports(table: ImportTable) -> (PE32, Vec<u8>) {
     let raw = ordinal_image(Format::Pe32, table);
-    (PE32::parse("imports.exe", &raw), raw)
+    (
+        PE32::parse("imports.exe", &raw).expect("valid PE fixture"),
+        raw,
+    )
 }
 
 fn pe64_imports(table: ImportTable) -> (PE64, Vec<u8>) {
     let raw = ordinal_image(Format::Pe64, table);
-    (PE64::parse("imports.exe", &raw), raw)
+    (
+        PE64::parse("imports.exe", &raw).expect("valid PE fixture"),
+        raw,
+    )
 }
 
 fn check_names(short: [String; 3], full: [String; 3]) {
@@ -586,7 +643,10 @@ fn pe32_relocations() -> (PE32, Vec<u8>) {
         section_offset(FIXUP_RVA),
         [PREFERRED_BASE32 + REFERENCED_RVA],
     );
-    (PE32::parse("reloc.exe", &raw), raw)
+    (
+        PE32::parse("reloc.exe", &raw).expect("valid PE fixture"),
+        raw,
+    )
 }
 
 #[test]
@@ -709,7 +769,7 @@ fn pe64_optional_header_reads_heap_commit_loader_flags_and_directory_count() {
         &HEAP_COMMIT.to_le_bytes(),
     );
     put_dwords(&mut raw, flags, [LOADER_FLAGS, RELOC_DIRECTORY_COUNT]);
-    let pe = PE64::parse("headers.exe", &raw);
+    let pe = PE64::parse("headers.exe", &raw).expect("valid PE fixture");
     assert_eq!(pe.opt.size_of_heap_commit, HEAP_COMMIT);
     assert_eq!(pe.opt.loader_flags, LOADER_FLAGS);
     assert_eq!(pe.opt.number_of_rva_and_sizes, RELOC_DIRECTORY_COUNT);
@@ -731,7 +791,7 @@ fn pe64_relocations_follow_image_layout_and_directory_bounds() {
             ],
         );
         put(&mut raw, HEADER_TARGET as usize, &original.to_le_bytes());
-        let mut pe = PE64::parse("reloc.exe", &raw);
+        let mut pe = PE64::parse("reloc.exe", &raw).expect("valid PE fixture");
         pe.sect_hdr[0].pointer_to_raw_data += pointer_delta;
         let base = pe.opt.image_base + REBASE_DELTA64;
         let mut mock = Mock::new();

@@ -2,11 +2,11 @@ use crate::api::{linux, macos};
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::serialization::Serialization;
+
 use crate::syscall::linux::constants::errors::ENOSYS;
 use crate::syscall::linux::constants::syscalls::{i386_syscall_name, x86_64_syscall_name};
 use crate::syscall::linux::{syscall_aarch64, syscall32, syscall64};
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::threading::context::ThreadContext;
 use crate::threading::scheduler::ThreadScheduler;
 use crate::{emu_aarch64, emu32, emu64};
@@ -48,7 +48,7 @@ fn errno_storage_is_stable_per_thread_and_survives_snapshots() {
         assert_ne!(parent, child);
         assert_eq!(emu.maps.read_dword(child), Some(0));
         assert!(emu.maps.write_dword(child, 34));
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         for (thread, address, value) in [(0, parent, 17), (1, child, 34)] {
             assert!(ThreadScheduler::switch_to_thread(&mut emu, thread));
             assert_eq!(errno_pointer(&mut emu), address);

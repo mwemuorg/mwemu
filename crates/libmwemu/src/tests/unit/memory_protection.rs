@@ -1,3 +1,4 @@
+use crate::tests::helpers::roundtrip_snapshot;
 use crate::windows::constants::errors::*;
 use std::{env, fs};
 
@@ -146,7 +147,7 @@ fn protection_survives_native_and_minidump_snapshots() {
     emu.maps = allocation();
     protect(&mut emu.maps, BASE + PAGE, PAGE, PAGE_READONLY).unwrap();
     protect(&mut emu.maps, BASE + 2 * PAGE, PAGE, PAGE_EXECUTE).unwrap();
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let mut restored = roundtrip_snapshot(&emu);
     assert_eq!(restored.maps.maps.len(), 1);
     assert_eq!(
         restored.maps.get_mem("allocation").size(),
@@ -160,7 +161,8 @@ fn protection_survives_native_and_minidump_snapshots() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.mdmp");
     Serialization::dump_to_minidump(&emu, path.to_str().unwrap()).unwrap();
-    let mut restored = Serialization::load_from_minidump(path.to_str().unwrap());
+    let mut restored =
+        Serialization::load_from_minidump(path.to_str().unwrap()).expect("restore test snapshot");
     fs::remove_file(path).unwrap();
     fs::remove_file(dir.join(format!("{BASE:08x}-allocation.bin"))).unwrap();
     fs::remove_dir(dir).unwrap();

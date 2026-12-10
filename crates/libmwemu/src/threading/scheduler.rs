@@ -1,4 +1,6 @@
 use crate::emu::Emu;
+use crate::serialization::Serialization;
+use crate::threading::context::ArchThreadState;
 use log;
 use std::io::Write;
 
@@ -113,8 +115,8 @@ impl ThreadScheduler {
             };
 
             let thread_pc = match &thread.arch {
-                crate::threading::context::ArchThreadState::X86 { regs, .. } => regs.rip,
-                crate::threading::context::ArchThreadState::AArch64 { regs, .. } => regs.pc,
+                ArchThreadState::X86 { regs, .. } => regs.rip,
+                ArchThreadState::AArch64 { regs, .. } => regs.pc,
             };
             log::trace!(
                 "{} Thread[{}]: ID=0x{:x}, PC=0x{:x}, Status={}",
@@ -261,14 +263,12 @@ impl ThreadScheduler {
     fn handle_exit(emu: &mut Emu) {
         if emu.cfg.dump_on_exit
             && let Some(fname) = emu.cfg.dump_filename.as_deref()
-            && let Err(e) = crate::serialization::Serialization::dump(emu, fname)
+            && let Err(e) = Serialization::dump(emu, fname)
         {
             log::error!("dump failed: {e}");
         }
 
-        if emu.cfg.trace_regs
-            && emu.cfg.trace_filename.is_some()
-            && let Some(f) = emu.trace_file.as_mut()
+        if let Some(f) = emu.trace_file.as_mut()
             && let Err(e) = f.flush()
         {
             log::warn!("failed to flush trace file: {}", e);

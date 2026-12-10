@@ -8,13 +8,15 @@ Every line printed  starts with a number that represent an emulation moment, its
 target/release/mwemu -f shellcode.bin -vv -c 1000
 ```
 
-This is going to step 1000 instructions and then spawn the console on that moment.
+This opens the console before instruction 1000.
 
 ## Step, Continue and Quit
 
 Pressing `enter` the emulator perform steps into, pressing `c` it continues the emulation until a breakpoint or an exception or the end of the emulation.
 
 To quit the console just press q
+
+The CLI writes an instruction CSV when you pass `-T FILE`. Use `-S N` to start at a hexadecimal instruction number. Pass `-T` again when resuming a saved snapshot to select the output for that run.
 
 ## Registers
 
@@ -37,19 +39,16 @@ Press `f` to show all the flags, and `fc` for clearing all the flags. Its possib
 
 ## Breakpoints
 
-Its only possible to set one breakpoint of each type, but there are several types.
+`ba` adds an address breakpoint. `bi` stops before a numbered instruction, starting at 1. Use `bmr` and `bmw` to watch memory reads and writes. You can set several breakpoints of each type. Use `b` to list them and `bc` to clear them.
 
-type `bc` to clear the breakpoing, `ba` to set a breakpoint on address and `bi` to set a breapoing on an emulation moment id.
+`c` continues from the stopped instruction. An address breakpoint triggers again if execution returns to that address. Scripts use the same commands. See the [script examples](../examples/README.md).
 
-Its also possible to set a memory breakpoint on read `bmr` and write `bmw` 
-
-The command `b` list the breakponts:
 ```
 =>b
-break on address: 0x3c00e4
-break on instruction: 0
-break on memory read: 0x0
-break on memory write: 0x0
+break on address: [0x3c00e4]
+break on instruction: []
+break on memory read: []
+break on memory write: []
 ```
 
 ## Stack and Variables

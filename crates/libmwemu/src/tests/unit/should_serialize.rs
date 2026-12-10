@@ -1,34 +1,24 @@
-use crate::{serialization::Serialization, tests::helpers, *};
+use std::thread;
+
+use crate::emu64;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 
 #[test]
-// test serialization
-pub fn should_serialize() {
+fn should_serialize() {
     helpers::setup();
-
-    let handle = std::thread::Builder::new()
+    thread::Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
-            // init
             let mut emu = emu64();
-
-            // load maps
             emu.cfg.maps_folder = helpers::fixture_maps64();
+            emu.load_code(&sample!("exe64win_msgbox.bin"))
+                .expect("load PE fixture");
+            emu.regs_mut().rdx = 1;
 
-            // load binary
-            emu.load_code(&sample!("exe64win_msgbox.bin"));
-
-            // set registers
-            emu.regs_mut().rdx = 0x1;
-
-            // serialize
-            let serialized = Serialization::serialize(&emu);
-
-            // deserialize
-            let emu: Emu = Serialization::deserialize(&serialized);
-            // assert
-            assert_eq!(emu.regs().rdx, 0x1);
+            let restored = roundtrip_snapshot(&emu);
+            assert_eq!(restored.regs().rdx, 1);
         })
+        .unwrap()
+        .join()
         .unwrap();
-
-    handle.join().unwrap();
 }

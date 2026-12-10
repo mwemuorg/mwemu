@@ -64,7 +64,7 @@ use rs_header::pe::pe64::PE64;
 use crate::api::windows::policy::{ApiDisposition, ApiMode, ApiRoute, ApiStopReason};
 use crate::arch::OperatingSystem;
 use crate::emu::Emu;
-use crate::tests::helpers::prepare_winapi;
+use crate::tests::helpers::{LOADER32, LOADER64, prepare_winapi};
 use crate::{emu32, emu64};
 
 const MODULE_BASE: u64 = 0x7FF0_0000_0000;
@@ -77,20 +77,19 @@ const CALLER_NEXT: u64 = CALLER_IP + 2;
 fn unmapped_imports_retain_their_name_in_strict_mode() {
     const THUNK: u32 = 0x2100;
     const IMPORT: &str = "missing.dll!Probe";
-    let headers = [0; 0x400];
     for is64 in [false, true] {
         for emulate_winapi in [false, true] {
             let (mut emu, _) = prepare_winapi(is64);
             emu.cfg.emulate_winapi = emulate_winapi;
             emu.set_api_mode(ApiMode::Strict);
             if is64 {
-                let mut pe = PE64::parse("test.exe", &headers);
+                let mut pe = PE64::parse("test.exe", LOADER64).expect("valid PE fixture");
                 pe.iat_names.insert(THUNK as u64, IMPORT.into());
                 emu.pe64 = Some(pe);
                 assert!(emu.stack_push64(CALLER_NEXT));
                 assert!(emu.set_rip_with_check(THUNK as u64, false));
             } else {
-                let mut pe = PE32::parse("test.exe", &headers);
+                let mut pe = PE32::parse("test.exe", LOADER32).expect("valid PE fixture");
                 pe.iat_names.insert(THUNK, IMPORT.into());
                 emu.pe32 = Some(pe);
                 assert!(emu.stack_push32(CALLER_NEXT as u32));
@@ -287,8 +286,7 @@ fn msvcrt_native_unlisted_export_executes_without_fallback_stub() {
 fn msvcrt_native_resolved_iat_thunk_executes_natively() {
     let mut emu = build_native_emu("msvcrt.dll", "msvcrt.text", "_initterm");
 
-    let raw = vec![0u8; 0x400];
-    let mut pe = rs_header::pe::pe64::PE64::parse("synthetic.dll", &raw);
+    let mut pe = PE64::parse("synthetic.dll", LOADER64).expect("valid PE fixture");
     let thunk: u64 = 0x0000_DEAD_BEEF;
     pe.iat_names
         .insert(thunk, "msvcrt.dll!_initterm".to_string());
@@ -337,8 +335,7 @@ fn msvcrt_native_unresolved_msvcrt_dll_thunk_warns_and_skips() {
     // Synthetic PE64 tagged as msvcrt.dll!_initterm but with no
     // matching export index — the dispatcher must warn and resume at
     // the caller without leaking the RA or call-stack frame.
-    let raw = vec![0u8; 0x400];
-    let mut pe = rs_header::pe::pe64::PE64::parse("synthetic.dll", &raw);
+    let mut pe = PE64::parse("synthetic.dll", LOADER64).expect("valid PE fixture");
     let thunk: u64 = 0x0000_DEAD_C0DE;
     pe.iat_names
         .insert(thunk, "msvcrt.dll!_initterm".to_string());

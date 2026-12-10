@@ -1,3 +1,5 @@
+use std::io;
+
 use serde::{Deserialize, Serialize};
 
 use rs_header::pe::pe64::PE64;
@@ -11,8 +13,8 @@ pub struct SerializablePE64 {
     pub raw: Vec<u8>,
 }
 
-impl From<SerializablePE64> for PE64 {
-    fn from(serialized: SerializablePE64) -> Self {
-        PE64::parse(&serialized.filename, &serialized.raw)
+impl SerializablePE64 {
+    pub fn parse(&self) -> io::Result<PE64> {
+        PE64::parse(&self.filename, &self.raw)
     }
 }

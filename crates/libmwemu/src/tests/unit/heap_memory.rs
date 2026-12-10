@@ -5,7 +5,7 @@ use crate::emu::Emu;
 use crate::emu::object_handle::HeapHandle;
 use crate::maps::mem64::Permission;
 use crate::serialization::Serialization;
-use crate::tests::helpers::{self, call_winapi32, call_winapi64};
+use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
 use crate::winapi::common::heap;
 use crate::{emu32, emu64};
 use itertools::iproduct;
@@ -87,8 +87,8 @@ fn growable_heaps_own_large_blocks_through_resize_restore_and_destroy() {
         assert_ne!(moved, block);
         assert!(!emu.maps.is_mapped(block));
         assert_eq!(emu.maps.read_qword(moved), Some(42));
-        let encoded = Serialization::serialize(&emu);
-        let mut restored = Serialization::deserialize(&encoded);
+        let encoded = Serialization::serialize(&emu).expect("serialize test snapshot");
+        let mut restored = Serialization::deserialize(&encoded).expect("restore test snapshot");
         assert_eq!(heap::owned_size(&restored, handle, moved), Some(6 * MIB));
         restored.destroy_heap_arena(arena);
         assert!(!restored.maps.is_mapped(moved));
@@ -150,7 +150,7 @@ fn native_snapshot_preserves_heap_owners_and_allocation_metadata() {
             assert!(address <= u32::MAX as u64);
         }
         emu.maps.write_dword(address, 0x12345678);
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut restored = roundtrip_snapshot(&emu);
         assert_eq!(heap::owned_size(&restored, first, address), Some(257));
         assert!(!heap::heap_free(&mut restored, second, address));
         let next = heap::allocate(&mut restored, first, 257, 0).unwrap();
@@ -1059,8 +1059,9 @@ fn heap_after_deserialize_64() {
                 helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x100]);
             assert_ne!(p, 0);
 
-            let serialized = Serialization::serialize(&emu);
-            let mut emu: Emu = Serialization::deserialize(&serialized);
+            let serialized = Serialization::serialize(&emu).expect("serialize test snapshot");
+            let mut emu: Emu =
+                Serialization::deserialize(&serialized).expect("restore test snapshot");
 
             let proc2 = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
             assert_ne!(proc2, 0);

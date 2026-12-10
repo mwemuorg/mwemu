@@ -14,27 +14,27 @@ fn detect_rejects_garbage() {
 }
 
 #[test]
-fn parse_empty_does_not_panic() {
-    let _ = PE64::parse("empty", &[]);
-    let _ = PE32::parse("empty", &[]);
+fn parse_empty_returns_error() {
+    assert!(PE64::parse("empty", &[]).is_err());
+    assert!(PE32::parse("empty", &[]).is_err());
 }
 
 #[test]
-fn parse_truncated_mz_does_not_panic() {
+fn parse_truncated_mz_returns_error() {
     let mut bytes = vec![b'M', b'Z'];
     bytes.extend_from_slice(&[0u8; 256]);
-    let _ = PE64::parse("trunc.exe", &bytes);
-    let _ = PE32::parse("trunc.exe", &bytes);
+    assert!(PE64::parse("trunc.exe", &bytes).is_err());
+    assert!(PE32::parse("trunc.exe", &bytes).is_err());
 }
 
 #[test]
-fn parse_bogus_pe_offset_does_not_panic() {
+fn parse_bogus_pe_offset_returns_error() {
     // MZ header whose e_lfanew (PE header offset at 0x3c) points out of bounds.
     let mut bytes = vec![0u8; 0x40];
     bytes[0] = b'M';
     bytes[1] = b'Z';
     // e_lfanew = 0x7fffffff (way past the buffer)
     bytes[0x3c..0x40].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
-    let _ = PE64::parse("bogus.exe", &bytes);
-    let _ = PE32::parse("bogus.exe", &bytes);
+    assert!(PE64::parse("bogus.exe", &bytes).is_err());
+    assert!(PE32::parse("bogus.exe", &bytes).is_err());
 }

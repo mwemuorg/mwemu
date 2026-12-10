@@ -8,7 +8,8 @@ use crate::kernel::windows::crt::{ArgSource, format_args};
 use crate::kernel::{KernelOs, linux, macos};
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
-use crate::serialization::Serialization;
+use crate::tests::helpers::roundtrip_snapshot;
+
 use crate::syscall::linux::constants::errors::E2BIG;
 use crate::windows::constants::crt::{_TRUNCATE, ERANGE, STRUNCATE};
 use crate::{ApiMode, emu_aarch64, emu64};
@@ -252,7 +253,7 @@ fn kernel_argument_errors_reach_execution_and_snapshots() {
         );
         assert_eq!((emu.pc(), emu.sp()), (expected_pc, STACK));
         assert_eq!(emu.regs().rbx, RESULT, "{execution}");
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut restored = roundtrip_snapshot(&emu);
         assert_eq!(restored.unix_api.fault.as_ref(), Some(&fault));
         assert!(restored.run(None).is_err());
     }

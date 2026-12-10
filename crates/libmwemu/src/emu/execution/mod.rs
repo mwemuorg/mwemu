@@ -8,7 +8,7 @@ use crate::emu::disassemble::InstructionCache;
 use crate::emu::emu_context;
 use crate::err::MwemuError;
 use crate::exception::handlers;
-use crate::serialization;
+use crate::serialization::Serialization;
 use crate::threading::scheduler::ThreadScheduler;
 use crate::windows::peb::peb64;
 // Architecture precondition guards
@@ -75,7 +75,7 @@ impl Emu {
 
     #[inline]
     fn trace_file_enabled_at(&self, pos: u64) -> bool {
-        self.cfg.trace_regs && self.cfg.trace_filename.is_some() && pos >= self.cfg.trace_start
+        self.trace_file.is_some() && pos >= self.cfg.trace_start
     }
 
     #[inline]
@@ -196,22 +196,37 @@ impl Emu {
     pub fn step_multi_threaded(&mut self) -> bool {
         !self.execution_stopped()
             && self.select_runnable_thread()
-            && self.step_scheduled_thread()
+            && self.traced_step(Self::step_scheduled_thread)
             && !self.execution_stopped()
     }
 
     fn select_runnable_thread(&mut self) -> bool {
+        // A debugger stop did not consume this thread's turn.
+        if self.running_script
+            && self
+                .stopped_breakpoint
+                .is_some_and(|(thread, _, pos)| thread == self.current_thread_id && pos == self.pos)
+            && self.threads[self.current_thread_id].is_runnable(self.tick)
+        {
+            return true;
+        }
         ThreadScheduler::schedule_next_thread(self);
         self.threads[self.current_thread_id].is_runnable(self.tick)
     }
 
-    fn trace_scheduled_step(&mut self, next_pos: u64, address: u64, size: usize) -> bool {
-        let trace = self.trace_pre_step_state(next_pos, address, size);
+    fn traced_step(&mut self, step: impl FnOnce(&mut Self) -> bool) -> bool {
+        let address = self.pc();
+        let size = if self.cfg.arch.is_aarch64() {
+            4
+        } else {
+            x86::MAX_X86_INSTRUCTION_LEN
+        };
+        let trace = self.trace_pre_step_state(self.pos.saturating_add(1), address, size);
         if trace.is_some() {
             // A step can stop before decoding, including on an exit-position limit.
             self.clear_last_decoded_instruction();
         }
-        let result = self.step_scheduled_thread();
+        let result = step(self);
         if trace.is_some() && self.last_decoded_addr == address && self.last_decoded.is_some() {
             self.trace_post_step_state(trace, self.last_decoded);
         }
@@ -227,14 +242,12 @@ impl Emu {
 
             if self.cfg.dump_on_exit
                 && let Some(ref fname) = self.cfg.dump_filename
-                && let Err(e) = serialization::Serialization::dump(self, fname)
+                && let Err(e) = Serialization::dump(self, fname)
             {
                 log::error!("dump failed: {e}");
             }
 
-            if self.cfg.trace_regs
-                && let Some(ref mut tf) = self.trace_file
-            {
+            if let Some(ref mut tf) = self.trace_file {
                 let _ = tf.flush();
             }
 
@@ -316,6 +329,10 @@ impl Emu {
             return self.step_multi_threaded();
         }
 
+        self.traced_step(Self::step_current_thread)
+    }
+
+    fn step_current_thread(&mut self) -> bool {
         self.pos += 1;
 
         // exit position check
@@ -323,13 +340,11 @@ impl Emu {
             log::trace!("exit position reached");
             if self.cfg.dump_on_exit
                 && let Some(ref fname) = self.cfg.dump_filename
-                && let Err(e) = serialization::Serialization::dump(self, fname)
+                && let Err(e) = Serialization::dump(self, fname)
             {
                 log::error!("dump failed: {e}");
             }
-            if self.cfg.trace_regs
-                && let Some(ref mut tf) = self.trace_file
-            {
+            if let Some(ref mut tf) = self.trace_file {
                 let _ = tf.flush();
             }
             return false;

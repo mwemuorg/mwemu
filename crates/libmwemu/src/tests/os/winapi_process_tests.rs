@@ -11,7 +11,7 @@ use crate::emu::{Emu, object_handle::ServiceObject};
 use crate::maps::mem64::Permission;
 use crate::serialization::Serialization;
 use crate::syscall::windows::{ntapi::ntapi32, syscall64};
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::threading::context::ThreadContext;
 use crate::winapi::common::strings;
 use crate::winapi::winapi64;
@@ -61,7 +61,7 @@ fn process_dep_policy_tracks_opt_in_and_permanent_settings() {
         );
         assert_eq!(emu.get_last_error(), error);
     }
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let mut restored = roundtrip_snapshot(&emu);
     assert_eq!(call(&mut restored, dll, "GetProcessDEPPolicy", &query), 1);
     assert_eq!(restored.maps.read_dword(out), Some(PROCESS_DEP_ENABLE));
     assert_eq!(restored.maps.read_dword(out + 4), Some(1));
@@ -75,7 +75,7 @@ fn process_dep_policy_checks_image_process_and_outputs() {
     for is64 in [false, true] {
         let (mut emu, out) = helpers::prepare_winapi(is64);
         if !is64 {
-            let mut image = PE32::parse("nx.exe", helpers::LOADER32);
+            let mut image = PE32::parse("nx.exe", helpers::LOADER32).expect("valid PE fixture");
             image.opt.dll_characteristics |= IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
             emu.pe32 = Some(image);
         }
@@ -186,7 +186,7 @@ fn top_level_filter_shares_registration_and_returns_the_guest_disposition() {
         emu.current_thread_id = 1;
         emu.regs_mut().rsp = stack;
         emu.regs_mut().rip = callback + 64;
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         assert_eq!(call(&mut emu, "kernelbase.dll", set, &[callback]), callback);
         for (index, (result, expected)) in [
             (
@@ -238,7 +238,7 @@ fn top_level_filter_recovers_the_active_threads_legacy_registration() {
     }
     let mut legacy = b"MWEMU\0\x05\0".to_vec();
     legacy.extend(bitcode::serialize(&NativeSnapshotV5::from(&emu)).unwrap());
-    let mut restored = Serialization::deserialize(&legacy);
+    let mut restored = Serialization::deserialize(&legacy).expect("restore test snapshot");
     assert_eq!(restored.uef(), worker_filter);
     restored.current_thread_id = 0;
     assert_eq!(restored.uef(), worker_filter);
@@ -733,8 +733,6 @@ fn toolhelp_lists_share_native_layouts_and_snapshot_cursors() {
 
 #[test]
 fn toolhelp_validates_buffers_flags_and_serializes_independent_cursors() {
-    use crate::serialization::Serialization;
-
     for is64 in [false, true] {
         let (mut emu, output) = helpers::prepare_winapi(is64);
         let size = if is64 { 568 } else { 556 };
@@ -784,8 +782,8 @@ fn toolhelp_validates_buffers_flags_and_serializes_independent_cursors() {
             ),
             1
         );
-        let saved = Serialization::serialize(&emu);
-        emu = Serialization::deserialize(&saved);
+        let saved = Serialization::serialize(&emu).expect("serialize test snapshot");
+        emu = Serialization::deserialize(&saved).expect("restore test snapshot");
         assert_eq!(
             helpers::call_winapi_export(
                 &mut emu,
@@ -895,7 +893,7 @@ fn environment_variables_share_routes_widths_and_owned_state() {
             0
         );
         assert_eq!(independent.get_last_error(), ERROR_ENVVAR_NOT_FOUND);
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         assert_eq!(
             helpers::call_winapi_export(&mut emu, library, &get, &[name, 0, 0]),
             6
@@ -1354,7 +1352,7 @@ fn process_and_thread_error_modes_survive_dll_and_thread_switches() {
             emu.regs_mut().rsp = test_stack;
             assert_eq!(call(&mut emu, dll, "GetThreadErrorMode", &[]), 0);
             emu.current_thread_id = 0;
-            let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+            let mut restored = roundtrip_snapshot(&emu);
             assert_eq!(
                 call(&mut restored, dll, "GetErrorMode", &[]),
                 u64::from(SEM_FAILCRITICALERRORS)
@@ -1614,7 +1612,6 @@ fn native_and_win32_heap_enumeration_share_counts_and_pointer_arrays() {
 
 #[test]
 fn kernel_priorities_and_luids_belong_to_the_emulated_machine() {
-    use crate::serialization::Serialization;
     use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     use crate::windows::constants::process::{
         HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, NT_CURRENT_PROCESS, NT_CURRENT_THREAD,
@@ -1649,7 +1646,7 @@ fn kernel_priorities_and_luids_belong_to_the_emulated_machine() {
             1
         );
         let first = emu.maps.read_qword(out).unwrap();
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         assert_eq!(
             call(
                 &mut emu,
@@ -2162,7 +2159,7 @@ fn process_invalid_close_policy_raises_for_stale_handles() {
             call(&mut emu, "ntdll.dll", "NtClose", &[limited]),
             STATUS_SUCCESS
         );
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         assert_eq!(query(&mut emu), 1);
         emu.set_hook_on_exception(|_, _, kind| {
             assert_eq!(kind, ExceptionType::InvalidHandle);
@@ -2305,7 +2302,7 @@ fn process_and_event_duplicates_keep_per_handle_attributes_across_restore() {
             assert_eq!(query(&mut emu, source, flags, 2), STATUS_INVALID_HANDLE);
             (inherited, plain)
         });
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         for (inherited, plain) in copies {
             assert_inherit(&mut emu, inherited, true);
             assert_inherit(&mut emu, plain, false);

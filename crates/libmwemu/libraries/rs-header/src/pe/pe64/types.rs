@@ -2,6 +2,7 @@ use crate::pe::readers::{
     read_u8 as read_u8_shared, read_u16_le as read_u16_le_shared,
     read_u32_le as read_u32_le_shared, read_u64_le as read_u64_le_shared,
 };
+use std::collections::HashMap;
 
 use super::{
     DelayLoadDirectory, IMAGE_NUMBEROF_DIRECTORY_ENTRIES, ImageDataDirectory, ImageDosHeader,
@@ -69,13 +70,24 @@ pub struct ImageOptionalHeader64 {
 }
 
 impl ImageOptionalHeader64 {
+    pub(super) const MAGIC: u16 = 0x20b;
+    pub(super) const FIXED_SIZE: usize = 112;
+
     pub fn load(raw: &[u8], off: usize) -> ImageOptionalHeader64 {
-        let mut dd: Vec<ImageDataDirectory> = Vec::new();
-        let mut pos = 112;
-        for _ in 0..IMAGE_NUMBEROF_DIRECTORY_ENTRIES {
-            dd.push(ImageDataDirectory::load(raw, off + pos));
-            pos += 8;
-        }
+        let number_of_rva_and_sizes = read_u32_le!(raw, off + Self::FIXED_SIZE - size_of::<u32>());
+        let count = (number_of_rva_and_sizes as usize).min(IMAGE_NUMBEROF_DIRECTORY_ENTRIES);
+        let mut dd: Vec<_> = (0..count)
+            .map(|index| {
+                ImageDataDirectory::load(
+                    raw,
+                    off + Self::FIXED_SIZE + index * ImageDataDirectory::SIZE,
+                )
+            })
+            .collect();
+        dd.resize_with(
+            IMAGE_NUMBEROF_DIRECTORY_ENTRIES,
+            ImageDataDirectory::default,
+        );
 
         ImageOptionalHeader64 {
             magic: read_u16_le!(raw, off),
@@ -106,7 +118,7 @@ impl ImageOptionalHeader64 {
             size_of_heap_reserve: read_u64_le!(raw, off + 88),
             size_of_heap_commit: read_u64_le!(raw, off + 96),
             loader_flags: read_u32_le!(raw, off + 104),
-            number_of_rva_and_sizes: read_u32_le!(raw, off + 108),
+            number_of_rva_and_sizes,
             data_directory: dd,
         }
     }
@@ -173,5 +185,5 @@ pub struct PE64 {
     pub image_import_descriptor: Vec<ImageImportDescriptor>,
     /// Resolved import address -> function name. Filled during `load`/binding so
     /// `import_addr_to_name` works without keeping the file bytes around.
-    pub iat_names: std::collections::HashMap<u64, String>,
+    pub iat_names: HashMap<u64, String>,
 }

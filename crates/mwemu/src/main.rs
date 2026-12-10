@@ -7,14 +7,19 @@ extern crate clap;
 
 use clap::{App, Arg, ArgMatches};
 use libmwemu::ApiMode;
-use libmwemu::arch::OperatingSystem;
+use libmwemu::arch::{Arch, OperatingSystem};
 use libmwemu::debug::crashlog;
 use libmwemu::emu::Emu;
 use libmwemu::emu_aarch64;
+use libmwemu::emu_context::log_emu_state;
 use libmwemu::emu32;
 use libmwemu::emu64;
-use libmwemu::serialization;
+use libmwemu::gdb::GdbServer;
+use libmwemu::kernel::KernelOs;
+use libmwemu::script::Script;
+use libmwemu::serialization::Serialization;
 use std::collections::VecDeque;
+use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process;
@@ -213,8 +218,8 @@ fn cli() -> App<'static, 'static> {
             .takes_value(true)
             .value_name("ARGS")
             .allow_hyphen_values(true))
-        .arg(clap_arg!("trace_filename", "T", "trace_filename", "output trace to specified file", "TRACE_FILENAME"))
-        .arg(clap_arg!("trace_start", "S", "trace_start", "start trace at specified position", "TRACE_START"))
+        .arg(clap_arg!("trace_filename", "T", "trace_filename", "write an instruction trace in CSV format", "TRACE_FILENAME"))
+        .arg(clap_arg!("trace_start", "S", "trace_start", "first instruction number to include in the CSV trace (hex)", "TRACE_START"))
         .arg(clap_arg!("log","L", "log", "log output to file", "LOG_FILENAME")) 
         .arg(clap_arg!("fpu","F", "fpu", "trace the fpu states."))
         .arg(clap_arg!("rax", "", "rax", "set rax register", "RAX"))
@@ -310,18 +315,18 @@ fn main() -> process::ExitCode {
         return process::ExitCode::from(1u8);
     }
 
-    let mut emu: libmwemu::emu::Emu;
+    let mut emu: Emu;
 
     // Architecture selection: --arch takes precedence, then legacy -6/--aarch64
     if let Some(arch_str) = matches.value_of("arch") {
-        let arch: libmwemu::arch::Arch = match arch_str.parse() {
+        let arch: Arch = match arch_str.parse() {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("[mwemu] error: {}", e);
                 return process::ExitCode::from(1u8);
             }
         };
-        emu = libmwemu::emu::Emu::new(arch);
+        emu = Emu::new(arch);
         emu.disable_ctrlc();
     } else if matches.is_present("aarch64") {
         emu = emu_aarch64();
@@ -368,7 +373,7 @@ fn main() -> process::ExitCode {
             .value_of("arch")
             .map(|a| matches!(a, "x86_64" | "x64" | "amd64"))
             .unwrap_or(false);
-    if let Some(msg) = libmwemu::emu::Emu::pe32_x64_mismatch_error(&filename, wants_64) {
+    if let Some(msg) = Emu::pe32_x64_mismatch_error(&filename, wants_64) {
         eprintln!("[mwemu] error: {}", msg);
         return process::ExitCode::from(1u8);
     }
@@ -409,23 +414,17 @@ fn main() -> process::ExitCode {
         )
         .expect("invalid address");
     }
-    if matches.is_present("trace_filename") {
-        let trace_filename = matches
-            .value_of("trace_filename")
-            .expect("specify the trace output file")
-            .to_string();
-        emu.cfg.trace_filename = Some(trace_filename);
-        emu.open_trace_file();
-    }
-    if matches.is_present("trace_start") {
-        emu.cfg.trace_start = u64::from_str_radix(
-            matches
-                .value_of("trace_start")
-                .expect("select the trace start address")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
+    emu.cfg.trace_filename = matches.value_of("trace_filename").map(str::to_owned);
+    if let Some(start) = matches.value_of("trace_start") {
+        let digits = start
+            .strip_prefix("0x")
+            .or_else(|| start.strip_prefix("0X"))
+            .unwrap_or(start);
+        let Ok(position) = u64::from_str_radix(digits, 16) else {
+            eprintln!("[mwemu] invalid hexadecimal instruction number for --trace_start: {start}");
+            return process::ExitCode::FAILURE;
+        };
+        emu.cfg.trace_start = position;
     }
 
     // emulate winapi via syscall dispatcher (currently x64 only)
@@ -822,7 +821,10 @@ fn main() -> process::ExitCode {
         execute(&mut emu, &matches, &filename, target_os, crash_log.as_ref())
     }));
     match outcome {
-        Ok(code) => code,
+        Ok(code) => {
+            log::logger().flush();
+            code
+        }
         Err(payload) => {
             let message = payload
                 .downcast_ref::<String>()
@@ -834,10 +836,10 @@ fn main() -> process::ExitCode {
                 crash_log.as_ref(),
                 Some(&format!("Host panic: {message}")),
             );
-            libmwemu::emu_context::log_emu_state(&emu);
+            log_emu_state(&emu);
             if emu.cfg.dump_on_exit
                 && let Some(dump_filename) = emu.cfg.dump_filename.as_ref()
-                && let Err(e) = serialization::Serialization::dump(&emu, dump_filename)
+                && let Err(e) = Serialization::dump(&emu, dump_filename)
             {
                 eprintln!("[mwemu] dump failed: {e}");
             }
@@ -980,6 +982,14 @@ fn execute(
     target_os: Option<OperatingSystem>,
     crash_log: Option<&CrashLog<'_>>,
 ) -> process::ExitCode {
+    // Trace loader execution for fresh runs. Snapshot runs attach the output after restore.
+    if !matches.is_present("dump")
+        && let Err(error) = emu.try_open_trace_file()
+    {
+        eprintln!("[mwemu] {error}");
+        return process::ExitCode::FAILURE;
+    }
+
     // load code
     if let Err(e) = emu.load_code(filename) {
         eprintln!("[mwemu] load failed: {}", e);
@@ -1008,7 +1018,7 @@ fn execute(
     // override all from dump?
     if let Some(dump_filename) = matches.value_of("dump") {
         log::info!("loading dump from {}", dump_filename);
-        let mut loaded = match serialization::Serialization::try_load(dump_filename) {
+        let mut loaded = match Serialization::load(dump_filename) {
             Ok(loaded) => loaded,
             Err(error) => {
                 eprintln!("[mwemu] cannot load snapshot '{dump_filename}': {error}");
@@ -1027,7 +1037,11 @@ fn execute(
             eprintln!("[mwemu] {error}");
             return process::ExitCode::FAILURE;
         }
-        loaded.cfg = std::mem::take(&mut emu.cfg);
+        loaded.cfg = mem::take(&mut emu.cfg);
+        if let Err(error) = loaded.try_open_trace_file() {
+            eprintln!("[mwemu] {error}");
+            return process::ExitCode::FAILURE;
+        }
         if let (Some(mode), _) = cli_api_mode(matches) {
             loaded.set_api_mode(mode);
         }
@@ -1038,7 +1052,7 @@ fn execute(
     // script
     if let Some(path) = matches.value_of("script") {
         emu.disable_ctrlc();
-        let mut script = libmwemu::script::Script::new();
+        let mut script = Script::new();
         if let Err(error) = script.load(path) {
             eprintln!("[mwemu] {path}: {error}");
             return process::ExitCode::FAILURE;
@@ -1056,7 +1070,7 @@ fn execute(
 
         log::info!("Starting GDB remote debugging server...");
 
-        let mut server = libmwemu::gdb::GdbServer::new(port, emu.cfg.arch);
+        let mut server = GdbServer::new(port, emu.cfg.arch);
         match server.run(emu) {
             Ok(()) => {
                 log::info!("GDB session ended normally");
@@ -1064,12 +1078,9 @@ fn execute(
             Err(e) => {
                 log::error!("GDB server error: {}", e);
                 write_crashlog(emu, crash_log, Some(&e.to_string()));
-                log::logger().flush();
                 return process::ExitCode::SUCCESS;
             }
         }
-
-        log::logger().flush();
     } else {
         // Kernel module (.ko): its "entry" is init_module, and load_code left PC
         // there with the return address pointing at the kernel retpad. The
@@ -1089,7 +1100,7 @@ fn execute(
             let driver_error = if emu
                 .kernel
                 .as_ref()
-                .is_some_and(|k| k.os == libmwemu::kernel::KernelOs::Windows)
+                .is_some_and(|k| k.os == KernelOs::Windows)
             {
                 report_windows_driver(emu, matches)
             } else {
@@ -1107,7 +1118,6 @@ fn execute(
             if init.is_ok() {
                 write_crashlog(emu, crash_log, driver_error.as_deref());
             }
-            log::logger().flush();
             return process::ExitCode::SUCCESS;
         }
 
@@ -1135,13 +1145,11 @@ fn execute(
         if let Err(e) = result {
             write_crashlog(emu, crash_log, Some(&e.message));
             if e.message != "empty code block" {
-                libmwemu::emu_context::log_emu_state(emu);
+                log_emu_state(emu);
                 log::error!("{e}");
             }
-            log::logger().flush();
             return process::ExitCode::from(1u8);
         }
-        log::logger().flush();
     }
 
     write_crashlog(emu, crash_log, None);

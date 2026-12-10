@@ -1,5 +1,6 @@
+use crate::debug::{crashlog, gdb::GdbServer, radare2};
 use crate::emu::Emu;
-use crate::serialization;
+use crate::serialization::Serialization;
 use crate::winapi::winapi32;
 use crate::winapi::winapi64;
 use crate::windows::peb::peb32;
@@ -7,6 +8,7 @@ use crate::windows::peb::peb64;
 use crate::windows::structures;
 use std::io::{BufRead, Write};
 use std::num::ParseIntError;
+use std::path::Path;
 use std::sync::atomic;
 
 use crate::maps::mem64::Permission;
@@ -191,7 +193,7 @@ impl Console {
     }
 
     pub fn spawn_radare2(addr: u64, emu: &mut Emu) {
-        if let Err(error) = crate::debug::radare2::spawn(emu, addr) {
+        if let Err(error) = radare2::spawn(emu, addr) {
             log::error!("radare2: {error}");
         }
     }
@@ -201,16 +203,18 @@ impl Console {
             return;
         }
 
-        if Self::command_loop(emu).is_none() {
+        emu.pos = emu.pos.saturating_sub(1);
+        Self::spawn_before_instruction(emu);
+    }
+
+    pub(crate) fn spawn_before_instruction(emu: &mut Emu) {
+        if emu.cfg.console_enabled && Self::command_loop(emu).is_none() {
             emu.process_terminated = true;
         }
     }
 
     fn command_loop(emu: &mut Emu) -> Option<()> {
         let mut con = Console::new();
-        if emu.pos > 0 {
-            emu.pos -= 1;
-        }
         loop {
             let input = if let Some(pcmd) = &emu.cfg.command {
                 pcmd.clone()
@@ -436,8 +440,7 @@ impl Console {
                     emu.exp = num;
                 }
                 "bc" => {
-                    emu.bp.clear_bp();
-                    emu.exp = emu.pos + 1;
+                    emu.clear_breakpoints();
                 }
                 "bcmp" => {
                     emu.break_on_next_cmp = true;
@@ -1010,7 +1013,7 @@ impl Console {
                 }
                 "dump" => {
                     if let Some(fname) = emu.cfg.dump_filename.as_deref()
-                        && let Err(e) = serialization::Serialization::dump(emu, fname)
+                        && let Err(e) = Serialization::dump(emu, fname)
                     {
                         log::error!("dump failed: {e}");
                     }
@@ -1127,14 +1130,9 @@ impl Console {
                         if directory.is_empty() {
                             log::error!("usage: crashlog <new-directory>");
                         } else {
-                            let reason = super::crashlog::automatic_reason(emu)
+                            let reason = crashlog::automatic_reason(emu)
                                 .unwrap_or_else(|| "Debugger stop".into());
-                            match super::crashlog::write(
-                                emu,
-                                std::path::Path::new(directory),
-                                &reason,
-                                &[],
-                            ) {
+                            match crashlog::write(emu, Path::new(directory), &reason, &[]) {
                                 Ok(()) => log::info!("Crash report saved in {directory}"),
                                 Err(error) => log::error!("Crash report for {directory}: {error}"),
                             }
@@ -1148,8 +1146,7 @@ impl Console {
                         };
                         match port {
                             Some(port) => {
-                                let mut server =
-                                    crate::debug::gdb::GdbServer::new(port, emu.cfg.arch);
+                                let mut server = GdbServer::new(port, emu.cfg.arch);
                                 if let Err(error) = server.run(emu) {
                                     log::error!("GDB server: {error}");
                                 }

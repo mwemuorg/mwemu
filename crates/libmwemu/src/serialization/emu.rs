@@ -1,6 +1,6 @@
 use rand_chacha::ChaCha12Rng;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io;
 use std::sync::{Arc, atomic};
 
 use iced_x86::Instruction;
@@ -139,7 +139,6 @@ pub struct SerializableEmu<M = SerializableMaps> {
     // NOTE: definitions, stored_contexts reset on deserialize
 
     // --- Tracing & statistics ---
-    // NOTE: trace_file reconstructed from cfg.trace_filename
     pub entropy: f64,
     pub last_error: u64,
     pub count_read: u32,
@@ -234,7 +233,7 @@ impl<'a> From<&'a Emu> for SerializableEmu {
             pos: emu.pos,
             max_pos: emu.max_pos,
             tick: emu.tick,
-            is_running: emu.is_running.load(std::sync::atomic::Ordering::Relaxed),
+            is_running: emu.is_running.load(atomic::Ordering::Relaxed),
             now: SerializableInstant::from(emu.now),
             force_break: emu.force_break,
             force_reload: emu.force_reload,
@@ -282,8 +281,10 @@ impl<'a> From<&'a Emu> for SerializableEmu {
     }
 }
 
-impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
-    fn from(serialized: SerializableEmu<M>) -> Self {
+impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
+    type Error = io::Error;
+
+    fn try_from(serialized: SerializableEmu<M>) -> io::Result<Self> {
         let SerializableEmu {
             cfg,
 
@@ -331,18 +332,6 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
             count_recv,
         } = serialized;
 
-        let trace_file = if let Some(trace_filename) = &cfg.trace_filename {
-            match File::open(trace_filename.clone()) {
-                Ok(file) => Some(file),
-                Err(e) => {
-                    log::error!("cannot reopen trace file '{}': {}", trace_filename, e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         let arch_state = match instruction_state {
             SerializableInstructionState::X86 { instruction, .. } => InstructionState {
                 instruction: instruction.map(DecodedInstruction::X86),
@@ -353,8 +342,8 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
 
         // rs-header's PE is borrow-based; keep the raw bytes alongside the
         // re-parsed PE so runtime resource lookups still work after restore.
-        let pe64_raw = pe64.as_ref().map(|x| x.raw.clone());
-        let pe32_raw = pe32.as_ref().map(|x| x.raw.clone());
+        let parsed_pe64 = pe64.as_ref().map(SerializablePE64::parse).transpose()?;
+        let parsed_pe32 = pe32.as_ref().map(SerializablePE32::parse).transpose()?;
 
         let mut emu = Emu {
             // Configuration & display
@@ -428,10 +417,10 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
             rng_seed: None,
             // Platform & loaded binary
             os,
-            pe64: pe64.map(|x| x.into()),
-            pe32: pe32.map(|x| x.into()),
-            pe64_raw,
-            pe32_raw,
+            pe64: parsed_pe64,
+            pe32: parsed_pe32,
+            pe64_raw: pe64.map(|image| image.raw),
+            pe32_raw: pe32.map(|image| image.raw),
             pe32_flat_loaded: false,
             elf64: None,   // TODO: not yet serialized
             elf32: None,   // TODO: not yet serialized
@@ -467,11 +456,12 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
             enabled_ctrlc,
             running_script,
             exp,
+            stopped_breakpoint: None,
             definitions: HashMap::new(),
             stored_contexts: HashMap::new(),
             // Tracing & statistics
-            trace_file,
-            api_call_log: std::collections::VecDeque::new(),
+            trace_file: None,
+            api_call_log: VecDeque::new(),
             instruction_count: 0,
             fault_count: 0,
             last_exception: None,
@@ -619,7 +609,7 @@ impl<M: Into<Maps>> From<SerializableEmu<M>> for Emu {
         }
         emu.set_last_error(last_error);
 
-        emu
+        Ok(emu)
     }
 }
 

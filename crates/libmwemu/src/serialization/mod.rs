@@ -1,6 +1,7 @@
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read as _, Write as _},
+    path::Path,
 };
 
 use serde::de::DeserializeOwned;
@@ -32,14 +33,17 @@ const NATIVE_V2_MAGIC: &[u8; 8] = b"MWEMU\0\x02\0";
 pub struct Serialization;
 
 // Decode only the selected layout. Each snapshot contains a large emulator state.
-fn decode_native<T: DeserializeOwned + Into<Emu>>(payload: &[u8]) -> io::Result<Emu> {
+fn decode_native<T: DeserializeOwned + TryInto<Emu, Error = io::Error>>(
+    payload: &[u8],
+) -> io::Result<Emu> {
     bitcode::deserialize::<T>(payload)
-        .map(Into::into)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
+        .try_into()
 }
 
 impl Serialization {
-    pub fn try_serialize(emu: &Emu) -> io::Result<Vec<u8>> {
+    /// Encode a native snapshot. Encoding errors are returned to the caller.
+    pub fn serialize(emu: &Emu) -> io::Result<Vec<u8>> {
         let serialized = NativeSnapshotUnstable::from(emu);
         let mut data = NATIVE_UNSTABLE_MAGIC.to_vec();
         let encoded = bitcode::serialize(&serialized)
@@ -48,34 +52,17 @@ impl Serialization {
         Ok(data)
     }
 
-    pub fn serialize(emu: &Emu) -> Vec<u8> {
-        match Self::try_serialize(emu) {
-            Ok(data) => data,
-            Err(e) => {
-                log::error!("serialize failed: {e}");
-                Vec::new()
-            }
-        }
-    }
-
-    pub fn deserialize(data: &[u8]) -> Emu {
-        match Self::try_deserialize(data) {
-            Ok(emu) => emu,
-            Err(e) => {
-                log::error!("deserialize failed: {e}");
-                Emu::default()
-            }
-        }
-    }
-
-    pub fn try_deserialize(data: &[u8]) -> io::Result<Emu> {
+    /// Restore a native snapshot from bytes. Invalid state returns an error.
+    pub fn deserialize(data: &[u8]) -> io::Result<Emu> {
         if let Some(payload) = data.strip_prefix(NATIVE_UNSTABLE_MAGIC) {
-            return decode_native::<NativeSnapshotUnstable>(payload).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid UNSTABLE snapshot (use the build that wrote it): {error}"),
-                )
-            });
+            return bitcode::deserialize::<NativeSnapshotUnstable>(payload)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid UNSTABLE snapshot (use the build that wrote it): {error}"),
+                    )
+                })?
+                .try_into();
         }
         let mut emu = if let Some(payload) = data.strip_prefix(NATIVE_V5_MAGIC) {
             decode_native::<NativeSnapshotV5>(payload)?
@@ -101,7 +88,7 @@ impl Serialization {
     /// Directory where the per-map `.bin` dumps are written: the parent
     /// directory of `filename`, falling back to "." when it has none.
     fn dump_dir(filename: &str) -> String {
-        std::path::Path::new(filename)
+        Path::new(filename)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_string_lossy().into_owned())
@@ -110,9 +97,9 @@ impl Serialization {
 
     pub fn dump_to_file(emu: &Emu, filename: &str) -> io::Result<()> {
         let dump_dir = Self::dump_dir(filename);
-        std::fs::create_dir_all(&dump_dir)?;
+        fs::create_dir_all(&dump_dir)?;
 
-        let data = Self::try_serialize(emu)?;
+        let data = Self::serialize(emu)?;
         let mut file = File::create(filename)?;
         file.write_all(&data)?;
         file.flush()?;
@@ -123,34 +110,14 @@ impl Serialization {
         Ok(())
     }
 
-    pub fn load_from_file(filename: &str) -> Emu {
-        match Self::try_load(filename) {
-            Ok(emu) => emu,
-            Err(e) => {
-                log::error!("load_from_file failed: {e}");
-                Emu::default()
-            }
-        }
-    }
-
     pub fn dump_to_minidump(emu: &Emu, filename: &str) -> io::Result<()> {
         let dump_dir = Self::dump_dir(filename);
-        std::fs::create_dir_all(&dump_dir)?;
+        fs::create_dir_all(&dump_dir)?;
         minidump::dump_to_minidump(emu, filename)?;
 
         // for binary analysis
         emu.maps.save_all(dump_dir);
         Ok(())
-    }
-
-    pub fn load_from_minidump(filename: &str) -> Emu {
-        match minidump::load_from_minidump(filename) {
-            Ok(s) => s.into(),
-            Err(e) => {
-                log::error!("load_from_minidump failed: {e}");
-                Emu::default()
-            }
-        }
     }
 
     pub fn dump(emu: &Emu, filename: &str) -> io::Result<()> {
@@ -161,29 +128,24 @@ impl Serialization {
         }
     }
 
-    pub fn load(filename: &str) -> Emu {
-        match Self::try_load(filename) {
-            Ok(emu) => emu,
-            Err(e) => {
-                log::error!("load failed: {e}");
-                Emu::default()
-            }
-        }
+    pub fn load_from_minidump(filename: &str) -> io::Result<Emu> {
+        minidump::load_from_minidump(filename)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
+            .try_into()
     }
 
-    pub fn try_load(filename: &str) -> io::Result<Emu> {
+    /// Restore a native snapshot or minidump from disk.
+    pub fn load(filename: &str) -> io::Result<Emu> {
         let mut file = File::open(filename)?;
         let mut signature = [0u8; 4];
         let count = file.read(&mut signature)?;
         if minidump::is_minidump_path(filename)
             || count == signature.len() && minidump::has_minidump_signature(&signature)
         {
-            return minidump::load_from_minidump(filename)
-                .map(Into::into)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()));
+            return Self::load_from_minidump(filename);
         }
         let mut bytes = signature[..count].to_vec();
         file.read_to_end(&mut bytes)?;
-        Self::try_deserialize(&bytes)
+        Self::deserialize(&bytes)
     }
 }

@@ -1,6 +1,6 @@
 use crate::api::windows::common::memory::{read_pointer, write_pointer};
 use crate::maps::mem64::Permission;
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::winapi::winapi64;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::system::*;
@@ -49,7 +49,6 @@ fn co_task_mem_free_null_64() {
 
 #[test]
 fn com_apartments_count_matching_initializations_per_thread_across_restore() {
-    use crate::serialization::Serialization;
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, _) = helpers::prepare_winapi(is64);
@@ -72,7 +71,7 @@ fn com_apartments_count_matching_initializations_per_thread_across_restore() {
             call(&mut emu, dll, "CoInitializeEx", &[0, 0]),
             RPC_E_CHANGED_MODE
         );
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         emu.current_thread_mut().id = original + 1;
         assert_eq!(call(&mut emu, dll, "CoInitializeEx", &[0, 0]), S_OK);
         emu.current_thread_mut().id = original;

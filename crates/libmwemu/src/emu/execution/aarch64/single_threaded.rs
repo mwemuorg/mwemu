@@ -1,14 +1,17 @@
+use super::decode::ensure_instruction_cache_populated_aarch64;
 use crate::windows::constants::memory::*;
 use ahash::AHashMap;
+use std::hint::cold_path;
 use std::io::Write as _;
 use std::sync::atomic;
 
 use crate::color;
 use crate::debug::console::Console;
+use crate::emu::console::BreakpointAction;
 use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::engine;
 use crate::err::MwemuError;
-use crate::serialization;
+use crate::serialization::Serialization;
 
 use super::{Emu, assert_aarch64_arch};
 
@@ -40,14 +43,11 @@ impl Emu {
             || self.cfg.timeout_secs.is_some()
             || self.cfg.max_faults.is_some();
         let has_verbose_control = self.cfg.verbose_at.is_some() || self.cfg.verbose_start != 0;
-        let has_pre_trace = self.cfg.trace_regs
+        let has_pre_trace = self.trace_file.is_some()
             || self.cfg.trace_reg
             || self.cfg.trace_flags
             || self.cfg.trace_string;
-        let has_execution_breakpoints = self.exp != u64::MAX
-            || self.cfg.console2
-            || !self.bp.addr.is_empty()
-            || !self.bp.instruction.is_empty();
+        let has_execution_breakpoints = self.has_execution_breakpoints();
 
         let mut looped: AHashMap<u64, u64> = AHashMap::new();
         let mut prev_addr: u64 = 0;
@@ -75,10 +75,10 @@ impl Emu {
 
                 // Outer-loop limit checks: must run BEFORE attempting to fetch code,
                 if let Some(limit_pc) = self.reached_outer_run_limit(pc, end_addr) {
-                    std::hint::cold_path();
+                    cold_path();
                     return Ok(limit_pc);
                 }
-                super::decode::ensure_instruction_cache_populated_aarch64(self, pc, &mut block)?;
+                ensure_instruction_cache_populated_aarch64(self, pc, &mut block)?;
                 if !self.instruction_cache_can_decode() {
                     // Nothing decodable at this PC (e.g. unmapped page, garbage
                     // bytes that fail yaxpeax). Spinning `ensure_*` again would
@@ -125,7 +125,13 @@ impl Emu {
                             return Ok(self.pc());
                         }
                     }
-                    // the hot path.
+                    if has_execution_breakpoints {
+                        match self.check_execution_breakpoint(addr) {
+                            BreakpointAction::Execute => {}
+                            BreakpointAction::Pause => return Ok(self.pc()),
+                            BreakpointAction::Refetch => break,
+                        }
+                    }
                     if self.last_decoded.is_some() {
                         self.clear_last_decoded_instruction();
                     }
@@ -158,48 +164,16 @@ impl Emu {
 
                         if self.cfg.dump_on_exit
                             && let Some(ref fname) = self.cfg.dump_filename
-                            && let Err(e) = serialization::Serialization::dump(self, fname)
+                            && let Err(e) = Serialization::dump(self, fname)
                         {
                             log::error!("dump failed: {e}");
                         }
 
-                        if self.cfg.trace_regs
-                            && let Some(ref mut tf) = self.trace_file
-                        {
+                        if let Some(ref mut tf) = self.trace_file {
                             let _ = tf.flush();
                         }
 
                         return Ok(self.pc());
-                    }
-
-                    // --- Breakpoints ---
-                    if has_execution_breakpoints
-                        && ((self.exp != u64::MAX && self.exp == self.pos)
-                            || self.bp.is_bp_instruction(self.pos)
-                            || self.bp.is_bp(addr)
-                            || (self.cfg.console2 && self.cfg.console_addr == addr))
-                    {
-                        if self.running_script {
-                            return Ok(self.pc());
-                        }
-
-                        self.cfg.console2 = false;
-                        if self.cfg.verbose >= 2 {
-                            log::trace!("-------");
-                            log::trace!("{} 0x{:x}: {}", self.pos, addr, aarch64_ins);
-                        }
-                        let pc_before_console = self.pc();
-                        Console::spawn_console(self);
-                        if self.process_terminated {
-                            return Ok(self.pc());
-                        }
-                        if self.force_break {
-                            self.force_break = false;
-                            break;
-                        }
-                        if self.pc() != pc_before_console {
-                            break;
-                        }
                     }
 
                     // --- Loop detection ---

@@ -86,8 +86,8 @@ impl Breakpoints {
     /// Clear all breakpoints.
     pub fn clear_bp(&mut self) {
         self.addr.clear();
+        self.instruction.clear();
         self.mem_read_addr.clear();
-        self.mem_write_addr.clear();
         self.mem_write_addr.clear();
     }
 
@@ -120,8 +120,8 @@ impl Breakpoints {
         let addr_str: Vec<String> = self.addr.iter().map(|a| format!("0x{:x}", a)).collect();
         log::trace!("break on address: [{}]", addr_str.join(", "));
 
-        let instruction_str: Vec<String> = self.addr.iter().map(|a| format!("0x{:x}", a)).collect();
-        log::trace!("break on instruction: [{}]", instruction_str.join(", ")); // Uses Debug formatting for the whole vector
+        let instruction_str: Vec<String> = self.instruction.iter().map(u64::to_string).collect();
+        log::trace!("break on instruction: [{}]", instruction_str.join(", "));
 
         let mem_read_str: Vec<String> = self
             .mem_read_addr
@@ -198,6 +198,7 @@ impl Breakpoint {
     /// Clear all trigger conditions.
     pub fn clear_bp(&mut self) {
         self.addr = 0;
+        self.instruction = 0;
         self.mem_read_addr = 0;
         self.mem_write_addr = 0;
     }

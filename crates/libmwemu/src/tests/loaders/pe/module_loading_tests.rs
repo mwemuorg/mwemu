@@ -11,9 +11,10 @@ use crate::ApiMode;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{Allocation, MemoryKind, PAGE_SIZE, PageState};
-use crate::serialization::Serialization;
+
 use crate::tests::helpers::{
     self, WINAPI_MODULE_BASE, call_winapi_export as call, prepare_winapi as prepare,
+    roundtrip_snapshot,
 };
 use crate::winapi::common::file_names::read_path;
 use crate::winapi::policy::{ApiDisposition, ApiStopReason};
@@ -601,7 +602,7 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
                 .unwrap(),
             sibling
         );
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         emu.maps.write_string(data, "Answer");
         let address = call(&mut emu, "kernel32.dll", "GetProcAddress", &[base, data]);
         assert!(address > base);

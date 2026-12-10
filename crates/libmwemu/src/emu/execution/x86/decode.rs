@@ -6,9 +6,7 @@ use crate::err::MwemuError;
 use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::windows::constants::memory::BLOCK_LEN;
 
-use super::assert_x86_arch;
-
-pub(super) const MAX_X86_INSTRUCTION_LEN: usize = 15;
+use super::{MAX_X86_INSTRUCTION_LEN, assert_x86_arch};
 
 /// x86-family cache fill. Performs the cache hit/miss check, reads a block
 /// of code from the maps, and inserts the decoded instructions into the

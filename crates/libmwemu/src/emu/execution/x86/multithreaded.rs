@@ -3,9 +3,10 @@ use std::sync::atomic;
 
 use crate::debug::console::Console;
 use crate::emu::Emu;
+use crate::emu::console::BreakpointAction;
 use crate::err::MwemuError;
 
-use super::{assert_x86_arch, decode::MAX_X86_INSTRUCTION_LEN};
+use super::assert_x86_arch;
 
 impl Emu {
     /// x86-family multi-threaded scheduler loop. Uses `pc()` (which reads
@@ -50,33 +51,10 @@ impl Emu {
                     Console::spawn_console(self);
                     return Err(MwemuError::new("cannot read program counter"));
                 }
-                let next_pos = self.pos.saturating_add(1);
-
-                if (self.exp != u64::MAX && self.exp == next_pos)
-                    || self.bp.is_bp_instruction(next_pos)
-                    || self.bp.is_bp(rip)
-                    || (self.cfg.console2 && self.cfg.console_addr == rip)
-                {
-                    if self.running_script {
-                        return Ok(rip);
-                    }
-                    self.cfg.console2 = false;
-                    if self.cfg.verbose >= 2 {
-                        log::trace!(
-                            "------- (breakpoint/console at 0x{:x}, pos {})",
-                            rip,
-                            next_pos
-                        );
-                    }
-                    Console::spawn_console(self);
-                    if self.process_terminated {
-                        return Ok(rip);
-                    }
-                    if self.force_break {
-                        self.force_break = false;
-                        break;
-                    }
-                    continue;
+                match self.check_execution_breakpoint(rip) {
+                    BreakpointAction::Execute => {}
+                    BreakpointAction::Pause => return Ok(self.pc()),
+                    BreakpointAction::Refetch => continue,
                 }
 
                 let loop_hit = self.observe_loop_progress(
@@ -90,7 +68,7 @@ impl Emu {
                     return Ok(self.pc());
                 }
 
-                let step_ok = self.trace_scheduled_step(next_pos, rip, MAX_X86_INSTRUCTION_LEN);
+                let step_ok = self.traced_step(Self::step_scheduled_thread);
                 self.check_execution_stop()?;
 
                 self.instruction_count = self.instruction_count.saturating_add(1);

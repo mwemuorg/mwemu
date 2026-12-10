@@ -7,8 +7,8 @@ use crate::windows::constants::process::*;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{MemoryKind, PAGE_SIZE};
-use crate::serialization::Serialization;
-use crate::tests::helpers::{self, call_winapi32, call_winapi64};
+
+use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
 use crate::winapi::common::memory;
 use crate::winapi::common::{sections, virtual_protect};
 use crate::{emu32, emu64};
@@ -149,7 +149,7 @@ fn nt_section_calls_validate_outputs_and_preserve_handles_in_snapshots() {
         assert_eq!(call(&mut emu, map, &map_args), 0);
         let first = memory::read_pointer(&emu, DATA + 8).unwrap();
         emu.maps.write_dword(first, 0x12345678);
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut restored = roundtrip_snapshot(&emu);
         let (second, _) =
             sections::map(&mut restored, handle, 0, 0, 0x20000, PAGE_READWRITE).unwrap();
         assert_ne!(first, second);
@@ -179,7 +179,7 @@ fn named_sections_remain_openable_while_a_view_is_alive() {
         let (view, _) = sections::map(&mut emu, original, 0, 0, 0, PAGE_READWRITE).unwrap();
         emu.maps.write_dword(view, 0x12345678);
         assert!(sections::close(&mut emu, original));
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         let opened = call(
             &mut emu,
             |emu| sections::open_file_mapping(emu, false),
