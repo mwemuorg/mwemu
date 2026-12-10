@@ -5,8 +5,8 @@ use crate::api::{linux, macos};
 use crate::arch::OperatingSystem;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::serialization::Serialization;
-use crate::tests::helpers;
+
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::windows::constants::memory::LIBS64_MIN;
 use crate::{emu_aarch64, emu64};
 
@@ -259,7 +259,7 @@ fn memory_faults_preserve_call_context_outputs_and_snapshots() {
                         .to_string()
                         .contains("Unix API memory fault")
                 );
-                let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+                let mut restored = roundtrip_snapshot(&emu);
                 assert_eq!(restored.unix_api.memory_fault, Some(fault));
                 assert!(!restored.step());
                 assert!(restored.run(None).is_err());

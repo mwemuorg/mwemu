@@ -8,7 +8,7 @@ use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{MemoryError, PAGE_SIZE, PageState};
 use crate::serialization::Serialization;
-use crate::tests::helpers::{self, call_winapi32, call_winapi64};
+use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
 use crate::winapi::common::memory;
 use crate::{emu32, emu64};
 use itertools::iproduct;
@@ -321,7 +321,7 @@ fn native_snapshot_retains_reserved_pages_and_allocation_identity() {
         )
         .unwrap();
     emu.maps.write_dword(BASE + PAGE_SIZE, 0x12345678);
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let mut restored = roundtrip_snapshot(&emu);
     assert!(!restored.maps.query_memory(BASE).state.unwrap().committed);
     assert_eq!(
         restored.maps.query_memory(BASE + PAGE_SIZE).allocation_base,
@@ -392,7 +392,8 @@ fn minidump_restores_reservation_boundaries_and_page_state() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.mdmp");
     Serialization::dump_to_minidump(&emu, path.to_str().unwrap()).unwrap();
-    let mut restored = Serialization::load_from_minidump(path.to_str().unwrap());
+    let mut restored =
+        Serialization::load_from_minidump(path.to_str().unwrap()).expect("restore test snapshot");
     fs::remove_file(path).unwrap();
     fs::remove_file(dir.join(format!("{BASE:08x}-alloc_{BASE:x}.bin"))).unwrap();
     fs::remove_dir(dir).unwrap();

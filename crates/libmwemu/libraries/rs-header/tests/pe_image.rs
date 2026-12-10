@@ -6,7 +6,7 @@ use fixtures::LOADER32;
 
 #[test]
 fn mapped_section_data_is_bounded_by_file_and_virtual_extent() {
-    let mut pe = PE32::parse("loader32.exe", LOADER32);
+    let mut pe = PE32::parse("loader32.exe", LOADER32).expect("valid PE fixture");
     let mut section = pe.sect_hdr.remove(0);
     let raw = vec![0x5a; 0x901];
     section.virtual_size = 0x20;
@@ -25,7 +25,7 @@ fn mapped_section_data_is_bounded_by_file_and_virtual_extent() {
 
 #[test]
 fn image_extent_includes_headers_gaps_and_rounded_tails() {
-    let mut pe = PE32::parse("loader32.exe", LOADER32);
+    let mut pe = PE32::parse("loader32.exe", LOADER32).expect("valid PE fixture");
     let mut section = pe.sect_hdr.remove(0);
     section.virtual_address = 0x10000;
     section.virtual_size = 1;

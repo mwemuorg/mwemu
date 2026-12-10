@@ -1,6 +1,6 @@
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::winapi::libraries::gdi32;
 use crate::winapi::window_table::Window;
 use crate::winapi::{winapi32, winapi64};
@@ -1011,7 +1011,6 @@ fn gdi_objects_keep_their_type_selection_guest_layout_and_display_profile() {
 
 #[test]
 fn queued_messages_use_the_guest_msg_layout_and_only_quit_returns_zero() {
-    use crate::serialization::Serialization;
     use crate::winapi::policy::{ApiDisposition, ApiMode};
     use crate::windows::constants::errors::ERROR_CALL_NOT_IMPLEMENTED;
     use helpers::call_winapi_export as call;
@@ -1048,7 +1047,7 @@ fn queued_messages_use_the_guest_msg_layout_and_only_quit_returns_zero() {
             ),
             1
         );
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         assert_eq!(
             call(
                 &mut emu,
@@ -1188,7 +1187,6 @@ fn shell_runtime_exports_follow_their_hresult_and_output_contracts() {
 
 #[test]
 fn user_timers_deliver_coalesced_messages_and_dispatch_live_guest_callbacks() {
-    use crate::serialization::Serialization;
     use helpers::{call_winapi_export as call, prepare_winapi};
 
     const DLL: &str = "user32.dll";
@@ -1222,7 +1220,7 @@ fn user_timers_deliver_coalesced_messages_and_dispatch_live_guest_callbacks() {
             call(&mut emu, DLL, "PeekMessageW", &[msg, 0, timer, timer, 0]),
             1
         );
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         let generated_at = emu.tick as u32;
         assert_eq!(
             call(&mut emu, DLL, "GetMessageA", &[msg, u64::MAX, timer, timer]),

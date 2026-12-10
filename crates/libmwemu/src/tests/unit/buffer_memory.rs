@@ -2,8 +2,10 @@ use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
-use crate::serialization::Serialization;
-use crate::tests::helpers::{call_winapi_export, call_winapi32, call_winapi64, prepare_winapi};
+
+use crate::tests::helpers::{
+    call_winapi_export, call_winapi32, call_winapi64, prepare_winapi, roundtrip_snapshot,
+};
 use crate::winapi::common::{bstr, buffers, crt, memory_ops};
 use crate::winapi::{winapi32, winapi64};
 use crate::{emu32, emu64};
@@ -192,7 +194,7 @@ fn restored_crt_buffers_keep_owners_and_do_not_overlap_new_allocations() {
         let old = call(&mut emu, crt::malloc, &[size], true);
         assert_ne!(old, 0);
         emu.maps.write_dword(old, 0x12345678);
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut restored = roundtrip_snapshot(&emu);
         let new = call(&mut restored, crt::malloc, &[size], true);
         assert_ne!(new, 0);
         assert_ne!(new, old);

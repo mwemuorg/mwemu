@@ -1,7 +1,7 @@
 use crate::api::windows::policy::ApiMode;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::winapi::libraries::gdi32;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::crypto::*;
@@ -1188,7 +1188,6 @@ fn static_function_table_must_fit_in_its_image() {
 
 #[test]
 fn registered_runtime_function_tables_resolve_guest_entries_and_survive_snapshots() {
-    use crate::serialization::Serialization;
     use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     let (mut emu, data) = prepare_winapi(true);
     let table = data + 0x200;
@@ -1209,7 +1208,7 @@ fn registered_runtime_function_tables_resolve_guest_entries_and_survive_snapshot
             ),
             1
         );
-        let mut snapshot = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut snapshot = roundtrip_snapshot(&emu);
         assert_eq!(
             call(&mut emu, "ntdll.dll", "RtlDeleteFunctionTable", &[table]),
             1

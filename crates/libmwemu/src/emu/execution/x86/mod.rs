@@ -15,6 +15,8 @@ mod rep;
 mod shim;
 mod single_threaded;
 
+pub(super) const MAX_X86_INSTRUCTION_LEN: usize = 15;
+
 use crate::err::MwemuError;
 // Re-export the ISA-neutral types that the inner x86 modules use through
 // `use super::{ArchState, Emu};`. Both come from `crate::emu`.

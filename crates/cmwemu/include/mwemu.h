@@ -533,8 +533,9 @@ uint64_t *mwemu_get_call_stack(struct MwemuEmu *emu, uintptr_t *out_count);
 // Enable or disable threading emulation.
 void mwemu_enable_threading(struct MwemuEmu *emu, int32_t enable);
 
-// Serialize the whole emulator state. Owned buffer (free with
-// `mwemu_free_buffer`); `out_len` gets the length.
+// Serialize the emulator state. Free the returned buffer with `mwemu_free_buffer`.
+// On failure, return NULL and set `mwemu_last_error`. If supplied, `out_len` gets
+// the buffer length on success or zero on failure.
 uint8_t *mwemu_serialize(struct MwemuEmu *emu, uintptr_t *out_len);
 
 // Serialize the state to a file (load with `mwemu_load_from_file`).

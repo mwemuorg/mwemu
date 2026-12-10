@@ -18,6 +18,7 @@ use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
 use goblin::pe::{PE, header::COFF_MACHINE_X86_64};
 use rs_header::pe::pe64::PE64;
 use std::fs;
+use std::path::Path;
 
 use crate::windows::structures::{MemoryBasicInformation64, UnicodeString64};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
@@ -801,7 +802,7 @@ fn map_file_section(emu: &mut Emu, dll: &str, requested_base: u64) -> Result<(u6
         if !pe.is_64 || pe.header.coff_header.machine != COFF_MACHINE_X86_64 {
             return Err(STATUS_INVALID_IMAGE_FORMAT);
         }
-        let image = PE64::parse(dll, &raw);
+        let image = PE64::parse(dll, &raw).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
         let layout = image.image_layout();
         let size = layout.mapped_size();
         if size == 0 || size > emu.maps.max_alloc_size {
@@ -1058,7 +1059,7 @@ pub fn nt_open_section(emu: &mut Emu) {
         // KnownDlls contains filenames, not guest paths or host drive prefixes.
         if name.contains(['\\', '/', ':'])
             || matches!(name.as_str(), "." | "..")
-            || !std::path::Path::new(&path).exists()
+            || !Path::new(&path).exists()
         {
             log::trace!(
                 "NtOpenSection: KnownDll {} not in maps_folder → OBJECT_NAME_NOT_FOUND",

@@ -51,10 +51,13 @@ impl Emu {
             || self.cfg.loop_limit != 0
             || self.cfg.trace_mem
             || self.cfg.trace_regs
+            || self.trace_file.is_some()
             || self.cfg.trace_reg
             || self.cfg.trace_flags
             || self.cfg.trace_string
             || self.cfg.inspect
+            || self.bp.is_bp(ins.ip())
+            || (self.cfg.console2 && self.cfg.console_addr == ins.ip())
             || self.cfg.entropy
             || self.hooks.hook_on_pre_instruction.is_some()
             || self.hooks.hook_on_post_instruction.is_some()
@@ -74,17 +77,19 @@ impl Emu {
         }
 
         // Don't bulk past an instruction-count breakpoint / console / exit
-        // position that lands strictly inside this REP — fall back so it stops.
+        // position on any element of this REP, including the last one.
         let lo = self.pos;
         let hi = self.pos.saturating_add(count);
-        if self.exp != u64::MAX && self.exp > lo && self.exp < hi {
+        if self.exp != u64::MAX && self.exp > lo && self.exp <= hi {
             return false;
         }
-        if self.cfg.exit_position != 0 && self.cfg.exit_position > lo && self.cfg.exit_position < hi
+        if self.cfg.exit_position != 0
+            && self.cfg.exit_position > lo
+            && self.cfg.exit_position <= hi
         {
             return false;
         }
-        if self.bp.instruction.iter().any(|&b| b > lo && b < hi) {
+        if self.bp.instruction.iter().any(|&b| b > lo && b <= hi) {
             return false;
         }
 

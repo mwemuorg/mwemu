@@ -1,6 +1,6 @@
 use crate::maps::mem64::Permission;
-use crate::serialization::Serialization;
-use crate::tests::helpers;
+
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::winapi::common::{heap, memory, strings};
 use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
 use crate::winapi::winapi64;
@@ -1224,7 +1224,7 @@ fn sockets_are_owned_by_the_emulator_and_survive_native_snapshots() {
                 SOCKET_ERROR
             );
             assert_eq!(other.get_last_error(), WSAENOTSOCK);
-            emu = Serialization::deserialize(&Serialization::serialize(&emu));
+            emu = roundtrip_snapshot(&emu);
             assert!(emu.sockets.contains(socket));
             assert_eq!(socket_call(&mut emu, "closesocket", &[socket]), 0);
             assert!(!emu.sockets.contains(socket));
@@ -1373,7 +1373,7 @@ fn socket_options_round_trip_and_reject_short_or_invalid_outputs() {
                 0
             );
             assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
-            emu = Serialization::deserialize(&Serialization::serialize(&emu));
+            emu = roundtrip_snapshot(&emu);
             assert!(emu.maps.write_qword(value, u64::MAX));
             assert!(emu.maps.write_qword(length, u64::MAX));
             assert!(emu.maps.write_dword(length, 8));

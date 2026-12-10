@@ -1,11 +1,16 @@
+use std::collections::HashMap;
+use std::io;
+
 use super::{
     DelayLoadDirectory, IMAGE_DIRECTORY_ENTRY_DELAY_LOAD, IMAGE_DIRECTORY_ENTRY_IMPORT,
-    IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_FILE_DLL, ImageDosHeader, ImageFileHeader,
-    ImageImportDescriptor, ImageNtHeaders, ImageOptionalHeader64, ImageSectionHeader, PE64,
-    SECTION_HEADER_SZ, TlsDirectory64,
+    IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_FILE_DLL, ImageImportDescriptor, ImageOptionalHeader64,
+    ImageSectionHeader, PE64, TlsDirectory64,
 };
 use crate::pe::image::{ImageLayout, raw_section_data};
 use crate::pe::readers::{read_c_string, read_u64_le as read_u64_le_shared};
+use crate::pe::shared::{
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, ImageHeaders, pe_machine_type,
+};
 
 macro_rules! read_u64_le {
     ($raw:expr, $off:expr) => {
@@ -18,28 +23,28 @@ impl PE64 {
     /// `Machine` field.
     pub fn is_pe64(raw: &[u8]) -> bool {
         matches!(
-            crate::pe::shared::pe_machine_type(raw),
-            Some(crate::pe::shared::IMAGE_FILE_MACHINE_AMD64)
-                | Some(crate::pe::shared::IMAGE_FILE_MACHINE_ARM64)
+            pe_machine_type(raw),
+            Some(IMAGE_FILE_MACHINE_AMD64) | Some(IMAGE_FILE_MACHINE_ARM64)
         )
     }
 
     /// Parse PE metadata from `raw`. Does **not** retain `raw`: the struct keeps
     /// only the parsed headers/sections/imports. The caller owns the bytes and
     /// passes them back to the accessors / `load` that need them.
-    pub fn parse(filename: &str, raw: &[u8]) -> PE64 {
-        let dos = ImageDosHeader::load(raw, 0);
-        let nt = ImageNtHeaders::load(raw, dos.e_lfanew as usize);
-        let fh = ImageFileHeader::load(raw, dos.e_lfanew as usize + 4);
-        let opt = ImageOptionalHeader64::load(raw, dos.e_lfanew as usize + 24);
-        let mut sect: Vec<ImageSectionHeader> = Vec::new();
-
-        let mut off = dos.e_lfanew as usize + 24 + fh.size_of_optional_header as usize;
-        for _ in 0..fh.number_of_sections {
-            let s = ImageSectionHeader::load(raw, off);
-            sect.push(s);
-            off += SECTION_HEADER_SZ;
-        }
+    pub fn parse(filename: &str, raw: &[u8]) -> io::Result<Self> {
+        let ImageHeaders {
+            dos,
+            nt,
+            file: fh,
+            optional,
+            sections: sect,
+        } = ImageHeaders::parse(
+            filename,
+            raw,
+            ImageOptionalHeader64::MAGIC,
+            ImageOptionalHeader64::FIXED_SIZE,
+        )?;
+        let opt = ImageOptionalHeader64::load(optional, 0);
 
         let import_va = opt.data_directory[IMAGE_DIRECTORY_ENTRY_IMPORT].virtual_address;
         let delay_load_va = opt.data_directory[IMAGE_DIRECTORY_ENTRY_DELAY_LOAD].virtual_address;
@@ -88,7 +93,7 @@ impl PE64 {
             }
         }
 
-        PE64 {
+        Ok(Self {
             filename: filename.to_string(),
             dos,
             fh,
@@ -97,8 +102,8 @@ impl PE64 {
             sect_hdr: sect,
             delay_load_dir,
             image_import_descriptor,
-            iat_names: std::collections::HashMap::new(),
-        }
+            iat_names: HashMap::new(),
+        })
     }
 
     pub fn mem_size(&self) -> usize {

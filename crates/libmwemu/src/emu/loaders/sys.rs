@@ -16,13 +16,15 @@
 
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE};
 use goblin::pe::subsystem::IMAGE_SUBSYSTEM_NATIVE;
+use rs_header::elf::Perm;
 use rs_header::elf::relocatable::{RelSection, RelSymbol};
-use rs_header::pe::export_index::build_image_export_index;
+use rs_header::pe::export_index::{ExportTarget, build_image_export_index};
 use rs_header::pe::pe64::PE64;
 use rs_header::pe::readers::{read_c_string, read_u64_le};
 use rs_header::pe::shared::{
     IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, IMAGE_FILE_MACHINE_AMD64,
 };
+use std::{collections::HashSet, fs, path::Path};
 
 use super::format::{FormatLoader, LoadInput, apply_entry_point_override, enter_kernel_init};
 use super::pe::image_regions;
@@ -72,7 +74,9 @@ pub fn is_kernel_driver(raw: &[u8]) -> bool {
     if !PE64::is_pe64(raw) {
         return false;
     }
-    let pe = PE64::parse("", raw);
+    let Ok(pe) = PE64::parse("", raw) else {
+        return false;
+    };
     if pe.fh.machine != IMAGE_FILE_MACHINE_AMD64 || pe.opt.subsystem != IMAGE_SUBSYSTEM_NATIVE {
         return false;
     }
@@ -129,7 +133,7 @@ impl Emu {
     /// Returns the image base. `DriverEntry` is *not* executed; call
     /// [`Emu::run_module_init`] for that.
     pub fn load_sys_driver(&mut self, filename: &str) -> Result<u64, MwemuError> {
-        let raw = std::fs::read(filename)
+        let raw = fs::read(filename)
             .map_err(|e| MwemuError::new(&format!("cannot read {}: {}", filename, e)))?;
         if !PE64::is_pe64(&raw) {
             return Err(MwemuError::new(&format!(
@@ -137,7 +141,8 @@ impl Emu {
                 filename
             )));
         }
-        let image = PE64::parse(filename, &raw);
+        let image =
+            PE64::parse(filename, &raw).map_err(|error| MwemuError::new(&error.to_string()))?;
         if image.fh.machine != IMAGE_FILE_MACHINE_AMD64 {
             return Err(MwemuError::new(&format!(
                 "unsupported driver architecture: machine 0x{:x} (only x64 drivers for now)",
@@ -159,7 +164,7 @@ impl Emu {
             .ok_or_else(|| MwemuError::new("kernel env not present for .sys loading"))?
             .layout
             .module_base;
-        let stem = std::path::Path::new(filename)
+        let stem = Path::new(filename)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "driver".to_string());
@@ -239,7 +244,7 @@ impl Emu {
                 name: s.get_name().trim().to_string(),
                 addr: base + s.virtual_address as u64,
                 size: s.virtual_size.max(s.size_of_raw_data) as u64,
-                perm: rs_header::elf::Perm::from_flags(
+                perm: Perm::from_flags(
                     s.characteristics & IMAGE_SCN_MEM_READ != 0,
                     s.characteristics & IMAGE_SCN_MEM_WRITE != 0,
                     s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0,
@@ -260,7 +265,7 @@ impl Emu {
         {
             for e in &parsed.named_exports {
                 if let Some(Some(target)) = parsed.ordinal_targets.get(e.ordinal_index as usize)
-                    && let rs_header::pe::export_index::ExportTarget::Direct { rva } = target
+                    && let ExportTarget::Direct { rva } = target
                 {
                     symbols.push(RelSymbol {
                         name: e.name.clone(),
@@ -302,8 +307,7 @@ impl Emu {
                 )
                 .ok()
                 .flatten();
-                let have: std::collections::HashSet<String> =
-                    symbols.iter().map(|s| s.name.clone()).collect();
+                let have: HashSet<String> = symbols.iter().map(|s| s.name.clone()).collect();
                 for (_idx, inline_name, sym) in sym_table.iter() {
                     if sym.section_number < 1 || sym.value == 0 {
                         continue;

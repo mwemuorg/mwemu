@@ -2,7 +2,7 @@ use crate::emu64;
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
 use crate::maps::writes::{MemoryWriteCursor, WriteOrigin};
-use crate::serialization::Serialization;
+use crate::tests::helpers::roundtrip_snapshot;
 
 const FIRST: u64 = 0x4000_0000;
 const SECOND: u64 = 0x5000_0000;
@@ -83,7 +83,7 @@ fn clone_and_native_snapshot_preserve_aliases_without_sharing_with_the_source() 
     clone.write_dword(SECOND, 2);
     assert_eq!(clone.read_dword(FIRST + PAGE), Some(2));
     assert_eq!(emu.maps.read_dword(FIRST + PAGE), Some(1));
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let mut restored = roundtrip_snapshot(&emu);
     restored.maps.write_dword(SECOND, 3);
     assert_eq!(restored.maps.read_dword(FIRST + PAGE), Some(3));
     assert_eq!(emu.maps.read_dword(FIRST + PAGE), Some(1));
@@ -245,10 +245,7 @@ fn a_slow_cursor_reports_loss_and_clones_start_new_sessions() {
     assert_eq!(overflow.writes.len(), MemoryWriteCursor::CAPACITY);
     assert_eq!(overflow.writes[0].generation, 2);
 
-    for mut independent in [
-        emu.maps.clone(),
-        Serialization::deserialize(&Serialization::serialize(&emu)).maps,
-    ] {
+    for mut independent in [emu.maps.clone(), roundtrip_snapshot(&emu).maps] {
         assert!(slow.location(&independent, SECOND).is_none());
         let mut cursor = independent.observe_writes();
         assert!(independent.write_byte(SECOND, 3));

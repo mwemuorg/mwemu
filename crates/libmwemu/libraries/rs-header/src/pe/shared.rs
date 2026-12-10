@@ -1,4 +1,4 @@
-use std::str;
+use std::{io, str};
 
 use crate::pe::readers::{read_u16_le as read_u16_le_shared, read_u32_le as read_u32_le_shared};
 
@@ -164,13 +164,15 @@ impl ImageFileHeader {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ImageDataDirectory {
     pub virtual_address: u32,
     pub size: u32,
 }
 
 impl ImageDataDirectory {
+    pub(super) const SIZE: usize = 2 * size_of::<u32>();
+
     pub fn load(raw: &[u8], off: usize) -> ImageDataDirectory {
         ImageDataDirectory {
             virtual_address: read_u32_le!(raw, off),
@@ -546,6 +548,73 @@ impl Section {
     }
 }
 
+pub(super) struct ImageHeaders<'a> {
+    pub dos: ImageDosHeader,
+    pub nt: ImageNtHeaders,
+    pub file: ImageFileHeader,
+    pub optional: &'a [u8],
+    pub sections: Vec<ImageSectionHeader>,
+}
+
+impl<'a> ImageHeaders<'a> {
+    pub fn parse(filename: &str, raw: &'a [u8], magic: u16, fixed_size: usize) -> io::Result<Self> {
+        let invalid = |reason: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid PE '{filename}': {reason}"),
+            )
+        };
+        let dos_bytes = raw
+            .get(..ImageDosHeader::size())
+            .ok_or_else(|| invalid("truncated DOS header"))?;
+        let dos = ImageDosHeader::load(dos_bytes, 0);
+        if dos.e_magic != IMAGE_DOS_SIGNATURE {
+            return Err(invalid("invalid DOS signature"));
+        }
+
+        let (signature, rest) = raw
+            .get(dos.e_lfanew as usize..)
+            .and_then(|bytes| bytes.split_at_checked(size_of::<u32>()))
+            .ok_or_else(|| invalid("truncated NT signature"))?;
+        let nt = ImageNtHeaders::load(signature, 0);
+        if nt.signature != IMAGE_NT_SIGNATURE {
+            return Err(invalid("invalid NT signature"));
+        }
+        let (coff, rest) = rest
+            .split_at_checked(IMAGE_SIZEOF_FILE_HEADER as usize)
+            .ok_or_else(|| invalid("truncated COFF header"))?;
+        let file = ImageFileHeader::load(coff, 0);
+        let (optional, rest) = rest
+            .split_at_checked(file.size_of_optional_header as usize)
+            .ok_or_else(|| invalid("truncated optional header"))?;
+        let directories = optional
+            .get(fixed_size..)
+            .ok_or_else(|| invalid("short optional header"))?;
+        if read_u16_le_shared(optional, 0) != magic {
+            return Err(invalid("wrong optional header magic"));
+        }
+        let count = read_u32_le_shared(optional, fixed_size - size_of::<u32>()) as usize;
+        if count > directories.len() / ImageDataDirectory::SIZE {
+            return Err(invalid("truncated data directory table"));
+        }
+
+        let section_bytes = rest
+            .get(..file.number_of_sections as usize * SECTION_HEADER_SZ)
+            .ok_or_else(|| invalid("truncated section table"))?;
+        let sections = section_bytes
+            .chunks_exact(SECTION_HEADER_SZ)
+            .map(|bytes| ImageSectionHeader::load(bytes, 0))
+            .collect();
+        Ok(Self {
+            dos,
+            nt,
+            file,
+            optional,
+            sections,
+        })
+    }
+}
+
 /// Read the COFF `Machine` field (architecture) from a PE image's bytes, or
 /// `None` if `raw` is not a PE. The value is one of the `IMAGE_FILE_MACHINE_*`
 /// constants. Byte-based, mirroring ELF's `Elf64::elf_machine`.
@@ -560,12 +629,10 @@ pub fn pe_machine_type(raw: &[u8]) -> Option<u16> {
 
     // e_lfanew points to the PE signature (4 bytes) followed by the COFF file
     // header; the Machine field is its first 2 bytes (at e_lfanew + 4).
-    let nt_off = dos.e_lfanew as usize;
-    if nt_off + 6 > raw.len() {
+    let bytes = raw.get(dos.e_lfanew as usize..)?;
+    let (signature, rest) = bytes.split_at_checked(size_of::<u32>())?;
+    if read_u32_le_shared(signature, 0) != IMAGE_NT_SIGNATURE {
         return None;
     }
-    if read_u32_le_shared(raw, nt_off) != IMAGE_NT_SIGNATURE {
-        return None;
-    }
-    Some(read_u16_le_shared(raw, nt_off + 4))
+    Some(u16::from_le_bytes(rest.first_chunk().copied()?))
 }

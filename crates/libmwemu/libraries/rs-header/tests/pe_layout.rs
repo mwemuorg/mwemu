@@ -52,12 +52,14 @@ fn fixture(is_64: bool) -> Fixture {
 fn imports(is_64: bool, raw: &[u8]) -> Vec<String> {
     if is_64 {
         PE64::parse("layout.exe", raw)
+            .expect("valid PE fixture")
             .image_import_descriptor
             .into_iter()
             .map(|d| d.name)
             .collect()
     } else {
         PE32::parse("layout.exe", raw)
+            .expect("valid PE fixture")
             .image_import_descriptor
             .into_iter()
             .map(|d| d.name)
@@ -93,8 +95,8 @@ fn metadata_uses_sector_aligned_raw_offsets() {
 fn section_access_rejects_invalid_indices() {
     let f32 = fixture(false);
     let f64 = fixture(true);
-    let pe32 = PE32::parse("layout.exe", &f32.raw);
-    let pe64 = PE64::parse("layout.exe", &f64.raw);
+    let pe32 = PE32::parse("layout.exe", &f32.raw).expect("valid PE fixture");
+    let pe64 = PE64::parse("layout.exe", &f64.raw).expect("valid PE fixture");
     for index in [1, 2, usize::MAX] {
         assert!(pe32.get_section_ptr(&f32.raw, index).is_empty());
         assert!(pe64.get_section_ptr(&f64.raw, index).is_empty());
@@ -108,9 +110,13 @@ fn named_section_access_uses_available_raw_bytes() {
         write_u32(&mut f.raw, f.sections + 8, u32::MAX);
         f.raw.truncate(RAW + 17);
         let data = if is_64 {
-            PE64::parse("layout.exe", &f.raw).get_section_ptr_by_name(&f.raw, ".data")
+            PE64::parse("layout.exe", &f.raw)
+                .expect("valid PE fixture")
+                .get_section_ptr_by_name(&f.raw, ".data")
         } else {
-            PE32::parse("layout.exe", &f.raw).get_section_ptr_by_name(&f.raw, ".data")
+            PE32::parse("layout.exe", &f.raw)
+                .expect("valid PE fixture")
+                .get_section_ptr_by_name(&f.raw, ".data")
         };
         assert_eq!(data, Some(&f.raw[RAW..]), "is_64={is_64}");
     }
@@ -129,22 +135,28 @@ fn tls_directory_and_callbacks_follow_image_layout() {
             write_u32(&mut f.raw, f.sections + 20, RAW as u32 + 1);
             write_u32(&mut f.raw, f.directories + 9 * 8, directory_rva);
             let callbacks = if is_64 {
-                let base = PE64::parse("tls.exe", &f.raw).opt.image_base;
+                let base = PE64::parse("tls.exe", &f.raw)
+                    .expect("valid PE fixture")
+                    .opt
+                    .image_base;
                 f.raw[directory_off + 24..directory_off + 32]
                     .copy_from_slice(&(base + callbacks_rva as u64).to_le_bytes());
                 f.raw[callbacks_off..callbacks_off + 8]
                     .copy_from_slice(&(base + 0x1234).to_le_bytes());
-                let pe = PE64::parse("tls.exe", &f.raw);
+                let pe = PE64::parse("tls.exe", &f.raw).expect("valid PE fixture");
                 assert_eq!(
                     pe.get_tls_directory(&f.raw).unwrap().tls_callbacks,
                     base + callbacks_rva as u64
                 );
                 (pe.get_tls_callbacks(&f.raw, 0), base + 0x1234)
             } else {
-                let base = PE32::parse("tls.exe", &f.raw).opt.image_base;
+                let base = PE32::parse("tls.exe", &f.raw)
+                    .expect("valid PE fixture")
+                    .opt
+                    .image_base;
                 write_u32(&mut f.raw, directory_off + 12, base + callbacks_rva);
                 write_u32(&mut f.raw, callbacks_off, base + 0x1234);
-                let pe = PE32::parse("tls.exe", &f.raw);
+                let pe = PE32::parse("tls.exe", &f.raw).expect("valid PE fixture");
                 assert_eq!(
                     pe.get_tls_directory(&f.raw).unwrap().tls_callbacks,
                     base + callbacks_rva
@@ -172,12 +184,14 @@ fn invalid_metadata_rvas_do_not_read_dos_header() {
             if is_64 {
                 assert!(
                     PE64::parse("invalid.exe", &f.raw)
+                        .expect("valid PE fixture")
                         .get_tls_directory(&f.raw)
                         .is_none()
                 );
             } else {
                 assert!(
                     PE32::parse("invalid.exe", &f.raw)
+                        .expect("valid PE fixture")
                         .get_tls_directory(&f.raw)
                         .is_none()
                 );
@@ -228,10 +242,10 @@ fn export_names_and_forwarders_follow_image_layout() {
             f.raw[offset + 0x70..offset + 0x70 + 15].copy_from_slice(b"KERNEL32.Sleep\0");
             f.raw[offset + 0x90..offset + 0x96].copy_from_slice(b"Probe\0");
             let index = if is_64 {
-                let pe = PE64::parse("exports.dll", &f.raw);
+                let pe = PE64::parse("exports.dll", &f.raw).expect("valid PE fixture");
                 build_image_export_index(&f.raw, pe.image_layout(), rva, 0x100)
             } else {
-                let pe = PE32::parse("exports.dll", &f.raw);
+                let pe = PE32::parse("exports.dll", &f.raw).expect("valid PE fixture");
                 build_image_export_index(&f.raw, pe.image_layout(), rva, 0x100)
             }
             .unwrap();
@@ -257,7 +271,7 @@ fn ordinal_only_exports_do_not_require_name_tables() {
     write_u32(&mut f.raw, RAW + 20, 1);
     write_u32(&mut f.raw, RAW + 28, SECTION_RVA + 0x40);
     write_u32(&mut f.raw, RAW + 0x40, 0x1500);
-    let pe = PE64::parse("ordinal.dll", &f.raw);
+    let pe = PE64::parse("ordinal.dll", &f.raw).expect("valid PE fixture");
     let index = build_image_export_index(&f.raw, pe.image_layout(), SECTION_RVA, 0x100).unwrap();
     assert_eq!(
         index.ordinal_targets,
@@ -312,9 +326,13 @@ fn resource(is64: bool, raw: &[u8], named: bool) -> Option<(u64, usize)> {
         (Some(RESOURCE_TYPE), Some(RESOURCE_NAME), None, None)
     };
     if is64 {
-        PE64::parse("resource.exe", raw).get_resource(raw, type_id, name_id, type_name, name)
+        PE64::parse("resource.exe", raw)
+            .ok()?
+            .get_resource(raw, type_id, name_id, type_name, name)
     } else {
-        PE32::parse("resource.exe", raw).get_resource(raw, type_id, name_id, type_name, name)
+        PE32::parse("resource.exe", raw)
+            .ok()?
+            .get_resource(raw, type_id, name_id, type_name, name)
     }
 }
 

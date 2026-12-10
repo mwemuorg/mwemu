@@ -2,9 +2,11 @@
 
 Current status:
 
-- Native `dump_to_file` / `load_from_file` works for x86/x86_64/AArch64 with dedicated roundtrip coverage.
+- Native `dump_to_file` / `load` works for x86/x86_64/AArch64 with dedicated roundtrip coverage.
 - Minidump `dump_to_minidump` / `load_from_minidump` works for x86/x86_64/AArch64.
 - All previously-ignored AArch64 serialization and minidump tests are enabled and passing.
+
+In Rust, `Serialization::load` detects the file format. Use `Serialization::deserialize` for native bytes or `Serialization::load_from_minidump` to require a minidump. Each returns `io::Result<Emu>`. To write native bytes, use `Serialization::serialize(&emu)?`. Encoding failures propagate through `dump_to_file` and `dump`.
 
 ## Native snapshot compatibility
 
@@ -19,7 +21,7 @@ Add guest state to the existing unstable layout and cover it with a round-trip t
 - [x] Refactor `SerializableEmu` flattened current-thread state so it is not hard-wired to x86 registers/flags/FPU.
 - [x] Refactor instruction/decode serialization so `ArchState::X86` and `ArchState::AArch64` can both be represented and restored.
 - [x] Make `SerializableEmu::from(&Emu)` stop using x86-only accessors on AArch64.
-- [x] Make `From<SerializableEmu> for Emu` restore AArch64 thread state and `arch_state` structurally.
+- [x] Make `TryFrom<SerializableEmu> for Emu` restore AArch64 thread state and `arch_state` structurally.
 - [x] Investigate and fix the current stack overflow in `test_aarch64_native_serialization_fixture_roundtrip`.
 - [x] Replace the placeholder serialization smoke test with real native roundtrip coverage.
 - [x] Unignore `test_aarch64_native_serialization_fixture_roundtrip`.

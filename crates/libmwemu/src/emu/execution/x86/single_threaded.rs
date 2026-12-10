@@ -1,4 +1,6 @@
+use crate::winapi::winapi64::kernel32;
 use crate::windows::constants::memory::*;
+use std::hint::cold_path;
 use std::io::Write as _;
 use std::sync::atomic;
 
@@ -6,15 +8,16 @@ use ahash::AHashMap;
 use iced_x86::Instruction;
 
 use crate::debug::console::Console;
+use crate::emu::console::BreakpointAction;
 use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::emu::execution::x86::decode::ensure_instruction_cache_populated_x86;
 use crate::engine;
 use crate::err::MwemuError;
-use crate::serialization;
+use crate::serialization::Serialization;
 use crate::syscall::windows::syscall64::memory as win_syscall64_memory;
 use crate::utils::helpers::unlikely;
 
-use super::Emu;
+use super::{Emu, assert_x86_arch};
 
 impl Emu {
     /// Emulate a single step from the current point (single-threaded implementation).
@@ -32,7 +35,7 @@ impl Emu {
         note = "Use step() instead, which automatically handles threading and ISA selection"
     )]
     pub fn step_single_threaded(&mut self) -> bool {
-        super::assert_x86_arch(self, "step_single_threaded");
+        assert_x86_arch(self, "step_single_threaded");
         if self.execution_stopped() {
             return false;
         }
@@ -45,14 +48,12 @@ impl Emu {
 
             if self.cfg.dump_on_exit
                 && let Some(ref fname) = self.cfg.dump_filename
-                && let Err(e) = serialization::Serialization::dump(self, fname)
+                && let Err(e) = Serialization::dump(self, fname)
             {
                 log::error!("dump failed: {e}");
             }
 
-            if self.cfg.trace_regs
-                && let Some(ref mut tf) = self.trace_file
-            {
+            if let Some(ref mut tf) = self.trace_file {
                 let _ = tf.flush();
             }
 
@@ -142,7 +143,7 @@ impl Emu {
     /// WinAPI shims, `RtlRaiseStatus` handling, and `ntdll_heap_list_walk_fixup`.
     /// Panics if the configured architecture is AArch64.
     pub fn run_single_threaded_x86(&mut self, end_addr: Option<u64>) -> Result<u64, MwemuError> {
-        super::assert_x86_arch(self, "run_single_threaded_x86");
+        assert_x86_arch(self, "run_single_threaded_x86");
 
         self.check_execution_stop()?;
         if self.process_terminated {
@@ -159,14 +160,11 @@ impl Emu {
             || self.cfg.timeout_secs.is_some()
             || self.cfg.max_faults.is_some();
         let has_verbose_control = self.cfg.verbose_at.is_some() || self.cfg.verbose_start != 0;
-        let has_pre_trace = self.cfg.trace_regs
+        let has_pre_trace = self.trace_file.is_some()
             || self.cfg.trace_reg
             || self.cfg.trace_flags
             || self.cfg.trace_string;
-        let has_execution_breakpoints = self.exp != u64::MAX
-            || self.cfg.console2
-            || !self.bp.addr.is_empty()
-            || !self.bp.instruction.is_empty();
+        let has_execution_breakpoints = self.has_execution_breakpoints();
 
         let mut looped: AHashMap<u64, u64> = AHashMap::new();
         let mut prev_addr: u64 = 0;
@@ -191,7 +189,7 @@ impl Emu {
 
                 // A host-call return target need not contain executable bytes.
                 if let Some(limit_pc) = self.reached_outer_run_limit(pc, end_addr) {
-                    std::hint::cold_path();
+                    cold_path();
                     return Ok(limit_pc);
                 }
 
@@ -248,14 +246,17 @@ impl Emu {
                         if unlikely(end_addr.is_some_and(|end_addr| end_addr == addr))
                             || unlikely(self.max_pos.is_some_and(|max_pos| self.pos >= max_pos))
                         {
-                            std::hint::cold_path();
+                            cold_path();
                             return Ok(self.pc());
                         }
                     }
-                    // saves two unconditional `Option` writes per instruction on
-                    // the hot path. `clear_last_decoded_instruction_if_present`
-                    // preserves the no-observer invariant that the final slot is
-                    // empty (covered by test_run_no_observer_leaves_last_decoded_empty).
+                    if has_execution_breakpoints {
+                        match self.check_execution_breakpoint(addr) {
+                            BreakpointAction::Execute => {}
+                            BreakpointAction::Pause => return Ok(self.pc()),
+                            BreakpointAction::Refetch => break,
+                        }
+                    }
                     if self.last_decoded.is_some() {
                         self.clear_last_decoded_instruction();
                     }
@@ -298,14 +299,12 @@ impl Emu {
 
                         if self.cfg.dump_on_exit
                             && let Some(ref fname) = self.cfg.dump_filename
-                            && let Err(e) = serialization::Serialization::dump(self, fname)
+                            && let Err(e) = Serialization::dump(self, fname)
                         {
                             log::error!("dump failed: {e}");
                         }
 
-                        if self.cfg.trace_regs
-                            && let Some(ref mut tf) = self.trace_file
-                        {
+                        if let Some(ref mut tf) = self.trace_file {
                             let _ = tf.flush();
                         }
 
@@ -329,7 +328,7 @@ impl Emu {
                     if self.cfg.emulate_winapi && pc >= 0x7ff000000000 {
                         let shims = self.shim_table();
                         if shims.lla != 0 && pc == shims.lla {
-                            crate::winapi::winapi64::kernel32::LoadLibraryA(self);
+                            kernel32::LoadLibraryA(self);
                             let ret_addr = self.stack_pop64(false).unwrap_or(0);
                             if self.cfg.verbose >= 1 {
                                 log::trace!(
@@ -352,7 +351,7 @@ impl Emu {
                         if (shims.lpa != 0 && pc == shims.lpa)
                             || (shims.lpa2 != 0 && pc == shims.lpa2)
                         {
-                            crate::winapi::winapi64::kernel32::GetProcAddress(self);
+                            kernel32::GetProcAddress(self);
                             if self.cfg.verbose >= 1 {
                                 log::trace!(
                                     "** {} kernelbase!GetProcAddress(ForCaller) shim → rax=0x{:x} pc=0x{:x}",
@@ -416,49 +415,9 @@ impl Emu {
                             self.regs().rsp,
                         );
                         self.process_terminated = true;
-                        self.is_running
-                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                        self.is_running.store(0, atomic::Ordering::Relaxed);
                         self.force_break = true;
                         return Ok(self.pc());
-                    }
-
-                    // --- Breakpoints ---
-                    if has_execution_breakpoints
-                        && ((self.exp != u64::MAX && self.exp == self.pos)
-                            || self.bp.is_bp_instruction(self.pos)
-                            || self.bp.is_bp(addr)
-                            || (self.cfg.console2 && self.cfg.console_addr == addr))
-                    {
-                        if self.running_script {
-                            return Ok(self.pc());
-                        }
-
-                        self.cfg.console2 = false;
-                        if self.cfg.verbose >= 2 {
-                            let output = decoded
-                                .as_ref()
-                                .map(|d| self.format_instruction(d))
-                                .unwrap_or_default();
-                            log::trace!("-------");
-                            log::trace!("{} 0x{:x}: {}", self.pos, addr, output);
-                        }
-                        let rip_before_console = self.pc();
-                        Console::spawn_console(self);
-                        if self.process_terminated {
-                            return Ok(self.pc());
-                        }
-                        if self.force_break {
-                            self.force_break = false;
-                            break;
-                        }
-                        // If the console single-stepped (`enter`/`n` runs
-                        // `emu.step()`), the instruction decoded above has
-                        // already executed and `rip` moved on. Re-fetch from the
-                        // new PC instead of falling through to `emulate` below —
-                        // otherwise that stale instruction runs a second time.
-                        if self.pc() != rip_before_console {
-                            break;
-                        }
                     }
 
                     // --- Loop detection (skip during REP) ---

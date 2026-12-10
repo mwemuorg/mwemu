@@ -6,6 +6,7 @@ use crate::syscall::windows::syscall64::wnf::WnfSubscriptions;
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io;
 use std::time::Duration;
 
 use crate::api::unix::{ApiState, MemoryFault};
@@ -52,9 +53,11 @@ impl From<&Emu> for NativeSnapshotV3 {
     }
 }
 
-impl From<NativeSnapshotV3> for Emu {
-    fn from(snapshot: NativeSnapshotV3) -> Self {
-        let mut emu: Emu = snapshot.emulator.into();
+impl TryFrom<NativeSnapshotV3> for Emu {
+    type Error = io::Error;
+
+    fn try_from(snapshot: NativeSnapshotV3) -> io::Result<Self> {
+        let mut emu: Emu = snapshot.emulator.try_into()?;
         emu.heap_arenas = snapshot
             .heaps
             .iter()
@@ -67,7 +70,7 @@ impl From<NativeSnapshotV3> for Emu {
                 kernel.heap = heap;
             }
         }
-        emu
+        Ok(emu)
     }
 }
 
@@ -86,11 +89,13 @@ impl From<&Emu> for NativeSnapshotV4 {
     }
 }
 
-impl From<NativeSnapshotV4> for Emu {
-    fn from(snapshot: NativeSnapshotV4) -> Self {
-        let mut emu: Emu = snapshot.state.into();
+impl TryFrom<NativeSnapshotV4> for Emu {
+    type Error = io::Error;
+
+    fn try_from(snapshot: NativeSnapshotV4) -> io::Result<Self> {
+        let mut emu: Emu = snapshot.state.try_into()?;
         emu.api_policy = snapshot.policy;
-        emu
+        Ok(emu)
     }
 }
 
@@ -109,11 +114,13 @@ impl From<&Emu> for NativeSnapshotV5 {
     }
 }
 
-impl From<NativeSnapshotV5> for Emu {
-    fn from(snapshot: NativeSnapshotV5) -> Self {
-        let mut emu: Emu = snapshot.state.into();
+impl TryFrom<NativeSnapshotV5> for Emu {
+    type Error = io::Error;
+
+    fn try_from(snapshot: NativeSnapshotV5) -> io::Result<Self> {
+        let mut emu: Emu = snapshot.state.try_into()?;
         emu.unix_api = snapshot.unix_api;
-        emu
+        Ok(emu)
     }
 }
 
@@ -237,9 +244,11 @@ impl From<&Emu> for NativeSnapshotUnstable {
     }
 }
 
-impl From<NativeSnapshotUnstable> for Emu {
-    fn from(snapshot: NativeSnapshotUnstable) -> Self {
-        let mut emu: Emu = snapshot.state.into();
+impl TryFrom<NativeSnapshotUnstable> for Emu {
+    type Error = io::Error;
+
+    fn try_from(snapshot: NativeSnapshotUnstable) -> io::Result<Self> {
+        let mut emu: Emu = snapshot.state.try_into()?;
         for (thread, saved) in emu.threads.iter_mut().zip(snapshot.threads) {
             thread.signal_stack = saved.signal_stack;
             thread.linux_tls32 = saved.linux_tls32;
@@ -295,6 +304,6 @@ impl From<NativeSnapshotUnstable> for Emu {
         emu.wnf_subscriptions = snapshot.wnf_subscriptions;
         emu.gdi_cookie = snapshot.gdi_cookie;
         emu.console_cursor = snapshot.console_cursor;
-        emu
+        Ok(emu)
     }
 }

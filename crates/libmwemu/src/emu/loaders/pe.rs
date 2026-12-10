@@ -3,6 +3,7 @@ mod placement;
 use self::placement::{GuestImageBase, ImageRole};
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE};
 use std::fmt;
+use std::fs;
 
 use crate::api::windows::export_index::{ModuleExportIndex, normalize_module_name};
 use crate::emu::Emu;
@@ -82,7 +83,7 @@ pub struct MappedPe64 {
 
 impl Emu {
     fn read_pe_raw(filename: &str) -> Result<Vec<u8>, MwemuError> {
-        std::fs::read(filename)
+        fs::read(filename)
             .map_err(|error| MwemuError::new(&format!("cannot read PE file '{filename}': {error}")))
     }
 
@@ -194,7 +195,8 @@ impl Emu {
         if !PE32::is_pe32(&raw) {
             return Err(MwemuError::new(&format!("'{filename}' is not a PE32 image")).into());
         }
-        let pe32 = PE32::parse(filename, &raw);
+        let pe32 = PE32::parse(filename, &raw)
+            .map_err(|error| PeLoadError::new(ERROR_BAD_EXE_FORMAT, error.to_string()))?;
         let mut image_span = pe32.image_layout().mapped_size();
         let is_reflective = role != ImageRole::GuestDll
             && raw
@@ -352,7 +354,8 @@ impl Emu {
         if !PE64::is_pe64(&raw) {
             return Err(MwemuError::new(&format!("'{filename}' is not a PE64 image")).into());
         }
-        let image = PE64::parse(filename, &raw);
+        let image = PE64::parse(filename, &raw)
+            .map_err(|error| PeLoadError::new(ERROR_BAD_EXE_FORMAT, error.to_string()))?;
         let image_span = image.image_layout().mapped_size();
         let base = if force_base != 0 {
             force_base

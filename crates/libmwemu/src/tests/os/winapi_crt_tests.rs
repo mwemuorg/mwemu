@@ -4,8 +4,8 @@ use itertools::iproduct;
 
 use crate::ApiMode;
 use crate::emu::Emu;
-use crate::serialization::Serialization;
-use crate::tests::helpers;
+
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::threading::scheduler::ThreadScheduler;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::environment_store::Encoding;
@@ -535,7 +535,7 @@ fn crt_errno_and_random_state_follow_runtime_thread_and_snapshot() {
             call_crt(&mut emu, library, "_set_errno", &[59]);
             child_errno.push(address);
         }
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         for (thread, addresses, error) in [(0, parent_errno, EINVAL as u32), (1, child_errno, 59)] {
             assert!(ThreadScheduler::switch_to_thread(&mut emu, thread));
             for (library, address) in CRT_LIBRARIES.into_iter().zip(addresses) {
@@ -831,7 +831,7 @@ fn crt_environment_initialization_preserves_pointer_layers_and_runtime_copies() 
         assert_eq!(emu.maps.read_string(updated), "new");
         assert_eq!(emu.maps.read_string(separate), "old");
         assert_ne!(read_pointer(&emu, pointers[0].1), Some(pointers[0].0));
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         for (library, (initial, cell)) in CRT_LIBRARIES.into_iter().zip(pointers) {
             assert_eq!(
                 call_crt(&mut emu, library, "_get_initial_narrow_environment", &[]),
@@ -1062,7 +1062,7 @@ fn crt_startup_arguments_keep_native_pointer_layers_and_snapshot_state() {
             assert_eq!(emu.get_last_error(), ERROR_MARKER);
         }
         assert_ne!(saved[0].2, saved[2].2);
-        emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        emu = roundtrip_snapshot(&emu);
         for (library, api, cell) in saved {
             assert_eq!(call_crt(&mut emu, library, api, &[]), cell);
         }

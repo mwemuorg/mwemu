@@ -1,7 +1,8 @@
 use crate::api::windows::common::{crypto_state::CryptoStore, ntdll as ntdll_common};
+use crate::emu::Emu;
 use crate::emu64;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::winapi::common::memory::read_pointer;
 use crate::winapi::winapi64;
 use crate::windows::constants::crypto::*;
@@ -1724,7 +1725,6 @@ fn csp_plaintext_blob_and_duplicated_key_preserve_material_on_both_guests() {
 
 #[test]
 fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
-    use crate::serialization::Serialization;
     use crate::winapi::common::memory;
     use crate::windows::constants::errors::{STATUS_INVALID_HANDLE, STATUS_SUCCESS};
 
@@ -1763,8 +1763,8 @@ fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
             STATUS_INVALID_HANDLE
         );
 
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&original));
-        let digest = |emu: &mut crate::Emu, tail: u8| {
+        let mut restored = roundtrip_snapshot(&original);
+        let digest = |emu: &mut Emu, tail: u8| {
             emu.maps.write_byte(buffer, tail);
             assert_eq!(
                 call(emu, dll, "BCryptHashData", &[hash, buffer, 1, 0]),
@@ -1783,7 +1783,6 @@ fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
 
 #[test]
 fn certificate_stores_and_csp_providers_belong_to_the_restored_guest() {
-    use crate::serialization::Serialization;
     use crate::winapi::common::memory;
 
     let (mut original, buffer) = helpers::prepare_winapi(false);
@@ -1822,7 +1821,7 @@ fn certificate_stores_and_csp_providers_belong_to_the_restored_guest() {
         1
     );
     let key = memory::read_pointer(&original, buffer).unwrap();
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&original));
+    let mut restored = roundtrip_snapshot(&original);
 
     for (dll, api, args) in [
         ("crypt32.dll", "CertCloseStore", &[store, 0][..]),

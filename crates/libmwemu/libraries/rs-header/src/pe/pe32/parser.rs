@@ -1,13 +1,16 @@
+use std::collections::HashMap;
+use std::io;
+
 use super::{
     DelayLoadDirectory, IMAGE_DIRECTORY_ENTRY_DELAY_LOAD, IMAGE_DIRECTORY_ENTRY_IMPORT,
-    IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_FILE_DLL, ImageDosHeader, ImageFileHeader,
-    ImageImportDescriptor, ImageNtHeaders, ImageOptionalHeader, ImageSectionHeader, PE32,
-    SECTION_HEADER_SZ, TlsDirectory32,
+    IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_FILE_DLL, ImageImportDescriptor, ImageOptionalHeader,
+    ImageSectionHeader, PE32, TlsDirectory32,
 };
 use crate::pe::image::{ImageLayout, raw_section_data};
 use crate::pe::readers::{
     read_c_string, read_c_string_with_max, read_u32_le as read_u32_le_shared,
 };
+use crate::pe::shared::{IMAGE_FILE_MACHINE_I386, ImageHeaders, pe_machine_type};
 
 macro_rules! read_u32_le {
     ($raw:expr, $off:expr) => {
@@ -18,7 +21,7 @@ macro_rules! read_u32_le {
 impl PE32 {
     /// True if `raw` is a 32-bit (x86) PE image, by its COFF `Machine` field.
     pub fn is_pe32(raw: &[u8]) -> bool {
-        crate::pe::shared::pe_machine_type(raw) == Some(crate::pe::shared::IMAGE_FILE_MACHINE_I386)
+        pe_machine_type(raw) == Some(IMAGE_FILE_MACHINE_I386)
     }
 
     pub fn read_string(raw: &[u8], off: usize) -> String {
@@ -30,19 +33,20 @@ impl PE32 {
     }
 
     /// Parse PE32 metadata from `raw`. Does **not** retain `raw`.
-    pub fn parse(filename: &str, raw: &[u8]) -> PE32 {
-        let dos = ImageDosHeader::load(raw, 0);
-        let nt = ImageNtHeaders::load(raw, dos.e_lfanew as usize);
-        let fh = ImageFileHeader::load(raw, dos.e_lfanew as usize + 4);
-        let opt = ImageOptionalHeader::load(raw, dos.e_lfanew as usize + 24);
-        let mut sect: Vec<ImageSectionHeader> = Vec::new();
-
-        let mut off = dos.e_lfanew as usize + 24 + fh.size_of_optional_header as usize;
-        for _ in 0..fh.number_of_sections {
-            let s = ImageSectionHeader::load(raw, off);
-            sect.push(s);
-            off += SECTION_HEADER_SZ;
-        }
+    pub fn parse(filename: &str, raw: &[u8]) -> io::Result<Self> {
+        let ImageHeaders {
+            dos,
+            nt,
+            file: fh,
+            optional,
+            sections: sect,
+        } = ImageHeaders::parse(
+            filename,
+            raw,
+            ImageOptionalHeader::MAGIC,
+            ImageOptionalHeader::FIXED_SIZE,
+        )?;
+        let opt = ImageOptionalHeader::load(optional, 0);
 
         let import_va = opt.data_directory[IMAGE_DIRECTORY_ENTRY_IMPORT].virtual_address;
         let delay_load_va = opt.data_directory[IMAGE_DIRECTORY_ENTRY_DELAY_LOAD].virtual_address;
@@ -91,7 +95,7 @@ impl PE32 {
             }
         }
 
-        PE32 {
+        Ok(Self {
             filename: filename.to_string(),
             dos,
             fh,
@@ -100,8 +104,8 @@ impl PE32 {
             sect_hdr: sect,
             delay_load_dir,
             image_import_descriptor,
-            iat_names: std::collections::HashMap::new(),
-        }
+            iat_names: HashMap::new(),
+        })
     }
 
     pub fn get_filename(&self) -> String {

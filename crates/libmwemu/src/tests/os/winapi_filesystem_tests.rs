@@ -10,6 +10,7 @@ use crate::emu::object_handle::FileHandle;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{
     self, call_winapi_export as call, file_system_root, prepare_winapi as prepare,
+    roundtrip_snapshot,
 };
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::policy::ApiMode;
@@ -2981,9 +2982,7 @@ fn local_named_pipe_and_mailslot_clients_open_through_create_file() {
                 assert_eq!(call(&mut emu, k, "ConnectNamedPipe", &[server, 0]), 0);
                 assert_eq!(emu.get_last_error(), ERROR_PIPE_CONNECTED);
             }
-            let mut restored = crate::serialization::Serialization::deserialize(
-                &crate::serialization::Serialization::serialize(&emu),
-            );
+            let mut restored = roundtrip_snapshot(&emu);
             assert_eq!(
                 call(&mut restored, kb, "ReadFile", &[server, buf, 8, count, 0]),
                 1

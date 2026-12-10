@@ -31,9 +31,15 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{io, ptr, slice};
 
+use libmwemu::arch::{Arch, OperatingSystem};
+use libmwemu::console::Console;
 use libmwemu::emu::Emu as InnerEmu;
 use libmwemu::maps::mem64::Permission;
+use libmwemu::serialization::Serialization;
+use libmwemu::{emu_aarch64, emu32, emu64};
 
 /// Opaque handle to an emulator instance. Treat as `void*`; never dereference.
 pub struct MwemuEmu {
@@ -80,7 +86,7 @@ fn clear_error() {
 pub extern "C" fn mwemu_last_error() -> *const c_char {
     LAST_ERROR.with(|e| match &*e.borrow() {
         Some(c) => c.as_ptr(),
-        None => std::ptr::null(),
+        None => ptr::null(),
     })
 }
 
@@ -120,7 +126,13 @@ macro_rules! cstr {
 fn ret_string(s: String) -> *mut c_char {
     match CString::new(s) {
         Ok(c) => c.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn set_output_len(out_len: *mut usize, len: usize) {
+    if !out_len.is_null() {
+        unsafe { *out_len = len };
     }
 }
 
@@ -128,11 +140,9 @@ fn ret_string(s: String) -> *mut c_char {
 fn ret_bytes(v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
     let boxed = v.into_boxed_slice();
     let len = boxed.len();
-    if !out_len.is_null() {
-        unsafe { *out_len = len };
-    }
+    set_output_len(out_len, len);
     if len == 0 {
-        return std::ptr::null_mut();
+        return ptr::null_mut();
     }
     Box::into_raw(boxed) as *mut u8
 }
@@ -141,11 +151,9 @@ fn ret_bytes(v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
 fn ret_u64s(v: Vec<u64>, out_count: *mut usize) -> *mut u64 {
     let boxed = v.into_boxed_slice();
     let len = boxed.len();
-    if !out_count.is_null() {
-        unsafe { *out_count = len };
-    }
+    set_output_len(out_count, len);
     if len == 0 {
-        return std::ptr::null_mut();
+        return ptr::null_mut();
     }
     Box::into_raw(boxed) as *mut u64
 }
@@ -154,7 +162,7 @@ unsafe fn slice_u8<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 {
         &[]
     } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }
+        unsafe { slice::from_raw_parts(ptr, len) }
     }
 }
 
@@ -177,21 +185,21 @@ fn fresh(mut inner: InnerEmu) -> *mut MwemuEmu {
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_init32() -> *mut MwemuEmu {
     clear_error();
-    fresh(libmwemu::emu32())
+    fresh(emu32())
 }
 
 /// Create a 64-bit x86-64 emulator. Free with `mwemu_free_emu`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_init64() -> *mut MwemuEmu {
     clear_error();
-    fresh(libmwemu::emu64())
+    fresh(emu64())
 }
 
 /// Create an AArch64 (ARM64) emulator. Free with `mwemu_free_emu`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_init_aarch64() -> *mut MwemuEmu {
     clear_error();
-    fresh(libmwemu::emu_aarch64())
+    fresh(emu_aarch64())
 }
 
 /// Destroy an emulator created by any `mwemu_init*` / load function.
@@ -212,17 +220,21 @@ pub extern "C" fn mwemu_version() -> *mut c_char {
 // Deserialization constructors (panic-contained: untrusted blobs).
 // ---------------------------------------------------------------------------
 
-fn catch_load<F: FnOnce() -> InnerEmu>(what: &str, f: F) -> *mut MwemuEmu {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(inner) => {
+fn catch_load<F: FnOnce() -> io::Result<InnerEmu>>(what: &str, f: F) -> *mut MwemuEmu {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(inner)) => {
             clear_error();
             boxed(inner)
+        }
+        Ok(Err(error)) => {
+            set_error(format!("failed to {what}: {error}"));
+            ptr::null_mut()
         }
         Err(_) => {
             set_error(format!(
                 "failed to {what}: input is corrupt, truncated, or malformed"
             ));
-            std::ptr::null_mut()
+            ptr::null_mut()
         }
     }
 }
@@ -231,37 +243,32 @@ fn catch_load<F: FnOnce() -> InnerEmu>(what: &str, f: F) -> *mut MwemuEmu {
 /// Returns NULL on a corrupt/invalid blob (check `mwemu_last_error`).
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_deserialize(data: *const u8, len: usize) -> *mut MwemuEmu {
-    let bytes = unsafe { slice_u8(data, len) }.to_vec();
+    let bytes = unsafe { slice_u8(data, len) };
     catch_load("deserialize emulator state", || {
-        libmwemu::serialization::Serialization::deserialize(&bytes)
+        Serialization::deserialize(bytes)
     })
 }
 
 /// Rebuild an emulator from a minidump file. Returns NULL on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_load_from_minidump(filename: *const c_char) -> *mut MwemuEmu {
-    let f = cstr!(filename, std::ptr::null_mut()).to_string();
+    let f = cstr!(filename, ptr::null_mut()).to_string();
     catch_load("load emulator state from minidump", || {
-        libmwemu::serialization::Serialization::load_from_minidump(&f)
+        Serialization::load_from_minidump(&f)
     })
 }
 
 /// Rebuild an emulator from a state file written by `mwemu_dump_to_file`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_load_from_file(filename: *const c_char) -> *mut MwemuEmu {
-    let f = cstr!(filename, std::ptr::null_mut()).to_string();
-    catch_load("load emulator state from file", || {
-        libmwemu::serialization::Serialization::load_from_file(&f)
-    })
+    mwemu_load(filename)
 }
 
 /// Rebuild an emulator from a state file written by `mwemu_dump`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_load(filename: *const c_char) -> *mut MwemuEmu {
-    let f = cstr!(filename, std::ptr::null_mut()).to_string();
-    catch_load("load emulator state", || {
-        libmwemu::serialization::Serialization::load(&f)
-    })
+    let f = cstr!(filename, ptr::null_mut()).to_string();
+    catch_load("load emulator state", || Serialization::load(&f))
 }
 
 // ---------------------------------------------------------------------------
@@ -272,12 +279,12 @@ pub extern "C" fn mwemu_load(filename: *const c_char) -> *mut MwemuEmu {
 /// Returns NULL if no instruction has been decoded yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_prev_mnemonic(emu: *mut MwemuEmu) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     match e.last_decoded {
         Some(d) => ret_string(e.format_instruction(&d)),
         None => {
             set_error("no instruction decoded yet");
-            std::ptr::null_mut()
+            ptr::null_mut()
         }
     }
 }
@@ -307,21 +314,21 @@ pub extern "C" fn mwemu_is_32bits(emu: *mut MwemuEmu) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_set_64bits(emu: *mut MwemuEmu) {
     let e = emu!(emu, ());
-    e.cfg.arch = libmwemu::arch::Arch::X86_64;
+    e.cfg.arch = Arch::X86_64;
 }
 
 /// Switch to 32-bit x86 mode.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_set_32bits(emu: *mut MwemuEmu) {
     let e = emu!(emu, ());
-    e.cfg.arch = libmwemu::arch::Arch::X86;
+    e.cfg.arch = Arch::X86;
 }
 
 /// Switch to AArch64 mode.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_set_aarch64(emu: *mut MwemuEmu) {
     let e = emu!(emu, ());
-    e.cfg.arch = libmwemu::arch::Arch::Aarch64;
+    e.cfg.arch = Arch::Aarch64;
 }
 
 /// Change the LDR-entry base address of a loaded module.
@@ -339,7 +346,7 @@ pub extern "C" fn mwemu_update_ldr_entry_base(
 /// Resolve an API address to its name. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_api_addr_to_name(emu: *mut MwemuEmu, addr: u64) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_string(e.api_addr_to_name(addr))
 }
 
@@ -588,7 +595,7 @@ pub extern "C" fn mwemu_spawn_console_at_addr(emu: *mut MwemuEmu, addr: u64) {
 pub extern "C" fn mwemu_spawn_console(emu: *mut MwemuEmu) {
     let e = emu!(emu, ());
     e.cfg.console_enabled = true;
-    libmwemu::console::Console::spawn_console(e);
+    Console::spawn_console(e);
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,7 +1111,7 @@ pub extern "C" fn mwemu_call32(
     let args: Vec<u32> = if params.is_null() || nparams == 0 {
         Vec::new()
     } else {
-        unsafe { std::slice::from_raw_parts(params, nparams) }.to_vec()
+        unsafe { slice::from_raw_parts(params, nparams) }.to_vec()
     };
     match e.call32(address, &args) {
         Ok(v) => {
@@ -1133,7 +1140,7 @@ pub extern "C" fn mwemu_call64(
     let args: Vec<u64> = if params.is_null() || nparams == 0 {
         Vec::new()
     } else {
-        unsafe { std::slice::from_raw_parts(params, nparams) }.to_vec()
+        unsafe { slice::from_raw_parts(params, nparams) }.to_vec()
     };
     match e.call64(address, &args) {
         Ok(v) => {
@@ -1162,7 +1169,7 @@ pub extern "C" fn mwemu_linux_call64(
     let args: Vec<u64> = if params.is_null() || nparams == 0 {
         Vec::new()
     } else {
-        unsafe { std::slice::from_raw_parts(params, nparams) }.to_vec()
+        unsafe { slice::from_raw_parts(params, nparams) }.to_vec()
     };
     match e.linux_call64(address, &args) {
         Ok(v) => {
@@ -1181,7 +1188,7 @@ pub extern "C" fn mwemu_linux_call64(
 /// Disassemble `amount` instructions at `addr`. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_disassemble(emu: *mut MwemuEmu, addr: u64, amount: u32) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_string(e.disassemble(addr, amount))
 }
 
@@ -1383,7 +1390,7 @@ pub extern "C" fn mwemu_read_bytes(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     let v = e.maps.read_bytes(addr, len).to_vec();
     ret_bytes(v, out_len)
 }
@@ -1396,7 +1403,7 @@ pub extern "C" fn mwemu_read_mem(emu: *mut MwemuEmu, addr: u64, out: *mut u8, le
         set_error("null output buffer");
         return 0;
     }
-    let dst = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    let dst = unsafe { slice::from_raw_parts_mut(out, len) };
     for (i, b) in dst.iter_mut().enumerate() {
         match e.maps.read_byte(addr + i as u64) {
             Some(v) => *b = v,
@@ -1428,14 +1435,14 @@ pub extern "C" fn mwemu_write_wide_string(emu: *mut MwemuEmu, addr: u64, s: *con
 /// Read an ASCII string from memory. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_read_string(emu: *mut MwemuEmu, addr: u64) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_string(e.maps.read_string(addr))
 }
 
 /// Read a wide (UTF-16) string from memory. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_read_wide_string(emu: *mut MwemuEmu, addr: u64) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_string(e.maps.read_wide_string(addr))
 }
 
@@ -1446,7 +1453,7 @@ pub extern "C" fn mwemu_read_string_of_bytes(
     addr: u64,
     sz: usize,
 ) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_string(e.maps.read_string_of_bytes(addr, sz))
 }
 
@@ -1522,12 +1529,12 @@ pub extern "C" fn mwemu_is_mapped(emu: *mut MwemuEmu, addr: u64) -> i32 {
 /// the address is not allocated.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_addr_name(emu: *mut MwemuEmu, addr: u64) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     match e.maps.get_addr_name(addr) {
         Some(v) => ret_string(v.to_string()),
         None => {
             set_error("address not in an allocated block");
-            std::ptr::null_mut()
+            ptr::null_mut()
         }
     }
 }
@@ -1617,9 +1624,9 @@ pub extern "C" fn mwemu_search_string(
     map_name: *const c_char,
     out_count: *mut usize,
 ) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
-    let k = cstr!(kw, std::ptr::null_mut());
-    let m = cstr!(map_name, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
+    let k = cstr!(kw, ptr::null_mut());
+    let m = cstr!(map_name, ptr::null_mut());
     let v = e.maps.search_string(k, m).unwrap_or_default();
     ret_u64s(v, out_count)
 }
@@ -1632,9 +1639,9 @@ pub extern "C" fn mwemu_search_spaced_bytes(
     map_name: *const c_char,
     out_count: *mut usize,
 ) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
-    let s = cstr!(sbs, std::ptr::null_mut());
-    let m = cstr!(map_name, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
+    let s = cstr!(sbs, ptr::null_mut());
+    let m = cstr!(map_name, ptr::null_mut());
     ret_u64s(e.maps.search_spaced_bytes(s, m), out_count)
 }
 
@@ -1645,8 +1652,8 @@ pub extern "C" fn mwemu_search_spaced_bytes_in_all(
     sbs: *const c_char,
     out_count: *mut usize,
 ) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
-    let s = cstr!(sbs, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
+    let s = cstr!(sbs, ptr::null_mut());
     ret_u64s(e.maps.search_spaced_bytes_in_all(s), out_count)
 }
 
@@ -1683,8 +1690,8 @@ pub extern "C" fn mwemu_search_bytes(
     map_name: *const c_char,
     out_count: *mut usize,
 ) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
-    let m = cstr!(map_name, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
+    let m = cstr!(map_name, ptr::null_mut());
     let bytes = unsafe { slice_u8(data, len) }.to_vec();
     ret_u64s(e.maps.search_bytes(bytes, m), out_count)
 }
@@ -1739,28 +1746,28 @@ pub extern "C" fn mwemu_bp_set_mem_write(emu: *mut MwemuEmu, addr: u64) {
 /// `mwemu_free_u64_buffer`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_bp_get_addr(emu: *mut MwemuEmu, out_count: *mut usize) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_u64s(e.bp.addr.clone(), out_count)
 }
 
 /// Get all instruction-count breakpoints.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_bp_get_inst(emu: *mut MwemuEmu, out_count: *mut usize) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_u64s(e.bp.instruction.clone(), out_count)
 }
 
 /// Get all memory-read breakpoints.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_bp_get_mem_read(emu: *mut MwemuEmu, out_count: *mut usize) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_u64s(e.bp.mem_read_addr.clone(), out_count)
 }
 
 /// Get all memory-write breakpoints.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_bp_get_mem_write(emu: *mut MwemuEmu, out_count: *mut usize) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_u64s(e.bp.mem_write_addr.clone(), out_count)
 }
 
@@ -1773,7 +1780,7 @@ pub extern "C" fn mwemu_bp_get_mem_write(emu: *mut MwemuEmu, out_count: *mut usi
 /// `mwemu_free_u64_buffer` passing `out_count * 2` as the element count.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_call_stack(emu: *mut MwemuEmu, out_count: *mut usize) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     let cs = e.call_stack();
     let mut flat = Vec::with_capacity(cs.len() * 2);
     for (from, to) in cs.iter() {
@@ -1785,7 +1792,7 @@ pub extern "C" fn mwemu_get_call_stack(emu: *mut MwemuEmu, out_count: *mut usize
     }
     let boxed = flat.into_boxed_slice();
     if boxed.is_empty() {
-        return std::ptr::null_mut();
+        return ptr::null_mut();
     }
     Box::into_raw(boxed) as *mut u64
 }
@@ -1801,13 +1808,20 @@ pub extern "C" fn mwemu_enable_threading(emu: *mut MwemuEmu, enable: i32) {
 // Serialization
 // ---------------------------------------------------------------------------
 
-/// Serialize the whole emulator state. Owned buffer (free with
-/// `mwemu_free_buffer`); `out_len` gets the length.
+/// Serialize the emulator state. Free the returned buffer with `mwemu_free_buffer`.
+/// On failure, return NULL and set `mwemu_last_error`. If supplied, `out_len` gets
+/// the buffer length on success or zero on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_serialize(emu: *mut MwemuEmu, out_len: *mut usize) -> *mut u8 {
-    let e = emu!(emu, std::ptr::null_mut());
-    let v = libmwemu::serialization::Serialization::serialize(e);
-    ret_bytes(v, out_len)
+    set_output_len(out_len, 0);
+    let e = emu!(emu, ptr::null_mut());
+    match Serialization::serialize(e) {
+        Ok(bytes) => ret_bytes(bytes, out_len),
+        Err(error) => {
+            set_error(format!("serialize failed: {error}"));
+            ptr::null_mut()
+        }
+    }
 }
 
 /// Serialize the state to a file (load with `mwemu_load_from_file`).
@@ -1815,7 +1829,7 @@ pub extern "C" fn mwemu_serialize(emu: *mut MwemuEmu, out_len: *mut usize) -> *m
 pub extern "C" fn mwemu_dump_to_file(emu: *mut MwemuEmu, filename: *const c_char) {
     let e = emu!(emu, ());
     let f = cstr!(filename, ());
-    if let Err(e) = libmwemu::serialization::Serialization::dump_to_file(e, f) {
+    if let Err(e) = Serialization::dump_to_file(e, f) {
         set_error(format!("dump_to_file failed: {e}"));
     }
 }
@@ -1825,7 +1839,7 @@ pub extern "C" fn mwemu_dump_to_file(emu: *mut MwemuEmu, filename: *const c_char
 pub extern "C" fn mwemu_dump_to_minidump(emu: *mut MwemuEmu, filename: *const c_char) {
     let e = emu!(emu, ());
     let f = cstr!(filename, ());
-    if let Err(e) = libmwemu::serialization::Serialization::dump_to_minidump(e, f) {
+    if let Err(e) = Serialization::dump_to_minidump(e, f) {
         set_error(format!("dump_to_minidump failed: {e}"));
     }
 }
@@ -1835,7 +1849,7 @@ pub extern "C" fn mwemu_dump_to_minidump(emu: *mut MwemuEmu, filename: *const c_
 pub extern "C" fn mwemu_dump(emu: *mut MwemuEmu, filename: *const c_char) {
     let e = emu!(emu, ());
     let f = cstr!(filename, ());
-    if let Err(e) = libmwemu::serialization::Serialization::dump(e, f) {
+    if let Err(e) = Serialization::dump(e, f) {
         set_error(format!("dump failed: {e}"));
     }
 }
@@ -2073,7 +2087,9 @@ pub extern "C" fn mwemu_set_trace_flags(emu: *mut MwemuEmu, value: i32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_open_trace_file(emu: *mut MwemuEmu) {
     let e = emu!(emu, ());
-    e.open_trace_file();
+    if let Err(error) = e.try_open_trace_file() {
+        set_error(error.to_string());
+    }
 }
 
 // String cfg getters (free result with `mwemu_free_string`) and setters.
@@ -2081,7 +2097,7 @@ pub extern "C" fn mwemu_open_trace_file(emu: *mut MwemuEmu) {
 /// Get the module name. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_module_name(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.module_name.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.module_name.clone())
 }
 /// Set the module name.
 #[unsafe(no_mangle)]
@@ -2183,7 +2199,7 @@ pub extern "C" fn mwemu_call_module_symbol(
     let args: Vec<u64> = if params.is_null() || nparams == 0 {
         Vec::new()
     } else {
-        unsafe { std::slice::from_raw_parts(params, nparams) }.to_vec()
+        unsafe { slice::from_raw_parts(params, nparams) }.to_vec()
     };
     match e.call_module_symbol(name, &args) {
         Ok(v) => {
@@ -2213,7 +2229,7 @@ pub extern "C" fn mwemu_kernel_call(
     let args: Vec<u64> = if params.is_null() || nparams == 0 {
         Vec::new()
     } else {
-        unsafe { std::slice::from_raw_parts(params, nparams) }.to_vec()
+        unsafe { slice::from_raw_parts(params, nparams) }.to_vec()
     };
     match e.kernel_call(address, &args) {
         Ok(v) => {
@@ -2240,10 +2256,10 @@ pub extern "C" fn mwemu_kernel_findings_count(emu: *mut MwemuEmu) -> usize {
 /// Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_kernel_finding(emu: *mut MwemuEmu, idx: usize) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     match e.kernel_findings().get(idx) {
         Some(f) => ret_string(f.report()),
-        None => std::ptr::null_mut(),
+        None => ptr::null_mut(),
     }
 }
 
@@ -2307,10 +2323,10 @@ pub extern "C" fn mwemu_kernel_driver_id_table(emu: *mut MwemuEmu, idx: usize) -
 /// Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_kernel_driver_bus(emu: *mut MwemuEmu, idx: usize) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     match e.kernel_registered_drivers().get(idx) {
         Some(d) => ret_string(d.bus.clone()),
-        None => std::ptr::null_mut(),
+        None => ptr::null_mut(),
     }
 }
 
@@ -2318,16 +2334,16 @@ pub extern "C" fn mwemu_kernel_driver_bus(emu: *mut MwemuEmu, idx: usize) -> *mu
 /// symbol). NULL if `idx` is out of range. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_kernel_driver_probe_name(emu: *mut MwemuEmu, idx: usize) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     match e.kernel_registered_drivers().get(idx) {
         Some(d) => ret_string(d.probe_name.clone()),
-        None => std::ptr::null_mut(),
+        None => ptr::null_mut(),
     }
 }
 /// Get the exe name. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_exe_name(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.exe_name.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.exe_name.clone())
 }
 /// Set the exe name.
 #[unsafe(no_mangle)]
@@ -2338,7 +2354,7 @@ pub extern "C" fn mwemu_set_exe_name(emu: *mut MwemuEmu, value: *const c_char) {
 /// Get the user name. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_user_name(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.user_name.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.user_name.clone())
 }
 /// Set the user name.
 #[unsafe(no_mangle)]
@@ -2349,7 +2365,7 @@ pub extern "C" fn mwemu_set_user_name(emu: *mut MwemuEmu, value: *const c_char) 
 /// Get the temp path. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_temp_path(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.temp_path.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.temp_path.clone())
 }
 /// Set the temp path.
 #[unsafe(no_mangle)]
@@ -2360,7 +2376,7 @@ pub extern "C" fn mwemu_set_temp_path(emu: *mut MwemuEmu, value: *const c_char) 
 /// Get the current working directory path. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_cwd_path(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.cwd_path.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.cwd_path.clone())
 }
 /// Set the current working directory path.
 #[unsafe(no_mangle)]
@@ -2371,12 +2387,7 @@ pub extern "C" fn mwemu_set_cwd_path(emu: *mut MwemuEmu, value: *const c_char) {
 /// Get the Windows directory. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_windows_directory(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(
-        emu!(emu, std::ptr::null_mut())
-            .cfg
-            .windows_directory
-            .clone(),
-    )
+    ret_string(emu!(emu, ptr::null_mut()).cfg.windows_directory.clone())
 }
 /// Set the Windows directory.
 #[unsafe(no_mangle)]
@@ -2387,7 +2398,7 @@ pub extern "C" fn mwemu_set_windows_directory(emu: *mut MwemuEmu, value: *const 
 /// Get the System directory. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_system_directory(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.system_directory.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.system_directory.clone())
 }
 /// Set the System directory.
 #[unsafe(no_mangle)]
@@ -2399,7 +2410,7 @@ pub extern "C" fn mwemu_set_system_directory(emu: *mut MwemuEmu, value: *const c
 /// Get the host name. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_host_name(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.host_name.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.host_name.clone())
 }
 /// Set the host name.
 #[unsafe(no_mangle)]
@@ -2415,7 +2426,7 @@ pub extern "C" fn mwemu_set_host_name(emu: *mut MwemuEmu, value: *const c_char) 
 fn opt_string_get(field: &Option<String>) -> *mut c_char {
     match field {
         Some(s) => ret_string(s.clone()),
-        None => std::ptr::null_mut(),
+        None => ptr::null_mut(),
     }
 }
 
@@ -2436,7 +2447,7 @@ fn opt_string_parse(value: *const c_char) -> Option<Option<String>> {
 /// Get the dump filename, or NULL if unset. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_dump_filename(emu: *mut MwemuEmu) -> *mut c_char {
-    opt_string_get(&emu!(emu, std::ptr::null_mut()).cfg.dump_filename)
+    opt_string_get(&emu!(emu, ptr::null_mut()).cfg.dump_filename)
 }
 /// Set the dump filename; a NULL pointer clears it.
 #[unsafe(no_mangle)]
@@ -2449,7 +2460,7 @@ pub extern "C" fn mwemu_set_dump_filename(emu: *mut MwemuEmu, value: *const c_ch
 /// Get the trace filename, or NULL if unset. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_trace_filename(emu: *mut MwemuEmu) -> *mut c_char {
-    opt_string_get(&emu!(emu, std::ptr::null_mut()).cfg.trace_filename)
+    opt_string_get(&emu!(emu, ptr::null_mut()).cfg.trace_filename)
 }
 /// Set the trace filename; a NULL pointer clears it.
 #[unsafe(no_mangle)]
@@ -2501,7 +2512,7 @@ pub extern "C" fn mwemu_set_max_alloc_size(emu: *mut MwemuEmu, value: u64) {
 /// Get the EXE arguments. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_arguments(emu: *mut MwemuEmu) -> *mut c_char {
-    ret_string(emu!(emu, std::ptr::null_mut()).cfg.arguments.clone())
+    ret_string(emu!(emu, ptr::null_mut()).cfg.arguments.clone())
 }
 /// Set the EXE arguments.
 #[unsafe(no_mangle)]
@@ -2581,7 +2592,7 @@ pub extern "C" fn mwemu_disable_shellcode_mode(emu: *mut MwemuEmu) {
 pub extern "C" fn mwemu_set_arch(emu: *mut MwemuEmu, arch: *const c_char) -> i32 {
     let e = emu!(emu, 0);
     let a = cstr!(arch, 0);
-    match a.parse::<libmwemu::arch::Arch>() {
+    match a.parse::<Arch>() {
         Ok(v) => {
             e.cfg.arch = v;
             e.maps.is_64bits = v.is_64bits();
@@ -2596,7 +2607,7 @@ pub extern "C" fn mwemu_set_arch(emu: *mut MwemuEmu, arch: *const c_char) -> i32
 /// Get architecture as a string. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_arch(emu: *mut MwemuEmu) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_string(e.cfg.arch.to_string())
 }
 
@@ -2606,7 +2617,7 @@ pub extern "C" fn mwemu_get_arch(emu: *mut MwemuEmu) -> *mut c_char {
 pub extern "C" fn mwemu_set_os(emu: *mut MwemuEmu, os: *const c_char) -> i32 {
     let e = emu!(emu, 0);
     let o = cstr!(os, 0);
-    match o.parse::<libmwemu::arch::OperatingSystem>() {
+    match o.parse::<OperatingSystem>() {
         Ok(v) => {
             e.set_os(v);
             1
@@ -2620,7 +2631,7 @@ pub extern "C" fn mwemu_set_os(emu: *mut MwemuEmu, os: *const c_char) -> i32 {
 /// Get OS as a string. Free with `mwemu_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_os(emu: *mut MwemuEmu) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_string(e.get_os().to_string())
 }
 
@@ -2654,10 +2665,10 @@ pub extern "C" fn mwemu_memory_guard_check_leaks(emu: *mut MwemuEmu) {
 /// `mwemu_free_string`. Returns NULL if there are no findings.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_memory_guard_findings(emu: *mut MwemuEmu) -> *mut c_char {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     let findings = e.kernel_findings();
     if findings.is_empty() {
-        return std::ptr::null_mut();
+        return ptr::null_mut();
     }
     let text: Vec<String> = findings.iter().map(|f| f.report()).collect();
     ret_string(text.join("\n"))
@@ -2675,16 +2686,16 @@ pub extern "C" fn mwemu_get_api_call_log(
     out_count: *mut usize,
     out_names: *mut *mut *mut c_char,
 ) -> *mut u64 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     let count = e.api_call_log.len();
     if !out_count.is_null() {
         unsafe { *out_count = count };
     }
     if count == 0 {
         if !out_names.is_null() {
-            unsafe { *out_names = std::ptr::null_mut() };
+            unsafe { *out_names = ptr::null_mut() };
         }
-        return std::ptr::null_mut();
+        return ptr::null_mut();
     }
     let mut nums = Vec::with_capacity(count * 3);
     let mut names: Vec<*mut c_char> = Vec::with_capacity(count);
@@ -2810,7 +2821,7 @@ pub extern "C" fn mwemu_get_instruction_count(emu: *mut MwemuEmu) -> u64 {
 /// Get the emulated program's buffered stdout. Free with `mwemu_free_buffer`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_get_emulated_stdout(emu: *mut MwemuEmu, out_len: *mut usize) -> *mut u8 {
-    let e = emu!(emu, std::ptr::null_mut());
+    let e = emu!(emu, ptr::null_mut());
     ret_bytes(e.emulated_stdout.clone(), out_len)
 }
 
@@ -2831,7 +2842,7 @@ pub extern "C" fn mwemu_disable_fpu_trace(emu: *mut MwemuEmu) {
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_init_linux64_aarch64() -> *mut MwemuEmu {
     clear_error();
-    let mut emu = libmwemu::emu_aarch64();
+    let mut emu = emu_aarch64();
     emu.cfg.console_enabled = false;
     emu.cfg.verbose = 0;
     emu.init_linux64_aarch64();
@@ -2842,7 +2853,7 @@ pub extern "C" fn mwemu_init_linux64_aarch64() -> *mut MwemuEmu {
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_init_macos64() -> *mut MwemuEmu {
     clear_error();
-    let mut emu = libmwemu::emu64();
+    let mut emu = emu64();
     emu.cfg.console_enabled = false;
     emu.cfg.verbose = 0;
     emu.init_macos64();
@@ -2853,7 +2864,7 @@ pub extern "C" fn mwemu_init_macos64() -> *mut MwemuEmu {
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_init_macos_aarch64() -> *mut MwemuEmu {
     clear_error();
-    let mut emu = libmwemu::emu_aarch64();
+    let mut emu = emu_aarch64();
     emu.cfg.console_enabled = false;
     emu.cfg.verbose = 0;
     emu.init_macos_aarch64();
@@ -2888,7 +2899,7 @@ pub extern "C" fn mwemu_free_string(s: *mut c_char) {
 pub extern "C" fn mwemu_free_buffer(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len != 0 {
         unsafe {
-            drop(Box::from_raw(std::slice::from_raw_parts_mut(ptr, len)));
+            drop(Box::from_raw(slice::from_raw_parts_mut(ptr, len)));
         }
     }
 }
@@ -2898,7 +2909,7 @@ pub extern "C" fn mwemu_free_buffer(ptr: *mut u8, len: usize) {
 pub extern "C" fn mwemu_free_u64_buffer(ptr: *mut u64, count: usize) {
     if !ptr.is_null() && count != 0 {
         unsafe {
-            drop(Box::from_raw(std::slice::from_raw_parts_mut(ptr, count)));
+            drop(Box::from_raw(slice::from_raw_parts_mut(ptr, count)));
         }
     }
 }
@@ -2961,13 +2972,40 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_buffer_reports_failure_and_can_be_restored() {
+        let mut len = usize::MAX;
+        assert!(mwemu_serialize(ptr::null_mut(), &mut len).is_null());
+        assert_eq!(len, 0);
+        assert!(!mwemu_last_error().is_null());
+
+        let emu = mwemu_init64();
+        let data = mwemu_serialize(emu, &mut len);
+        assert!(!data.is_null());
+        assert!(len > 0);
+        assert!(mwemu_last_error().is_null());
+        let restored = mwemu_deserialize(data, len);
+        assert!(!restored.is_null());
+        mwemu_free_buffer(data, len);
+        mwemu_free_emu(restored);
+        mwemu_free_emu(emu);
+    }
+
+    #[test]
+    fn snapshot_read_errors_return_null_and_set_last_error() {
+        assert!(mwemu_deserialize(ptr::null(), 0).is_null());
+        assert!(!mwemu_last_error().is_null());
+        let filename = cs("missing-snapshot-test/nonexistent.dmp");
+        for load in [mwemu_load, mwemu_load_from_file, mwemu_load_from_minidump] {
+            assert!(load(filename.as_ptr()).is_null());
+            assert!(!mwemu_last_error().is_null());
+        }
+    }
+
+    #[test]
     fn null_handle_is_safe() {
         let mut out: u64 = 0;
         let reg = cs("rax");
-        assert_eq!(
-            mwemu_get_reg(std::ptr::null_mut(), reg.as_ptr(), &mut out),
-            0
-        );
+        assert_eq!(mwemu_get_reg(ptr::null_mut(), reg.as_ptr(), &mut out), 0);
         assert!(!mwemu_last_error().is_null());
     }
 
@@ -2984,7 +3022,7 @@ mod tests {
                 cs(name).as_ptr(),
                 size,
                 MWEMU_PERM_RWX,
-                std::ptr::null_mut(),
+                ptr::null_mut(),
             )
         };
         assert_eq!(alloc("first", 8), 1);

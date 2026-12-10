@@ -18,7 +18,7 @@ use crate::syscall::linux::constants::system::{
     MINSIGSTKSZ, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK,
 };
 use crate::syscall::linux::syscall64;
-use crate::tests::helpers;
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::*;
 
 /// Run raw x64 code as a Linux process until exit_group; returns the emu.
@@ -301,7 +301,7 @@ fn linux_shared_file_views_follow_descriptor_io_and_private_copies() {
     assert_eq!(emu.maps.read_byte(private), Some(0));
     // The CPU drains pending instruction-cache invalidations on its next step.
     emu.maps.drain_code_writes(&mut Vec::new());
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let mut restored = roundtrip_snapshot(&emu);
     assert_eq!(
         syscall(&mut restored, NR64_PREAD64, &[fd, BUF, 1, PAGE_SIZE]),
         1
@@ -1064,14 +1064,14 @@ fn sigaltstack_survives_thread_snapshot() {
     let mut emu = signal_emu();
     write_signal_stack(&mut emu, SS_AUTODISARM, SIGNAL_STACK_SIZE);
     assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA]), 0);
-    let restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let restored = roundtrip_snapshot(&emu);
     assert_eq!(
         restored.current_thread().signal_stack,
         emu.current_thread().signal_stack
     );
     let mut legacy = b"MWEMU\0\x05\0".to_vec();
     legacy.extend(bitcode::serialize(&NativeSnapshotV5::from(&emu)).unwrap());
-    let restored = Serialization::deserialize(&legacy);
+    let restored = Serialization::deserialize(&legacy).expect("restore test snapshot");
     assert_eq!(restored.current_thread().signal_stack.size, 0);
 }
 

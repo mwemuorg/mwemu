@@ -5,7 +5,8 @@ use crate::maps::GuestMemoryLimitExceeded;
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
-use crate::serialization::Serialization;
+use crate::tests::helpers::roundtrip_snapshot;
+
 use crate::syscall::linux::constants::syscalls::{NR64_MMAP, NRA64_MMAP};
 use crate::syscall::linux::mappings;
 use crate::windows::constants::errors::STATUS_NO_MEMORY;
@@ -91,7 +92,7 @@ fn snapshot_restores_backing_sizes_under_the_readers_policy() {
     emu.maps
         .create_shared_view("view", ALIAS, PAGE_SIZE, id, 0, RW)
         .unwrap();
-    let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+    let mut restored = roundtrip_snapshot(&emu);
     assert_eq!(restored.maps.backing_bytes_used(), 2 * PAGE_SIZE);
     assert_eq!(restored.maps.guest_memory_limit(), None);
     assert!(

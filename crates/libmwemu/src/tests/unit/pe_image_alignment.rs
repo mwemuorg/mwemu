@@ -1,4 +1,4 @@
-use std::fs;
+use std::{env, fs};
 
 use goblin::pe::characteristic::IMAGE_FILE_RELOCS_STRIPPED;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
@@ -19,7 +19,7 @@ use crate::maps::Maps;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, MemoryKind, PAGE_SIZE};
 use crate::serialization::Serialization;
-use crate::tests::helpers::{LOADER32, LOADER64, call_winapi32, call_winapi64};
+use crate::tests::helpers::{LOADER32, LOADER64, call_winapi32, call_winapi64, roundtrip_snapshot};
 use crate::windows::constants::errors::STATUS_SUCCESS;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::NT_CURRENT_PROCESS;
@@ -56,7 +56,7 @@ impl Loader {
     }
 
     fn try_load(self, emu: &mut Emu, raw: &[u8], name: &str) -> Result<u64, MwemuError> {
-        let path = std::env::temp_dir().join(format!("mwemu_alignment_{name}.dll"));
+        let path = env::temp_dir().join(format!("mwemu_alignment_{name}.dll"));
         fs::write(&path, raw).unwrap();
         let filename = path.to_str().unwrap();
         let base = self.load_file(emu, filename);
@@ -465,9 +465,9 @@ fn pe_image_native_and_minidump_snapshots_keep_unbacked_gaps() {
         let mut emu = loader.emu();
         let base = loader.load(&mut emu, &sparse_image(loader), "snapshot");
         assert_image_owner(&emu, base);
-        let native = Serialization::deserialize(&Serialization::serialize(&emu));
+        let native = roundtrip_snapshot(&emu);
         assert_image_owner(&native, base);
-        let directory = std::env::temp_dir().join(format!("mwemu_pe_owner_{loader:?}"));
+        let directory = env::temp_dir().join(format!("mwemu_pe_owner_{loader:?}"));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("image.mdmp");
         Serialization::dump_to_minidump(&emu, path.to_str().unwrap()).unwrap();
@@ -475,7 +475,8 @@ fn pe_image_native_and_minidump_snapshots_keep_unbacked_gaps() {
             fs::metadata(&path).unwrap().len() < 0x10000,
             "gaps must not create backing bytes"
         );
-        let mut restored = Serialization::load_from_minidump(path.to_str().unwrap());
+        let mut restored = Serialization::load_from_minidump(path.to_str().unwrap())
+            .expect("restore test snapshot");
         assert_image_owner(&restored, base);
         assert_eq!(
             restored.maps.read_dword(base + 0x30000),
@@ -592,7 +593,7 @@ fn low_alignment_last_page_is_owned_but_not_read_from_overlay() {
 #[test]
 fn process_loader_respects_preferred_base_and_reports_allocation_failure() {
     for loader in [Loader::Pe32, Loader::Pe64] {
-        let directory = std::env::temp_dir().join(format!("mwemu_pe_load_result_{loader:?}"));
+        let directory = env::temp_dir().join(format!("mwemu_pe_load_result_{loader:?}"));
         fs::create_dir_all(&directory).unwrap();
         let mut raw = image(loader, PAGE, PAGE, 0x800, 0x200, PAGE);
         let opt = ImageDosHeader::load(&raw, 0).e_lfanew as usize + 24;
@@ -850,7 +851,7 @@ fn pe_dependencies_preserve_main_image_identity() {
             peb32::init_peb(&mut emu);
         }
         let raw = image(loader, PAGE, PAGE, 0x800, 0x200, PAGE);
-        let path = std::env::temp_dir().join("mwemu_pe_main_identity.exe");
+        let path = env::temp_dir().join("mwemu_pe_main_identity.exe");
         fs::write(&path, &raw).unwrap();
         let filename = path.to_str().unwrap();
         let main_base = 0x400000;
@@ -899,7 +900,7 @@ fn pe_dependencies_preserve_main_image_identity() {
 
 #[test]
 fn pe_loaders_report_read_errors_without_changing_image_state() {
-    let path = std::env::temp_dir()
+    let path = env::temp_dir()
         .join("mwemu_missing_pe_directory")
         .join("missing.dll");
     assert!(!path.exists());
@@ -937,7 +938,7 @@ fn pe_loaders_reject_invalid_images_before_mapping() {
 #[test]
 fn failed_library_load_does_not_register_a_module() {
     for loader in [Loader::Pe32, Loader::Pe64] {
-        let directory = std::env::temp_dir().join(format!("mwemu_failed_dll_{loader:?}"));
+        let directory = env::temp_dir().join(format!("mwemu_failed_dll_{loader:?}"));
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join("broken.dll"), b"invalid PE").unwrap();
         let mut emu = loader.emu();
@@ -969,7 +970,7 @@ fn failed_library_load_does_not_register_a_module() {
 
 #[test]
 fn windows_initialization_propagates_system_image_errors() {
-    let directory = std::env::temp_dir().join("mwemu_invalid_system_dll");
+    let directory = env::temp_dir().join("mwemu_invalid_system_dll");
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("ntdll.dll"), b"invalid PE").unwrap();
     let mut emu = Loader::Pe64.emu();
@@ -984,7 +985,7 @@ fn windows_initialization_propagates_system_image_errors() {
 
 #[test]
 fn dll_mapping_preserves_host_path_case() {
-    let directory = std::env::temp_dir().join("Mwemu_Pe_Path_Case");
+    let directory = env::temp_dir().join("Mwemu_Pe_Path_Case");
     fs::create_dir_all(&directory).unwrap();
     let path = directory.join("MixedCase.dll");
     let raw = image(Loader::Dll64, PAGE, PAGE, 0x800, 0x200, PAGE);

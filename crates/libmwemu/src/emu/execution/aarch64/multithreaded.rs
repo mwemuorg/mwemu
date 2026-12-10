@@ -1,8 +1,11 @@
+use super::assert_aarch64_arch;
 use ahash::AHashMap;
+use std::hint::cold_path;
 use std::sync::atomic;
 
 use crate::debug::console::Console;
 use crate::emu::Emu;
+use crate::emu::console::BreakpointAction;
 use crate::err::MwemuError;
 
 impl Emu {
@@ -22,7 +25,7 @@ impl Emu {
         end_addr: Option<u64>,
         mut looped: AHashMap<u64, u64>,
     ) -> Result<u64, MwemuError> {
-        super::super::assert_aarch64_arch(self, "run_multi_threaded_aarch64");
+        assert_aarch64_arch(self, "run_multi_threaded_aarch64");
 
         self.check_execution_stop()?;
         if self.process_terminated {
@@ -49,37 +52,14 @@ impl Emu {
                 }
 
                 if let Some(limit_pc) = self.reached_outer_run_limit(pc, end_addr) {
-                    std::hint::cold_path();
+                    cold_path();
                     return Ok(limit_pc);
                 }
 
-                let next_pos = self.pos.saturating_add(1);
-
-                if (self.exp != u64::MAX && self.exp == next_pos)
-                    || self.bp.is_bp_instruction(next_pos)
-                    || self.bp.is_bp(pc)
-                    || (self.cfg.console2 && self.cfg.console_addr == pc)
-                {
-                    if self.running_script {
-                        return Ok(pc);
-                    }
-                    self.cfg.console2 = false;
-                    if self.cfg.verbose >= 2 {
-                        log::trace!(
-                            "------- (breakpoint/console at 0x{:x}, pos {})",
-                            pc,
-                            next_pos
-                        );
-                    }
-                    Console::spawn_console(self);
-                    if self.process_terminated {
-                        return Ok(pc);
-                    }
-                    if self.force_break {
-                        self.force_break = false;
-                        break;
-                    }
-                    continue;
+                match self.check_execution_breakpoint(pc) {
+                    BreakpointAction::Execute => {}
+                    BreakpointAction::Pause => return Ok(self.pc()),
+                    BreakpointAction::Refetch => continue,
                 }
 
                 let loop_hit = self.observe_loop_progress(
@@ -93,7 +73,7 @@ impl Emu {
                     return Ok(self.pc());
                 }
 
-                let step_ok = self.trace_scheduled_step(next_pos, pc, 4);
+                let step_ok = self.traced_step(Self::step_scheduled_thread);
                 self.check_execution_stop()?;
 
                 self.instruction_count = self.instruction_count.saturating_add(1);

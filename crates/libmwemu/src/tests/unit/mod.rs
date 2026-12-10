@@ -1,6 +1,5 @@
 mod api_fallback;
 mod banzai_mode_tests;
-#[cfg(feature = "asset-tests")]
 mod breakpoint_functionality;
 mod buffer_memory;
 mod call_abi;

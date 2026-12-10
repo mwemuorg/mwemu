@@ -27,7 +27,7 @@ use rs_header::pe::PeLoader;
 use rs_header::pe::pe64::PE64;
 
 let raw = std::fs::read("sample.exe")?;
-let mut pe = PE64::parse("sample.exe", &raw);   // metadata only; bytes borrowed
+let mut pe = PE64::parse("sample.exe", &raw)?;   // metadata only; bytes borrowed
 let base = pe.opt.image_base;
 
 // 1) map the PE headers + each section into *your* memory

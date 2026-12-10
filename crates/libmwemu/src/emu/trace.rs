@@ -1,5 +1,7 @@
 use crate::windows::constants::system::*;
-use std::io::Write as _;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Write as _};
 
 use crate::{
     emu::{Emu, decoded_instruction::DecodedInstruction},
@@ -15,6 +17,15 @@ pub(super) struct InstructionTrace {
 }
 
 impl InstructionTrace {
+    fn create_file(filename: &str) -> io::Result<File> {
+        let mut file = File::create(filename)?;
+        writeln!(
+            file,
+            r#""Index","Address","Bytes","Disassembly","Registers","Memory","Comments""#
+        )?;
+        Ok(file)
+    }
+
     pub(super) fn capture(emu: &Emu, position: u64, address: u64, size: usize) -> Self {
         let mut bytes = Vec::with_capacity(size);
         let mut cursor = address;
@@ -43,22 +54,23 @@ impl InstructionTrace {
 impl Emu {
     /// Open the trace output file specified in `cfg.trace_filename`.
     pub fn open_trace_file(&mut self) {
-        if let Some(filename) = self.cfg.trace_filename.clone() {
-            let mut trace_file = match std::fs::File::create(&filename) {
-                Ok(f) => f,
-                Err(e) => {
-                    log::error!("Failed to create trace file '{}': {}", filename, e);
-                    return;
-                }
-            };
-            if let Err(e) = writeln!(
-                trace_file,
-                r#""Index","Address","Bytes","Disassembly","Registers","Memory","Comments""#
-            ) {
-                log::error!("Failed to write trace file header: {}", e);
-            }
-            self.trace_file = Some(trace_file);
+        if let Err(error) = self.try_open_trace_file() {
+            log::error!("{error}");
         }
+    }
+
+    /// Create the configured CSV trace and write its header before enabling capture.
+    pub fn try_open_trace_file(&mut self) -> io::Result<()> {
+        self.trace_file = None;
+        if let Some(filename) = &self.cfg.trace_filename {
+            self.trace_file = Some(InstructionTrace::create_file(filename).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot open instruction trace '{filename}': {error}"),
+                )
+            })?);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -136,16 +148,10 @@ impl Emu {
             let registers = RegsAarch64::diff(pre, post);
             let flags = FlagsNZCV::diff(&pre.nzcv, &post.nzcv);
 
-            if let Some(trace_file) = &mut self.trace_file {
-                writeln!(
-                    trace_file,
-                    r#""{index}","{address:016X}","{bytes}","{disassembly}","{registers}","","{flags}""#,
-                    disassembly = output,
-                    registers = registers,
-                    flags = flags,
-                ).ok();
-            }
-            if self.cfg.verbose >= 2 && !registers.is_empty() {
+            self.write_trace_row(format_args!(
+                r#""{index}","{address:016X}","{bytes}","{output}","{registers}","","{flags}""#
+            ));
+            if self.cfg.trace_regs && self.cfg.verbose >= 2 && !registers.is_empty() {
                 log::trace!("  {}", registers);
             }
             return;
@@ -256,25 +262,21 @@ impl Emu {
 
         let registers = format!("{} {}", registers, flags);
 
-        log::trace!(
-            r#"trace: "{index}","{address:016X}","{bytes}","{disassembly}","{registers}","{memory}","{comments}""#,
-            bytes = bytes,
-            disassembly = output,
-            registers = registers,
-            memory = memory,
-            comments = comments
+        let row = format_args!(
+            r#""{index}","{address:016X}","{bytes}","{output}","{registers}","{memory}","{comments}""#
         );
+        if self.cfg.trace_regs {
+            log::trace!("trace: {row}");
+        }
+        self.write_trace_row(row);
+    }
 
-        if let Some(trace_file) = &mut self.trace_file {
-            writeln!(
-                trace_file,
-                r#""{index}","{address:016X}","{bytes}","{disassembly}","{registers}","{memory}","{comments}""#,
-                bytes = bytes,
-                disassembly = output,
-                registers = registers,
-                memory = memory,
-                comments = comments
-            ).ok();
+    fn write_trace_row(&mut self, row: fmt::Arguments<'_>) {
+        if let Some(file) = &mut self.trace_file
+            && let Err(error) = writeln!(file, "{row}")
+        {
+            log::error!("instruction trace stopped: {error}");
+            self.trace_file = None;
         }
     }
 
@@ -387,6 +389,7 @@ mod tests {
     use crate::arch::{Arch, OperatingSystem};
     use crate::maps::mem64::Permission;
     use crate::threading::context::ThreadContext;
+    use std::error::Error;
 
     const ENTRY: u64 = 0x1fff;
 
@@ -406,13 +409,12 @@ mod tests {
         emu: &mut Emu,
         start: u64,
         end: Option<u64>,
-    ) -> Result<Vec<csv::StringRecord>, Box<dyn std::error::Error>> {
+    ) -> Result<Vec<csv::StringRecord>, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
         let filename = directory.path().join("trace.csv");
         emu.set_pc(start);
-        emu.cfg.trace_regs = true;
         emu.cfg.trace_filename = Some(filename.to_string_lossy().into_owned());
-        emu.open_trace_file();
+        emu.try_open_trace_file()?;
         emu.run(end)?;
         emu.trace_file = None;
         Ok(csv::Reader::from_path(filename)?
@@ -421,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn instruction_trace_keeps_taken_branch_at_source() -> Result<(), Box<dyn std::error::Error>> {
+    fn instruction_trace_keeps_taken_branch_at_source() -> Result<(), Box<dyn Error>> {
         for scheduled in [false, true] {
             for arch in [Arch::X86, Arch::X86_64] {
                 let mut emu = setup(arch, scheduled);
@@ -473,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn instruction_trace_keeps_bytes_before_self_write() -> Result<(), Box<dyn std::error::Error>> {
+    fn instruction_trace_keeps_bytes_before_self_write() -> Result<(), Box<dyn Error>> {
         for scheduled in [false, true] {
             let mut emu = setup(Arch::X86_64, scheduled);
             emu.maps
@@ -493,8 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn instruction_trace_records_the_terminating_syscall() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn instruction_trace_records_the_terminating_syscall() -> Result<(), Box<dyn Error>> {
         for scheduled in [false, true] {
             let mut emu = setup(Arch::X86_64, scheduled);
             emu.maps

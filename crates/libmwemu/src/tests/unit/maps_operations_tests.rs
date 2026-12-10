@@ -10,7 +10,7 @@ use tempfile::tempdir;
 
 #[test]
 fn test_filename_to_mapname() {
-    let emu = crate::emu64();
+    let emu = emu64();
 
     let mapname = emu.filename_to_mapname("test.exe");
     assert!(!mapname.is_empty());
@@ -18,7 +18,7 @@ fn test_filename_to_mapname() {
 
 #[test]
 fn test_filename_to_mapname_with_path() {
-    let emu = crate::emu64();
+    let emu = emu64();
 
     let mapname = emu.filename_to_mapname("/path/to/binary.exe");
     assert!(!mapname.is_empty());
@@ -26,7 +26,7 @@ fn test_filename_to_mapname_with_path() {
 
 #[test]
 fn test_get_base_addr_initially_none() {
-    let emu = crate::emu64();
+    let emu = emu64();
 
     // Base address might be None initially
     let base = emu.get_base_addr();
@@ -35,7 +35,7 @@ fn test_get_base_addr_initially_none() {
 
 #[test]
 fn test_maps_structure_exists() {
-    let emu = crate::emu64();
+    let emu = emu64();
 
     // Verify maps structure exists
     let _maps = &emu.maps;
@@ -48,7 +48,7 @@ fn debugger_writes_and_searches_complete_byte_patterns() {
     let path = dir.path().join("commands");
     fs::write(
         &path,
-        "  ; allocate\n  \nmca probe 0x20000 0x10\nmwb 0x20002 a1 b2 c3\nmwb 0x20008 a1 b2\n",
+        "  ; allocate\n  \nmca probe 0x20000 0x10\nmwb 0x20002 a1 b2 c3\nmwb 0x20008 a1 b2\nset 42\nif result == 0x2a\nmw 10 byte ptr [0x2000e]\nendif\n",
     )
     .unwrap();
     let mut script = Script::new();
@@ -64,6 +64,7 @@ fn debugger_writes_and_searches_complete_byte_patterns() {
         assert!(!maps.write_spaced_bytes(0x20000, invalid));
     }
     assert_eq!(maps.read_word(0x20000), Some(0));
+    assert_eq!(maps.read_byte(0x2000e), Some(10));
     assert!(!maps.write_spaced_bytes(0x2000f, "ff ff"));
     assert_eq!(maps.read_byte(0x2000f), Some(0));
 }

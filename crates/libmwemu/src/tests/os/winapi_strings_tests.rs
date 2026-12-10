@@ -9,7 +9,9 @@ use crate::emu::Emu;
 use crate::emu32;
 use crate::kernel::windows::rtl;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi as prepare};
+use crate::tests::helpers::{
+    self, call_winapi_export as call, prepare_winapi as prepare, roundtrip_snapshot,
+};
 use crate::winapi::winapi32;
 
 const MARKER: u32 = 0xcccc_cccc;
@@ -1037,7 +1039,6 @@ fn counted_string_initializers_cap_lengths_and_report_extended_overflow() {
 
 #[test]
 fn kernel_atoms_share_names_and_keep_table_references_across_snapshots() {
-    use crate::serialization::Serialization;
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, text) = helpers::prepare_winapi(is64);
@@ -1051,7 +1052,7 @@ fn kernel_atoms_share_names_and_keep_table_references_across_snapshots() {
             call(&mut emu, "kernel32.dll", "GlobalFindAtomA", &[text]),
             0
         );
-        let mut emu = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut emu = roundtrip_snapshot(&emu);
         assert_eq!(
             call(&mut emu, "kernelbase.dll", "GetAtomNameW", &[id, out, 6]),
             5

@@ -1,24 +1,23 @@
 #![forbid(unsafe_code)]
 
+use std::io::{self, Write as _};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use env_logger::Env;
-use libmwemu::ApiMode;
-use std::io::Write as _;
-
-use pyo3::exceptions::PyException;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
-
-use pyo3_stub_gen::define_stub_info_gatherer;
-use pyo3_stub_gen::derive::gen_stub_pyclass;
-use pyo3_stub_gen::derive::gen_stub_pyfunction;
-use pyo3_stub_gen::derive::gen_stub_pymethods;
-
-use libmwemu::console::Console;
-use libmwemu::emu_aarch64;
-use libmwemu::emu32;
-use libmwemu::emu64;
-use libmwemu::maps::mem64::Permission;
 use pyo3::class::basic::CompareOp;
+use pyo3::exceptions::{PyException, PyIOError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use pyo3_stub_gen::define_stub_info_gatherer;
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
+
+use libmwemu::arch::{Arch, OperatingSystem};
+use libmwemu::console::Console;
+use libmwemu::emu::Emu as InnerEmu;
+use libmwemu::kernel::windows::irp::IrpResult;
+use libmwemu::maps::mem64::Permission;
+use libmwemu::serialization::Serialization;
+use libmwemu::{ApiMode, emu_aarch64, emu32, emu64};
 
 #[gen_stub_pyclass]
 #[pyclass(name = "Permission", module = "pymwemu._pymwemu")]
@@ -121,19 +120,16 @@ impl PyPermission {
 #[gen_stub_pyclass]
 #[pyclass(unsendable, module = "pymwemu._pymwemu")]
 pub struct Emu {
-    emu: libmwemu::emu::Emu,
+    emu: InnerEmu,
 }
 
 impl Emu {
-    fn irp_result_to_py(
-        py: Python<'_>,
-        r: &libmwemu::kernel::windows::irp::IrpResult,
-    ) -> PyResult<Py<PyAny>> {
-        let d = pyo3::types::PyDict::new(py);
+    fn irp_result_to_py(py: Python<'_>, r: &IrpResult) -> PyResult<Py<PyAny>> {
+        let d = PyDict::new(py);
         d.set_item("status", r.status)?;
         d.set_item("io_status", r.io_status)?;
         d.set_item("information", r.information)?;
-        d.set_item("output", pyo3::types::PyBytes::new(py, &r.output))?;
+        d.set_item("output", PyBytes::new(py, &r.output))?;
         d.set_item("completed", r.completed)?;
         d.set_item("error", r.error.clone())?;
         d.set_item(
@@ -185,19 +181,19 @@ impl Emu {
     /// Set 64bits mode, it's necessary to load the 64bits maps with load_maps() method.
     /// Or better can use: emu = pymwemu.init64()
     fn set_64bits(&mut self) {
-        self.emu.cfg.arch = libmwemu::arch::Arch::X86_64;
+        self.emu.cfg.arch = Arch::X86_64;
     }
 
     /// Set 32bits mode, it's necessary to load the 32bits maps with load_maps() method.
     /// Or better can use: emu = pymwemu.init32()
     fn set_32bits(&mut self) {
-        self.emu.cfg.arch = libmwemu::arch::Arch::X86;
+        self.emu.cfg.arch = Arch::X86;
     }
 
     /// Set aarch64 (ARM64) mode.
     /// Or better can use: emu = pymwemu.init_aarch64()
     fn set_aarch64(&mut self) {
-        self.emu.cfg.arch = libmwemu::arch::Arch::Aarch64;
+        self.emu.cfg.arch = Arch::Aarch64;
     }
 
     /// disable the colored mode for instructions, api calls and other logs.
@@ -482,14 +478,14 @@ impl Emu {
     fn load_binary(&mut self, filename: &str) -> PyResult<()> {
         self.emu
             .load_code(filename)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.message))
+            .map_err(|e| PyRuntimeError::new_err(e.message))
     }
 
     /// Load code from bytes
     fn load_code_bytes(&mut self, bytes: Vec<u8>) -> PyResult<()> {
         self.emu
             .load_code_bytes(&bytes)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.message))
+            .map_err(|e| PyRuntimeError::new_err(e.message))
     }
 
     /// allocate a buffer on the emulated process address space. (permission defaults to RWX)
@@ -1361,24 +1357,23 @@ impl Emu {
     // --- Serialization ---
     /// serialize the whole emulator state to a bytes object, which can be saved to disk for example
     pub fn serialize(&self) -> PyResult<Vec<u8>> {
-        Ok(libmwemu::serialization::Serialization::serialize(&self.emu))
+        Serialization::serialize(&self.emu).map_err(PyErr::from)
     }
 
     /// serialize the whole emulator state to a file, which can be loaded later with deserialize_dump
     pub fn dump_to_file(&self, filename: &str) -> PyResult<()> {
-        libmwemu::serialization::Serialization::dump_to_file(&self.emu, filename)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+        Serialization::dump_to_file(&self.emu, filename)
+            .map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
     /// serialize the whole emulator state to a minidump file, which can be loaded later with load_from_minidump
     pub fn dump_to_minidump(&self, filename: &str) -> PyResult<()> {
-        libmwemu::serialization::Serialization::dump_to_minidump(&self.emu, filename)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+        Serialization::dump_to_minidump(&self.emu, filename)
+            .map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
     pub fn dump(&self, filename: &str) -> PyResult<()> {
-        libmwemu::serialization::Serialization::dump(&self.emu, filename)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+        Serialization::dump(&self.emu, filename).map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
     // -- CFG getters/setters --
@@ -1467,7 +1462,7 @@ impl Emu {
 
     /// Set the target architecture: "x86", "x86_64" (or "x64"/"amd64"), "aarch64" (or "arm64").
     pub fn set_arch(&mut self, arch: &str) -> PyResult<()> {
-        let a: libmwemu::arch::Arch = arch.parse().map_err(|e: String| PyValueError::new_err(e))?;
+        let a: Arch = arch.parse().map_err(|e: String| PyValueError::new_err(e))?;
         self.emu.cfg.arch = a;
         self.emu.maps.is_64bits = a.is_64bits();
         Ok(())
@@ -1481,8 +1476,7 @@ impl Emu {
     /// Set the target OS: "windows" (or "win"), "linux", "macos" (or "osx"/"darwin").
     /// Overrides the OS autodetected from the binary format.
     pub fn set_os(&mut self, os: &str) -> PyResult<()> {
-        let o: libmwemu::arch::OperatingSystem =
-            os.parse().map_err(|e: String| PyValueError::new_err(e))?;
+        let o: OperatingSystem = os.parse().map_err(|e: String| PyValueError::new_err(e))?;
         self.emu.set_os(o);
         Ok(())
     }
@@ -1539,8 +1533,8 @@ impl Emu {
     }
 
     // tracing
-    pub fn open_trace_file(&mut self) {
-        self.emu.open_trace_file();
+    pub fn open_trace_file(&mut self) -> PyResult<()> {
+        Ok(self.emu.try_open_trace_file()?)
     }
 
     #[setter]
@@ -1896,42 +1890,34 @@ impl Emu {
 
 // --- Serialization ---
 
-// The libmwemu deserialization/load routines (and the PE parser they re-run on
-// the embedded `raw` bytes) are full of `.unwrap()`/`panic!` and take no
-// fallible path. Feeding them a corrupt, truncated or hostile blob therefore
-// aborts the whole process instead of raising a catchable Python error. Since
-// these inputs are attacker-controllable in a malware-analysis workflow (state
-// dumps / minidumps from untrusted samples or sandboxes), we contain the panic
-// here at the FFI boundary and surface it as a normal `ValueError`.
-//
-// This is the minimal containment; the deeper fix is to make the PE parser
-// bounds-check and return `Result` upstream in libmwemu.
-// TODO: harden PE parser bounds (PE64/PE32::load_from_raw) to remove panics at the source.
 fn catch_deserialize<F>(what: &str, f: F) -> PyResult<Emu>
 where
-    F: FnOnce() -> Emu,
+    F: FnOnce() -> io::Result<InnerEmu>,
 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| {
-        PyValueError::new_err(format!(
-            "failed to {what}: input is corrupt, truncated, or malformed"
-        ))
-    })
+    catch_unwind(AssertUnwindSafe(f))
+        .map_err(|_| {
+            PyValueError::new_err(format!(
+                "failed to {what}: input is corrupt, truncated, or malformed"
+            ))
+        })?
+        .map(|emu| Emu { emu })
+        .map_err(|error| PyValueError::new_err(format!("failed to {what}: {error}")))
 }
 
 #[gen_stub_pyfunction(module = "pymwemu._pymwemu")]
 #[pyfunction]
 /// deserialize the emulator state from a bytes object, which can be loaded from disk for example
 pub fn deserialize(data: Vec<u8>) -> PyResult<Emu> {
-    catch_deserialize("deserialize emulator state", || Emu {
-        emu: libmwemu::serialization::Serialization::deserialize(&data),
+    catch_deserialize("deserialize emulator state", || {
+        Serialization::deserialize(&data)
     })
 }
 #[gen_stub_pyfunction(module = "pymwemu._pymwemu")]
 #[pyfunction]
 /// deserialize the emulator state from a minidump file, which can be dumped with dump_to_minidump
 pub fn load_from_minidump(filename: &str) -> PyResult<Emu> {
-    catch_deserialize("load emulator state from minidump", || Emu {
-        emu: libmwemu::serialization::Serialization::load_from_minidump(filename),
+    catch_deserialize("load emulator state from minidump", || {
+        Serialization::load_from_minidump(filename)
     })
 }
 
@@ -1939,18 +1925,14 @@ pub fn load_from_minidump(filename: &str) -> PyResult<Emu> {
 #[pyfunction]
 /// deserialize the emulator state from a file, which can be dumped with dump_to_file
 pub fn load_from_file(filename: &str) -> PyResult<Emu> {
-    catch_deserialize("load emulator state from file", || Emu {
-        emu: libmwemu::serialization::Serialization::load_from_file(filename),
-    })
+    load(filename)
 }
 
 #[gen_stub_pyfunction(module = "pymwemu._pymwemu")]
 #[pyfunction]
 /// deserialize the emulator state from a file, which can be dumped with dump
 pub fn load(filename: &str) -> PyResult<Emu> {
-    catch_deserialize("load emulator state", || Emu {
-        emu: libmwemu::serialization::Serialization::load(filename),
-    })
+    catch_deserialize("load emulator state", || Serialization::load(filename))
 }
 
 #[gen_stub_pyfunction(module = "pymwemu._pymwemu")]

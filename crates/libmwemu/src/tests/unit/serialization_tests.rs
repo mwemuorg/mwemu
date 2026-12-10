@@ -1,25 +1,30 @@
 use minidump::{Minidump, MinidumpModuleList, Module};
+use rs_header::pe::pe32::PE32;
+use rs_header::pe::pe64::PE64;
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::{env, fs, thread};
 use tempdir::TempDir;
 
 use crate::api::windows::policy::ApiMode;
 use crate::arch::Arch;
 use crate::maps::mem64::Permission;
 use crate::serialization::Serialization;
-use crate::serialization::native::{NativeSnapshotV3, NativeSnapshotV4};
-use crate::tests::helpers;
+use crate::serialization::native::{NativeSnapshotV3, NativeSnapshotV4, NativeSnapshotV5};
+use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::{emu_aarch64, emu32, emu64};
 
 const ELF64_AARCH64_ADD: &[u8] = include_bytes!("../fixtures/elf64_aarch64_add.bin");
 
-fn write_tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, bytes).unwrap();
+fn write_tmp(name: &str, bytes: &[u8]) -> PathBuf {
+    let path = env::temp_dir().join(name);
+    fs::write(&path, bytes).unwrap();
     path
 }
 
 #[test]
 fn test_x86_64_native_serialization_roundtrip() {
-    let handle = std::thread::Builder::new()
+    let handle = thread::Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
             helpers::setup();
@@ -37,8 +42,8 @@ fn test_x86_64_native_serialization_roundtrip() {
                 .unwrap();
             stack_map.memcpy(&vec![0x41; 0x200], 0x200);
 
-            let serialized = Serialization::serialize(&emu);
-            let loaded = Serialization::deserialize(&serialized);
+            let serialized = Serialization::serialize(&emu).expect("serialize test snapshot");
+            let loaded = Serialization::deserialize(&serialized).expect("restore test snapshot");
 
             assert!(loaded.cfg.is_x64());
             assert_eq!(loaded.regs().rax, 0x1122_3344_5566_7788);
@@ -90,16 +95,6 @@ fn test_emu_32bit_registers() {
     assert_eq!(emu.regs().get_ebx(), 0xABCDEF00);
 }
 
-fn build_test_pe_header(machine: u16) -> Vec<u8> {
-    let mut raw = vec![0u8; 0x200];
-    raw[0] = b'M';
-    raw[1] = b'Z';
-    raw[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-    raw[0x80..0x84].copy_from_slice(b"PE\0\0");
-    raw[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
-    raw
-}
-
 #[test]
 fn test_x64_minidump_roundtrip() {
     let temp_dir = TempDir::new("mwemu_minidump_x64").unwrap();
@@ -109,12 +104,14 @@ fn test_x64_minidump_roundtrip() {
     emu.filename = "sample.exe".to_string();
     emu.cfg.exe_name = "sample.exe".to_string();
 
-    let header = build_test_pe_header(0x8664);
+    let header = PE64::parse("sample.exe", helpers::LOADER64)
+        .unwrap()
+        .headers(helpers::LOADER64);
     let pe_map = emu
         .maps
         .create_map("sample.pe", 0x400000, 0x1000, Permission::READ_WRITE)
         .unwrap();
-    pe_map.memcpy(&header, header.len());
+    pe_map.memcpy(header, header.len());
 
     let text_map = emu
         .maps
@@ -143,7 +140,8 @@ fn test_x64_minidump_roundtrip() {
     assert_eq!(module.base_address(), 0x400000);
     assert_eq!(module.name.to_string(), "sample.exe");
 
-    let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap());
+    let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap())
+        .expect("restore test snapshot");
     assert!(loaded.cfg.is_x64());
     assert_eq!(loaded.regs().rax, 0x1122_3344_5566_7788);
     assert_eq!(loaded.regs().rbp, 0x200900);
@@ -163,12 +161,14 @@ fn test_x86_minidump_roundtrip() {
     emu.filename = "sample32.exe".to_string();
     emu.cfg.exe_name = "sample32.exe".to_string();
 
-    let header = build_test_pe_header(0x014c);
+    let header = PE32::parse("sample.exe", helpers::LOADER32)
+        .unwrap()
+        .headers(helpers::LOADER32);
     let pe_map = emu
         .maps
         .create_map("sample32.pe", 0x0040_0000, 0x1000, Permission::READ_WRITE)
         .unwrap();
-    pe_map.memcpy(&header, header.len());
+    pe_map.memcpy(header, header.len());
 
     let stack_map = emu
         .maps
@@ -184,7 +184,8 @@ fn test_x86_minidump_roundtrip() {
 
     Serialization::dump_to_minidump(&emu, dump_path.to_str().unwrap()).unwrap();
 
-    let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap());
+    let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap())
+        .expect("restore test snapshot");
     assert!(!loaded.cfg.is_x64());
     assert_eq!(loaded.regs().get_eax(), 0x1234_5678);
     assert_eq!(loaded.regs().get_ebp(), 0x0010_0900);
@@ -230,7 +231,8 @@ fn test_aarch64_minidump_roundtrip() {
     assert!(matches!(sys_info.cpu, minidump::system_info::Cpu::Arm64));
 
     // Import back and verify register state
-    let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap());
+    let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap())
+        .expect("restore test snapshot");
     assert!(loaded.cfg.arch.is_aarch64());
     assert_eq!(loaded.regs_aarch64().x[0], 0x1122_3344_5566_7788);
     assert_eq!(loaded.regs_aarch64().x[1], 0xAABB_CCDD_EEFF_0011);
@@ -251,7 +253,7 @@ fn test_aarch64_minidump_roundtrip() {
 
 #[test]
 fn test_aarch64_native_serialization_fixture_roundtrip() {
-    let handle = std::thread::Builder::new()
+    let handle = thread::Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
             helpers::setup();
@@ -269,8 +271,8 @@ fn test_aarch64_native_serialization_fixture_roundtrip() {
             emu.step();
             assert_eq!(emu.regs_aarch64().x[2], 2);
 
-            let serialized = Serialization::serialize(&emu);
-            let loaded = Serialization::deserialize(&serialized);
+            let serialized = Serialization::serialize(&emu).expect("serialize test snapshot");
+            let loaded = Serialization::deserialize(&serialized).expect("restore test snapshot");
 
             assert!(loaded.cfg.arch.is_aarch64());
             assert_eq!(loaded.regs_aarch64().x[2], 2);
@@ -282,7 +284,7 @@ fn test_aarch64_native_serialization_fixture_roundtrip() {
 
 #[test]
 fn test_aarch64_minidump_fixture_roundtrip() {
-    let handle = std::thread::Builder::new()
+    let handle = thread::Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
             helpers::setup();
@@ -303,7 +305,8 @@ fn test_aarch64_minidump_fixture_roundtrip() {
             assert_eq!(emu.regs_aarch64().x[2], 2);
 
             Serialization::dump_to_minidump(&emu, dump_path.to_str().unwrap()).unwrap();
-            let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap());
+            let loaded = Serialization::load_from_minidump(dump_path.to_str().unwrap())
+                .expect("restore test snapshot");
 
             assert!(loaded.cfg.arch.is_aarch64());
             assert_eq!(loaded.regs_aarch64().x[2], 2);
@@ -321,7 +324,7 @@ fn native_v3_snapshot_preserves_banzai_without_selecting_api_mode() {
         emu.regs_mut().rax = 42;
         let mut bytes = b"MWEMU\0\x03\0".to_vec();
         bytes.extend(bitcode::serialize(&NativeSnapshotV3::from(&emu)).unwrap());
-        let restored = Serialization::deserialize(&bytes);
+        let restored = Serialization::deserialize(&bytes).expect("restore test snapshot");
         assert_eq!(restored.regs().rax, 42);
         assert_eq!(restored.api_mode(), ApiMode::Strict);
         assert!(restored.api_policy.last_outcome.is_none());
@@ -335,7 +338,7 @@ fn native_v4_snapshot_loads_without_unix_fault_state() {
     emu.regs_mut().rax = 42;
     let mut bytes = b"MWEMU\0\x04\0".to_vec();
     bytes.extend(bitcode::serialize(&NativeSnapshotV4::from(&emu)).unwrap());
-    let restored = Serialization::deserialize(&bytes);
+    let restored = Serialization::deserialize(&bytes).expect("restore test snapshot");
     assert_eq!(restored.regs().rax, 42);
     assert_eq!(restored.api_mode(), ApiMode::SimulateFail);
     assert!(restored.unix_api.fault.is_none());
@@ -346,8 +349,8 @@ fn experimental_native_snapshot_versions_are_rejected() {
     for version in 6..=12 {
         let mut header = *b"MWEMU\0\0\0";
         header[6] = version;
-        let error = Serialization::try_deserialize(&header).err().unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let error = Serialization::deserialize(&header).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert!(
             error
                 .to_string()
@@ -359,14 +362,14 @@ fn experimental_native_snapshot_versions_are_rejected() {
 #[test]
 fn native_snapshot_resumes_the_random_stream() {
     for seed in [None, Some(42)] {
-        let mut emu = crate::emu64();
+        let mut emu = emu64();
         if let Some(seed) = seed {
             emu.set_seed(seed);
         }
         for _ in 0..33 {
             emu.random_u64();
         }
-        let mut restored = Serialization::deserialize(&Serialization::serialize(&emu));
+        let mut restored = roundtrip_snapshot(&emu);
         restored.apply_cfg_seed();
         for _ in 0..67 {
             assert_eq!(restored.random_u64(), emu.random_u64());
@@ -380,9 +383,100 @@ fn unstable_snapshot_identifies_its_layout_and_restores_fls_callbacks() {
     let callback = 0x1_0000_1000;
     emu.windows_fls_slots = vec![None, Some(0), None, Some(callback)];
     *emu.fls_mut() = vec![0, 11, 0, 33];
-    let bytes = Serialization::serialize(&emu);
+    let bytes = Serialization::serialize(&emu).expect("serialize test snapshot");
     assert!(bytes.starts_with(b"MWEMU\0UNSTABLE\0"));
-    let restored = Serialization::deserialize(&bytes);
+    let restored = Serialization::deserialize(&bytes).expect("restore test snapshot");
     assert_eq!(restored.windows_fls_slots, emu.windows_fls_slots);
     assert_eq!(restored.fls(), emu.fls());
+}
+
+#[test]
+fn snapshot_readers_report_io_and_format_errors() -> io::Result<()> {
+    let dir = TempDir::new("mwemu_snapshot_read")?;
+    let path = dir.path().join("guest.bin");
+    let filename = path.to_str().unwrap();
+    let missing = Serialization::load(filename).err().expect("missing file");
+    assert_eq!(missing.kind(), ErrorKind::NotFound);
+
+    fs::write(&path, [])?;
+    let invalid = Serialization::load(filename).err().expect("empty snapshot");
+    assert_eq!(invalid.kind(), ErrorKind::InvalidData);
+
+    let bytes = Serialization::serialize(&emu64())?;
+    fs::write(&path, bytes)?;
+    assert!(Serialization::load(filename)?.cfg.is_x64());
+    let wrong_format = Serialization::load_from_minidump(filename)
+        .err()
+        .expect("native snapshot");
+    assert_eq!(wrong_format.kind(), ErrorKind::InvalidData);
+    Ok(())
+}
+
+#[test]
+fn snapshots_report_truncated_embedded_pe_headers() {
+    let dir = TempDir::new("mwemu_embedded_pe").unwrap();
+    let dump = dir.path().join("embedded.dmp");
+    let dump = dump.to_str().unwrap();
+    let name = "embedded.exe";
+    for (is64, raw) in [(false, helpers::LOADER32), (true, helpers::LOADER64)] {
+        let mut emu = if is64 { emu64() } else { emu32() };
+        let nt_offset = if is64 {
+            let pe = PE64::parse(name, raw).unwrap();
+            let offset = pe.dos.e_lfanew;
+            emu.pe64 = Some(pe);
+            emu.pe64_raw = Some(raw.to_vec());
+            offset
+        } else {
+            let pe = PE32::parse(name, raw).unwrap();
+            let offset = pe.dos.e_lfanew;
+            emu.pe32 = Some(pe);
+            emu.pe32_raw = Some(raw.to_vec());
+            offset
+        };
+        let valid = Serialization::serialize(&emu).unwrap();
+        let restored = Serialization::deserialize(&valid).unwrap();
+        assert_eq!(
+            restored.pe32_raw.or(restored.pe64_raw).as_deref(),
+            Some(raw)
+        );
+
+        // Keep the machine field so the minidump reader can select the right PE parser.
+        let partial = &raw[..nt_offset as usize + size_of::<u32>() + size_of::<u16>()];
+        if is64 {
+            emu.pe64_raw = Some(partial.to_vec());
+        } else {
+            emu.pe32_raw = Some(partial.to_vec());
+        }
+        let current = Serialization::serialize(&emu).unwrap();
+        let mut v5 = b"MWEMU\0\x05\0".to_vec();
+        v5.extend(bitcode::serialize(&NativeSnapshotV5::from(&emu)).unwrap());
+        for bytes in [current, v5] {
+            let error = Serialization::deserialize(&bytes)
+                .err()
+                .expect("invalid embedded PE");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(error.to_string().contains(name), "{error}");
+            assert!(error.to_string().contains("COFF header"), "{error}");
+        }
+
+        emu.filename = name.into();
+        emu.cfg.exe_name = name.into();
+        let map = emu
+            .maps
+            .create_map(
+                "embedded.pe",
+                0x400000,
+                partial.len() as u64,
+                Permission::READ,
+            )
+            .unwrap();
+        map.memcpy(partial, partial.len());
+        Serialization::dump_to_minidump(&emu, dump).unwrap();
+        let error = Serialization::load(dump)
+            .err()
+            .expect("invalid minidump module");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(name), "{error}");
+        assert!(error.to_string().contains("COFF header"), "{error}");
+    }
 }
