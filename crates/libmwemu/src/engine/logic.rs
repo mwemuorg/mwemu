@@ -686,7 +686,7 @@ fn sign_extend(value: u64, bits: u32) -> i64 {
     }
 }
 
-fn read_sized(emu: &Emu, addr: u64, bits: u32) -> Option<u64> {
+pub(super) fn read_sized(emu: &Emu, addr: u64, bits: u32) -> Option<u64> {
     match bits {
         16 => emu.maps.read_word(addr).map(u64::from),
         32 => emu.maps.read_dword(addr).map(u64::from),

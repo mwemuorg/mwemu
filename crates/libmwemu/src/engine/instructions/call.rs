@@ -1,16 +1,14 @@
 use crate::color;
 use crate::emu::Emu;
+use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::utils::helpers::unlikely;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::memory::*;
 
-use iced_x86::Instruction;
+use iced_x86::{Code, Instruction};
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(
-        color!("Yellow"),
-        &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-    );
+    emu.show_instruction(color!("Yellow"), &DecodedInstruction::X86(*ins));
 
     let addr = match emu.get_jump_value(ins, 0) {
         Some(a) => a,
@@ -49,7 +47,6 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_ste
     }
 
     let rip = emu.regs().rip;
-    emu.call_stack_mut().push((rip, addr));
 
     if emu.cfg.is_x64() {
         // SSDT shadow-space padding: real-Windows DLLs use the caller's 32-byte
@@ -79,14 +76,17 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_ste
             emu.ssdt_pad_stack.truncate(pad_depth);
             return false;
         }
+        emu.call_stack_mut().push((rip, addr));
         emu.set_rip_with_check(addr, false)
     } else {
-        if !emu.push_instruction(
-            emu.regs().get_eip().wrapping_add(instruction_sz as u64),
-            u32::BITS,
-        ) {
+        let bits = match ins.code() {
+            Code::Call_rel16 | Code::Call_rm16 => u16::BITS,
+            _ => u32::BITS,
+        };
+        if !emu.push_instruction(ins.next_ip(), bits) {
             return false;
         }
+        emu.call_stack_mut().push((rip, addr));
         emu.set_eip(addr, false)
     }
 }

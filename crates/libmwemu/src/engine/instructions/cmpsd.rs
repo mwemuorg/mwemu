@@ -1,9 +1,10 @@
 use crate::color;
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
+use crate::engine::string::{StringRegisters, advance_index};
 use iced_x86::Instruction;
 
-pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
+pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
     // SSE2 CMPSD (scalar-double compare) shares this mnemonic with the string
     // CMPSD; the SSE form is the one with three operands (xmm, xmm/m64, imm8).
     if ins.op_count() == 3 {
@@ -28,84 +29,32 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_ste
         return emu.set_operand_xmm_value_128(ins, 0, result);
     }
 
-    let value0: u32;
-    let value1: u32;
-
-    if emu.rep.is_some() {
-        if emu.rep.unwrap_or(0) == 0 || emu.cfg.verbose >= 3 {
-            emu.show_instruction(color!("LightCyan"), &DecodedInstruction::X86(*ins));
-        }
-    } else {
+    if emu.rep.unwrap_or(0) == 0 || emu.cfg.verbose >= 3 {
         emu.show_instruction(color!("LightCyan"), &DecodedInstruction::X86(*ins));
     }
-
-    if emu.cfg.is_x64() {
-        value0 = match emu.maps.read_dword(emu.regs().rsi) {
-            Some(v) => v,
-            None => {
-                log::trace!("cannot read rsi");
-                return false;
-            }
-        };
-        value1 = match emu.maps.read_dword(emu.regs().rdi) {
-            Some(v) => v,
-            None => {
-                log::trace!("cannot read rdi");
-                return false;
-            }
-        };
-
-        if emu.flag_df() {
-            let v = emu.regs().rsi.wrapping_sub(4);
-            emu.regs_mut().rsi = v;
-            let v = emu.regs().rdi.wrapping_sub(4);
-            emu.regs_mut().rdi = v;
-        } else {
-            let v = emu.regs().rsi.wrapping_add(4);
-            emu.regs_mut().rsi = v;
-            let v = emu.regs().rdi.wrapping_add(4);
-            emu.regs_mut().rdi = v;
-        }
-    } else {
-        value0 = match emu.maps.read_dword(emu.regs().get_esi()) {
-            Some(v) => v,
-            None => {
-                log::trace!("cannot read esi");
-                return false;
-            }
-        };
-        value1 = match emu.maps.read_dword(emu.regs().get_edi()) {
-            Some(v) => v,
-            None => {
-                log::trace!("cannot read edi");
-                return false;
-            }
-        };
-
-        if emu.flag_df() {
-            let esi = emu.regs().get_esi().wrapping_sub(4);
-            let edi = emu.regs().get_edi().wrapping_sub(4);
-            emu.regs_mut().set_esi(esi);
-            emu.regs_mut().set_edi(edi);
-        } else {
-            let esi = emu.regs().get_esi().wrapping_add(4);
-            let edi = emu.regs().get_edi().wrapping_add(4);
-            emu.regs_mut().set_esi(esi);
-            emu.regs_mut().set_edi(edi);
-        }
-    }
-
+    let Some(regs) = StringRegisters::decode(ins) else {
+        return false;
+    };
+    let source = emu.regs().get_reg(regs.source);
+    let Some(source_value) = emu.maps.read_dword(source) else {
+        log::trace!("cmpsd: cannot read {source:#x}");
+        return false;
+    };
+    let destination = emu.regs().get_reg(regs.destination);
+    let Some(destination_value) = emu.maps.read_dword(destination) else {
+        log::trace!("cmpsd: cannot read {destination:#x}");
+        return false;
+    };
+    let left = source_value as u64;
     emu.flags_overwrite_mut()
-        .sub32(value0 as u64, value1 as u64);
-
+        .sub32(left, destination_value as u64);
     if emu.cfg.verbose >= 2 {
-        if value0 > value1 {
-            log::trace!("\tcmp: 0x{:x} > 0x{:x}", value0, value1);
-        } else if value0 < value1 {
-            log::trace!("\tcmp: 0x{:x} < 0x{:x}", value0, value1);
-        } else {
-            log::trace!("\tcmp: 0x{:x} == 0x{:x}", value0, value1);
-        }
+        log::trace!(
+            "    cmp: {source_value:#x} {:?} {destination_value:#x}",
+            source_value.cmp(&destination_value)
+        );
     }
+    advance_index(emu, regs.source, size_of::<u32>() as u64);
+    advance_index(emu, regs.destination, size_of::<u32>() as u64);
     true
 }

@@ -46,6 +46,17 @@ impl Emu {
         }
     }
 
+    fn effective_offset(&self, ins: &Instruction, operand: u32) -> Option<u64> {
+        // iced wraps the offset at the decoded address width. The OS model adds the segment base.
+        ins.virtual_address(operand, 0, |reg, _, _| {
+            Some(if reg.is_segment_register() {
+                0
+            } else {
+                self.regs().get_reg(reg)
+            })
+        })
+    }
+
     /// Instruction argument decoder.
     fn handle_memory_get_operand(
         &mut self,
@@ -58,67 +69,12 @@ impl Emu {
         let gs = mem_seg == Register::GS;
         let linux_tls = self.linux_i386_tls_segment(mem_seg);
         let derref = do_derref && (linux_tls || !(fs || gs));
-        let mem_base = ins.memory_base();
-        let mem_index = ins.memory_index();
-
-        /*if self.cfg.verbose >= 3 {
-            log::debug!("handle_memory_get_operand: mem_seg={:?}, mem_base={:?}, mem_index={:?}, do_derref={}",
-                       mem_seg, mem_base, mem_index, do_derref);
-        }*/
-
-        let mem_displace = std::hint::select_unpredictable(
-            self.cfg.is_x64(),
-            ins.memory_displacement64(),
-            ins.memory_displacement32() as i32 as u64,
-        );
-
-        /*if self.cfg.verbose >= 3 {
-            log::debug!("  mem_displace=0x{:x} (is_64bits={})", mem_displace, self.cfg.is_x64());
-        }*/
-
-        let temp_displace = if mem_index == Register::None {
-            mem_displace
-        } else {
-            let scale_index = ins.memory_index_scale();
-            let index_val = self.regs().get_reg(mem_index);
-            let scale_factor = index_val.wrapping_mul(scale_index as u64);
-            let result = mem_displace.wrapping_add(scale_factor);
-            /*if self.cfg.verbose >= 3 {
-                log::debug!("  scale_index={}, index_val=0x{:x}, scale_factor=0x{:x}, temp_displace=0x{:x}",
-                           scale_index, index_val, scale_factor, result);
-            }*/
-            result
-        };
-
-        // case when address is relative to rip then just return temp_displace
-        let displace = if mem_base == Register::None {
-            /*if self.cfg.verbose >= 3 {
-                log::debug!("  mem_base is None, displace=temp_displace=0x{:x}", temp_displace);
-            }*/
-            temp_displace
-        } else {
-            let base_val = self.regs().get_reg(mem_base);
-            let result = base_val.wrapping_add(temp_displace);
-            /*if self.cfg.verbose >= 3 {
-                log::debug!("  base_val=0x{:x}, displace=base+temp_displace=0x{:x}", base_val, result);
-            }*/
-            result
-        };
-
-        let displace_result =
-            std::hint::select_unpredictable(!self.cfg.is_x64(), displace & 0xffffffff, displace);
-
-        // do this for cmov optimization
-        let mem_addr = std::hint::select_unpredictable(
-            mem_base == Register::RIP,
-            temp_displace,
-            displace_result,
-        );
+        let mem_addr = self.effective_offset(ins, noperand)?;
+        if ins.mnemonic() == Mnemonic::Lea {
+            return Some(mem_addr);
+        }
 
         let mem_addr = if unlikely(linux_tls) {
-            if !do_derref && ins.mnemonic() == Mnemonic::Lea {
-                return Some(mem_addr);
-            }
             self.current_thread().linux_tls32.address(
                 mem_seg,
                 mem_addr as u32,
@@ -595,49 +551,15 @@ impl Emu {
             }
             // because you can't set immediate, only check for two condition
             _ => {
-                let mem_base = ins.memory_base();
-                let mem_index = ins.memory_index();
-                let mem_displace = std::hint::select_unpredictable(
-                    self.cfg.is_x64(),
-                    ins.memory_displacement64(),
-                    ins.memory_displacement32().cast_signed() as u64,
-                );
-
-                /*if self.cfg.verbose >= 3 {
-                    log::debug!("set_operand_value Memory: mem_seg={:?}, mem_base={:?}, mem_index={:?}",
-                               mem_seg, mem_base, mem_index);
-                    log::debug!("  mem_displace=0x{:x}", mem_displace);
-                }*/
-
-                let temp_displace = if mem_index == Register::None {
-                    mem_displace
-                } else {
-                    let scale_index = ins.memory_index_scale();
-                    let index_val = self.regs().get_reg(mem_index);
-                    let scale_factor = index_val.wrapping_mul(scale_index as u64);
-                    let result = mem_displace.wrapping_add(scale_factor);
-                    /*if self.cfg.verbose >= 3 {
-                        log::debug!("  scale_index={}, index_val=0x{:x}, scale_factor=0x{:x}, temp_displace=0x{:x}",
-                                   scale_index, index_val, scale_factor, result);
-                    }*/
-                    result
+                let Some(offset) = self.effective_offset(ins, noperand) else {
+                    return false;
                 };
-
                 let mem_seg = ins.memory_segment();
                 let linux_tls = self.linux_i386_tls_segment(mem_seg);
 
-                // Compute full effective address for segment-relative writes,
-                // matching the read path: displacement + base register.
-                let seg_offset = if mem_base == Register::None || mem_base == Register::RIP {
-                    temp_displace
-                } else {
-                    let base_val = self.regs().get_reg(mem_base);
-                    base_val.wrapping_add(temp_displace)
-                };
-
                 if unlikely(mem_seg == Register::GS && self.kernel.is_some()) {
                     // Per-CPU store; see the matching read path above.
-                    let addr = self.regs().gs.wrapping_add(seg_offset);
+                    let addr = self.regs().gs.wrapping_add(offset);
                     match (ins.memory_size().size() * 8) as u32 {
                         8 => self.maps.write_byte(addr, value as u8),
                         16 => self.maps.write_word(addr, value as u16),
@@ -652,7 +574,7 @@ impl Emu {
                         || (mem_seg == Register::FS && !self.cfg.arch.is_64bits()));
                 if windows_segment {
                     let bits = (ins.memory_size().size() * 8) as u32;
-                    if mem_seg == Register::FS && seg_offset == TEB::NT_TIB_OFFSET {
+                    if mem_seg == Register::FS && offset == TEB::NT_TIB_OFFSET {
                         self.set_seh(value);
                         return true;
                     }
@@ -661,13 +583,12 @@ impl Emu {
                     } else {
                         TEB::LAST_ERROR_VALUE_OFFSET
                     };
-                    if seg_offset == last_error && bits == 32 {
+                    if offset == last_error && bits == 32 {
                         self.set_last_error(value);
                         return true;
                     }
-                    let Some(address) = self
-                        .windows_teb()
-                        .and_then(|base| base.checked_add(seg_offset))
+                    let Some(address) =
+                        self.windows_teb().and_then(|base| base.checked_add(offset))
                     else {
                         return false;
                     };
@@ -679,7 +600,7 @@ impl Emu {
                         _ => false,
                     };
                 }
-                if unlikely((mem_seg == Register::FS || mem_base == Register::GS) && !linux_tls) {
+                if unlikely(mem_seg == Register::FS && !linux_tls) {
                     if self.os.is_linux() {
                         // Real TLS active: write through to memory at fs_base+offset.
                         // The offset must include any base register (e.g.
@@ -687,16 +608,7 @@ impl Emu {
                         // displacement would smash the TCB self pointer at fs:[0].
                         let fs_base = self.regs().fs;
                         if fs_base != 0 {
-                            let fs_off = if mem_base != Register::None
-                                && mem_base != Register::RIP
-                                && mem_base != Register::FS
-                                && mem_base != Register::GS
-                            {
-                                self.regs().get_reg(mem_base).wrapping_add(temp_displace)
-                            } else {
-                                temp_displace
-                            };
-                            let real = fs_base.wrapping_add(fs_off);
+                            let real = fs_base.wrapping_add(offset);
                             let fs_sz = self.get_operand_sz(ins, noperand);
                             match fs_sz {
                                 8 => {
@@ -715,15 +627,15 @@ impl Emu {
                             return true;
                         }
                         if self.cfg.verbose > 0 {
-                            log::trace!("writting FS[0x{:x}] = 0x{:x}", temp_displace, value);
+                            log::trace!("writing FS[0x{:x}] = 0x{:x}", offset, value);
                         }
                         if value == 0x4b6c50 {
                             self.fs_mut().insert(0xffffffffffffffc8, 0x4b6c50);
                         }
-                        self.fs_mut().insert(temp_displace, value);
+                        self.fs_mut().insert(offset, value);
                     } else {
                         if self.cfg.verbose >= 1 {
-                            log::trace!("fs:{:x} setting SEH to 0x{:x}", temp_displace, value);
+                            log::trace!("fs:{:x} setting SEH to 0x{:x}", offset, value);
                         }
                         self.set_seh(value);
                     }
@@ -731,38 +643,10 @@ impl Emu {
                     return true;
                 }
 
-                // case when address is relative to rip then just return temp_displace
-                let displace = if mem_base == Register::None {
-                    /*if self.cfg.verbose >= 3 {
-                        log::debug!("  mem_base is None, displace=temp_displace=0x{:x}", temp_displace);
-                    }*/
-                    temp_displace
-                } else {
-                    let base_val = self.regs().get_reg(mem_base);
-                    let result = base_val.wrapping_add(temp_displace);
-                    /*if self.cfg.verbose >= 3 {
-                        log::debug!("  base_val=0x{:x}, displace=base+temp_displace=0x{:x}", base_val, result);
-                    }*/
-                    result
-                };
-
-                let displace_result = std::hint::select_unpredictable(
-                    !self.cfg.is_x64(),
-                    displace & 0xffffffff,
-                    displace,
-                );
-
-                // do this for cmov optimization
-                let mem_addr = std::hint::select_unpredictable(
-                    mem_base == Register::RIP,
-                    temp_displace,
-                    displace_result,
-                );
-
                 let mem_addr = if unlikely(linux_tls) {
                     let Some(address) = self.current_thread().linux_tls32.address(
                         mem_seg,
-                        mem_addr as u32,
+                        offset as u32,
                         ins.memory_size().size(),
                         true,
                     ) else {
@@ -770,7 +654,7 @@ impl Emu {
                     };
                     address
                 } else {
-                    mem_addr
+                    offset
                 };
 
                 let sz = (ins.memory_size().size() * 8) as u32;

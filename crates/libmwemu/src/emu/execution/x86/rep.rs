@@ -1,7 +1,8 @@
-use iced_x86::{Instruction, Mnemonic, OpKind};
+use iced_x86::{Instruction, Mnemonic, Register};
 
 use super::Emu;
 use crate::engine;
+use crate::engine::string::StringRegisters;
 
 impl Emu {
     /// Bulk fast-path for REP-prefixed string instructions. Returns `true` when
@@ -37,8 +38,11 @@ impl Emu {
             _ => return false,
         };
 
-        // x64 + forward (DF=0) only. 32-bit and DF=1 fall back.
-        if !self.cfg.is_x64() || self.flags().f_df {
+        // Bulk reads and writes use full RSI/RDI/RCX and advance forward.
+        if !self.cfg.is_x64()
+            || self.flags().f_df
+            || StringRegisters::decode(ins).is_none_or(|regs| regs.count != Register::RCX)
+        {
             return false;
         }
 
@@ -223,54 +227,54 @@ impl Emu {
     /// A string instruction carrying a REP/REPE/REPNE prefix, i.e. one the
     /// REP state machine iterates.
     pub(crate) fn is_rep_string_instruction(ins: &Instruction) -> bool {
+        Self::rep_registers(ins).is_some()
+    }
+
+    fn rep_registers(ins: &Instruction) -> Option<StringRegisters> {
         use Mnemonic::*;
-        let prefixed = ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix();
-        prefixed
-            && matches!(
-                ins.mnemonic(),
-                Movsb
-                    | Movsw
-                    | Movsd
-                    | Movsq
-                    | Stosb
-                    | Stosw
-                    | Stosd
-                    | Stosq
-                    | Lodsb
-                    | Lodsw
-                    | Lodsd
-                    | Lodsq
-                    | Cmpsb
-                    | Cmpsw
-                    | Cmpsd
-                    | Cmpsq
-                    | Scasb
-                    | Scasw
-                    | Scasd
-                    | Scasq
-            )
-            // SSE movsd/cmpsd share the mnemonic; only the string forms
-            // address memory through rsi/rdi
-            && (0..ins.op_count()).any(|i| {
-                matches!(
-                    ins.op_kind(i),
-                    OpKind::MemorySegSI
-                        | OpKind::MemorySegESI
-                        | OpKind::MemorySegRSI
-                        | OpKind::MemoryESDI
-                        | OpKind::MemoryESEDI
-                        | OpKind::MemoryESRDI
-                )
-            })
+
+        if !(ins.has_rep_prefix() || ins.has_repne_prefix()) {
+            return None;
+        }
+        if !matches!(
+            ins.mnemonic(),
+            Movsb
+                | Movsw
+                | Movsd
+                | Movsq
+                | Stosb
+                | Stosw
+                | Stosd
+                | Stosq
+                | Lodsb
+                | Lodsw
+                | Lodsd
+                | Lodsq
+                | Cmpsb
+                | Cmpsw
+                | Cmpsd
+                | Cmpsq
+                | Scasb
+                | Scasw
+                | Scasd
+                | Scasq
+        ) {
+            return None;
+        }
+        // Scalar SSE MOVSD and CMPSD have no implicit string index registers.
+        StringRegisters::decode(ins)
     }
 
     /// Single-step path: run every remaining iteration of a REP string
     /// instruction through the same state machine as the run loop. `rip` is
     /// left on the instruction for the caller to advance.
     pub(crate) fn execute_x86_rep_fully(&mut self, ins: &Instruction, sz: usize) -> bool {
+        let Some(regs) = StringRegisters::decode(ins) else {
+            return false;
+        };
         let mut ok = true;
         self.rep = Some(0);
-        if self.regs().rcx == 0 {
+        if self.regs().get_reg(regs.count) == 0 {
             self.rep = None;
             self.flags_mut().f_rf = false;
             if self.flags_ref().f_tf && self.os.is_windows() && !self.kernel_driver_active() {
@@ -278,7 +282,7 @@ impl Emu {
             }
             return true;
         }
-        while self.regs().rcx != 0 {
+        while self.regs().get_reg(regs.count) != 0 {
             ok = engine::emulate_instruction(self, ins, sz, true);
             if ok {
                 self.update_x86_rep_state_after_execution(*ins);
@@ -327,15 +331,14 @@ impl Emu {
         // Only string instructions repeat. F2/F3 on anything else is not a
         // REP: `bnd jcc/jmp/call/ret` (MPX) and mandatory SSE prefixes must
         // execute once and leave rcx alone.
-        if !Self::is_rep_string_instruction(&instruction) {
+        let Some(regs) = Self::rep_registers(&instruction) else {
             return false;
-        }
-
+        };
         if self.rep.is_none() {
             self.rep = Some(0);
         }
 
-        if self.regs().rcx == 0 {
+        if self.regs().get_reg(regs.count) == 0 {
             self.rep = None;
             self.flags_mut().f_rf = false;
             if self.flags_ref().f_tf && self.os.is_windows() && !self.kernel_driver_active() {
@@ -343,8 +346,7 @@ impl Emu {
             } else if self.cfg.is_x64() {
                 self.regs_mut().rip += size as u64;
             } else {
-                let new_eip = self.regs().get_eip() + size as u64;
-                self.regs_mut().set_eip(new_eip);
+                self.regs_mut().set_eip(instruction.next_ip());
             }
             return true;
         }
@@ -357,17 +359,20 @@ impl Emu {
             return;
         };
 
+        let Some(regs) = StringRegisters::decode(&instruction) else {
+            return;
+        };
+        let count = self.regs().get_reg(regs.count);
         if self.cfg.verbose >= 3 {
-            log::trace!("    rcx: {}", self.regs().rcx);
+            log::trace!("    {:?}: {count}", regs.count);
         }
-
-        if self.regs().rcx > 0 {
-            self.regs_mut().rcx -= 1;
-            if self.regs().rcx == 0 {
-                self.rep = None;
+        if count > 0 {
+            self.regs_mut().set_reg(regs.count, count - 1);
+            self.rep = if count == 1 {
+                None
             } else {
-                self.rep = Some(rep_count + 1);
-            }
+                Some(rep_count + 1)
+            };
         }
 
         let is_string_movement = matches!(

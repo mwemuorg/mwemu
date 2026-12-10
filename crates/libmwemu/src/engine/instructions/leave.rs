@@ -1,27 +1,26 @@
 use crate::color;
 use crate::emu::Emu;
-use iced_x86::Instruction;
+use crate::emu::decoded_instruction::DecodedInstruction;
+use iced_x86::{Code, Instruction, Register};
 
-pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(
-        color!("Red"),
-        &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-    );
+pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
+    emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
 
-    if emu.cfg.is_x64() {
-        emu.regs_mut().rsp = emu.regs().rbp;
-        emu.regs_mut().rbp = match emu.stack_pop64(true) {
-            Some(v) => v,
-            None => return false,
-        };
-    } else {
-        let esp = emu.regs().get_ebp();
-        emu.regs_mut().set_esp(esp);
-        let val = match emu.stack_pop32(true) {
-            Some(v) => v as u64,
-            None => return false,
-        };
-        emu.regs_mut().set_ebp(val);
-    }
+    let original_sp = emu.sp();
+    emu.set_sp(emu.stack_address(emu.regs().rbp));
+    let (frame_reg, value) = match ins.code() {
+        Code::Leavew => (Register::BP, emu.stack_pop16(true).map(u64::from)),
+        Code::Leaved => (Register::EBP, emu.stack_pop32(true).map(u64::from)),
+        Code::Leaveq => (Register::RBP, emu.stack_pop64(true)),
+        _ => {
+            emu.set_sp(original_sp);
+            return false;
+        }
+    };
+    let Some(value) = value else {
+        emu.set_sp(original_sp);
+        return false;
+    };
+    emu.regs_mut().set_reg(frame_reg, value);
     true
 }

@@ -6,6 +6,7 @@ use iced_x86::{Instruction, Mnemonic};
 pub mod aarch64;
 pub mod instructions;
 pub mod logic;
+pub(crate) mod string;
 
 const DR6_BREAKPOINTS: u64 = 0xf;
 const DR6_SINGLE_STEP: u64 = 1 << 14;

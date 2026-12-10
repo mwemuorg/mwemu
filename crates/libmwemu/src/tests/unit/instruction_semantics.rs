@@ -1,3 +1,5 @@
+mod operand_sizes;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -650,8 +652,11 @@ fn xmm_and_ymm_loads_fail_without_clobbering_destination() {
 
 #[test]
 fn rep_read_fault_keeps_the_failed_element_pending() {
-    for (is_x64, cached) in iproduct!([false, true], [false, true]) {
-        let mut emu = prepare(is_x64, &[0xf3, 0xa4]);
+    for (is_x64, cached, (opcode, copies)) in
+        iproduct!([false, true], [false, true], [(0xa4, true), (0xac, false)])
+    {
+        // REP MOVSB writes the first byte to memory. REP LODSB writes it to AL.
+        let mut emu = prepare(is_x64, &[0xf3, opcode]);
         emu.regs_mut().rsi = DATA + PAGE - 1;
         emu.regs_mut().rcx = 3;
         assert!(emu.maps.write_byte(DATA + PAGE - 1, 42));
@@ -665,8 +670,13 @@ fn rep_read_fault_keeps_the_failed_element_pending() {
         assert_eq!(emu.pc(), pc);
         assert_eq!(emu.regs().rcx, 2);
         assert_eq!(emu.regs().rsi, DATA + PAGE);
-        assert_eq!(emu.regs().rdi, DATA + 1);
-        assert_eq!(emu.maps.read_word(DATA), Some(42));
+        if copies {
+            assert_eq!(emu.regs().rdi, DATA + 1);
+            assert_eq!(emu.maps.read_word(DATA), Some(42));
+        } else {
+            assert_eq!(emu.regs().rdi, DATA);
+            assert_eq!(emu.regs().get_al(), 42);
+        }
     }
 }
 
