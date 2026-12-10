@@ -2,15 +2,18 @@ use crate::utils::bits::low_bits_u64;
 use crate::{emu::Emu, windows::structures::MemoryOperation};
 
 impl Emu {
+    pub(crate) fn stack_address(&self, address: u64) -> u64 {
+        if self.cfg.arch.is_64bits() {
+            address
+        } else {
+            low_bits_u64(address, u32::BITS)
+        }
+    }
+
     /// CPU pushes observe write hooks; API/bootstrap stack helpers remain host operations.
     pub(crate) fn push_instruction(&mut self, value: u64, bits: u32) -> bool {
         let sp = self.sp();
-        let addr = sp.wrapping_sub((bits / u8::BITS) as u64);
-        let addr = if self.cfg.is_x64() {
-            addr
-        } else {
-            low_bits_u64(addr, u32::BITS)
-        };
+        let addr = self.stack_address(sp.wrapping_sub((bits / u8::BITS) as u64));
         let value = self.call_memory_write_hook(addr, bits, value as u128) as u64;
         let ok = match bits {
             16 => self.stack_push16(value as u16),
@@ -26,7 +29,8 @@ impl Emu {
 
     /// Push a 16-bit value onto the stack. Returns false if SP points to unmapped memory.
     pub fn stack_push16(&mut self, value: u16) -> bool {
-        let sp = self.sp();
+        let sp = self.stack_address(self.sp());
+        let new_sp = self.stack_address(sp.wrapping_sub(size_of::<u16>() as u64));
 
         if self.cfg.stack_trace {
             log::trace!("--- stack push16  ---");
@@ -35,14 +39,14 @@ impl Emu {
 
         if self.cfg.trace_mem {
             let pc = self.pc();
-            let name = self.maps.get_addr_name(sp).unwrap_or("not mapped");
+            let name = self.maps.get_addr_name(new_sp).unwrap_or("not mapped");
             let memory_operation = MemoryOperation {
                 pos: self.pos,
                 rip: pc,
                 op: "write".to_string(),
-                bits: 64,
-                address: sp.wrapping_sub(8),
-                old_value: self.maps.read_qword(sp).unwrap_or(0),
+                bits: u16::BITS,
+                address: new_sp,
+                old_value: self.maps.read_word(new_sp).unwrap_or(0) as u64,
                 new_value: value as u64,
                 name: name.to_string(),
             };
@@ -51,14 +55,13 @@ impl Emu {
                 "\tmem_trace: pos = {} rip = {:x} op = write bits = {} address = 0x{:x} value = 0x{:x} name = '{}'",
                 self.pos,
                 pc,
-                64,
-                sp,
+                u16::BITS,
+                new_sp,
                 value,
                 name
             );
         }
 
-        let new_sp = sp.wrapping_sub(2);
         self.set_sp(new_sp);
 
         if self.maps.write_word(new_sp, value) {
@@ -172,10 +175,10 @@ impl Emu {
 
     /// Pop a 16-bit value from the stack. Returns None if SP points to unmapped memory.
     pub fn stack_pop16(&mut self, pop_instruction: bool) -> Option<u16> {
-        let sp = self.sp();
+        let sp = self.stack_address(self.sp());
 
         if self.cfg.stack_trace {
-            log::trace!("--- stack pop64 ---");
+            log::trace!("--- stack pop16 ---");
             self.maps.dump_qwords(sp, 5);
         }
 
@@ -194,7 +197,7 @@ impl Emu {
                 pos: self.pos,
                 rip: pc,
                 op: "read".to_string(),
-                bits: 64,
+                bits: u16::BITS,
                 address: sp,
                 old_value: 0,
                 new_value: value as u64,
@@ -205,7 +208,7 @@ impl Emu {
                 "\tmem_trace: pos = {} rip = {:x} op = read bits = {} address = 0x{:x} value = 0x{:x} name = '{}'",
                 self.pos,
                 pc,
-                64,
+                u16::BITS,
                 sp,
                 value,
                 name
@@ -215,9 +218,9 @@ impl Emu {
                 pos: self.pos,
                 rip: pc,
                 op: "write".to_string(),
-                bits: 64,
+                bits: u16::BITS,
                 address: sp,
-                old_value: self.maps.read_qword(sp).unwrap_or(0),
+                old_value: value as u64,
                 new_value: value as u64,
                 name: "register".to_string(),
             };
@@ -226,13 +229,13 @@ impl Emu {
                 "\tmem_trace: pos = {} rip = {:x} op = write bits = {} address = 0x{:x} value = 0x{:x} name = 'register'",
                 self.pos,
                 pc,
-                64,
+                u16::BITS,
                 sp,
                 value
             );
         }
 
-        self.set_sp(sp + 2);
+        self.set_sp(self.stack_address(sp.wrapping_add(size_of::<u16>() as u64)));
         Some(value)
     }
 

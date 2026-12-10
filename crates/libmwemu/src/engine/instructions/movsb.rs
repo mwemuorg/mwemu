@@ -1,74 +1,28 @@
 use crate::color;
 use crate::emu::Emu;
+use crate::emu::decoded_instruction::DecodedInstruction;
+use crate::engine::string::{StringRegisters, advance_index};
 use iced_x86::Instruction;
 
-pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
-    if emu.rep.is_some() {
-        if emu.rep.unwrap_or(0) == 0 || emu.cfg.verbose >= 3 {
-            emu.show_instruction(
-                color!("LightCyan"),
-                &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-            );
-        }
-    } else {
-        emu.show_instruction(
-            color!("LightCyan"),
-            &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-        );
+pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
+    if emu.rep.unwrap_or(0) == 0 || emu.cfg.verbose >= 3 {
+        emu.show_instruction(color!("LightCyan"), &DecodedInstruction::X86(*ins));
     }
-
-    if emu.cfg.is_x64() {
-        let val = match emu.maps.read_byte(emu.regs().rsi) {
-            Some(v) => v,
-            None => {
-                log::trace!("cannot read movsb source");
-                return false;
-            }
-        };
-        let addr = emu.regs().rdi;
-        let value = emu.call_memory_write_hook(addr, 8, val.into()) as u8;
-        if !emu.maps.write_byte(addr, value) {
-            log::trace!("cannot write memory on rdi");
-            return false;
-        }
-
-        if !emu.flag_df() {
-            let v = emu.regs().rsi.wrapping_add(1);
-            emu.regs_mut().rsi = v;
-            let v = emu.regs().rdi.wrapping_add(1);
-            emu.regs_mut().rdi = v;
-        } else {
-            let v = emu.regs().rsi.wrapping_sub(1);
-            emu.regs_mut().rsi = v;
-            let v = emu.regs().rdi.wrapping_sub(1);
-            emu.regs_mut().rdi = v;
-        }
-    } else {
-        let val = match emu.maps.read_byte(emu.regs().get_esi()) {
-            Some(v) => v,
-            None => {
-                log::trace!("cannot read movsb source");
-                return false;
-            }
-        };
-        let addr = emu.regs().get_edi();
-        let value = emu.call_memory_write_hook(addr, 8, val.into()) as u8;
-        if !emu.maps.write_byte(addr, value) {
-            log::trace!("cannot write memory on edi");
-            return false;
-        }
-
-        if !emu.flag_df() {
-            let esi = emu.regs().get_esi().wrapping_add(1);
-            let edi = emu.regs().get_edi().wrapping_add(1);
-            emu.regs_mut().set_esi(esi);
-            emu.regs_mut().set_edi(edi);
-        } else {
-            let esi = emu.regs().get_esi().wrapping_sub(1);
-            let edi = emu.regs().get_edi().wrapping_sub(1);
-            emu.regs_mut().set_esi(esi);
-            emu.regs_mut().set_edi(edi);
-        }
+    let Some(regs) = StringRegisters::decode(ins) else {
+        return false;
+    };
+    let source = emu.regs().get_reg(regs.source);
+    let Some(source_value) = emu.maps.read_byte(source) else {
+        log::trace!("movsb: cannot read {source:#x}");
+        return false;
+    };
+    let destination = emu.regs().get_reg(regs.destination);
+    let value = emu.call_memory_write_hook(destination, u8::BITS, source_value.into()) as u8;
+    if !emu.maps.write_byte(destination, value) {
+        log::trace!("movsb: cannot write {destination:#x}");
+        return false;
     }
+    advance_index(emu, regs.source, size_of::<u8>() as u64);
+    advance_index(emu, regs.destination, size_of::<u8>() as u64);
     true
 }
