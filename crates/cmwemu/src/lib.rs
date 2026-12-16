@@ -610,8 +610,15 @@ pub extern "C" fn mwemu_load_maps(emu: *mut MwemuEmu, folder: *const c_char) {
     e.cfg.maps_folder = f.to_string();
 }
 
-/// Fetch genuine Windows system DLLs from the symbol server and use them as the
-/// maps folder. `version` is a friendly name ("win11") or a build ("26100.7920").
+/// Pass 0 before mwemu_load_maps_from_winver to use only cached DLLs,
+/// including subsequent requests from the guest. Snapshots restore this to 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn mwemu_set_winver_downloads(emu: *mut MwemuEmu, enabled: i32) {
+    let e = emu!(emu, ());
+    e.cfg.set_winver_downloads(enabled != 0);
+}
+
+/// Select a Windows build by alias ("win11") or version ("26100.7920").
 /// Returns 1 on success, 0 on failure (network/cache; see `mwemu_last_error`).
 #[unsafe(no_mangle)]
 pub extern "C" fn mwemu_load_maps_from_winver(emu: *mut MwemuEmu, version: *const c_char) -> i32 {
@@ -620,7 +627,7 @@ pub extern "C" fn mwemu_load_maps_from_winver(emu: *mut MwemuEmu, version: *cons
     match e.set_maps_from_winver(v) {
         Ok(()) => 1,
         Err(err) => {
-            set_error(format!("winver maps fetch failed: {}", err));
+            set_error(format!("winver setup failed: {}", err));
             0
         }
     }

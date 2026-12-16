@@ -1,14 +1,12 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::Once;
 #[cfg(feature = "asset-tests")]
 use std::{fs::File, io::Read};
 
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
-use tempfile::TempDir;
 
 use crate::emu::Emu;
-use crate::emu::object_handle::file_handle::init_file_system;
 use crate::maps::mem64::Permission;
 use crate::serialization::Serialization;
 use crate::winapi::{winapi32, winapi64};
@@ -296,15 +294,10 @@ pub fn call_winapi32(emu: &mut Emu, func: impl FnOnce(&mut Emu), args: &[u32]) -
     emu.regs().get_eax() as u32
 }
 
-/// Keep the global file-system root alive while independent API tests use it.
-pub fn file_system_root() -> &'static Path {
-    static ROOT: OnceLock<TempDir> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        let root = tempfile::tempdir().unwrap();
-        init_file_system(Some(root.path())).unwrap();
-        root
-    })
-    .path()
+pub fn prepare_file_api(is64: bool, root: &Path) -> (Emu, u64) {
+    let (mut emu, data) = prepare_winapi(is64);
+    emu.init_file_system(Some(root)).unwrap();
+    (emu, data)
 }
 
 pub const WINAPI_MODULE_BASE: u64 = 0x7000_0000;

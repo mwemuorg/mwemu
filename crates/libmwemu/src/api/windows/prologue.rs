@@ -1,6 +1,7 @@
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 use crate::emu::Emu;
+use crate::syscall::windows::service_prefix_len;
 
 pub(super) const MAX_PREFIX_BYTES: u64 = 64;
 
@@ -35,11 +36,15 @@ fn mov_registers(ins: &Instruction, dst: Register, src: Register) -> bool {
         && ins.op1_register() == src
 }
 
-/// x86 ntdll service entries start with MOV EAX, imm32. A copied service
-/// selector changes neither the argument frame nor any nonvolatile register.
-fn resumed_nt_service(emu: &Emu, entry: u64, addr: u64) -> bool {
-    const MOV_EAX_IMMEDIATE_SIZE: u64 = 1 + size_of::<u32>() as u64;
-    if addr - entry != MOV_EAX_IMMEDIATE_SIZE {
+/// The guest can replace an export after the service table has been indexed.
+/// Check the original selector and argument state before resuming that service.
+pub(super) fn resumed_nt_service(emu: &Emu, entry: u64, addr: u64) -> bool {
+    let Some(prefix_len) = service_prefix_len(emu.cfg.arch) else {
+        return false;
+    };
+    if entry.checked_add(prefix_len) != Some(addr)
+        || (emu.cfg.is_x64() && emu.regs().r10 != emu.regs().rcx)
+    {
         return false;
     }
     let Some(name) = emu.syscall_name_by_real.get(&emu.regs().get_eax()) else {
@@ -71,12 +76,53 @@ pub(crate) fn unwind_x86(emu: &mut Emu, addr: u64) -> Option<u64> {
         return None;
     }
 
+    // Some exports create and immediately restore an EBP frame before
+    // tail-calling their import. At that boundary ESP already belongs to the caller.
+    const ABSOLUTE_JUMP_SIZE: usize = 6;
+    let mut prefix = prefix.peekable();
+    if prefix
+        .next_if(|ins| ins.code() == Code::Pop_r32 && ins.op0_register() == Register::EBP)
+        .is_some()
+    {
+        if prefix.next().is_some() {
+            return None;
+        }
+        let tail = emu.maps.try_read_bytes(addr, ABSOLUTE_JUMP_SIZE)?;
+        let jump = instructions(32, &tail, addr).next()?;
+        if jump.code() != Code::Jmp_rm32
+            || jump.op0_kind() != OpKind::Memory
+            || jump.memory_base() != Register::None
+            || jump.memory_index() != Register::None
+        {
+            return None;
+        }
+        emu.maps.read_dword(emu.sp())?;
+        return Some(entry);
+    }
+
     let frame = emu.regs().rbp as u32;
     let mut sp = frame;
     for ins in prefix {
         let expected = match ins.code() {
             Code::Pushd_imm8 => ins.immediate8to32() as u32,
             Code::Pushd_imm32 => ins.immediate32(),
+            Code::Push_rm32
+                if ins.op0_kind() == OpKind::Memory
+                    && ins.memory_base() == Register::EBP
+                    && ins.memory_index() == Register::None
+                    && ins.segment_prefix() == Register::None =>
+            {
+                const SLOT: u32 = size_of::<u32>() as u32;
+                const FIRST_ARGUMENT: u32 = 2 * SLOT;
+                let offset = ins.memory_displacement32();
+                if offset < FIRST_ARGUMENT
+                    || !offset.is_multiple_of(SLOT)
+                    || offset > i8::MAX as u32
+                {
+                    return None;
+                }
+                emu.maps.read_dword(frame.checked_add(offset)? as u64)?
+            }
             _ => return None,
         };
         sp = sp.checked_sub(size_of::<u32>() as u32)?;

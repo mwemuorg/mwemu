@@ -34,6 +34,14 @@ pub(crate) mod pe_stub_exports;
 use detect::BinaryFormat;
 use format::{FormatLoader, LoadInput};
 
+/// Initial CPU state for a Windows x86 or x64 image. By default the loader
+/// preserves registers and flags set by the caller before loading the image.
+#[derive(Clone, Copy, Default)]
+pub struct PeLoadOptions {
+    pub clear_registers: bool,
+    pub clear_flags: bool,
+}
+
 impl Emu {
     /// Execute initialization under the same API policy as the entry point.
     pub(crate) fn run_tls_callbacks(&mut self, base: u64) -> Result<(), MwemuError> {
@@ -128,6 +136,16 @@ impl Emu {
     /// loader for that format. For raw files, choose the architecture at construction
     /// and call `set_os` before loading a non-Windows guest.
     pub fn load_code(&mut self, filename: &str) -> Result<(), MwemuError> {
+        self.load_code_with_pe_options(filename, PeLoadOptions::default())
+    }
+
+    /// Apply the requested reset before PE startup and TLS callbacks.
+    /// Other formats retain their own initialization rules.
+    pub fn load_code_with_pe_options(
+        &mut self,
+        filename: &str,
+        pe_options: PeLoadOptions,
+    ) -> Result<(), MwemuError> {
         self.check_guest_memory_limit()?;
         self.filename = filename.to_string();
         self.cfg.filename = self.filename.clone();
@@ -154,6 +172,7 @@ impl Emu {
         let input = LoadInput {
             path: filename,
             bytes: &bytes,
+            pe_options,
         };
         let result = dispatch(format, self, &input);
         self.check_guest_memory_limit()?;

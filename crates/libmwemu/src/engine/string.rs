@@ -1,6 +1,7 @@
 use iced_x86::{Instruction, OpKind, Register};
 
 use crate::emu::Emu;
+use crate::exception::types::{ExceptionType, MemoryAccess};
 
 pub(crate) struct StringRegisters {
     pub source: Register,
@@ -38,4 +39,32 @@ pub(crate) fn advance_index(emu: &mut Emu, index: Register, bytes: u64) {
         old.wrapping_add(bytes)
     };
     emu.regs_mut().set_reg(index, next);
+}
+
+#[cold]
+pub(crate) fn read_fault<T>(emu: &mut Emu, address: u64) {
+    if !emu.os.is_windows() || emu.kernel_driver_active() {
+        return;
+    }
+    let fault = match size_of::<T>() {
+        1 => ExceptionType::ByteDereferencing,
+        2 => ExceptionType::WordDereferencing,
+        4 => ExceptionType::DWordDereferencing,
+        8 => ExceptionType::QWordDereferencing,
+        _ => ExceptionType::BadAddressDereferencing,
+    };
+    emu.memory_exception(fault, address, size_of::<T>(), MemoryAccess::Read);
+}
+
+#[cold]
+pub(crate) fn write_fault<T>(emu: &mut Emu, address: u64) {
+    if !emu.os.is_windows() || emu.kernel_driver_active() {
+        return;
+    }
+    emu.memory_exception(
+        ExceptionType::BadAddressDereferencing,
+        address,
+        size_of::<T>(),
+        MemoryAccess::Write,
+    );
 }

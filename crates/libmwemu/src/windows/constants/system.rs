@@ -14,6 +14,26 @@ pub const NUM_BYTES_TRACE: usize = 16;
 pub const VERSION: u64 = 0x1db10106;
 
 pub const IDOK: u64 = 1;
+pub const IDCANCEL: u64 = 2;
+pub const IDABORT: u64 = 3;
+pub const IDRETRY: u64 = 4;
+pub const IDIGNORE: u64 = 5;
+pub const IDYES: u64 = 6;
+pub const IDNO: u64 = 7;
+pub const IDTRYAGAIN: u64 = 10;
+pub const IDCONTINUE: u64 = 11;
+
+pub const MB_TYPEMASK: u32 = 0x0f;
+pub const MB_OK: u32 = 0;
+pub const MB_OKCANCEL: u32 = 1;
+pub const MB_ABORTRETRYIGNORE: u32 = 2;
+pub const MB_YESNOCANCEL: u32 = 3;
+pub const MB_YESNO: u32 = 4;
+pub const MB_RETRYCANCEL: u32 = 5;
+pub const MB_CANCELTRYCONTINUE: u32 = 6;
+
+pub const MB_DEFMASK: u32 = 0xf00;
+pub const MB_DEFBUTTON3: u32 = 0x200;
 
 pub const SYSTEM_BASIC_INFORMATION: u64 = 0;
 

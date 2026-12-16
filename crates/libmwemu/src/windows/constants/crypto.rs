@@ -1,9 +1,15 @@
 pub const PROV_RSA_FULL: u32 = 1;
+pub const MS_DEF_PROV: &str = "Microsoft Base Cryptographic Provider v1.0";
+pub const MS_STRONG_PROV: &str = "Microsoft Strong Cryptographic Provider";
+
+pub const RC4_BASE_KEY_BYTES: usize = 5;
+pub const RC4_STRONG_KEY_BYTES: usize = 16;
 
 pub const HP_ALGID: u32 = 1;
 pub const HP_HASHVAL: u32 = 2;
 pub const HP_HASHSIZE: u32 = 4;
 
+pub const KP_SALT: u32 = 2;
 pub const KP_ALGID: u32 = 7;
 pub const KP_BLOCKLEN: u32 = 8;
 pub const KP_KEYLEN: u32 = 9;

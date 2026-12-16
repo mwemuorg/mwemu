@@ -132,6 +132,14 @@ A pending API stop prevents another run from silently continuing. `clear_outcome
 
 TLS callbacks use the selected policy throughout loading. A callback that stops or fails to return aborts initialization instead of silently proceeding to the entry point.
 
+`Emu::load_code` preserves caller-supplied registers and flags by default. For x86 and x64 PE files, `Emu::load_code_with_pe_options` can clear either or both before TLS callbacks run.
+
+## Windows guest files
+
+Each `Emu` starts without a Windows guest root. Call `emu.init_file_system(Some(root))` to attach a writable directory. Use `emu.init_file_system_with_mappings` to expose individual host files at read-only guest paths. Win32, NT and CRT file operations use the same root and mappings.
+
+Snapshots omit host bindings. Library callers must attach them again after restoring a snapshot. The CLI calls `emu.init_guest_file_system()` after loading or restoring the session. It maps the input selected on the command line and uses `file_root` beside the emulator executable.
+
 ## Shared partial models
 
 The table summarizes selected models and their limits. Guest layouts still follow the active architecture.
@@ -139,6 +147,8 @@ The table summarizes selected models and their limits. Guest layouts still follo
 | Area | Behavior and limits |
 | --- | --- |
 | Windows files and objects | Supported Win32 and native operations share guest files, process and token handles, and waitable objects. Pipes and mailslots model local synchronous I/O. |
+| Windows waits | Enable guest threading for waits that depend on another thread. Alertable waits deliver queued user APCs and timer callbacks on the waiting thread. |
+| Windows completion ports | NT and Win32 callers share posted notifications and one-shot wait packets. File-backed asynchronous I/O is outside this model. |
 | Windows exceptions | x86 walks the SEH registration chain. x64 searches caller frames using version 1 unwind metadata and registered function tables. A language handler can use `RtlUnwindEx` to run termination handlers and resume at a target frame. |
 | Windows timers | `SetTimer` and `KillTimer` manage thread and window timers on the guest clock. Message retrieval generates `WM_TIMER`. Dispatch checks live `TIMERPROC` registrations and invokes the guest callback. |
 | Windows fiber-local storage | Each modeled Windows thread has a default fiber. FLS slots can register guest cleanup callbacks. Freeing a slot invokes its callback for nonzero values across threads. |

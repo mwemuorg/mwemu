@@ -1,6 +1,6 @@
 use super::{absolute_guest_path, io_error};
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::emu::{Emu, object_handle::file_handle::guest_operation_path};
+use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::{errors::*, files::*};
 use std::{fs, io, path::Path};
@@ -41,15 +41,23 @@ fn copy(source: &Path, dest: &Path, replace: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn mutate(op: Operation, from: &str, to: Option<&str>, replace: bool) -> Result<(), u64> {
-    let path = guest_operation_path(from, !matches!(op, Operation::Copy))
+fn mutate(
+    emu: &Emu,
+    op: Operation,
+    from: &str,
+    to: Option<&str>,
+    replace: bool,
+) -> Result<(), u64> {
+    let path = emu
+        .guest_operation_path(from, !matches!(op, Operation::Copy))
         .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
     let result = match op {
         Operation::CreateDirectory => fs::create_dir(path),
         Operation::RemoveDirectory => fs::remove_dir(path),
         Operation::DeleteFile => fs::remove_file(path),
         Operation::Copy | Operation::Move => {
-            let dest = guest_operation_path(to.ok_or(ERROR_INVALID_PARAMETER)?, true)
+            let dest = emu
+                .guest_operation_path(to.ok_or(ERROR_INVALID_PARAMETER)?, true)
                 .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
             if matches!(op, Operation::Copy) {
                 copy(&path, &dest, replace)
@@ -111,7 +119,7 @@ fn run(emu: &mut Emu, library: &str, api: &str, op: Operation) {
         }
     };
     let result = absolute_guest_path(emu, from, wide)
-        .and_then(|from| mutate(op, &from, to.transpose()?.as_deref(), replace));
+        .and_then(|from| mutate(emu, op, &from, to.transpose()?.as_deref(), replace));
     log_red!(emu, "{library}!{api} => {result:?}");
     if let Err(e) = result {
         emu.set_last_error(e);

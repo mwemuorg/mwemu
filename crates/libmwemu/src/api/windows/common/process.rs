@@ -7,7 +7,6 @@ use crate::winapi::common::memory::{
 };
 use crate::winapi::common::{handles, modules, nt_api, threads, trace};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::helper;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::{
@@ -50,13 +49,12 @@ pub fn GetCurrentProcessId(emu: &mut Emu) {
 }
 
 pub(crate) fn query_current_process(emu: &Emu, handle: u64) -> bool {
-    (handle == NT_CURRENT_PROCESS
-        || !emu.cfg.arch.is_64bits() && handle == NT_CURRENT_PROCESS as u32 as u64)
+    handle == NT_CURRENT_PROCESS
+        || !emu.cfg.arch.is_64bits() && handle == NT_CURRENT_PROCESS as u32 as u64
         || emu
             .handle_management
             .process_handle_id(handle)
             .is_some_and(|id| u64::from(id) == current_process_id(emu))
-        || helper::handler_get_uri(handle) == format!("pid://{}", current_process_id(emu))
 }
 
 pub(crate) fn require_memory_access(emu: &Emu, handle: u64, required: u32) -> Result<(), u64> {
@@ -125,6 +123,7 @@ fn query_process(
         | PROCESS_CONSOLE_HOST_PROCESS => width,
         PROCESS_INFORMATION_CLASS_PROCESS_BREAK_ON_TERMINATION
         | PROCESS_INFORMATION_CLASS_PROCESS_DEBUG_FLAGS
+        | PROCESS_EXECUTE_FLAGS
         | PROCESS_INFORMATION_CLASS_PROCESS_COOKIE => size_of::<u32>(),
         _ => {
             log::warn!(
@@ -164,7 +163,7 @@ fn query_process(
                 1,
                 BASE_PRIORITY_NORMAL,
                 current_process_id(emu),
-                0,
+                SYSTEM_PROCESS_ID as u64,
             ];
             let offset = if size == extended_size {
                 output[..width].copy_from_slice(&(size as u64).to_le_bytes()[..width]);
@@ -181,6 +180,12 @@ fn query_process(
         }
         PROCESS_INFORMATION_CLASS_PROCESS_DEBUG_FLAGS => {
             output.copy_from_slice(&1u32.to_le_bytes())
+        }
+        PROCESS_EXECUTE_FLAGS => {
+            if let Err(status) = require_memory_access(emu, handle, PROCESS_QUERY_INFORMATION) {
+                return status;
+            }
+            output.copy_from_slice(&execute_flags(emu).to_le_bytes())
         }
         PROCESS_INFORMATION_CLASS_PROCESS_COOKIE => {
             output.copy_from_slice(&PROCESS_COOKIE.to_le_bytes())
@@ -259,7 +264,7 @@ fn invalid_close_information(
     STATUS_SUCCESS
 }
 
-pub(crate) fn set_invalid_close_policy(emu: &mut Emu, call: WindowsAbi) {
+fn set_invalid_close_policy(emu: &mut Emu, call: WindowsAbi) {
     let [handle, _, buffer, length] = api_try!(emu, call.args(emu));
     let status = invalid_close_information(emu, handle, buffer, length as u32, None);
     log_red!(
@@ -270,7 +275,7 @@ pub(crate) fn set_invalid_close_policy(emu: &mut Emu, call: WindowsAbi) {
     call.cleanup_args(emu, 4);
 }
 
-pub(crate) fn set_console_host_process(emu: &mut Emu, call: WindowsAbi) {
+fn set_console_host_process(emu: &mut Emu, call: WindowsAbi) {
     let [handle, _, buffer, length] = api_try!(emu, call.args(emu));
     let status = if length as u32 != pointer_size(emu) as u32 {
         STATUS_INFO_LENGTH_MISMATCH
@@ -286,20 +291,23 @@ pub(crate) fn set_console_host_process(emu: &mut Emu, call: WindowsAbi) {
     call.cleanup_args(emu, 4);
 }
 
+pub(crate) fn dispatch_set_information(emu: &mut Emu, call: WindowsAbi) -> bool {
+    let Ok(class) = call.arg_u32(emu, 1) else {
+        return false;
+    };
+    match class as u64 {
+        PROCESS_EXECUTE_FLAGS => set_execute_flags(emu, call),
+        PROCESS_CONSOLE_HOST_PROCESS => set_console_host_process(emu, call),
+        PROCESS_RAISE_UM_EXCEPTION_ON_INVALID_HANDLE_CLOSE => set_invalid_close_policy(emu, call),
+        _ => return false,
+    }
+    true
+}
+
 pub(crate) fn dispatch_nt(api: &str, emu: &mut Emu, call: WindowsAbi) -> bool {
     match nt_api::normalize(api).as_ref() {
         "NtQueryInformationProcess" => query_information_process(emu, call),
-        "NtSetInformationProcess"
-            if call.arg_u32(emu, 1) == Ok(PROCESS_CONSOLE_HOST_PROCESS as u32) =>
-        {
-            set_console_host_process(emu, call)
-        }
-        "NtSetInformationProcess"
-            if call.arg_u32(emu, 1)
-                == Ok(PROCESS_RAISE_UM_EXCEPTION_ON_INVALID_HANDLE_CLOSE as u32) =>
-        {
-            set_invalid_close_policy(emu, call)
-        }
+        "NtSetInformationProcess" => return dispatch_set_information(emu, call),
         "NtQueryInformationThread" => query_information_thread(emu, call),
         _ => return false,
     }
@@ -484,18 +492,63 @@ pub fn GetExitCodeThread(emu: &mut Emu) {
 }
 
 const DEP_ENABLED_WITHOUT_ATL: u32 = PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION;
+const PERMANENT_DEP: u32 = MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMANENT;
+const PERMANENT_DEP_WITHOUT_ATL: u32 = PERMANENT_DEP | MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION;
 
-fn process_dep_flags(emu: &Emu) -> u32 {
+fn execute_flags(emu: &Emu) -> u32 {
     if emu.cfg.arch.is_64bits()
         || emu
             .pe32
             .as_ref()
             .is_some_and(|pe| pe.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT != 0)
     {
-        DEP_ENABLED_WITHOUT_ATL
+        PERMANENT_DEP_WITHOUT_ATL
     } else {
-        emu.process_dep_flags
+        emu.process_execute_flags
+            .unwrap_or(MEM_EXECUTE_OPTION_ENABLE)
     }
+}
+
+pub(crate) fn dep_enabled(emu: &Emu) -> bool {
+    execute_flags(emu) & MEM_EXECUTE_OPTION_DISABLE != 0
+}
+
+fn update_execute_flags(emu: &mut Emu, flags: u32) -> u64 {
+    let mode = flags & (MEM_EXECUTE_OPTION_ENABLE | MEM_EXECUTE_OPTION_DISABLE);
+    if emu.cfg.arch.is_64bits()
+        || flags & !MEM_EXECUTE_OPTION_VALID_FLAGS != 0
+        || !matches!(mode, MEM_EXECUTE_OPTION_ENABLE | MEM_EXECUTE_OPTION_DISABLE)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if execute_flags(emu) & MEM_EXECUTE_OPTION_PERMANENT != 0 {
+        return STATUS_ACCESS_DENIED;
+    }
+    let previous = dep_enabled(emu);
+    emu.process_execute_flags = Some(flags);
+    if dep_enabled(emu) != previous {
+        emu.maps.invalidate_code_cache();
+    }
+    STATUS_SUCCESS
+}
+
+fn set_execute_flags(emu: &mut Emu, call: WindowsAbi) {
+    let [handle, _, buffer, length] = api_try!(emu, call.args(emu));
+    let status = if length as u32 != size_of::<u32>() as u32 {
+        STATUS_INFO_LENGTH_MISMATCH
+    } else if let Err(status) = require_memory_access(emu, handle, PROCESS_SET_INFORMATION) {
+        status
+    } else if let Some(flags) = emu.maps.read_dword(buffer) {
+        update_execute_flags(emu, flags)
+    } else {
+        STATUS_ACCESS_VIOLATION
+    };
+    log_red!(
+        emu,
+        "ntdll!NtSetInformationProcess ProcessExecuteFlags process={handle:#x} buffer={buffer:#x} length={length} => {status:#x}"
+    );
+    call.set_return(emu, status);
+    call.cleanup_args(emu, 4);
 }
 
 fn GetSystemDEPPolicy(emu: &mut Emu) {
@@ -503,24 +556,32 @@ fn GetSystemDEPPolicy(emu: &mut Emu) {
     call.set_return(emu, u64::from(DEP_OPT_IN));
 }
 
+fn set_dep_policy(emu: &mut Emu, flags: u32) -> Result<(), u64> {
+    if emu.cfg.arch.is_64bits() {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    // DEP prevents execution on data pages, so enabling DEP disables execution.
+    let options = match flags {
+        0 => MEM_EXECUTE_OPTION_ENABLE,
+        PROCESS_DEP_ENABLE => PERMANENT_DEP,
+        DEP_ENABLED_WITHOUT_ATL => PERMANENT_DEP_WITHOUT_ATL,
+        _ => return Err(ERROR_INVALID_PARAMETER),
+    };
+    if update_execute_flags(emu, options) != STATUS_SUCCESS {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    Ok(())
+}
+
 fn SetProcessDEPPolicy(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let flags = api_try!(emu, call.arg_u32(emu, 0));
-    let error = if emu.cfg.arch.is_64bits() {
-        Some(ERROR_NOT_SUPPORTED)
-    } else if !matches!(flags, 0 | PROCESS_DEP_ENABLE | DEP_ENABLED_WITHOUT_ATL) {
-        Some(ERROR_INVALID_PARAMETER)
-    } else if process_dep_flags(emu) & PROCESS_DEP_ENABLE != 0 {
-        Some(ERROR_ACCESS_DENIED)
-    } else {
-        emu.process_dep_flags = flags;
-        None
-    };
-    if let Some(error) = error {
+    let result = set_dep_policy(emu, flags);
+    if let Err(error) = result {
         emu.set_last_error(error);
     }
     call.cleanup_args(emu, 1);
-    call.set_return(emu, u64::from(error.is_none()));
+    call.set_return(emu, result.is_ok().into());
 }
 
 fn GetProcessDEPPolicy(emu: &mut Emu) {
@@ -538,8 +599,15 @@ fn GetProcessDEPPolicy(emu: &mut Emu) {
         return;
     }
 
-    let flags = process_dep_flags(emu);
-    let permanent = u32::from(flags & PROCESS_DEP_ENABLE != 0);
+    let options = execute_flags(emu);
+    let mut flags = 0;
+    if options & MEM_EXECUTE_OPTION_DISABLE != 0 {
+        flags |= PROCESS_DEP_ENABLE;
+    }
+    if options & MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION != 0 {
+        flags |= PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION;
+    }
+    let permanent = u32::from(options & MEM_EXECUTE_OPTION_PERMANENT != 0);
     for (address, value) in [(flags_output, flags), (permanent_output, permanent)] {
         if !emu.maps.write_dword(address, value) {
             emu.memory_exception(
@@ -727,10 +795,10 @@ pub(crate) fn priority(emu: &mut Emu, api: &str) {
     let call = WinApi(Stdcall);
     let handle = api_try!(emu, call.arg(emu, 0));
     let set = api.starts_with("Set");
-    let value = if set {
-        api_try!(emu, call.arg_i32(emu, 1))
+    let (value, arguments) = if set {
+        (api_try!(emu, call.arg_i32(emu, 1)), 2)
     } else {
-        0
+        (0, 1)
     };
     let thread = api.ends_with("ThreadPriority");
     let result = (|| {
@@ -794,7 +862,7 @@ pub(crate) fn priority(emu: &mut Emu, api: &str) {
     });
     log_red!(emu, "{api} handle={handle:#x}");
     call.set_return(emu, value);
-    call.cleanup_args(emu, 1 + usize::from(set));
+    call.cleanup_args(emu, arguments);
 }
 
 pub(crate) fn system_info(emu: &mut Emu, library: &str, api: &str) {
@@ -957,10 +1025,10 @@ pub(crate) fn process_masks(emu: &mut Emu, library: &str, api: &str) {
     let process = api_try!(emu, call.arg(emu, 0));
     let output = api_try!(emu, call.arg(emu, 1));
     let affinity = api == "GetProcessAffinityMask";
-    let system = if affinity {
-        api_try!(emu, call.arg(emu, 2))
+    let (system, arguments) = if affinity {
+        (api_try!(emu, call.arg(emu, 2)), 3)
     } else {
-        0
+        (0, 2)
     };
     if affinity {
         log_red!(
@@ -1009,7 +1077,7 @@ pub(crate) fn process_masks(emu: &mut Emu, library: &str, api: &str) {
         emu.set_last_error(error);
     }
     call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 2 + usize::from(affinity));
+    call.cleanup_args(emu, arguments);
 }
 
 pub(crate) fn startup_info(emu: &mut Emu, library: &str, api: &str) {

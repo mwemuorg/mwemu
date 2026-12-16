@@ -4,7 +4,9 @@ use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::winapi::common::memory::{read_pointer, writable_pointer, write_pointer};
+use crate::winapi::common::wait;
 use crate::winapi::policy::{self, api_try};
+use crate::windows::constants::process::INFINITE;
 
 // An SRW lock with no waiters stores the owned bit and the count of shared owners.
 const SRW_OWNED: u64 = 1;
@@ -158,7 +160,17 @@ pub(crate) fn sleep(emu: &mut Emu, library: &str, api: &str) {
         emu,
         "{library}!{api} milliseconds={millis} alertable={alertable}"
     );
-    if alertable || (millis == u32::MAX && !emu.cfg.short_circuit_sleep) {
+    if alertable {
+        let timeout = (millis != INFINITE).then_some(millis as u64);
+        match wait::alertable_delay(emu, timeout) {
+            Ok(Some(value)) => call.set_return(emu, value),
+            Ok(None) => {}
+            Err(wait::WaitError::Interrupted) => return,
+            Err(_) => return policy::unsupported(emu, library, api, emu.pc()),
+        }
+        return call.cleanup_args(emu, 2);
+    }
+    if millis == INFINITE && !emu.cfg.short_circuit_sleep {
         policy::unsupported(emu, library, api, emu.pc());
         return;
     }

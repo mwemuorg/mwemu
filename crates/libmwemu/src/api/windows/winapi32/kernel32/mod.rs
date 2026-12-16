@@ -688,7 +688,6 @@ unsupported_exports!(
     QueryThreadCycleTime,
     QueryThreadpoolStackInformation,
     QueryUmsThreadInformation,
-    QueueUserAPC,
     QueueUserWorkItem,
     QuirkGetData2Worker,
     QuirkIsEnabled3Worker,

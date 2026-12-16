@@ -239,8 +239,8 @@ fn nt_dispatch_preserves_handlers_and_forwarding() {
     }
     for module in ["ntdll", "kernel32", "kernelbase"] {
         for (api, status) in [
-            ("NtQueueApcThread", STATUS_SUCCESS),
-            ("ZwQueueApcThread", STATUS_SUCCESS),
+            ("NtQueueApcThreadEx", STATUS_SUCCESS),
+            ("ZwQueueApcThreadEx", STATUS_SUCCESS),
         ] {
             let mut emu = emulator(true, module, api);
             let sp = emu.regs().rsp;
@@ -638,6 +638,10 @@ const X86_FRAME_WITH_LOCALS: &[u8] = &[
     0x6a, 0xff, // push -1
     0x68, 0x78, 0x56, 0x34, 0x12, // push 12345678h
 ];
+const X86_FORWARD_ARGUMENT: &[u8] = &[
+    0x55, 0x8b, 0xec, // push ebp; mov ebp,esp
+    0xff, 0x75, 0x08, // push [ebp+8]
+];
 const X86_LOCAL_VALUES: &[u32] = &[u32::MAX, 0x1234_5678];
 
 fn x86_export_frame(prefix: &[u8], locals: &[u32]) -> (Emu, u64) {
@@ -664,22 +668,45 @@ fn x86_export_frame(prefix: &[u8], locals: &[u32]) -> (Emu, u64) {
 }
 
 #[test]
-fn x86_service_body_requires_the_original_indexed_selector() {
-    let mut emu = emulator(false, "ntdll", "NtCreateSection");
-    let selector = 0x54u32;
-    let mut prefix = vec![0xb8]; // mov eax, selector
-    prefix.extend_from_slice(&selector.to_le_bytes());
-    assert!(emu.maps.write_bytes(X86_EXPORT, &prefix));
-    emu.syscall_name_by_real = index_syscall_names(&emu);
-    let body = X86_EXPORT + prefix.len() as u64;
-    assert!(emu.maps.write_bytes(X86_EXPORT, &[0xe9, 0, 0, 0, 0]));
-    let sp = emu.sp();
-    emu.regs_mut().rax = u64::from(selector);
-    assert_eq!(unwind_x86(&mut emu, body), Some(X86_EXPORT));
-    assert_eq!(unwind_x86(&mut emu, body + 1), None);
-    emu.regs_mut().rax += 1;
-    assert_eq!(unwind_x86(&mut emu, body), None);
-    assert_eq!(emu.sp(), sp);
+fn service_body_requires_the_original_indexed_selector() {
+    const SELECTOR: u32 = 0x54;
+    const JUMP: &[u8] = &[0xe9, 0, 0, 0, 0];
+    const COPY_FIRST_ARGUMENT: &[u8] = &[0x4c, 0x8b, 0xd1]; // mov r10, rcx
+    for is64 in [false, true] {
+        let mut emu = emulator(is64, "ntdll", "NtCreateSection");
+        let entry = if is64 { MODULE64 + 0x100 } else { X86_EXPORT };
+        let mut prefix = Vec::new();
+        if is64 {
+            prefix.extend_from_slice(COPY_FIRST_ARGUMENT);
+        }
+        prefix.push(0xb8); // mov eax, selector
+        prefix.extend_from_slice(&SELECTOR.to_le_bytes());
+        assert!(emu.maps.write_bytes(entry, &prefix));
+        emu.syscall_name_by_real = index_syscall_names(&emu);
+        let body = entry + prefix.len() as u64;
+        assert!(emu.maps.write_bytes(entry, JUMP));
+        let sp = emu.sp();
+        let recover = |emu: &mut Emu, target| {
+            if is64 {
+                winapi64::stolen_prologue::unwind(emu, target)
+            } else {
+                unwind_x86(emu, target)
+            }
+        };
+        emu.regs_mut().rax = SELECTOR as u64;
+        emu.regs_mut().rcx = DATA;
+        emu.regs_mut().r10 = DATA;
+        assert_eq!(recover(&mut emu, body), Some(entry));
+        assert_eq!(recover(&mut emu, body + 1), None);
+        emu.regs_mut().rax += 1;
+        assert_eq!(recover(&mut emu, body), None);
+        if is64 {
+            emu.regs_mut().rax = SELECTOR as u64;
+            emu.regs_mut().r10 = 0;
+            assert_eq!(recover(&mut emu, body), None);
+        }
+        assert_eq!(emu.sp(), sp);
+    }
 }
 
 #[test]
@@ -688,6 +715,7 @@ fn x86_api_entry_recovers_the_caller_after_copied_prologues() {
         (&[][..], &[][..]),
         (X86_HOTPATCH_FRAME, &[][..]),
         (X86_FRAME_WITH_LOCALS, X86_LOCAL_VALUES),
+        (X86_FORWARD_ARGUMENT, &[ERROR_ACCESS_DENIED as u32][..]),
     ] {
         let (mut emu, caller_sp) = x86_export_frame(prefix, locals);
         assert!(emu.set_eip(X86_EXPORT + prefix.len() as u64, false));
@@ -704,9 +732,32 @@ fn x86_api_entry_recovers_the_caller_after_copied_prologues() {
 }
 
 #[test]
+fn x86_forwarder_after_pop_ebp_keeps_the_callers_stack() {
+    let (mut emu, caller_sp) = x86_export_frame(&[], &[]);
+    let mut thunk = X86_HOTPATCH_FRAME.to_vec();
+    thunk.push(0x5d); // pop ebp
+    let tail = X86_EXPORT + thunk.len() as u64;
+    assert!(emu.maps.write_bytes(X86_EXPORT, &thunk));
+    assert_eq!(unwind_x86(&mut emu, tail), None);
+    thunk.extend_from_slice(&[0xff, 0x25]); // jmp [iat]
+    thunk.extend_from_slice(&(DATA as u32).to_le_bytes());
+    assert!(emu.maps.write_bytes(X86_EXPORT, &thunk));
+    assert!(emu.set_eip(tail, false));
+    assert_eq!(emu.sp(), caller_sp);
+    assert_eq!(emu.regs().get_ebp(), caller_sp);
+    assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+}
+
+#[test]
 fn x86_api_entry_leaves_unproven_frames_intact() {
     for (prefix, locals, offset, ebp_delta) in [
         (X86_HOTPATCH_FRAME, &[][..], X86_HOTPATCH_FRAME.len(), 4),
+        (
+            X86_FORWARD_ARGUMENT,
+            &[0][..],
+            X86_FORWARD_ARGUMENT.len(),
+            0,
+        ),
         (X86_HOTPATCH_FRAME, &[][..], X86_HOTPATCH_FRAME.len() - 1, 0),
         (
             X86_FRAME_WITH_LOCALS,

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::emu::Emu;
+use crate::emu::{Emu, PeLoadOptions};
 use crate::err::MwemuError;
 use crate::windows::constants::memory::CFG_DEFAULT_BASE;
 
@@ -13,6 +13,7 @@ pub(crate) struct LoadInput<'a> {
     pub(crate) path: &'a str,
     /// Contents of that file.
     pub(crate) bytes: &'a [u8],
+    pub(crate) pe_options: PeLoadOptions,
 }
 
 /// One binary format.

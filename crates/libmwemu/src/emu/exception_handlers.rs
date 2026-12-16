@@ -371,7 +371,13 @@ impl Emu {
             return;
         };
         if registration == 0 || registration == EXCEPTION_CHAIN_END {
-            self.dispatch_unhandled_exception(record);
+            if let Some(entry) = seh32::enter_callback_boundary(self, record) {
+                self.flags_mut().f_tf = false;
+                self.regs_mut().rip = entry;
+                self.force_reload = true;
+            } else {
+                self.dispatch_unhandled_exception(record);
+            }
             return;
         }
         let Some(address) = self
@@ -439,10 +445,12 @@ impl Emu {
             self.stop_with_exception(record);
             return;
         }
-        handlers::enter_record(self, record, kind, veh_index);
+        let Some(entry) = handlers::enter_record(self, record, kind, veh_index, address) else {
+            return;
+        };
         self.flags_mut().f_tf = false;
         if !self.process_terminated {
-            self.regs_mut().rip = address;
+            self.regs_mut().rip = entry;
             self.force_reload = true;
         }
     }

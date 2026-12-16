@@ -1,6 +1,12 @@
 use ahash::AHashMap;
 use minidump::format::{MemoryProtection, MemoryState, MemoryType};
-use minidump::*;
+use minidump::system_info::{Cpu, Os};
+use minidump::{
+    Minidump, MinidumpMemoryInfoList, MinidumpMiscInfo, MinidumpModule, MinidumpModuleList,
+    MinidumpRawContext, MinidumpSystemInfo, MinidumpThreadList, Module, UnifiedMemoryList,
+};
+use rs_header::pe::pe32::PE32;
+use rs_header::pe::pe64::PE64;
 use rs_header::pe::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386, pe_machine_type,
 };
@@ -12,6 +18,7 @@ use std::ops::Deref;
 
 use crate::arch::aarch64::regs::RegsAarch64;
 use crate::arch::{Arch, OperatingSystem};
+use crate::emu::Emu;
 use crate::flags::Flags;
 use crate::maps::Maps;
 use crate::maps::mem64::{Mem64, Permission};
@@ -20,8 +27,6 @@ use crate::maps::virtual_memory::{Allocation, MemoryKind, PageState};
 use crate::regs64::Regs64;
 use crate::serialization::emu::SerializableEmu;
 use crate::serialization::maps::SerializableMaps;
-use crate::serialization::pe32::SerializablePE32;
-use crate::serialization::pe64::SerializablePE64;
 
 #[allow(clippy::large_enum_variant)]
 enum ExtractedContext {
@@ -32,65 +37,72 @@ enum ExtractedContext {
 pub struct MinidumpReader;
 
 impl MinidumpReader {
-    fn extract_pe_modules<T: Deref<Target = [u8]>>(
-        dump: &minidump::Minidump<'static, T>,
-    ) -> Result<(Option<SerializablePE32>, Option<SerializablePE64>), Box<dyn Error>> {
-        let mut pe32 = None;
-        let mut pe64 = None;
+    fn restore_main_module(emu: &mut Emu, module: &MinidumpModule, memory: &UnifiedMemoryList<'_>) {
+        emu.filename = module.name.to_string();
+        emu.base = module.base_address();
 
-        if let Ok(modules) = dump.get_stream::<MinidumpModuleList>() {
-            let memory = dump.get_memory().unwrap_or_default();
-
-            for module in modules.iter() {
-                let Some(region) = memory.memory_at_address(module.base_address()) else {
-                    continue;
-                };
-                let offset = usize::try_from(module.base_address() - region.base_address())?;
-                let Some(raw) = region.bytes().get(offset..) else {
-                    continue;
-                };
-                if !raw.starts_with(b"MZ") {
-                    continue;
-                }
-                let filename = module.name.to_string();
-                match pe_machine_type(raw) {
-                    Some(IMAGE_FILE_MACHINE_I386) => {
-                        pe32 = Some(SerializablePE32 {
-                            filename,
-                            raw: raw.to_vec(),
-                        });
-                    }
-                    Some(IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64) => {
-                        pe64 = Some(SerializablePE64 {
-                            filename,
-                            raw: raw.to_vec(),
-                        });
-                    }
-                    Some(_) => continue,
-                    None => {
-                        return Err(format!(
-                            "invalid PE '{filename}': missing or incomplete NT header"
-                        )
-                        .into());
-                    }
-                }
+        // Minidumps may omit part or all of a module's headers. Only a parsed
+        // main image can supply process metadata, even if a DLL is complete.
+        let Some(region) = memory.memory_at_address(emu.base) else {
+            return;
+        };
+        let Ok(offset) = usize::try_from(emu.base - region.base_address()) else {
+            return;
+        };
+        let Some(bytes) = region.bytes().get(offset..) else {
+            return;
+        };
+        let raw = &bytes[..bytes.len().min(module.size() as usize)];
+        let parsed = match pe_machine_type(raw) {
+            Some(IMAGE_FILE_MACHINE_I386) => PE32::parse(&emu.filename, raw).map(|pe| {
+                emu.pe32 = Some(pe);
+                emu.pe32_raw = Some(raw.to_vec());
+            }),
+            Some(IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64) => {
+                PE64::parse(&emu.filename, raw).map(|pe| {
+                    emu.pe64 = Some(pe);
+                    emu.pe64_raw = Some(raw.to_vec());
+                })
             }
+            _ => return,
+        };
+        if let Err(error) = parsed {
+            log::debug!("Skipping PE metadata in minidump: {error}");
         }
-
-        Ok((pe32, pe64))
     }
 
-    fn extract_memory_maps<T: Deref<Target = [u8]>>(
-        dump: &minidump::Minidump<'static, T>,
+    fn extract_memory_maps(
+        memory: &UnifiedMemoryList<'_>,
+        memory_info: Option<&MinidumpMemoryInfoList<'_>>,
+        modules: &MinidumpModuleList,
+        is_64bits: bool,
     ) -> Result<SerializableMaps, Box<dyn Error>> {
         let mut mem_slab = Slab::new();
         let mut maps = BTreeMap::new();
         let mut name_map = AHashMap::new();
-        let memory = dump.get_memory().unwrap_or_default();
         let mut allocations: BTreeMap<u64, Allocation> = BTreeMap::new();
 
-        if let Ok(memory_info) = dump.get_stream::<MinidumpMemoryInfoList>() {
-            for info in memory_info.iter() {
+        let mut map_bytes = |base: u64, bytes: &[u8], permission| -> Result<(), &'static str> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let end = base
+                .checked_add(bytes.len() as u64)
+                .ok_or("memory range overflow")?;
+            let entry = Mem64::new(
+                format!("mem_0x{base:016x}"),
+                base,
+                end,
+                bytes.to_vec(),
+                permission,
+            );
+            maps.insert(base, mem_slab.insert(entry));
+            Ok(())
+        };
+
+        if let Some(memory_info) = memory_info {
+            let mut captured = memory.by_addr().peekable();
+            for info in memory_info.by_addr() {
                 let base_addr = info.raw.base_address;
                 if info.raw.region_size == 0
                     || (info.raw.state != MemoryState::MEM_COMMIT.bits()
@@ -124,12 +136,11 @@ impl MinidumpReader {
                 } else {
                     PageState::reserved()
                 };
-                let permission = state.permission;
+                let end = base_addr
+                    .checked_add(info.raw.region_size)
+                    .ok_or("memory range overflow")?;
                 let allocation_base = info.raw.allocation_base;
                 if allocation_base <= base_addr {
-                    let end = base_addr
-                        .checked_add(info.raw.region_size)
-                        .ok_or("memory range overflow")?;
                     let kind = match info.raw._type {
                         x if x == MemoryType::MEM_IMAGE.bits() => MemoryKind::Image,
                         x if x == MemoryType::MEM_MAPPED.bits() => MemoryKind::Mapped,
@@ -147,75 +158,48 @@ impl MinidumpReader {
                     allocation.size = allocation.size.max(end - allocation_base);
                     allocation.set_state(base_addr, info.raw.region_size, state);
                 }
-                let Some(mem_region) = memory.memory_at_address(base_addr) else {
-                    continue;
-                };
 
-                let offset = usize::try_from(base_addr - mem_region.base_address())?;
-                let length = usize::try_from(info.raw.region_size)?;
-                let Some(bytes) = mem_region
-                    .bytes()
-                    .get(offset..offset.saturating_add(length))
-                else {
-                    continue;
-                };
-                let mem_data = bytes.to_vec();
-                if mem_data.is_empty() {
-                    continue;
-                }
-
-                let mem_entry = Mem64::new(
-                    format!("mem_0x{:016x}", base_addr), // name
-                    base_addr,                           // base_addr
-                    base_addr + mem_data.len() as u64,   // bottom_addr (base + size)
-                    mem_data,                            // mem data
-                    permission,
-                );
-
-                let slab_key = mem_slab.insert(mem_entry);
-                maps.insert(base_addr, slab_key);
-            }
-        } else {
-            for mem_region in memory.by_addr() {
-                if mem_region.bytes().is_empty() {
-                    continue;
-                }
-
-                let base_addr = mem_region.base_address();
-                let mem_data = mem_region.bytes().to_vec();
-                let mem_entry = Mem64::new(
-                    format!("mem_0x{:016x}", base_addr),
-                    base_addr,
-                    base_addr + mem_data.len() as u64,
-                    mem_data,
-                    Permission::READ_WRITE_EXECUTE,
-                );
-                let slab_key = mem_slab.insert(mem_entry);
-                maps.insert(base_addr, slab_key);
-            }
-        }
-
-        // Also add mapped modules to name_map
-        if let Ok(modules) = dump.get_stream::<MinidumpModuleList>() {
-            for module in modules.iter() {
-                let module_base = module.base_address();
-
-                // Find corresponding memory region that contains this module
-                for (&addr, &slab_key) in &maps {
-                    if addr <= module_base && module_base < addr + mem_slab[slab_key].size() as u64
-                    {
-                        name_map.insert(module.name.to_string(), slab_key);
+                // MemoryInfoList describes virtual ranges. The captured bytes can
+                // start inside a range or span several ranges with different rights.
+                while let Some(region) = captured.peek() {
+                    let start = region.base_address();
+                    if start >= end {
                         break;
                     }
+                    let limit = start
+                        .checked_add(region.bytes().len() as u64)
+                        .ok_or("memory range overflow")?;
+                    let first = base_addr.max(start);
+                    let last = end.min(limit);
+                    if first < last {
+                        let bytes =
+                            &region.bytes()[(first - start) as usize..(last - start) as usize];
+                        map_bytes(first, bytes, state.permission)?;
+                    }
+                    if limit > end {
+                        break;
+                    }
+                    captured.next();
                 }
+            }
+        } else {
+            for region in memory.by_addr() {
+                map_bytes(
+                    region.base_address(),
+                    region.bytes(),
+                    Permission::READ_WRITE_EXECUTE,
+                )?;
             }
         }
 
-        let system_info = dump.get_stream::<MinidumpSystemInfo>()?;
-        let is_64bits = matches!(
-            system_info.cpu,
-            minidump::system_info::Cpu::X86_64 | minidump::system_info::Cpu::Arm64
-        );
+        for module in modules.iter() {
+            let base = module.base_address();
+            if let Some((_, &key)) = maps.range(..=base).next_back()
+                && base < mem_slab[key].get_bottom()
+            {
+                name_map.insert(module.name.to_string(), key);
+            }
+        }
 
         let banzai = false;
         let tlb = RefCell::new(TLB::new());
@@ -228,7 +212,7 @@ impl MinidumpReader {
     }
 
     fn extract_thread_context<T: Deref<Target = [u8]>>(
-        dump: &minidump::Minidump<'static, T>,
+        dump: &Minidump<'static, T>,
         system_info: &MinidumpSystemInfo,
     ) -> Result<ExtractedContext, Box<dyn Error>> {
         let threads = dump.get_stream::<MinidumpThreadList>()?;
@@ -330,33 +314,27 @@ impl MinidumpReader {
         }
     }
 
-    pub fn from_minidump_file(path: &str) -> Result<SerializableEmu, Box<dyn Error>> {
-        let dump = minidump::Minidump::read_path(path)?;
+    pub fn from_minidump_file(path: &str) -> Result<Emu, Box<dyn Error>> {
+        let dump = Minidump::read_path(path)?;
 
-        // Get basic streams we need
         let system_info = dump.get_stream::<MinidumpSystemInfo>()?;
 
         let arch = match system_info.cpu {
-            minidump::system_info::Cpu::X86 => Arch::X86,
-            minidump::system_info::Cpu::X86_64 => Arch::X86_64,
-            minidump::system_info::Cpu::Arm64 => Arch::Aarch64,
+            Cpu::X86 => Arch::X86,
+            Cpu::X86_64 => Arch::X86_64,
+            Cpu::Arm64 => Arch::Aarch64,
             _ => Arch::X86,
         };
 
-        // Extract PE modules
-        let (pe32, pe64) = Self::extract_pe_modules(&dump)?;
-
-        // Extract memory maps
-        let maps = Self::extract_memory_maps(&dump)?;
-
-        // Extract thread context when present.
         let extracted = Self::extract_thread_context(&dump, &system_info)?;
+        let modules = dump.get_stream::<MinidumpModuleList>().unwrap_or_default();
+        let memory = dump.get_memory().unwrap_or_default();
+        let memory_info = dump.get_stream::<MinidumpMemoryInfoList>().ok();
+        let maps =
+            Self::extract_memory_maps(&memory, memory_info.as_ref(), &modules, arch.is_64bits())?;
 
-        // Build serializable emu with the correct architecture
         let mut serializable_emu = SerializableEmu::default_for_arch(arch);
         serializable_emu.set_maps(maps);
-        serializable_emu.set_pe32(pe32);
-        serializable_emu.set_pe64(pe64);
         serializable_emu.cfg.arch = arch;
 
         match extracted {
@@ -370,17 +348,16 @@ impl MinidumpReader {
         }
 
         serializable_emu.os = match system_info.os {
-            minidump::system_info::Os::Windows => OperatingSystem::Windows,
-            minidump::system_info::Os::Linux => OperatingSystem::Linux,
-            minidump::system_info::Os::MacOs => OperatingSystem::MacOS,
+            Os::Windows => OperatingSystem::Windows,
+            Os::Linux => OperatingSystem::Linux,
+            Os::MacOs => OperatingSystem::MacOS,
             _ => OperatingSystem::Windows,
         };
-        if let Some(pe64) = &serializable_emu.pe64 {
-            serializable_emu.filename = pe64.filename.clone();
-        } else if let Some(pe32) = &serializable_emu.pe32 {
-            serializable_emu.filename = pe32.filename.clone();
-        }
 
-        Ok(serializable_emu)
+        let mut emu = serializable_emu.try_into()?;
+        if let Some(module) = modules.main_module() {
+            Self::restore_main_module(&mut emu, module, &memory);
+        }
+        Ok(emu)
     }
 }

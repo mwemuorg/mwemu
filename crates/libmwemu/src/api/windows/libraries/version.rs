@@ -145,9 +145,9 @@ fn version_bytes(emu: &Emu, path: &str) -> Result<Vec<u8>, u64> {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let Some(module) = loaded_image(emu, path) else {
-        let units = file_names::absolute_path(&emu.cfg.cwd_path, path.encode_utf16().collect())?;
-        let path = String::from_utf16(&units).map_err(|_| ERROR_INVALID_PARAMETER)?;
+        let path = file_names::absolute_text(emu, path)?;
         let mut file = FileHandle::new(
+            emu,
             path,
             GENERIC_READ,
             OPEN_EXISTING as u32,

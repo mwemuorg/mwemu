@@ -1,5 +1,4 @@
 mod helpers;
-pub(crate) use helpers::file_system_root;
 
 #[cfg(feature = "asset-tests")]
 macro_rules! sample {

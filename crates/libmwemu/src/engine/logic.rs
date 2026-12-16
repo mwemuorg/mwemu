@@ -230,10 +230,10 @@ pub fn imul8p1(emu: &mut Emu, value0: u64) {
     emu.flags_mut().f_cf = emu.flag_of();
 }
 
-/// #DE for a DIV whose quotient does not fit the destination register. Like the
-/// division by zero it is raised before any register is written.
-fn divide_overflow(emu: &mut Emu) {
-    log::trace!("/!\\ quotient overflow on division");
+// #DE is a fault. Preserve TF in the saved context so resuming does not
+// enable single stepping or turn it off for a debugger.
+fn divide_error(emu: &mut Emu) {
+    log::trace!("division by zero or quotient overflow");
     emu.exception(types::ExceptionType::Div0);
     emu.force_break = true;
 }
@@ -245,17 +245,14 @@ pub fn div64(emu: &mut Emu, value0: u64) {
     let value2: u128 = value0 as u128;
 
     if value2 == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
     let resq: u128 = value1 / value2;
     let resr: u128 = value1 % value2;
     if resq > u64::MAX as u128 {
-        divide_overflow(emu);
+        divide_error(emu);
         return;
     }
     emu.regs_mut().rax = resq as u64;
@@ -270,17 +267,14 @@ pub fn div32(emu: &mut Emu, value0: u64) {
     let value2: u64 = value0;
 
     if value2 == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
     let resq: u64 = value1 / value2;
     let resr: u64 = value1 % value2;
     if resq > u32::MAX as u64 {
-        divide_overflow(emu);
+        divide_error(emu);
         return;
     }
     emu.regs_mut().set_eax(resq);
@@ -293,56 +287,45 @@ pub fn div16(emu: &mut Emu, value0: u64) {
     let value2: u32 = value0 as u32;
 
     if value2 == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
     let resq: u32 = value1 / value2;
     let resr: u32 = value1 % value2;
     if resq > u16::MAX as u32 {
-        divide_overflow(emu);
+        divide_error(emu);
         return;
     }
     emu.regs_mut().set_ax(resq.into());
     emu.regs_mut().set_dx(resr.into());
     emu.flags_mut().calc_pf(resq as u8);
-    emu.flags_mut().f_tf = false;
 }
 
 pub fn div8(emu: &mut Emu, value0: u64) {
     let value1: u32 = emu.regs().get_ax() as u32;
     let value2: u32 = value0 as u32;
     if value2 == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
     let resq: u32 = value1 / value2;
     let resr: u32 = value1 % value2;
     if resq > u8::MAX as u32 {
-        divide_overflow(emu);
+        divide_error(emu);
         return;
     }
     emu.regs_mut().set_al(resq.into());
     emu.regs_mut().set_ah(resr.into());
     emu.flags_mut().calc_pf(resq as u8);
-    emu.flags_mut().f_tf = false;
 }
 
 pub fn idiv64(emu: &mut Emu, value0: u64) {
     // IDIV is signed: RDX:RAX / src64 -> RAX = quotient, RDX = remainder.
     let divisor = (value0 as i64) as i128;
     if divisor == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
@@ -361,17 +344,13 @@ pub fn idiv64(emu: &mut Emu, value0: u64) {
     emu.regs_mut().rax = resq as u64;
     emu.regs_mut().rdx = resr as u64;
     emu.flags_mut().calc_pf(resq as u8);
-    emu.flags_mut().f_tf = false;
 }
 
 pub fn idiv32(emu: &mut Emu, value0: u64) {
     // IDIV is signed: EDX:EAX / src32 -> EAX = quotient, EDX = remainder.
     let divisor = ((value0 as u32) as i32) as i128;
     if divisor == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
@@ -381,7 +360,6 @@ pub fn idiv32(emu: &mut Emu, value0: u64) {
     let dividend = (((hi << 32) | lo) as i64) as i128;
     let resq = dividend / divisor;
     let resr = dividend % divisor;
-    emu.flags_mut().f_tf = false;
 
     if resq > i32::MAX as i128 || resq < i32::MIN as i128 {
         log::trace!("/!\\ sign change exception on division");
@@ -399,10 +377,7 @@ pub fn idiv16(emu: &mut Emu, value0: u64) {
     // IDIV is signed: DX:AX / src16 -> AX = quotient, DX = remainder.
     let divisor = ((value0 as u16) as i16) as i64;
     if divisor == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
@@ -412,7 +387,6 @@ pub fn idiv16(emu: &mut Emu, value0: u64) {
     let dividend = (((hi << 16) | lo) as i32) as i64;
     let resq = dividend / divisor;
     let resr = dividend % divisor;
-    emu.flags_mut().f_tf = false;
 
     if resq > i16::MAX as i64 || resq < i16::MIN as i64 {
         log::trace!("/!\\ sign change exception on division");
@@ -430,10 +404,7 @@ pub fn idiv8(emu: &mut Emu, value0: u64) {
     // IDIV is signed: AX / src8 -> AL = quotient, AH = remainder.
     let divisor = ((value0 as u8) as i8) as i32;
     if divisor == 0 {
-        emu.flags_mut().f_tf = true;
-        log::trace!("/!\\ division by 0 exception");
-        emu.exception(types::ExceptionType::Div0);
-        emu.force_break = true;
+        divide_error(emu);
         return;
     }
 
@@ -441,7 +412,6 @@ pub fn idiv8(emu: &mut Emu, value0: u64) {
     let dividend = ((emu.regs().get_ax() as u16) as i16) as i32;
     let resq = dividend / divisor;
     let resr = dividend % divisor;
-    emu.flags_mut().f_tf = false;
 
     // #DE when the signed quotient does not fit in a byte.
     if resq > i8::MAX as i32 || resq < i8::MIN as i32 {

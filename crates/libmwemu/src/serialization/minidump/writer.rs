@@ -199,6 +199,12 @@ fn collect_modules(emu: &Emu, regions: &[MemoryRegion<'_>]) -> Vec<ModuleInfo> {
         });
     }
 
+    // The first module identifies the process image, regardless of load address.
+    if let Some(index) = modules.iter().position(|module| {
+        module.display_name == emu.filename || module.display_name == emu.cfg.exe_name
+    }) {
+        modules[..=index].rotate_right(1);
+    }
     modules
 }
 

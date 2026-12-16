@@ -1,4 +1,5 @@
 //! Shared Windows memory semantics. ABI adaptation is kept at the boundary.
+
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
@@ -561,11 +562,49 @@ pub(crate) fn nt_query(emu: &mut Emu, call: WindowsAbi) {
     call.cleanup_args(emu, 6);
 }
 
+// Win32 accepts debugger writes to executable image pages in the guest.
+// Keep the original page protections. Ordinary stores and NT writes still
+// go through the regular guest write checks.
+fn write_image_code(emu: &mut Emu, to: u64, from: u64, size: usize) -> bool {
+    let Some(image) = emu.maps.allocation_at(to) else {
+        return false;
+    };
+    if image.kind != MemoryKind::Image
+        || !image.contains(to, size as u64)
+        || emu
+            .maps
+            .get_mem_by_addr(to)
+            .is_none_or(|page| size as u64 > page.get_bottom() - to)
+        || !emu
+            .maps
+            .can_access_range(to, size, Permission::READ_EXECUTE)
+    {
+        return false;
+    }
+    let Some(data) = read_guest_bytes(emu, from, size) else {
+        return false;
+    };
+    let Some(page) = emu.maps.get_mem_by_addr_mut(to) else {
+        return false;
+    };
+    page.force_write_bytes(to, &data);
+    emu.maps.note_code_write(to, size as u64);
+    true
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer {
+    Read,
+    Write,
+    NtWrite,
+}
+
 fn transfer_memory(
     emu: &mut Emu,
-    write: bool,
+    operation: Transfer,
     [process, remote, buffer, size, count]: [u64; 5],
 ) -> Result<(), u64> {
+    let write = operation != Transfer::Read;
     require_memory_access(
         emu,
         process,
@@ -584,7 +623,8 @@ fn transfer_memory(
         (buffer, remote)
     };
     let size = usize::try_from(size).map_err(|_| STATUS_INVALID_PARAMETER)?;
-    let copied = emu.maps.copy_range(to, from, size);
+    let copied = emu.maps.copy_range(to, from, size)
+        || (operation == Transfer::Write && write_image_code(emu, to, from, size));
     if count != 0 {
         write_pointer(emu, count, if copied { size as u64 } else { 0 });
     }
@@ -600,10 +640,10 @@ pub(crate) fn process_memory(emu: &mut Emu, write: bool) {
     let arguments = api_try!(emu, call.args(emu));
     let result = if write {
         require_memory_access(emu, arguments[0], PROCESS_VM_OPERATION)
+            .and_then(|()| transfer_memory(emu, Transfer::Write, arguments))
     } else {
-        Ok(())
-    }
-    .and_then(|()| transfer_memory(emu, write, arguments));
+        transfer_memory(emu, Transfer::Read, arguments)
+    };
     if let Err(status) = result {
         let error = match status {
             STATUS_ACCESS_DENIED => ERROR_ACCESS_DENIED,
@@ -620,7 +660,12 @@ pub(crate) fn process_memory(emu: &mut Emu, write: bool) {
 
 pub(crate) fn nt_process_memory(emu: &mut Emu, call: WindowsAbi, write: bool) {
     let arguments = api_try!(emu, call.args(emu));
-    let result = transfer_memory(emu, write, arguments);
+    let op = if write {
+        Transfer::NtWrite
+    } else {
+        Transfer::Read
+    };
+    let result = transfer_memory(emu, op, arguments);
     call.set_return(emu, result.err().unwrap_or(0));
     call.cleanup_args(emu, 5);
 }

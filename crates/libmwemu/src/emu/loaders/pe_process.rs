@@ -6,13 +6,13 @@
 //! `DllMain` calling convention and the `ntdll!LdrInitializeThunk`
 //! bootstrap.
 
-use iced_x86::Register;
 use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
 
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::winapi::winapi64;
+use crate::windows::constants::process::DLL_PROCESS_ATTACH;
 
 use super::format::{FormatLoader, LoadInput, apply_entry_point_override, set_maps_folder};
 
@@ -29,9 +29,8 @@ impl FormatLoader for Pe32 {
         emu.os = OperatingSystem::Windows;
         set_maps_folder(emu, "windows", "x86", false);
 
-        // TODO: the register/flag reset should follow the caller's request
-        // instead of being hardcoded off.
-        emu.init_windows_environment(false, false)?;
+        let options = input.pe_options;
+        emu.init_windows_environment(options.clear_registers, options.clear_flags)?;
         // Claim the image before the PEB, loader lists and command line choose addresses.
         let mapped = emu.map_pe32_image(input.path, true, 0)?;
         emu.init_win32_process_maps();
@@ -130,7 +129,7 @@ fn pe32_entry_point(emu: &mut Emu, base: u32, entry: u64) -> u64 {
     if is_dll {
         log::trace!("emulating DllMain x86 base=0x{:x}", base);
         emu.stack_push32(0); // lpvReserved
-        emu.stack_push32(1); // fdwReason = DLL_PROCESS_ATTACH
+        emu.stack_push32(DLL_PROCESS_ATTACH);
         emu.stack_push32(base); // hinstDLL
         // fake return address so the entry's `ret` doesn't crash
         // before DllMain executes its prolog (base is mapped RW).
@@ -152,23 +151,16 @@ impl FormatLoader for Pe64X64 {
         emu.os = OperatingSystem::Windows;
         set_maps_folder(emu, "windows", "x86_64", false);
 
-        // TODO: the register/flag reset should follow the caller's request
-        // instead of being hardcoded off.
-        emu.init_win32(false, false)?;
+        let options = input.pe_options;
+        emu.init_win32(options.clear_registers, options.clear_flags)?;
         let base = emu.load_pe64(input.path, true, 0)?.base;
         let ep = emu.regs().rip;
 
-        // A DLL starts in DllMain, which the OS calls with the module handle,
-        // the attach reason and a reserved pointer.
-        match emu.pe64.as_ref().map(|pe64| pe64.is_dll()) {
-            Some(true) => {
-                emu.regs_mut().set_reg(Register::RCX, base);
-                emu.regs_mut().set_reg(Register::RDX, 1);
-                emu.regs_mut().set_reg(Register::R8L, 0);
-            }
-            None => log::error!("No Pe64 found inside self"),
-            Some(false) => {}
-        }
+        let is_dll = emu
+            .pe64
+            .as_ref()
+            .ok_or_else(|| MwemuError::new("missing PE64 process image"))?
+            .is_dll();
 
         // Optional loader bootstrap: call ntdll!LdrInitializeThunk to perform
         // the loader init a real Windows process gets.
@@ -195,8 +187,12 @@ impl FormatLoader for Pe64X64 {
             // here so CRT startup code that reads them finds a valid
             // command line.
             emu.init_msvcrt_cmdln_globals();
-
-            emu.regs_mut().rip = ep;
+            if is_dll {
+                // Use the same return sentinel as PE32 after TLS callbacks have finished.
+                emu.prepare_call64(ep, &[base, DLL_PROCESS_ATTACH as u64, 0], base)?;
+            } else {
+                emu.regs_mut().rip = ep;
+            }
         }
 
         apply_entry_point_override(emu);
@@ -228,7 +224,7 @@ impl FormatLoader for Pe64Arm64 {
             Some(true) => {
                 let regs = emu.regs_aarch64_mut();
                 regs.x[0] = base; // hinstDLL
-                regs.x[1] = 1; // fdwReason = DLL_PROCESS_ATTACH
+                regs.x[1] = DLL_PROCESS_ATTACH as u64;
                 regs.x[2] = 0; // lpvReserved
             }
             None => log::error!("No Pe64 found inside self"),
@@ -257,7 +253,7 @@ impl Emu {
         let exe_name = self.cfg.exe_name.clone();
 
         if wcmdln_addr != 0 {
-            let Some(buf) = self.heap_mut().allocate(2048) else {
+            let Some(buf) = self.heap_mut().and_then(|heap| heap.allocate(2048)) else {
                 log::error!("cannot allocate _wcmdln buffer");
                 return;
             };
@@ -272,7 +268,7 @@ impl Emu {
         }
 
         if acmdln_addr != 0 {
-            let Some(buf) = self.heap_mut().allocate(1024) else {
+            let Some(buf) = self.heap_mut().and_then(|heap| heap.allocate(1024)) else {
                 log::error!("cannot allocate _acmdln buffer");
                 return;
             };

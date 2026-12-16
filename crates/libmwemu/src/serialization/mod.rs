@@ -130,8 +130,7 @@ impl Serialization {
 
     pub fn load_from_minidump(filename: &str) -> io::Result<Emu> {
         minidump::load_from_minidump(filename)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
-            .try_into()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
     }
 
     /// Restore a native snapshot or minidump from disk.

@@ -1,10 +1,11 @@
 use super::rectangles::Rect;
-use super::window_state::{DESKTOP_WINDOW, SCREEN_HEIGHT, SCREEN_WIDTH, WORK_HEIGHT};
+use super::window_state::{SCREEN_HEIGHT, SCREEN_WIDTH, WORK_HEIGHT};
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::winapi::common::{memory::read_array, strings};
 use crate::winapi::policy::{self, api_try};
+use crate::windows::constants::controls::DESKTOP_WINDOW;
 use crate::windows::constants::errors::ERROR_NOACCESS;
 
 const MONITOR: u64 = 0x0001_0001;

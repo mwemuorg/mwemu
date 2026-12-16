@@ -21,7 +21,10 @@ pub struct Config {
     pub stack_addr: u64,
     pub entry_point: u64,
     pub maps_folder: String,
-    pub winver: Option<String>, // --winver: resolved Windows build; system DLLs are fetched on demand from the symbol server
+    pub winver: Option<String>, // Selected Windows build, also visible to guest version APIs.
+    /// Allow downloads for the selected build. Snapshots restore this to false.
+    #[serde(skip)]
+    pub winver_downloads: bool,
 
     // --- Heap behavior ---
     pub max_alloc_size: u64, // allocation cap (default 16MB), larger are truncated
@@ -153,6 +156,7 @@ impl Config {
             endpoint: false,
             maps_folder: "".to_string(),
             winver: None,
+            winver_downloads: true,
             console2: false,
             console_addr: 0,
             entry_point: CFG_DEFAULT_BASE,
@@ -300,6 +304,12 @@ impl Config {
     /// Set the Windows version string for DLL resolution.
     pub fn set_winver(&mut self, ver: Option<String>) -> &mut Self {
         self.winver = ver;
+        self
+    }
+
+    /// Apply to both initial and on-demand DLLs. Only a selected build can use the network.
+    pub fn set_winver_downloads(&mut self, enabled: bool) -> &mut Self {
+        self.winver_downloads = enabled;
         self
     }
 

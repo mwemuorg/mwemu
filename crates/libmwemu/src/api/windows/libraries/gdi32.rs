@@ -30,9 +30,9 @@ use crate::winapi::{
         memory::{read_pointer, write_pointer},
         strings,
     },
-    helper,
     policy::{self, api_try},
 };
+use crate::windows::constants::controls::DESKTOP_WINDOW;
 use crate::windows::constants::errors::ERROR_INVALID_HANDLE;
 use serde::{Deserialize, Serialize};
 
@@ -120,10 +120,7 @@ impl DeviceContext {
 }
 
 fn window_dc(emu: &mut Emu, window: u64) -> u64 {
-    if window == 0
-        || emu.guest_windows.contains(window)
-        || helper::handler_get_uri(window) == "desktop_window"
-    {
+    if window == 0 || emu.guest_windows.contains(window) || window == DESKTOP_WINDOW {
         emu.handle_management
             .insert_dc(DeviceContext::new(Some(window), false))
     } else {

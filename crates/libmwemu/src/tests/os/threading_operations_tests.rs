@@ -12,6 +12,7 @@ use crate::threading::scheduler::ThreadScheduler;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
 use crate::windows::constants::process::*;
+use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
 use crate::windows::structures::{TEB, TEB64};
 use crate::{emu32, emu64};
 
@@ -702,6 +703,208 @@ fn windows_thread_error_state_follows_teb_memory_and_survives_snapshots() {
 }
 
 #[test]
+fn windows_waits_resume_on_signal_thread_exit_and_timeout() {
+    use helpers::call_winapi_export as call;
+
+    for is64 in [false, true] {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let kernel = "kernel32.dll";
+        let nt = "ntdll.dll";
+        let worker = 0x600000;
+        emu.maps
+            .create_map("busy", worker, 0x1000, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+        emu.maps.write_bytes(worker, &[0xeb, 0xfe]); // jmp $
+        emu.enable_threading(true);
+        let thread = call(&mut emu, kernel, "CreateThread", &[0, 0, worker, 0, 0, 0]);
+        let event = call(&mut emu, kernel, "CreateEventW", &[0, 0, 0, 0]);
+        assert!(write_pointer(&mut emu, data, thread));
+        assert!(write_pointer(
+            &mut emu,
+            data + if is64 { 8 } else { 4 },
+            event
+        ));
+
+        call(
+            &mut emu,
+            kernel,
+            "WaitForMultipleObjects",
+            &[2, data, 0, 50],
+        );
+        assert!(!emu.threads[0].is_runnable(emu.tick));
+        emu = roundtrip_snapshot(&emu);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(
+            call(&mut emu, nt, "NtSetEvent", &[event, 0]),
+            STATUS_SUCCESS
+        );
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.regs().rax, WAIT_OBJECT_0 + 1);
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObject", &[event, 0]),
+            WAIT_TIMEOUT
+        );
+
+        let deadline = data + 32;
+        call(&mut emu, kernel, "GetSystemTimeAsFileTime", &[deadline]);
+        let now = emu.maps.read_qword(deadline).unwrap();
+        emu.maps
+            .write_qword(deadline, now + 3 * FILETIME_TICKS_PER_MILLISECOND);
+        call(&mut emu, nt, "NtWaitForSingleObject", &[event, 1, deadline]);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        call(&mut emu, kernel, "Sleep", &[20]);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!((emu.regs().rax, emu.tick), (STATUS_TIMEOUT, 3));
+
+        call(
+            &mut emu,
+            kernel,
+            "WaitForSingleObject",
+            &[thread, INFINITE as u64],
+        );
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.tick, 20);
+        let mutex = call(&mut emu, kernel, "CreateMutexW", &[0, 1, 0]);
+        call(&mut emu, kernel, "ExitThread", &[7]);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.regs().rax, WAIT_OBJECT_0);
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObject", &[mutex, 0]),
+            WAIT_ABANDONED_0
+        );
+        assert_eq!(call(&mut emu, kernel, "ReleaseMutex", &[mutex]), 1);
+    }
+}
+
+#[test]
+fn alertable_waits_run_queued_apcs_and_timer_callbacks_on_the_owner() {
+    use helpers::call_winapi_export as call;
+
+    for is64 in [false, true] {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let kernel = "kernel32.dll";
+        let callback = counter_callback(&mut emu, is64);
+        let event = call(&mut emu, kernel, "CreateEventW", &[0, 0, 0, 0]);
+        assert_eq!(
+            call(
+                &mut emu,
+                kernel,
+                "QueueUserAPC",
+                &[callback, NT_CURRENT_THREAD, data]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "ZwQueueApcThread",
+                &[NT_CURRENT_THREAD, callback, data, 0, 0]
+            ),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObject", &[event, 0]),
+            WAIT_TIMEOUT
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(0));
+        emu = roundtrip_snapshot(&emu);
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObjectEx", &[event, 10, 1]),
+            WAIT_IO_COMPLETION
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(2));
+
+        let timer = call(&mut emu, kernel, "CreateWaitableTimerW", &[0, 0, 0]);
+        let deadline = data + 16;
+        call(&mut emu, kernel, "GetSystemTimeAsFileTime", &[deadline]);
+        let now = emu.maps.read_qword(deadline).unwrap();
+        emu.maps
+            .write_qword(deadline, now + 5 * FILETIME_TICKS_PER_MILLISECOND);
+        assert_eq!(
+            call(
+                &mut emu,
+                kernel,
+                "SetWaitableTimer",
+                &[timer, deadline, 3, callback, data, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            call(&mut emu, kernel, "SleepEx", &[10, 1]),
+            WAIT_IO_COMPLETION
+        );
+        assert_eq!((emu.maps.read_dword(data), emu.tick), (Some(3), 5));
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObject", &[timer, 0]),
+            WAIT_OBJECT_0
+        );
+        assert_eq!(call(&mut emu, kernel, "CancelWaitableTimer", &[timer]), 1);
+        assert_eq!(call(&mut emu, kernel, "SleepEx", &[10, 1]), STATUS_SUCCESS);
+        assert_eq!(emu.maps.read_dword(data), Some(3));
+
+        let nt = "ntdll.dll";
+        let previous = data + 32;
+        emu.maps.write_dword(previous, u32::MAX);
+        emu.maps.write_qword(deadline, 0);
+        assert_eq!(
+            call(
+                &mut emu,
+                nt,
+                "NtSetTimer",
+                &[timer, deadline, callback, data, 0, 0, previous]
+            ),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_dword(previous), Some(0xffff_ff00));
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObject", &[event, 0]),
+            WAIT_TIMEOUT
+        );
+        assert_eq!(
+            call(&mut emu, nt, "NtCancelTimer", &[timer, previous]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_dword(previous), Some(0xffff_ff01));
+        // Cancelling removes a pending APC but preserves the timer signal.
+        assert_eq!(
+            call(&mut emu, nt, "NtDelayExecution", &[1, deadline]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(3));
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObject", &[timer, 0]),
+            WAIT_OBJECT_0
+        );
+
+        // A peer queues a callback while this thread is already waiting.
+        let owner = emu.current_thread().id;
+        let handle = call(
+            &mut emu,
+            kernel,
+            "OpenThread",
+            &[THREAD_SET_CONTEXT as u64, 0, owner],
+        );
+        assert_ne!(handle, 0);
+        emu.enable_threading(true);
+        assert_ne!(
+            call(&mut emu, kernel, "CreateThread", &[0, 0, callback, 0, 0, 0]),
+            0
+        );
+        call(&mut emu, kernel, "SleepEx", &[INFINITE as u64, 1]);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(
+            call(&mut emu, kernel, "QueueUserAPC", &[callback, handle, data]),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(3));
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.regs().rax, WAIT_IO_COMPLETION);
+        assert_eq!(emu.maps.read_dword(data), Some(4));
+    }
+}
+
+#[test]
 fn waits_observe_event_reset_mode_and_consume_semaphore_counts() {
     use crate::tests::helpers::call_winapi_export as call;
     use crate::windows::constants::process::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -1118,14 +1321,48 @@ fn kernel_address_wait_compares_guest_bytes_and_uses_timeout_as_a_value() {
             call(&mut emu, dll, "WakeByAddressSingle", &[ptr]);
             assert_eq!(emu.maps.read_qword(ptr), Some(0x800));
         }
+
+        let kernel = "kernel32.dll";
+        let worker = counter_callback(&mut emu, is64);
+        emu.enable_threading(true);
+        for _ in 0..2 {
+            assert_ne!(
+                call(&mut emu, kernel, "CreateThread", &[0, 0, worker, 0, 0, 0]),
+                0
+            );
+        }
+        // Thread 1 waits before thread 0, so a single wake must not use index order.
+        for index in [1, 0] {
+            ThreadScheduler::switch_to_thread(&mut emu, index);
+            call(
+                &mut emu,
+                kernel,
+                "WaitOnAddress",
+                &[ptr, compare, 1, INFINITE as u64],
+            );
+            assert!(!emu.threads[index].is_runnable(emu.tick));
+        }
+        ThreadScheduler::switch_to_thread(&mut emu, 2);
+        call(&mut emu, kernel, "WakeByAddressSingle", &[ptr]);
+        assert!(!emu.threads[0].is_runnable(emu.tick));
+        assert!(emu.threads[1].is_runnable(emu.tick));
+        assert_eq!(emu.threads[1].regs_x86().rax, 1);
+        call(&mut emu, kernel, "WakeByAddressAll", &[ptr]);
+        assert!(emu.threads[0].is_runnable(emu.tick));
+        assert_eq!(emu.threads[0].regs_x86().rax, 1);
     }
 }
 
-// Increment the DWORD addressed by PFLS_CALLBACK_FUNCTION's argument.
-fn fls_counter_callback(emu: &mut Emu, is64: bool) -> u64 {
+// Increment the DWORD addressed by the first callback argument.
+fn counter_callback(emu: &mut Emu, is64: bool) -> u64 {
     const CODE: u64 = 0x2800_0000;
     emu.maps
-        .create_map("fls_callback", CODE, 4096, Permission::READ_WRITE_EXECUTE)
+        .create_map(
+            "counter_callback",
+            CODE,
+            4096,
+            Permission::READ_WRITE_EXECUTE,
+        )
         .unwrap();
     let body: &[u8] = if is64 {
         &[0xff, 0x01, 0xc3] // inc dword ptr [rcx]; ret
@@ -1142,7 +1379,7 @@ fn fls_free_calls_on_the_freeing_thread_and_drains_values_set_by_callbacks() {
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
-        let code = fls_counter_callback(&mut emu, is64);
+        let code = counter_callback(&mut emu, is64);
         let child = data + 4;
         let replacement = data + 8;
         emu.cfg.enable_threading = true;
@@ -1197,7 +1434,7 @@ fn fls_free_calls_on_the_freeing_thread_and_drains_values_set_by_callbacks() {
 fn fls_callback_failure_preserves_the_guest_fault_and_never_returns_success() {
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
-        let missing = fls_counter_callback(&mut emu, is64) + 0x2000;
+        let missing = counter_callback(&mut emu, is64) + 0x2000;
         let slot = helpers::call_winapi_export(&mut emu, "kernel32.dll", "FlsAlloc", &[missing]);
         helpers::call_winapi_export(&mut emu, "kernel32.dll", "FlsSetValue", &[slot, data]);
         let free = |emu: &mut Emu| helpers::invoke_winapi_export(emu, "kernel32.dll", "FlsFree");
@@ -1227,7 +1464,7 @@ fn fls_exit_callbacks_follow_thread_and_process_termination_contracts() {
         ]
     ) {
         let (mut emu, data) = helpers::prepare_winapi(is64);
-        let code = fls_counter_callback(&mut emu, is64);
+        let code = counter_callback(&mut emu, is64);
         let slot = call(&mut emu, "kernel32.dll", "FlsAlloc", &[code]);
         call(&mut emu, "kernel32.dll", "FlsSetValue", &[slot, data]);
         emu.cfg.enable_threading = true;

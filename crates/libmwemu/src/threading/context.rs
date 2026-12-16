@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::winapi::common::wait::{PendingWait, UserApc};
 
 use crate::syscall::linux::tls32::Tls32;
 use crate::{
@@ -148,8 +150,11 @@ pub struct CrtThreadState {
     pub random_seed: Option<u32>,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct WindowsThreadState {
+    pub(crate) pending_wait: Option<Box<PendingWait>>,
+    pub(crate) apcs: VecDeque<UserApc>,
+    pub(crate) deliver_apcs: bool,
     pub msvcrt: CrtThreadState,
     pub ucrt: CrtThreadState,
     pub suspend_count: u32,
@@ -249,6 +254,7 @@ impl ThreadContext {
             && self.joining.is_none()
             && self.blocked_on_lock.is_none()
             && self.cond_wait.is_none()
+            && self.windows.pending_wait.is_none()
     }
 }
 

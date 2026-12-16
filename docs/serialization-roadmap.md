@@ -8,6 +8,8 @@ Current status:
 
 In Rust, `Serialization::load` detects the file format. Use `Serialization::deserialize` for native bytes or `Serialization::load_from_minidump` to require a minidump. Each returns `io::Result<Emu>`. To write native bytes, use `Serialization::serialize(&emu)?`. Encoding failures propagate through `dump_to_file` and `dump`.
 
+Minidumps can omit PE headers or include only part of a memory region. The reader restores the thread context and captured bytes even when it cannot parse the main image. It leaves missing bytes unmapped. Native snapshots still require valid headers for any embedded PE.
+
 ## Native snapshot compatibility
 
 The writer uses one development format named `UNSTABLE`. Keep the build or source revision that wrote a snapshot if you need to resume it later. The layout can change between commits under the same header. The reader also accepts the frozen formats V1–V5.

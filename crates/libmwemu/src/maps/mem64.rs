@@ -10,6 +10,7 @@ use bytemuck::cast_slice;
 use md5;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -145,6 +146,8 @@ impl std::ops::Not for Permission {
 pub struct Mem64 {
     #[serde(skip)]
     charge: BackingCharge,
+    #[serde(skip)]
+    fetched_as_code: Cell<bool>,
     mem_name: String,
     base_addr: u64,
     bottom_addr: u64,
@@ -164,6 +167,7 @@ impl Default for Mem64 {
     fn default() -> Self {
         Mem64 {
             charge: BackingCharge::default(),
+            fetched_as_code: Cell::new(false),
             mem_name: "".to_string(),
             base_addr: 0,
             bottom_addr: 0,
@@ -187,6 +191,7 @@ impl Mem64 {
     ) -> Mem64 {
         Mem64 {
             charge: BackingCharge::default(),
+            fetched_as_code: Cell::new(false),
             mem_name,
             base_addr,
             bottom_addr,

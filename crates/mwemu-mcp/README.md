@@ -151,6 +151,8 @@ for the session's architecture from Microsoft's public symbol server
 (`msdl.microsoft.com`), caches them on disk, and points the session's maps
 folder at them. It's disk-gated like `mwemu_load_maps` (sandboxed over the
 network transport unless `--unsafe`).
+Use `{"winver": "win11", "offline": true}` for cached DLLs only, including
+those the guest requests during emulation.
 
 ### Emulating a driver and finding lifetime bugs
 

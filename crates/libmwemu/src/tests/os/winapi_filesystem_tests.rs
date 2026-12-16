@@ -9,9 +9,9 @@ use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{
-    self, call_winapi_export as call, file_system_root, prepare_winapi as prepare,
-    roundtrip_snapshot,
+    self, call_winapi_export as call, prepare_winapi as prepare, roundtrip_snapshot,
 };
+use crate::threading::scheduler::ThreadScheduler;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::policy::ApiMode;
 use crate::winapi::{helper, registry_store};
@@ -565,12 +565,85 @@ fn read_only_guest_file_shares_bytes_with_section_without_moving_the_cursor() {
 }
 
 #[test]
+fn guest_roots_and_read_only_mappings_are_private_to_each_emulator() {
+    const MODULE: &str = r"C:\image.exe";
+    const LOCAL: &str = r"C:\local.bin";
+    let kernel = "kernel32.dll";
+    for is64 in [false, true] {
+        let sandbox = tempfile::tempdir().unwrap();
+        let mut guests = [prepare(is64), prepare(is64)];
+        for (i, (emu, _)) in guests.iter_mut().enumerate() {
+            let root = sandbox.path().join(format!("guest-{i}"));
+            fs::create_dir_all(root.join("c")).unwrap();
+            fs::write(root.join("c/local.bin"), [i as u8]).unwrap();
+            let image = sandbox.path().join(format!("image-{i}"));
+            fs::write(&image, [i as u8 + 10]).unwrap();
+            emu.init_file_system_with_mappings(
+                Some(root),
+                vec![(MODULE.try_into().unwrap(), image)],
+            )
+            .unwrap();
+        }
+        for (i, (emu, data)) in guests.into_iter().enumerate() {
+            let mut emu = emu;
+            let open = |emu: &mut Emu, access: u32, disposition: usize| {
+                call(
+                    emu,
+                    kernel,
+                    "CreateFileA",
+                    &[data, access as u64, 0, 0, disposition as u64, 0, 0],
+                )
+            };
+            for (name, expected) in [(LOCAL, i as u8), (MODULE, i as u8 + 10)] {
+                emu.maps.write_string(data, name);
+                let handle = open(&mut emu, GENERIC_READ, OPEN_EXISTING);
+                assert_ne!(handle as u32, u32::MAX);
+                assert_eq!(
+                    call(
+                        &mut emu,
+                        kernel,
+                        "ReadFile",
+                        &[handle, data + 128, 1, data + 160, 0]
+                    ),
+                    1
+                );
+                assert_eq!(emu.maps.read_byte(data + 128), Some(expected));
+                assert_eq!(call(&mut emu, kernel, "CloseHandle", &[handle]), 1);
+            }
+            for (access, disposition) in [
+                (GENERIC_WRITE, OPEN_EXISTING),
+                (GENERIC_READ, CREATE_ALWAYS),
+            ] {
+                assert_eq!(open(&mut emu, access, disposition) as u32, u32::MAX);
+                assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+            }
+            assert_eq!(call(&mut emu, kernel, "DeleteFileA", &[data]), 0);
+            assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+            assert_eq!(
+                fs::read(sandbox.path().join(format!("image-{i}"))).unwrap(),
+                [i as u8 + 10]
+            );
+            let mut restored = roundtrip_snapshot(&emu);
+            for name in [MODULE, LOCAL] {
+                restored.maps.write_string(data, name);
+                assert_eq!(
+                    open(&mut restored, GENERIC_READ, OPEN_EXISTING) as u32,
+                    u32::MAX
+                );
+                assert_eq!(restored.get_last_error(), ERROR_FILE_NOT_FOUND);
+            }
+        }
+    }
+}
+
+#[test]
 fn file_queries_agree_on_existing_and_missing_guest_paths() {
-    let directory = file_system_root().join("c/attribute-queries");
+    let sandbox = tempfile::tempdir().unwrap();
+    let directory = sandbox.path().join("c/attribute-queries");
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("data.bin"), b"1234567").unwrap();
     for (is64, wide) in iproduct!([false, true], [false, true]) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let out = data + 256;
         let names = if wide {
             [
@@ -674,14 +747,15 @@ fn file_queries_agree_on_existing_and_missing_guest_paths() {
 
 #[test]
 fn file_apis_share_handles_data_positions_and_dword_output_counts() {
-    let host_dir = file_system_root().join("c/api-contracts");
+    let sandbox = tempfile::tempdir().unwrap();
+    let host_dir = sandbox.path().join("c/api-contracts");
     fs::create_dir_all(&host_dir).unwrap();
     for (is64, library, wide) in iproduct!(
         [false, true],
         ["kernel32.dll", "kernelbase.dll"],
         [false, true]
     ) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let filename = format!("file-{is64}-{library}-{wide}.bin");
         let host = host_dir.join(&filename);
         fs::write(&host, b"abc").unwrap();
@@ -1115,7 +1189,8 @@ fn file_changes_are_visible_through_both_libraries() {
         ["kernel32.dll", "kernelbase.dll"],
         [false, true]
     ) {
-        let drive = file_system_root().join("c");
+        let sandbox = tempfile::tempdir().unwrap();
+        let drive = sandbox.path().join("c");
         fs::create_dir_all(&drive).unwrap();
         let name = format!(
             "File-Changes-{}-{library}-{is64}-{wide}",
@@ -1126,7 +1201,7 @@ fn file_changes_are_visible_through_both_libraries() {
             .rand_bytes(0)
             .tempdir_in(&drive)
             .unwrap();
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         emu.cfg.cwd_path = format!(r"C:\{}", temp.path().file_name().unwrap().to_str().unwrap());
         let src = data + 256;
         let dst = data + 512;
@@ -1221,13 +1296,14 @@ fn disk_geometry_writes_all_four_dword_outputs_including_the_stack_argument() {
 
 #[test]
 fn current_directory_variants_update_the_same_guest_state() {
-    fs::create_dir_all(file_system_root().join("c/guest-data")).unwrap();
+    let sandbox = tempfile::tempdir().unwrap();
+    fs::create_dir_all(sandbox.path().join("c/guest-data")).unwrap();
     for (is64, library, wide) in iproduct!(
         [false, true],
         ["kernel32.dll", "kernelbase.dll"],
         [false, true]
     ) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let path = r"C:\guest-data";
         let api = if wide {
             emu.maps.write_wide_string(data, path);
@@ -2096,7 +2172,9 @@ fn version_queries_return_views_in_the_callers_resource_block() {
         }
         file[0x400..0x4c0].copy_from_slice(&emu.maps.read_bytes(base + RESOURCE_RVA, 0xc0));
         file[0x800..0x800 + root.len()].copy_from_slice(&root);
-        let directory = file_system_root().join("c");
+        let sandbox = tempfile::tempdir().unwrap();
+        emu.init_file_system(Some(sandbox.path())).unwrap();
+        let directory = sandbox.path().join("c");
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join(&filename), &file).unwrap();
         let mui_dir = directory.join("en-US");
@@ -2239,12 +2317,13 @@ fn version_queries_return_views_in_the_callers_resource_block() {
 
 #[test]
 fn filename_code_page_applies_across_dlls_to_paths_and_open_files() {
-    fs::create_dir_all(file_system_root().join("c/café")).unwrap();
-    let dir = file_system_root().join("c/api-code-page");
+    let sandbox = tempfile::tempdir().unwrap();
+    fs::create_dir_all(sandbox.path().join("c/café")).unwrap();
+    let dir = sandbox.path().join("c/api-code-page");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("café.txt"), b"file").unwrap();
     for is64 in [false, true] {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let input = data;
         let output = data + 0x200;
         assert_eq!(call(&mut emu, "kernel32.dll", "AreFileApisANSI", &[]), 1);
@@ -2340,10 +2419,11 @@ fn full_paths_count_encoded_units_and_point_to_the_filename() {
 
 #[test]
 fn extended_open_path_and_length_share_the_file_handle() {
-    let dir = file_system_root().join("c/extended-open");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/extended-open");
     fs::create_dir_all(&dir).unwrap();
     for (is64, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let output = data + 512;
         let params = data + 256;
         let name = format!("open-{is64}-{library}");
@@ -2437,7 +2517,8 @@ fn extended_open_path_and_length_share_the_file_handle() {
 
 #[test]
 fn file_search_walks_guest_entries_and_keeps_each_cursor() {
-    let dir = file_system_root().join("c/search-family");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/search-family");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("first.bin"), b"one").unwrap();
     fs::write(dir.join("second.bin"), b"twice").unwrap();
@@ -2447,7 +2528,7 @@ fn file_search_walks_guest_entries_and_keeps_each_cursor() {
         ["kernel32.dll", "kernelbase.dll"],
         [false, true]
     ) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         emu.cfg.cwd_path = r"C:\search-family".to_owned();
         let out = data + 512;
         let (first, next) = if wide {
@@ -2569,14 +2650,15 @@ fn disk_and_volume_queries_agree_on_drive_geometry_and_output_width() {
 
 #[test]
 fn temporary_file_names_and_attributes_refer_to_the_guest_file() {
-    let dir = file_system_root().join("c/temp-family");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/temp-family");
     fs::create_dir_all(&dir).unwrap();
     for (is64, library, wide) in iproduct!(
         [false, true],
         ["kernel32.dll", "kernelbase.dll"],
         [false, true]
     ) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let prefix = data + 128;
         let output = data + 256;
         let suffix = if wide { "W" } else { "A" };
@@ -2627,7 +2709,8 @@ fn temporary_file_names_and_attributes_refer_to_the_guest_file() {
 
 #[test]
 fn file_paths_sizes_and_directory_handles_use_existing_entries() {
-    let dir = file_system_root().join("c/file-path-family");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/file-path-family");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("long file name.txt"), b"123456").unwrap();
     for (is64, library, wide) in iproduct!(
@@ -2635,7 +2718,7 @@ fn file_paths_sizes_and_directory_handles_use_existing_entries() {
         ["kernel32.dll", "kernelbase.dll"],
         [false, true]
     ) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let out = data + 256;
         emu.cfg.cwd_path = r"C:\file-path-family".to_owned();
         let text = "long file name.txt";
@@ -2696,12 +2779,157 @@ fn file_paths_sizes_and_directory_handles_use_existing_entries() {
 }
 
 #[test]
+fn legacy_descriptors_do_not_identify_windows_objects() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare(is64);
+        let kernel = "kernel32.dll";
+        let pid = call(&mut emu, kernel, "GetCurrentProcessId", &[]);
+        let tid = call(&mut emu, kernel, "GetCurrentThreadId", &[]);
+        for (api, uri) in [
+            ("GetFileType", "stdio://stdout".to_string()),
+            ("GetProcessId", format!("pid://{pid}")),
+            ("GetThreadId", format!("tid://{tid}")),
+        ] {
+            let handle = helper::handler_create(&uri);
+            let result = call(&mut emu, kernel, api, &[handle]);
+            helper::handler_close(handle);
+            assert_eq!(result, 0, "{api}");
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_HANDLE, "{api}");
+        }
+    }
+}
+
+#[test]
+fn completion_ports_share_packets_across_win32_and_nt_calls() {
+    const KERNEL: &str = "kernel32.dll";
+    const BASE: &str = "kernelbase.dll";
+    const POST: &str = "PostQueuedCompletionStatus";
+    const GET: &str = "GetQueuedCompletionStatus";
+    const BATCH: &str = "GetQueuedCompletionStatusEx";
+
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let create = [INVALID_HANDLE_VALUE_64, 0, 0, 0];
+        let port = call(&mut emu, KERNEL, "CreateIoCompletionPort", &create);
+        assert_ne!(port, 0);
+        let key = data + 0x100;
+        let overlapped = data + 0x200;
+        let bytes_out = data;
+        let key_out = data + 8;
+        let overlapped_out = data + 16;
+        let single = [port, bytes_out, key_out, overlapped_out, 0];
+        let entries = data + 32;
+        let batch = [port, entries, 2, bytes_out, 0, 0];
+
+        assert_eq!(call(&mut emu, BASE, POST, &[port, 7, key, overlapped]), 1);
+        assert_eq!(call(&mut emu, BASE, GET, &single), 1);
+        assert_eq!(emu.maps.read_dword(bytes_out), Some(7));
+        assert_eq!(read_pointer(&emu, key_out), Some(key));
+        assert_eq!(read_pointer(&emu, overlapped_out), Some(overlapped));
+
+        assert_eq!(call(&mut emu, KERNEL, GET, &single), 0);
+        assert_eq!(emu.get_last_error(), WAIT_TIMEOUT);
+        assert_eq!(read_pointer(&emu, overlapped_out), Some(0));
+        assert_eq!(emu.maps.read_dword(bytes_out), Some(7));
+        assert_eq!(read_pointer(&emu, key_out), Some(key));
+
+        let failed = [port, key, overlapped, STATUS_CANCELLED, 11];
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtSetIoCompletion", &failed),
+            STATUS_SUCCESS
+        );
+        assert_eq!(call(&mut emu, KERNEL, POST, &[port, 13, key + 1, 0]), 1);
+        for (buffer, capacity, count) in [
+            (0, 2, bytes_out),
+            (entries, u32::MAX as u64, bytes_out),
+            (entries, 2, 0),
+        ] {
+            let invalid = [port, buffer, capacity, count, 0, 0];
+            assert_eq!(call(&mut emu, KERNEL, BATCH, &invalid), 0);
+            assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+            assert_eq!(
+                call(&mut emu, "ntdll.dll", "NtRemoveIoCompletionEx", &invalid),
+                STATUS_ACCESS_VIOLATION
+            );
+        }
+        assert_eq!(call(&mut emu, BASE, BATCH, &batch), 1);
+        assert_eq!(emu.maps.read_dword(bytes_out), Some(2));
+
+        let word = pointer_size(&emu);
+        let next = entries + 4 * word;
+        assert_eq!(read_pointer(&emu, entries), Some(key));
+        assert_eq!(read_pointer(&emu, entries + word), Some(overlapped));
+        assert_eq!(
+            read_pointer(&emu, entries + 2 * word),
+            Some(STATUS_CANCELLED)
+        );
+        assert_eq!(emu.maps.read_dword(entries + 3 * word), Some(11));
+        assert_eq!(read_pointer(&emu, next), Some(key + 1));
+        assert_eq!(read_pointer(&emu, next + word), Some(0));
+        assert_eq!(emu.maps.read_dword(next + 3 * word), Some(13));
+
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtSetIoCompletion", &failed),
+            STATUS_SUCCESS
+        );
+        assert_eq!(call(&mut emu, BASE, GET, &single), 0);
+        assert_eq!(emu.get_last_error(), ERROR_OPERATION_ABORTED);
+        assert_eq!(read_pointer(&emu, overlapped_out), Some(overlapped));
+        assert_eq!(call(&mut emu, BASE, "CloseHandle", &[port]), 1);
+        assert_eq!(call(&mut emu, KERNEL, POST, &[port, 1, key, 0]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_HANDLE);
+    }
+}
+
+#[test]
+fn completion_ports_wake_waiters_on_post_and_close() {
+    const DLL: &str = "kernel32.dll";
+
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        emu.enable_threading(true);
+        let create = [INVALID_HANDLE_VALUE_64, 0, 0, 0];
+        let port = call(&mut emu, DLL, "CreateIoCompletionPort", &create);
+        assert_ne!(port, 0);
+        let worker = [0, 0, FILE_PROVIDER_CODE, 0, 0, 0];
+        assert_ne!(call(&mut emu, DLL, "CreateThread", &worker), 0);
+        let output = data + 16;
+        let wait = [port, data, data + 8, output, INFINITE as u64];
+
+        call(&mut emu, DLL, "GetQueuedCompletionStatus", &wait);
+        assert!(!emu.threads[0].is_runnable(emu.tick));
+        emu = roundtrip_snapshot(&emu);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        let packet = [port, 12, 42, data + 64];
+        assert_eq!(
+            call(&mut emu, DLL, "PostQueuedCompletionStatus", &packet),
+            1
+        );
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.regs().rax, 1);
+        assert_eq!(emu.maps.read_dword(data), Some(12));
+        assert_eq!(read_pointer(&emu, data + 8), Some(42));
+        assert_eq!(read_pointer(&emu, output), Some(data + 64));
+
+        call(&mut emu, DLL, "GetQueuedCompletionStatus", &wait);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(call(&mut emu, DLL, "CloseHandle", &[port]), 1);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.regs().rax, 0);
+        assert_eq!(emu.get_last_error(), ERROR_ABANDONED_WAIT_0);
+        assert_eq!(read_pointer(&emu, output), Some(0));
+    }
+}
+
+#[test]
 fn unsupported_file_operations_stop_without_closing_the_input_handle() {
     use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
     for (is64, library, (name, slots)) in iproduct!(
         [false, true],
         ["kernel32.dll", "kernelbase.dll"],
         [
+            ("CreateIoCompletionPort", 4),
             ("ReadFileEx", 5),
             ("LockFile", 5),
             ("FlushViewOfFile", 2),
@@ -2736,10 +2964,11 @@ fn unsupported_file_operations_stop_without_closing_the_input_handle() {
 
 #[test]
 fn legacy_file_io_shares_contents_position_and_truncation_with_win32() {
-    let dir = file_system_root().join("c/legacy-io");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/legacy-io");
     fs::create_dir_all(&dir).unwrap();
     for is64 in [false, true] {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         emu.cfg.cwd_path = r"C:\legacy-io".to_owned();
         emu.maps.write_string(data, &format!("file-{is64}.txt"));
         let dll = "kernel32.dll";
@@ -2763,7 +2992,8 @@ fn legacy_file_io_shares_contents_position_and_truncation_with_win32() {
 #[test]
 fn filesystem_image_queries_use_guest_images_and_machine_types() {
     use goblin::pe::header::{COFF_MACHINE_X86, COFF_MACHINE_X86_64};
-    let dir = file_system_root().join("c/image-kind");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/image-kind");
     fs::create_dir_all(&dir).unwrap();
     for (name, data) in [
         ("a.exe", helpers::LOADER32),
@@ -2773,7 +3003,7 @@ fn filesystem_image_queries_use_guest_images_and_machine_types() {
         fs::write(dir.join(name), data).unwrap();
     }
     for (is64, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
-        let (mut emu, p) = prepare(is64);
+        let (mut emu, p) = helpers::prepare_file_api(is64, sandbox.path());
         let out = p + 256;
         emu.cfg.cwd_path = r"C:\image-kind".to_owned();
         for (file, kind) in [("a.exe", Some(0)), ("b.exe", Some(6)), ("plain", None)] {
@@ -2810,7 +3040,8 @@ fn filesystem_image_queries_use_guest_images_and_machine_types() {
 
 #[test]
 fn explicit_file_search_returns_the_first_match_and_filename_pointer() {
-    let dir = file_system_root().join("c/search-list");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/search-list");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("tool.exe"), b"fixture").unwrap();
     for (is64, library, wide) in iproduct!(
@@ -2818,7 +3049,7 @@ fn explicit_file_search_returns_the_first_match_and_filename_pointer() {
         ["kernel32.dll", "kernelbase.dll"],
         [false, true]
     ) {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let out = data + 256;
         let part = data + 600;
         let (name, extension) = (data + 128, data + 160);
@@ -3369,11 +3600,12 @@ fn native_null_device_reads_eof_and_reports_a_character_device() {
 
 #[test]
 fn native_path_open_read_and_close_share_the_guest_file() {
-    let root = file_system_root().join("c/native-path-io");
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("c/native-path-io");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("test.bin"), b"guest").unwrap();
     for is64 in [false, true] {
-        let (mut emu, data) = prepare(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let width = pointer_size(&emu);
         let (desc, part, obj, out, io, buf) = (
             data + 128,

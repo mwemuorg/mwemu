@@ -258,16 +258,20 @@ fn t_load_maps(s: &mut Server, a: &Value) -> Result<Value, String> {
 }
 
 fn t_set_winver(s: &mut Server, a: &Value) -> Result<Value, String> {
-    // Writes a local DLL cache and fetches over the network from Microsoft's
-    // symbol server; gate it like the other maps_folder-touching tools.
     s.require_disk()?;
     let winver = req_str(a, "winver")?.to_string();
+    let offline = match a.get("offline") {
+        Some(value) => value.as_bool().ok_or("offline must be a boolean")?,
+        None => false,
+    };
     let e = s.emu_mut()?;
+    e.cfg.set_winver_downloads(!offline);
     e.set_maps_from_winver(&winver)
         .map_err(|err| format!("--winver {winver}: {err}"))?;
     Ok(json!({
         "ok": true,
         "winver": winver,
+        "offline": offline,
         "maps_folder": e.cfg.maps_folder,
     }))
 }
@@ -886,7 +890,8 @@ fn sc_load_maps() -> Value {
 fn sc_set_winver() -> Value {
     obj(
         json!({
-            "winver": { "type": "string", "description": "friendly name (win11, win11@22h2, win11@21h2, win10, win10@22h2, win2019) or exact build like '26100.7920'" }
+            "winver": { "type": "string", "description": "friendly name (win11, win11@22h2, win11@21h2, win10, win10@22h2, win2019) or exact build like '26100.7920'" },
+            "offline": { "type": "boolean", "default": false, "description": "Use cached DLLs only at startup and for later guest requests." }
         }),
         &["winver"],
     )
@@ -1125,7 +1130,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "mwemu_set_winver",
-        description: "Fetch genuine Windows system DLLs (ntdll, kernelbase, kernel32, ...) for a build from Microsoft's public symbol server and point the session's maps folder at them, so mwemu_init_win32 and API-name resolution (mwemu_api_addr_to_name, mwemu_api_call_trace) see real PE export names instead of synthetic stubs. Call after mwemu_open (needs the arch) and before mwemu_init_win32. Disk-gated: writes a local DLL cache under maps/winver/.",
+        description: "Select Windows DLLs for this session after mwemu_open and before mwemu_init_win32. Missing DLLs come from Microsoft's symbol server unless offline is true. Requires disk access to maps/winver/.",
         schema: sc_set_winver,
         handler: t_set_winver,
     },

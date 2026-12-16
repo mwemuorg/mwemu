@@ -698,6 +698,34 @@ fn pe32_rebase_distinguishes_fixed_images_no_fixups_and_invalid_tables() {
 }
 
 #[test]
+fn sectionless_flat_images_still_require_all_fixed_fields() {
+    const SECTION_COUNT: usize = COFF_HEADER + size_of::<u16>();
+    const ALIGNMENTS: usize = OPTIONAL_HEADER + 32;
+    const FLAT_ALIGNMENT: u32 = 4;
+    let format = Format::Pe32;
+    let mut raw = format.image(b".text", IMAGE_DIRECTORY_ENTRY_IMPORT, 0);
+    put(&mut raw, SECTION_COUNT, &0u16.to_le_bytes());
+    put(
+        &mut raw,
+        COFF_HEADER + COFF_OPTIONAL_SIZE,
+        &8u16.to_le_bytes(),
+    );
+    put_dwords(&mut raw, ALIGNMENTS, [FLAT_ALIGNMENT; 2]);
+    let end = format.directories();
+    let count = end - size_of::<u32>();
+    put_dwords(&mut raw, count, [0]);
+    let image = PE32::parse("flat", &raw[..end]).unwrap();
+    assert!(image.image_layout().is_flat());
+    assert!(image.image_layout().sections.is_empty());
+    assert!(PE32::parse("truncated", &raw[..end - 1]).is_err());
+    put_dwords(&mut raw, count, [1]);
+    assert!(PE32::parse("overdeclared", &raw).is_err());
+    put_dwords(&mut raw, count, [0]);
+    put_dwords(&mut raw, ALIGNMENTS, [SECTION_ALIGNMENT, FILE_ALIGNMENT]);
+    assert!(PE32::parse("not flat", &raw).is_err());
+}
+
+#[test]
 fn incomplete_optional_headers_cannot_declare_a_position_independent_image() {
     let (mut pe, raw) = pe32_relocations();
     pe.opt.number_of_rva_and_sizes = 0;

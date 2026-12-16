@@ -209,8 +209,11 @@ void mwemu_spawn_console(struct MwemuEmu *emu);
 // Set the maps folder (realistic memory layout from the mwemu maps repo).
 void mwemu_load_maps(struct MwemuEmu *emu, const char *folder);
 
-// Fetch genuine Windows system DLLs from the symbol server and use them as the
-// maps folder. `version` is a friendly name ("win11") or a build ("26100.7920").
+// Pass 0 before mwemu_load_maps_from_winver to use only cached DLLs,
+// including subsequent requests from the guest. Snapshots restore this to 0.
+void mwemu_set_winver_downloads(struct MwemuEmu *emu, int32_t enabled);
+
+// Select a Windows build by alias ("win11") or version ("26100.7920").
 // Returns 1 on success, 0 on failure (network/cache; see `mwemu_last_error`).
 int32_t mwemu_load_maps_from_winver(struct MwemuEmu *emu, const char *version);
 

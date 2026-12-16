@@ -22,7 +22,9 @@
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
-use crate::api::windows::prologue::{MAX_PREFIX_BYTES, direct_entry_before, instructions};
+use crate::api::windows::prologue::{
+    MAX_PREFIX_BYTES, direct_entry_before, instructions, resumed_nt_service,
+};
 use crate::emu;
 
 /// Register arguments of APIs whose stolen prologue writes argument
@@ -73,7 +75,13 @@ struct Prologue {
 /// those instructions (rsp points at the caller's return address again) and
 /// return the export's entry address.
 pub fn unwind(emu: &mut emu::Emu, addr: u64) -> Option<u64> {
-    let (code, entry) = export_entry_before(emu, addr)?;
+    let direct = direct_entry_before(emu, addr);
+    if let Some(entry) = direct
+        && resumed_nt_service(emu, entry, addr)
+    {
+        return Some(entry);
+    }
+    let (code, entry) = export_entry_before(emu, addr, direct)?;
     let argument_count = argument_count(emu, entry);
     let skipped = emu.maps.try_read_bytes(code, (addr - code) as usize)?;
     let prologue = decode_prologue(&skipped, code, argument_count)?;
@@ -84,9 +92,9 @@ pub fn unwind(emu: &mut emu::Emu, addr: u64) -> Option<u64> {
 
 /// Closest entry point at most MAX_PREFIX_BYTES below `addr`: where the
 /// skipped bytes start, and the export to dispatch.
-fn export_entry_before(emu: &emu::Emu, addr: u64) -> Option<(u64, u64)> {
+fn export_entry_before(emu: &emu::Emu, addr: u64, direct: Option<u64>) -> Option<(u64, u64)> {
     let near = |entry: u64| entry < addr && addr - entry <= MAX_PREFIX_BYTES;
-    let direct = direct_entry_before(emu, addr).map(|entry| (entry, entry));
+    let direct = direct.map(|entry| (entry, entry));
     // exports of the module containing `addr` that are a `jmp rel32` stub
     let module = emu
         .export_indexes

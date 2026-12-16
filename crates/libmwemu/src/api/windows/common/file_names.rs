@@ -1,6 +1,5 @@
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
-use crate::emu::object_handle::file_handle::guest_file_metadata;
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::api_try;
@@ -61,6 +60,11 @@ fn volume(path: &[u16]) -> &[u16] {
     } else {
         &[]
     }
+}
+
+pub(crate) fn absolute_text(emu: &Emu, path: &str) -> Result<String, u64> {
+    let units = absolute_path(&emu.cfg.cwd_path, path.encode_utf16().collect())?;
+    String::from_utf16(&units).map_err(|_| ERROR_INVALID_PARAMETER)
 }
 
 pub(crate) fn absolute_path(cwd: &str, mut path: Vec<u16>) -> Result<Vec<u16>, u64> {
@@ -150,9 +154,9 @@ fn dos_device_component(leaf: &[u16]) -> Option<&[u16]> {
     }
 }
 
-pub(crate) fn native_path(cwd: &str, path: Vec<u16>) -> Result<(Vec<u16>, Option<usize>), u64> {
+pub(crate) fn native_path(emu: &Emu, path: Vec<u16>) -> Result<(Vec<u16>, Option<usize>), u64> {
     let explicit_parent = path.iter().any(|&c| c == SEP || c == b'/' as u16);
-    let full = absolute_path(cwd, path)?;
+    let full = absolute_path(&emu.cfg.cwd_path, path)?;
     let mut name: Vec<u16> = r"\??\".encode_utf16().collect();
     if full.starts_with(&[SEP, SEP, b'?' as u16, SEP]) || full.starts_with(&[SEP, SEP, DOT, SEP]) {
         name.extend_from_slice(&full[4..]);
@@ -166,7 +170,10 @@ pub(crate) fn native_path(cwd: &str, path: Vec<u16>) -> Result<(Vec<u16>, Option
             if explicit_parent && split > volume(&full).len() {
                 let parent =
                     String::from_utf16(&full[..split]).map_err(|_| ERROR_PATH_NOT_FOUND)?;
-                if !guest_file_metadata(&parent).is_ok_and(|metadata| metadata.is_dir()) {
+                if !emu
+                    .guest_file_metadata(&parent)
+                    .is_ok_and(|metadata| metadata.is_dir())
+                {
                     return Err(ERROR_PATH_NOT_FOUND);
                 }
             }

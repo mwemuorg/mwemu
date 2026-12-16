@@ -584,8 +584,29 @@ impl<'a> ImageHeaders<'a> {
             .split_at_checked(IMAGE_SIZEOF_FILE_HEADER as usize)
             .ok_or_else(|| invalid("truncated COFF header"))?;
         let file = ImageFileHeader::load(coff, 0);
+        let mut optional_size = file.size_of_optional_header as usize;
+        if file.number_of_sections == 0 && optional_size < fixed_size {
+            // With a flat image there is no section table to locate. Windows
+            // reads the fixed fields in place even if SizeOfOptionalHeader
+            // understates their width. Never extend a directory table.
+            const SECTION_ALIGNMENT: usize = 32;
+            const FILE_ALIGNMENT: usize = SECTION_ALIGNMENT + size_of::<u32>();
+            const PAGE_SIZE: u32 = 4096;
+            let fields = rest
+                .get(..fixed_size)
+                .ok_or_else(|| invalid("truncated flat image header"))?;
+            let alignment = read_u32_le_shared(fields, SECTION_ALIGNMENT);
+            if optional_size < size_of::<u16>()
+                || !alignment.is_power_of_two()
+                || alignment >= PAGE_SIZE
+                || alignment != read_u32_le_shared(fields, FILE_ALIGNMENT)
+            {
+                return Err(invalid("invalid flat image layout"));
+            }
+            optional_size = fixed_size;
+        }
         let (optional, rest) = rest
-            .split_at_checked(file.size_of_optional_header as usize)
+            .split_at_checked(optional_size)
             .ok_or_else(|| invalid("truncated optional header"))?;
         let directories = optional
             .get(fixed_size..)

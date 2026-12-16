@@ -485,6 +485,7 @@ impl Emu {
                         self.run_until_ret && x86_ins.mnemonic() == iced_x86::Mnemonic::Ret;
 
                     // --- Emulate ---
+                    self.memory_breakpoint_hit = false;
                     let emulation_ok =
                         !debug_fault && engine::emulate_instruction(self, &x86_ins, sz, false);
                     self.last_instruction_size = sz;
@@ -555,7 +556,7 @@ impl Emu {
                     // --- PC advance ---
                     if self.force_reload {
                         self.force_reload = false;
-                        if should_stop_after_return {
+                        if self.memory_breakpoint_hit || should_stop_after_return {
                             return Ok(self.pc());
                         }
                         break; // break inner loop to re-fetch from new PC
@@ -563,6 +564,10 @@ impl Emu {
 
                     if self.rep.is_none() {
                         self.advance_pc_x86(sz);
+                    }
+
+                    if self.memory_breakpoint_hit {
+                        return Ok(self.pc());
                     }
 
                     // A clone() just created a second thread: hand over to the

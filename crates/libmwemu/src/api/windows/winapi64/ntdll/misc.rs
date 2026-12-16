@@ -7,7 +7,6 @@ use crate::winapi::common::ntdll;
 pub use crate::winapi::common::ntdll::RtlDecompressBuffer;
 use crate::winapi::common::threads;
 use crate::winapi::libraries::kernel32::file_time::nt_performance;
-use crate::winapi::policy;
 use crate::winapi::policy::api_try;
 
 pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
@@ -22,7 +21,6 @@ pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
         "RtlMapGenericMask" => advapi32::MapGenericMask(emu),
         "RtlAreAllAccessesGranted" => advapi32::AreAllAccessesGranted(emu),
         "RtlAreAnyAccessesGranted" => advapi32::AreAnyAccessesGranted(emu),
-        "NtQueueApcThread" => policy::unsupported(emu, "ntdll", api, emu.pc()),
         "NtGetContextThread" => threads::nt_get_context_thread(emu),
         "RtlExitUserThread" => threads::exit_thread(emu),
         "NtGetTickCount" => ntdll::native_tick(emu),

@@ -1,10 +1,8 @@
 use std::{fs, io};
 
-use super::{
-    absolute_guest_path, attribute_bits, file_names, guest_file_metadata, io_error, query_metadata,
-};
+use super::{absolute_guest_path, attribute_bits, file_names, io_error, query_metadata};
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::emu::{Emu, object_handle::file_handle::guest_operation_path};
+use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::{errors::*, files::*};
 
@@ -18,7 +16,7 @@ fn temp_file(emu: &mut Emu, library: &str, api: &str) {
     let codec = file_names::encoding(emu, wide);
     let result = (|| {
         let dir = absolute_guest_path(emu, directory, wide)?;
-        if !guest_file_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !emu.guest_file_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return Err(ERROR_DIRECTORY);
         }
         let prefix = if prefix == 0 {
@@ -48,7 +46,8 @@ fn temp_file(emu: &mut Emu, library: &str, api: &str) {
                 return Err(ERROR_NOACCESS);
             }
             if unique == 0 {
-                let host = guest_operation_path(&path, true)
+                let host = emu
+                    .guest_operation_path(&path, true)
                     .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
                 match fs::File::create_new(host) {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -84,8 +83,9 @@ fn attributes(emu: &mut Emu, library: &str, api: &str) {
         return;
     }
     let result = absolute_guest_path(emu, address, api.ends_with('W')).and_then(|path| {
-        let host =
-            guest_operation_path(&path, true).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
+        let host = emu
+            .guest_operation_path(&path, true)
+            .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
         let meta = fs::symlink_metadata(&host).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
         if !meta.is_file() {
             return Err(ERROR_ACCESS_DENIED);
@@ -127,7 +127,8 @@ fn existing_path(emu: &mut Emu, library: &str, api: &str) {
         let spelling = codec.read(emu, input)?;
         let full = file_names::absolute_path(&emu.cfg.cwd_path, spelling.clone())?;
         let name = String::from_utf16(&full).map_err(|_| ERROR_INVALID_PARAMETER)?;
-        guest_file_metadata(&name).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
+        emu.guest_file_metadata(&name)
+            .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
         let bytes = codec.terminated(&spelling);
         let needed = bytes.len() / codec.width();
         if capacity < needed {
@@ -197,7 +198,7 @@ fn compressed_size(emu: &mut Emu, library: &str, api: &str) {
     call.cleanup_args(emu, 2);
 }
 
-fn executable_kind(name: &str) -> Result<Option<u32>, u64> {
+fn executable_kind(emu: &Emu, name: &str) -> Result<Option<u32>, u64> {
     use goblin::pe::{
         characteristic::IMAGE_FILE_DLL,
         header::{DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET, SIZEOF_COFF_HEADER},
@@ -206,7 +207,9 @@ fn executable_kind(name: &str) -> Result<Option<u32>, u64> {
     use std::io::{Read, Seek, SeekFrom};
     const SCS_32BIT_BINARY: u32 = 0;
     const SCS_64BIT_BINARY: u32 = 6;
-    let host = guest_operation_path(name, false).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
+    let host = emu
+        .guest_operation_path(name, false)
+        .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
     let mut image = fs::File::open(host).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
     let mut word = [0; 2];
     if image.read_exact(&mut word).is_err() || u16::from_le_bytes(word) != DOS_MAGIC {
@@ -247,8 +250,8 @@ fn binary_type(emu: &mut Emu, library: &str, api: &str) {
     let call = WinApi(Stdcall);
     let input = api_try!(emu, call.arg(emu, 0));
     let out = api_try!(emu, call.arg(emu, 1));
-    let result =
-        absolute_guest_path(emu, input, api.ends_with('W')).and_then(|name| executable_kind(&name));
+    let result = absolute_guest_path(emu, input, api.ends_with('W'))
+        .and_then(|name| executable_kind(emu, &name));
     log_red!(emu, "{library}!{api} => {result:?}");
     match result {
         Ok(None) => {
@@ -329,7 +332,7 @@ fn search_path(emu: &mut Emu, library: &str, api: &str) {
             };
             let full = file_names::absolute_path(&emu.cfg.cwd_path, path.encode_utf16().collect())?;
             let path = String::from_utf16(&full).map_err(|_| ERROR_INVALID_PARAMETER)?;
-            if !guest_file_metadata(&path).is_ok_and(|m| m.is_file()) {
+            if !emu.guest_file_metadata(&path).is_ok_and(|m| m.is_file()) {
                 continue;
             }
             let bytes = codec.terminated(&full);

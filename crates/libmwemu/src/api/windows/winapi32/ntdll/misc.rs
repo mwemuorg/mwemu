@@ -8,7 +8,6 @@ use crate::syscall::windows::syscall64::query_system_information;
 use crate::winapi::common::ntdll;
 use crate::winapi::common::threads;
 use crate::winapi::libraries::kernel32::file_time::nt_performance;
-use crate::winapi::policy;
 use crate::winapi::policy::api_try;
 
 pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
@@ -41,7 +40,6 @@ pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
         "RtlSizeHeap" => RtlSizeHeap(emu),
         "RtlCaptureContext" => threads::capture_context(emu),
         "RestoreLastError" | "RtlRestoreLastWin32Error" => ntdll::restore_last_error(emu),
-        "NtQueueApcThread" => policy::unsupported(emu, "ntdll", api, emu.pc()),
     },
         handled(()) => true,
         fallback => false,

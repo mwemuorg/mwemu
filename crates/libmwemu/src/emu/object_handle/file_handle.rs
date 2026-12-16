@@ -22,55 +22,12 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::SystemTime;
 use std::{env, fs, io};
 
-use ahash::{AHashMap, HashMap, HashSet, HashSetExt};
+use ahash::{AHashMap, HashSet, HashSetExt};
 use dunce::canonicalize;
 use soft_canonicalize::soft_canonicalize;
-
-/*
-* Example of used:
-fn main() -> std::io::Result<()> {
-    // Initialize the filesystem with a root
-    init_file_system_root("C:\\")?;
-
-    // Use the filesystem
-    let drives = list_available_drives()?;
-    println!("Available drives: {:?}", drives);
-
-    // Translate a Windows path
-    let win_path = WindowsPath::from_string("C:\\Windows\\System32");
-    let local_path = translate_path(&win_path)?;
-    println!("Local path: {}", local_path.display());
-
-    // Add a mapping
-    map_path(
-        WindowsPath::from_string("D:\\Games"),
-        PathBuf::from("/mnt/d/Games")
-    );
-
-    Ok(())
-}
-
-// In a different module
-pub mod utils {
-    use super::*;
-
-    pub fn process_path(path: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let win_path = WindowsPath::from_string(path);
-        with_fs!(|fs| fs.translate(&win_path))
-    }
-}
-Here we initialize and then set the FILE_SYSTEM static structure in the main when emulate.
- */
-
-struct FileHandleManagement {
-    handle_management: HashMap<u32, FileHandle>, // Fixed typo: handleMagemement -> handle_management
-}
-
-pub static FILE_SYSTEM: OnceLock<FileSystem> = OnceLock::new();
 
 /// Prefer the native lookup. On case-sensitive hosts, use a stable spelling if several entries match.
 fn host_entry(parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
@@ -95,198 +52,206 @@ fn host_entry(parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
     Ok(best.map_or(path, |spelling| parent.join(spelling)))
 }
 
-pub(crate) fn guest_file_metadata(name: &str) -> io::Result<fs::Metadata> {
-    let fs = FILE_SYSTEM
-        .get()
-        .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
-    let guest = WindowsPath::from_string(name);
-    let path = fs
-        .translate(&guest)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let parent = fs
-                .translate(&guest.parent())
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            if parent.is_dir() {
-                Err(error)
-            } else {
-                Err(ErrorKind::NotADirectory.into())
-            }
-        }
-        result => result,
-    }
-}
-
-/// Resolve the parent in the guest jail and keep the leaf as a directory entry.
-pub(crate) fn guest_operation_path(name: &str, write: bool) -> io::Result<PathBuf> {
-    let fs = FILE_SYSTEM.get().ok_or(ErrorKind::NotFound)?;
-    let guest = WindowsPath::from_string(name);
-    let leaf = guest
-        .leaf()
-        .filter(|s| !s.is_empty())
-        .ok_or(ErrorKind::PermissionDenied)?;
-    if !write {
-        return fs
+impl Emu {
+    pub(crate) fn guest_file_metadata(&self, name: &str) -> io::Result<fs::Metadata> {
+        let fs = self
+            .windows_file_system
+            .as_ref()
+            .ok_or(ErrorKind::NotFound)?;
+        let guest = WindowsPath::from_string(name);
+        let path = fs
             .translate(&guest)
-            .map_err(|e| io::Error::other(e.to_string()));
-    }
-    if !guest.is_absolute() || fs.root().as_os_str().is_empty() || fs.mappings.contains_key(&guest)
-    {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    let parent = fs.rooted_path(&guest.parent())?;
-    let parent = fs::canonicalize(parent).map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            io::Error::from(ErrorKind::NotADirectory)
-        } else {
-            e
-        }
-    })?;
-    let root = fs::canonicalize(fs.root())?;
-    if !parent.starts_with(&root) || !parent.is_dir() {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    // Windows opens DOS device names and alternate streams outside ordinary directory-entry semantics.
-    let stem = leaf
-        .split('.')
-        .next()
-        .unwrap_or(leaf)
-        .trim_end()
-        .to_ascii_uppercase();
-    let device = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| {
-            matches!(
-                n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        });
-    if device
-        || leaf.ends_with([' ', '.'])
-        || leaf.contains([':', '/', '\\'])
-        || Path::new(leaf).components().count() != 1
-    {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    host_entry(&parent, OsStr::new(leaf))
-}
-
-/// Enumerate guest-visible entries, including individually mapped files whose
-/// parent need not exist on the host. A mapping takes precedence over the jail.
-pub(crate) fn guest_directory_entries(name: &str) -> io::Result<Vec<(String, fs::Metadata)>> {
-    let fs = FILE_SYSTEM.get().ok_or(ErrorKind::NotFound)?;
-    let guest = WindowsPath::from_string(name);
-    let directory = fs
-        .translate(&guest)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let mut entries = std::collections::BTreeMap::new();
-    fs.access_mapped_entries(&guest, |path, backing| {
-        if let Some(name) = path.leaf()
-            && let Ok(metadata) = fs::symlink_metadata(backing)
-        {
-            entries.insert(name.to_lowercase(), (name.to_owned(), metadata));
-        }
-    });
-    match directory.read_dir() {
-        Ok(children) => {
-            for item in children {
-                let item = item?;
-                if let Some(name) = item.file_name().to_str()
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        entries.entry(name.to_lowercase())
-                {
-                    slot.insert((name.to_owned(), fs::symlink_metadata(item.path())?));
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let parent = fs
+                    .translate(&guest.parent())
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                if parent.is_dir() {
+                    Err(error)
+                } else {
+                    Err(ErrorKind::NotADirectory.into())
                 }
             }
-            if name.trim_end_matches('\\').len() > 2 {
-                for (leaf, path) in [(".", guest.clone()), ("..", guest.parent())] {
-                    if let Ok(meta) = guest_file_metadata(&path.to_string()) {
-                        entries.insert(leaf.to_owned(), (leaf.to_owned(), meta));
+            result => result,
+        }
+    }
+
+    /// Resolve the parent in the guest jail and keep the leaf as a directory entry.
+    pub(crate) fn guest_operation_path(&self, name: &str, write: bool) -> io::Result<PathBuf> {
+        let fs = self
+            .windows_file_system
+            .as_ref()
+            .ok_or(ErrorKind::NotFound)?;
+        let guest = WindowsPath::from_string(name);
+        let leaf = guest
+            .leaf()
+            .filter(|s| !s.is_empty())
+            .ok_or(ErrorKind::PermissionDenied)?;
+        if !write {
+            return fs
+                .translate(&guest)
+                .map_err(|e| io::Error::other(e.to_string()));
+        }
+        if !guest.is_absolute()
+            || fs.root().as_os_str().is_empty()
+            || fs.mappings.contains_key(&guest)
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let parent = fs.rooted_path(&guest.parent())?;
+        let parent = fs::canonicalize(parent).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                io::Error::from(ErrorKind::NotADirectory)
+            } else {
+                e
+            }
+        })?;
+        let root = fs::canonicalize(fs.root())?;
+        if !parent.starts_with(&root) || !parent.is_dir() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        // Windows opens DOS device names and alternate streams outside ordinary directory-entry semantics.
+        let stem = leaf
+            .split('.')
+            .next()
+            .unwrap_or(leaf)
+            .trim_end()
+            .to_ascii_uppercase();
+        let device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+        if device
+            || leaf.ends_with([' ', '.'])
+            || leaf.contains([':', '/', '\\'])
+            || Path::new(leaf).components().count() != 1
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        host_entry(&parent, OsStr::new(leaf))
+    }
+
+    /// Enumerate guest-visible entries, including individually mapped files whose
+    /// parent need not exist on the host. A mapping takes precedence over the jail.
+    pub(crate) fn guest_directory_entries(
+        &self,
+        name: &str,
+    ) -> io::Result<Vec<(String, fs::Metadata)>> {
+        let fs = self
+            .windows_file_system
+            .as_ref()
+            .ok_or(ErrorKind::NotFound)?;
+        let guest = WindowsPath::from_string(name);
+        let directory = fs
+            .translate(&guest)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mut entries = std::collections::BTreeMap::new();
+        fs.access_mapped_entries(&guest, |path, backing| {
+            if let Some(name) = path.leaf()
+                && let Ok(metadata) = fs::symlink_metadata(backing)
+            {
+                entries.insert(name.to_lowercase(), (name.to_owned(), metadata));
+            }
+        });
+        match directory.read_dir() {
+            Ok(children) => {
+                for item in children {
+                    let item = item?;
+                    if let Some(name) = item.file_name().to_str()
+                        && let std::collections::btree_map::Entry::Vacant(slot) =
+                            entries.entry(name.to_lowercase())
+                    {
+                        slot.insert((name.to_owned(), fs::symlink_metadata(item.path())?));
+                    }
+                }
+                if name.trim_end_matches('\\').len() > 2 {
+                    for (leaf, path) in [(".", guest.clone()), ("..", guest.parent())] {
+                        if let Ok(meta) = self.guest_file_metadata(&path.to_string()) {
+                            entries.insert(leaf.to_owned(), (leaf.to_owned(), meta));
+                        }
                     }
                 }
             }
+            Err(error) if error.kind() == ErrorKind::NotFound && !entries.is_empty() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == ErrorKind::NotFound && !entries.is_empty() => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(ErrorKind::NotADirectory.into());
+        Ok(entries.into_values().collect())
+    }
+
+    /// Attach a Windows guest root to this emulator. Restoring a snapshot needs a fresh attachment.
+    pub fn init_file_system<P: AsRef<Path>>(&mut self, file_root: Option<P>) -> io::Result<()> {
+        self.init_file_system_with_mappings(file_root, Vec::new())
+    }
+
+    /// Default file system for an emulation: the `file_root` jail plus the main
+    /// image visible at the guest path its loader entry reports, so code that
+    /// opens its own module file (GetModuleFileName + CreateFile) reads the real
+    /// bytes. Call after the binary is loaded.
+    pub fn init_guest_file_system(&mut self) -> io::Result<()> {
+        let mut mappings = Vec::new();
+        if !self.cfg.filename.is_empty() {
+            let guest = main_module_path(self);
+            let host = canonicalize(&self.cfg.filename)?;
+            let guest = WindowsPath::from_path(&guest).map_err(io::Error::other)?;
+            mappings.push((guest, host));
         }
-        Err(error) => return Err(error),
+        self.init_file_system_with_mappings(None as Option<PathBuf>, mappings)
     }
-    Ok(entries.into_values().collect())
-}
 
-pub fn init_file_system<P: AsRef<Path>>(file_root: Option<P>) -> io::Result<()> {
-    init_file_system_with_mappings(file_root, Vec::new())
-}
-
-/// Default file system for an emulation: the `file_root` jail plus the main
-/// image visible at the guest path its loader entry reports, so code that
-/// opens its own module file (GetModuleFileName + CreateFile) reads the real
-/// bytes. Call after the binary is loaded.
-pub fn init_guest_file_system(emu: &Emu) -> io::Result<()> {
-    let mut mappings = Vec::new();
-    if !emu.cfg.filename.is_empty() {
-        let guest = main_module_path(emu);
-        let host = canonicalize(&emu.cfg.filename)?;
-        let guest = WindowsPath::from_path(&guest).map_err(io::Error::other)?;
-        mappings.push((guest, host));
-    }
-    init_file_system_with_mappings(None as Option<PathBuf>, mappings)
-}
-
-/// Like `init_file_system`, plus operator-provided guest-path -> host-path
-/// mappings (e.g. the emulated image at the path its loader entry reports).
-pub fn init_file_system_with_mappings<P: AsRef<Path>>(
-    file_root: Option<P>,
-    mappings: Vec<(WindowsPath, PathBuf)>,
-) -> io::Result<()> {
-    // Resolve the root path
-    let root = if let Some(path) = file_root {
-        let path = path.as_ref();
-        if path.is_absolute() {
-            path.to_path_buf()
+    /// Exact mappings expose read-only files, including the main image, outside the writable guest root.
+    pub fn init_file_system_with_mappings<P: AsRef<Path>>(
+        &mut self,
+        file_root: Option<P>,
+        mappings: Vec<(WindowsPath, PathBuf)>,
+    ) -> io::Result<()> {
+        if self.windows_file_system.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "guest filesystem already initialized",
+            ));
+        }
+        let path = file_root
+            .as_ref()
+            .map(AsRef::as_ref)
+            .unwrap_or_else(|| Path::new("file_root"));
+        if path.as_os_str().is_empty() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let root = if path.is_absolute() {
+            path.to_owned()
         } else {
-            // Relative to executable directory
-            let exe_dir = env::current_exe()?
+            env::current_exe()?
                 .parent()
-                .ok_or_else(|| io::Error::other("Failed to get exe directory"))?
-                .to_path_buf();
-            exe_dir.join(path)
-        }
-    } else {
-        // Default: "file_root" folder next to executable
-        let exe_dir = env::current_exe()?
-            .parent()
-            .ok_or_else(|| io::Error::other("Failed to get exe directory"))?
-            .to_path_buf();
-        exe_dir.join("file_root")
-    };
-
-    if !root.as_os_str().is_empty() {
+                .ok_or_else(|| io::Error::other("missing executable directory"))?
+                .join(path)
+        };
         fs::create_dir_all(&root)?;
+        let mut fs = FileSystem::new(&root)?;
+        for (guest, host) in mappings {
+            if !guest.is_absolute() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let source = canonicalize(host)?;
+            if !source.is_file() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            fs.map(guest, source);
+        }
+        self.windows_file_system = Some(fs);
+        Ok(())
     }
-
-    // Build filesystem without hardcoded mappings (add them dynamically if needed)
-    let builder = mappings.into_iter().fold(
-        FileSystemBuilder::new().with_root(&root),
-        |builder, (src, dest)| builder.with_mapping(src, dest),
-    );
-    // If you need the System32 mapping, make it relative to root:
-    // .with_mapping(
-    //     WindowsPath::from_string("C:\\Windows\\System32"),
-    //     root.join("c/Windows/System32")
-    // );
-
-    let fs = builder.build()?;
-
-    FILE_SYSTEM
-        .set(fs)
-        .map_err(|_| io::Error::other("FileSystem already initialized"))
 }
 
 enum FileBacking {
@@ -323,6 +288,7 @@ impl FileHandle {
     // Creates a new FileHandle instance based on a Windows path and parameters
     // This would typically be called from an emulated CreateFile function
     pub fn new(
+        emu: &Emu,
         name: String,
         access_mode: u32,
         creation_disposition: u32,
@@ -330,6 +296,7 @@ impl FileHandle {
         sharing_mode: u32,
     ) -> Result<FileHandle, Box<dyn std::error::Error>> {
         Self::open(
+            emu,
             name,
             access_mode,
             creation_disposition,
@@ -340,6 +307,7 @@ impl FileHandle {
     }
 
     pub(crate) fn open(
+        emu: &Emu,
         name: String,
         access_mode: u32,
         creation_disposition: u32,
@@ -347,15 +315,21 @@ impl FileHandle {
         sharing_mode: u32,
     ) -> Result<(Self, bool), Box<dyn std::error::Error>> {
         let windows_path = WindowsPath::from_path(&name)?;
-        let resolved_path = FILE_SYSTEM
-            .get()
-            .and_then(|file_system| file_system.translate(&windows_path).ok())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "filesystem not initialized or path translation failed",
-                )
-            })?;
+        let fs = emu
+            .windows_file_system
+            .as_ref()
+            .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        if fs.mappings.contains_key(&windows_path) {
+            const MAPPED_ACCESS: u32 =
+                GENERIC_READ | GENERIC_EXECUTE | FILE_GENERIC_READ | FILE_EXECUTE;
+            if access_mode & !MAPPED_ACCESS != 0
+                || creation_disposition as usize != OPEN_EXISTING
+                || flags_and_attributes as usize & FILE_FLAG_DELETE_ON_CLOSE != 0
+            {
+                return Err(io::Error::from(ErrorKind::PermissionDenied).into());
+            }
+        }
+        let resolved_path = fs.translate(&windows_path)?;
 
         // Reading is always allowed on the host side; writing needs a write
         // access right or a disposition that creates or truncates.
@@ -738,7 +712,10 @@ pub struct FileSystem {
 impl FileSystem {
     /// Creates a new FileSystem with the given root directory
     pub fn new<P: AsRef<Path>>(root: P) -> io::Result<Self> {
-        let root = Self::canonical(root.as_ref())?;
+        let root = canonicalize(root)?;
+        if !root.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
         Ok(Self {
             root,
             mappings: AHashMap::with_capacity(10),
@@ -775,21 +752,6 @@ impl FileSystem {
     pub fn list_drives(&self) -> io::Result<HashSet<char>> {
         let mut drives = HashSet::with_capacity(2);
 
-        // If root is empty and we're on Windows, probe the real drive letters.
-        // `exists()` on `X:\` is a plain std call (no Win32 FFI, no `unsafe`);
-        // the one behavioural difference from `GetLogicalDrives` is that an
-        // empty removable drive is reported as absent rather than present.
-        #[cfg(target_os = "windows")]
-        if self.root.as_os_str().is_empty() {
-            for drive in 'a'..='z' {
-                if Path::new(&format!("{}:\\", drive)).exists() {
-                    drives.insert(drive);
-                }
-            }
-            return Ok(drives);
-        }
-
-        // Otherwise, list directories in root that are single characters
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let filename = entry.file_name();
@@ -811,31 +773,9 @@ impl FileSystem {
             return Err(format!("Only absolute paths can be translated: {}", win_path).into());
         }
 
-        // Check if the path is mapped. Mappings are operator-configured (via
-        // `FileSystemBuilder::with_mapping`, never by the emulated program) and
-        // are intentionally allowed to point outside `root` — e.g. mapping a
-        // drive letter to a real host directory. That is by design, not a jail
-        // escape; nothing in this codebase currently populates `mappings` from
-        // untrusted/emulated input. Warn if that ever changes so an
-        // out-of-root mapping doesn't slip in unnoticed.
         if let Some(mapped_path) = self.mappings.get(win_path) {
-            if !Self::is_subpath(&self.root, mapped_path) {
-                log::warn!(
-                    "filesystem mapping {} -> {:?} points outside the jail root {:?}",
-                    win_path,
-                    mapped_path,
-                    self.root
-                );
-            }
             return Ok(mapped_path.clone());
         }
-
-        // On Windows, if root is empty, return the path as-is
-        #[cfg(target_os = "windows")]
-        if self.root.as_os_str().is_empty() {
-            return Ok(PathBuf::from(win_path.to_string()));
-        }
-
         Ok(self.rooted_path(win_path)?)
     }
 
@@ -892,12 +832,6 @@ impl FileSystem {
             return Err("Path is empty".into());
         }
 
-        // On Windows with empty root, convert directly
-        #[cfg(target_os = "windows")]
-        if self.root.as_os_str().is_empty() {
-            return Ok(WindowsPath::from_path(local_path)?);
-        }
-
         // Get the absolute path (use soft_canonicalize to resolve symlinks consistently)
         // This is important on macOS where /var is a symlink to /private/var
         let abs_local_path = soft_canonicalize(local_path)?;
@@ -948,26 +882,6 @@ impl FileSystem {
     /// Returns the root path of the filesystem
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    // Helper methods
-
-    fn canonical<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
-        let path = path.as_ref();
-        if path.as_os_str().is_empty() {
-            Ok(PathBuf::new())
-        } else {
-            canonicalize(path)
-        }
-    }
-
-    fn absolute<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
-        let path = path.as_ref();
-        if path.is_absolute() {
-            Ok(path.to_path_buf())
-        } else {
-            env::current_dir().map(|current| current.join(path))
-        }
     }
 
     fn relative<P1: AsRef<Path>, P2: AsRef<Path>>(path: P1, base: P2) -> Option<PathBuf> {
@@ -1046,16 +960,8 @@ impl FileSystemBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::file_system_root;
+    use crate::emu32;
     use tempfile::tempdir;
-    // Add to Cargo.toml: serial_test = "3.0"
-    use serial_test::serial;
-
-    fn cleanup_dir(path: &Path) {
-        if path.exists() {
-            fs::remove_dir_all(path).ok();
-        }
-    }
 
     #[test]
     fn test_file_system_creation() {
@@ -1118,22 +1024,21 @@ mod tests {
     }
 
     #[test]
-    #[serial] // Prevents parallel execution due to global OnceLock
-    fn test_init_with_absolute_path() {
-        let root_path = file_system_root();
-
-        // Verify global state
-        let fs = FILE_SYSTEM.get().expect("FS should be set");
-        assert_eq!(fs.root(), &canonicalize(root_path).unwrap());
-
-        // Second initialization should fail (OnceLock already set)
-        let result = init_file_system(Some(&root_path));
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("already initialized")
+    fn guest_root_is_attached_once_per_instance() {
+        let dir = tempdir().unwrap();
+        let mut emu = emu32();
+        assert_eq!(
+            emu.init_file_system(Some("")).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        emu.init_file_system(Some(dir.path())).unwrap();
+        assert_eq!(
+            emu.windows_file_system.as_ref().unwrap().root(),
+            canonicalize(dir.path()).unwrap()
+        );
+        assert_eq!(
+            emu.init_file_system(Some(dir.path())).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
         );
     }
 }

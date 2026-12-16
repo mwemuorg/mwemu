@@ -27,7 +27,9 @@ fn enigma_shows_window_and_polls_messages() -> Result<(), Box<dyn Error>> {
     emu.set_maps_folder(&helpers::system_dlls64());
     let sample = sample!(SAMPLE);
     emu.load_code(&sample)?;
-    let drive = helpers::file_system_root().join("c");
+    let sandbox = tempfile::tempdir()?;
+    emu.init_file_system(Some(sandbox.path()))?;
+    let drive = sandbox.path().join("c");
     fs::create_dir_all(&drive)?;
     fs::copy(sample, drive.join(&emu.cfg.exe_name))?;
 

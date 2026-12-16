@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
+    path::PathBuf,
     sync::{Arc, atomic::AtomicU32},
     time::Instant,
 };
@@ -40,7 +41,7 @@ impl LastOp {
     };
 }
 
-pub use crate::emu::loaders::{MappedPe64, PeLoadInfo};
+pub use crate::emu::loaders::{MappedPe64, PeLoadInfo, PeLoadOptions};
 
 use rs_header::elf::{elf32::Elf32, elf64::Elf64};
 use rs_header::pe::{pe32::PE32, pe64::PE64};
@@ -51,6 +52,7 @@ use crate::api::windows::policy::ApiPolicy;
 use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::emu::disassemble::InstructionCache;
 use crate::emu::object_handle::HandleManagement;
+use crate::emu::object_handle::file_handle::FileSystem;
 use crate::maps::heap_allocation::O1Heap;
 use crate::syscall::linux::files::LinuxFiles;
 use crate::winapi::common::crt_environment::CrtEnvironment;
@@ -196,7 +198,8 @@ pub struct Emu {
     pub(crate) process_error_mode: u32,
     pub(crate) console_host_process: u64,
     pub(crate) raise_on_invalid_handle_close: bool,
-    pub(crate) process_dep_flags: u32,
+    pub(crate) windows_file_system: Option<FileSystem>,
+    pub(crate) process_execute_flags: Option<u32>,
     pub(crate) ipc: IpcState,
     pub(crate) priorities: Priorities,
     pub(crate) last_luid: u64,
@@ -280,8 +283,9 @@ pub struct Emu {
     pub(crate) break_on_next_return: bool, // pause before next RET instruction
     pub(crate) enabled_ctrlc: bool,
     pub running_script: bool, // true while executing a debugger script
+    pub(crate) memory_breakpoint_hit: bool,
     pub(crate) stopped_breakpoint: Option<(usize, u64, u64)>, // thread, PC and instruction position
-    pub(crate) exp: u64,      // instruction-count breakpoint: spawn console when pos == exp
+    pub(crate) exp: u64, // instruction-count breakpoint: spawn console when pos == exp
     pub(crate) definitions: HashMap<u64, Definition>, // address annotations (duplicated from Config for serialization)
     pub(crate) stored_contexts: HashMap<String, StoredContext>, // named snapshots for breakpoint analysis
 
@@ -303,6 +307,7 @@ pub struct Emu {
     pub(crate) section_handles: HashMap<u64, String>, // KnownDll section handle → DLL filename — from NtOpenSection only
     pub(crate) file_section_names: HashMap<u64, String>, // file-backed section handle → DLL filename — from NtCreateSection(file_handle)
     pub(crate) file_handles: HashMap<u64, String>, // NtOpenFile handle → resolved basename (e.g., "kernelbase.dll"); used by NtCreateSection to inherit the dll name
+    pub(crate) failed_dll_downloads: HashSet<PathBuf>,
     pub(crate) virtual_system32_dlls: HashSet<String>, // basenames (lowercase) of DLLs that passed the virtual SYSTEM32 path in NtOpenFile/NtCreateFile
     pub(crate) section_view_dll: HashMap<u64, String>, // section_view base → DLL filename; used by NtAreMappedFilesTheSame to compare views from the same file
     pub(crate) fts_handles: HashMap<u64, FtsState>,    // macOS FTS traversal state

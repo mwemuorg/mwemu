@@ -29,7 +29,6 @@ use fast_log::Config;
 use fast_log::appender::{Command, FastLogRecord, RecordFormat};
 use fast_log::filter::Filter;
 use libmwemu::disable_color;
-use libmwemu::emu::object_handle::file_handle::init_guest_file_system;
 
 #[cfg(test)]
 mod tests;
@@ -181,6 +180,7 @@ fn cli() -> App<'static, 'static> {
         .arg(clap_arg!("maps", "M", "maps", "select the memory maps folder", "PATH"))
         .arg(clap_arg!("iso", "", "iso", "extract the genuine system32 DLLs from a Windows installation ISO (download it yourself) and use them as the maps folder, e.g. --iso ~/Downloads/win11.iso", "ISO"))
         .arg(clap_arg!("winver", "", "winver", "fetch genuine system DLLs from Microsoft's symbol server on demand instead of an ISO; accepts a friendly name (win11 is the recommended stable base; also win11@22h2, win11@21h2, win10, win2019) or an exact build (26100.7920). e.g. --winver win11", "VERSION"))
+        .arg(clap_arg!("winver_offline", "", "winver-offline", "use cached DLLs only for --winver, including DLLs requested during emulation").requires("winver").conflicts_with("iso"))
         .arg(clap_arg!("trace_registers", "r", "trace_registers", "print the register values in every step."))
         .arg(clap_arg!("register", "R", "trace_register", "trace a specific register in every step, value and content", "REGISTER1,REGISTER2"))
         .arg(clap_arg!("console", "c", "console", "select in which moment will spawn the console to inspect.", "NUMBER"))
@@ -562,6 +562,8 @@ fn main() -> process::ExitCode {
         let winver = matches
             .value_of("winver")
             .expect("specify the Windows version");
+        emu.cfg
+            .set_winver_downloads(!matches.is_present("winver_offline"));
         match emu.set_maps_from_winver(winver) {
             Ok(()) => eprintln!("[mwemu] system32 ready: {}", emu.cfg.maps_folder),
             Err(e) => {
@@ -1007,15 +1009,7 @@ fn execute(
         emu.memory_guard_init();
     }
 
-    // Initialize file system in order to call the create file stuff
-    let result_ok = init_guest_file_system(emu);
-    if result_ok.is_err() {
-        log::error!("Cannot initialize file system (see error above).");
-        write_crashlog(emu, crash_log, Some("Cannot initialize guest filesystem"));
-        return process::ExitCode::from(1u8);
-    }
-
-    // override all from dump?
+    // Restore guest state before attaching any host resources.
     if let Some(dump_filename) = matches.value_of("dump") {
         log::info!("loading dump from {}", dump_filename);
         let mut loaded = match Serialization::load(dump_filename) {
@@ -1047,6 +1041,12 @@ fn execute(
         }
         *emu = loaded;
         emu.maps.set_banzai(emu.cfg.skip_unimplemented);
+    }
+
+    if let Err(error) = emu.init_guest_file_system() {
+        log::error!("Cannot initialize guest filesystem: {error}");
+        write_crashlog(emu, crash_log, Some("Cannot initialize guest filesystem"));
+        return process::ExitCode::from(1u8);
     }
 
     // script

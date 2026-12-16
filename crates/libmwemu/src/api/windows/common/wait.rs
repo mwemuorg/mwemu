@@ -1,29 +1,31 @@
-use std::time::Duration;
-
 use crate::api::abi::windows::{
     ArgumentError, CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi,
 };
 use crate::emu::Emu;
-use crate::emu::object_handle::NativeObject;
 use crate::maps::mem64::Permission;
-use crate::winapi::common::{memory, nt_api, process, threads};
+use crate::winapi::common::{completion, memory, nt_api};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::libraries::kernel32::file_time::native_delay;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::*;
-use crate::windows::constants::security::{
-    GENERIC_ALL, GENERIC_EXECUTE, GENERIC_WRITE, MAXIMUM_ALLOWED, SYNCHRONIZE,
-};
+use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED};
 use crate::windows::constants::system::{
     TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_IR_TIMER, TIMER2_ATTRIBUTE_KNOWN_MASK,
     TIMER2_ATTRIBUTE_NOTIFICATION,
 };
 use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
+use crate::windows::time::guest_file_time;
 use serde::{Deserialize, Serialize};
 
+mod apc;
+mod pending;
+
+pub(crate) use apc::{UserApc, deliver as deliver_apcs};
+use pending::wait;
+pub(crate) use pending::{PendingWait, alertable_delay, next_deadline, poll, remove_completion};
+
 const MAXIMUM_WAIT_OBJECTS: usize = 64;
-const INFINITE: u32 = u32::MAX;
 const MANUAL_RESET: u32 = 1;
 const INITIALLY_SIGNALED: u32 = 2;
 
@@ -47,7 +49,8 @@ struct Timer {
     manual: bool,
     signaled: bool,
     deadline: Option<u64>,
-    period: u32,
+    period: u64,
+    apc: Option<apc::TimerApc>,
 }
 
 impl Timer {
@@ -57,14 +60,28 @@ impl Timer {
             signaled: false,
             deadline: None,
             period: 0,
+            apc: None,
         }
     }
 
-    fn arm_relative(&mut self, now: u64, due: i64, period: u32) {
-        self.deadline =
-            Some(now.saturating_add(due.unsigned_abs().div_ceil(FILETIME_TICKS_PER_MILLISECOND)));
+    fn arm(&mut self, deadline: u64, period: u64, apc: Option<apc::TimerApc>) {
+        self.deadline = Some(deadline);
         self.period = period;
+        self.apc = apc;
         self.signaled = false;
+    }
+
+    fn fire(&mut self, now: u64) {
+        if let Some(due) = self.deadline
+            && due <= now
+        {
+            self.signaled = true;
+            self.deadline = if self.period == 0 {
+                None
+            } else {
+                now.checked_add(self.period - (now - due) % self.period)
+            };
+        }
     }
 }
 
@@ -86,17 +103,7 @@ impl State {
             Self::Mutex { owner, .. } => owner.is_none_or(|id| id == tid),
             Self::Semaphore { count, .. } => *count > 0,
             Self::Timer(timer) | Self::Timer2(timer) => {
-                if let Some(due) = timer.deadline
-                    && due <= now
-                {
-                    timer.signaled = true;
-                    timer.deadline = if timer.period == 0 {
-                        None
-                    } else {
-                        let step = timer.period as u64;
-                        now.checked_add(step - (now - due) % step)
-                    };
-                }
+                timer.fire(now);
                 timer.signaled
             }
         }
@@ -319,10 +326,98 @@ fn can_modify_timer(access: u32) -> bool {
     access & (TIMER_MODIFY_STATE | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
 }
 
-fn lacks_timer_access(emu: &Emu, handle: u64) -> bool {
-    emu.handle_management
+struct TimerSetting {
+    due: i64,
+    period: u64,
+    routine: u64,
+    context: u64,
+}
+
+fn modify_timer(emu: &mut Emu, handle: u64, setting: Option<TimerSetting>) -> Result<bool, u64> {
+    let (id, access) = emu
+        .handle_management
         .waitable_handle(handle)
-        .is_some_and(|(_, access)| !can_modify_timer(access))
+        .ok_or(ERROR_INVALID_HANDLE)?;
+    if !can_modify_timer(access) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let now = emu.tick as u64;
+    let owner = emu.current_thread().id;
+    let arm = setting.map(|setting| {
+        let apc = (setting.routine != 0).then_some(apc::TimerApc {
+            timer: id,
+            owner,
+            routine: setting.routine,
+            context: setting.context,
+        });
+        (
+            now.saturating_add(timeout_ms(emu, setting.due)),
+            setting.period,
+            apc,
+        )
+    });
+    let (State::Timer(timer) | State::Timer2(timer)) = mutable_state(emu, handle)? else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    timer.fire(now);
+    let previous = timer.signaled;
+    if let Some((deadline, period, apc)) = arm {
+        timer.arm(deadline, period, apc);
+    } else {
+        // Cancellation does not clear a signal that has already occurred.
+        timer.deadline = None;
+        timer.apc = None;
+    }
+    apc::cancel_timer(emu, id);
+    Ok(previous)
+}
+
+fn set_timer_nt(emu: &mut Emu, api: &str, call: WindowsAbi, cancel: bool) {
+    let slots = if cancel { 2 } else { 7 };
+    let args = api_try!(emu, arguments(call, emu, slots));
+    let handle = args[0];
+    let previous = args[slots - 1];
+    if !cancel && args[4] as u8 != 0 {
+        return policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
+    }
+    let result = (|| {
+        if previous != 0 && !emu.maps.validate_write_range(previous, 1) {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        let setting = if cancel {
+            None
+        } else {
+            let period = args[5] as i32;
+            if period < 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Some(TimerSetting {
+                due: emu
+                    .maps
+                    .read_qword(args[1])
+                    .ok_or(STATUS_ACCESS_VIOLATION)? as i64,
+                period: period as u64,
+                routine: args[2],
+                context: args[3],
+            })
+        };
+        let was_signaled = modify_timer(emu, handle, setting).map_err(|error| match error {
+            ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED,
+            _ if emu.handle_management.contains_handle(handle) => STATUS_OBJECT_TYPE_MISMATCH,
+            _ => STATUS_INVALID_HANDLE,
+        })?;
+        if previous != 0 {
+            emu.maps.write_byte(previous, was_signaled as u8);
+        }
+        Ok(())
+    })();
+    let status = result.err().unwrap_or(STATUS_SUCCESS);
+    log_red!(
+        emu,
+        "ntdll!{api} timer={handle:#x} previous={previous:#x} => {status:#x}"
+    );
+    call.set_return(emu, status);
+    call.cleanup_args(emu, slots);
 }
 
 fn change(emu: &mut Emu, api: &str, handle: u64, amount: i32, previous: u64) -> Result<(), u64> {
@@ -330,8 +425,8 @@ fn change(emu: &mut Emu, api: &str, handle: u64, amount: i32, previous: u64) -> 
         return Err(ERROR_NOACCESS);
     }
     let tid = emu.current_thread().id;
-    if api == "CancelWaitableTimer" && lacks_timer_access(emu, handle) {
-        return Err(ERROR_ACCESS_DENIED);
+    if api == "CancelWaitableTimer" {
+        return modify_timer(emu, handle, None).map(|_| ());
     }
     let old = match (api, mutable_state(emu, handle)?) {
         ("SetEvent" | "ResetEvent", State::Event { signaled, .. }) => {
@@ -361,17 +456,53 @@ fn change(emu: &mut Emu, api: &str, handle: u64, amount: i32, previous: u64) -> 
                 .ok_or(ERROR_TOO_MANY_POSTS)?;
             old
         }
-        ("CancelWaitableTimer", State::Timer(timer) | State::Timer2(timer)) => {
-            timer.deadline = None;
-            0
-        }
         _ => return Err(ERROR_INVALID_HANDLE),
     };
     if previous != 0 {
         emu.maps.write_dword(previous, old as u32);
     }
+    completion::poll(emu);
+    poll(emu);
     Ok(())
 }
+
+pub(crate) fn timeout_ms(emu: &Emu, interval: i64) -> u64 {
+    let ticks = if interval < 0 {
+        interval.unsigned_abs()
+    } else {
+        (interval as u64).saturating_sub(guest_file_time(emu))
+    };
+    ticks.div_ceil(FILETIME_TICKS_PER_MILLISECOND)
+}
+
+pub(super) fn deadline(emu: &Emu, id: u64) -> Option<u64> {
+    match &emu.handle_management.waitable_ref(id)?.state {
+        State::Timer(timer) | State::Timer2(timer) if !timer.signaled => timer.deadline,
+        _ => None,
+    }
+}
+
+pub(super) fn take_signal(emu: &mut Emu, id: u64) -> Result<bool, u64> {
+    // A completion packet can claim a timer before its owner enters an alertable wait.
+    if deadline(emu, id).is_some_and(|due| due <= emu.tick as u64) {
+        apc::poll_timers(emu);
+    }
+    let tid = emu.current_thread().id;
+    let state = &mut emu
+        .handle_management
+        .waitable(id)
+        .ok_or(STATUS_INVALID_HANDLE)?
+        .state;
+    if matches!(state, State::Mutex { .. }) {
+        return Err(STATUS_INVALID_PARAMETER_3);
+    }
+    let signaled = state.ready(tid, emu.tick as u64);
+    if signaled {
+        state.acquire(tid);
+    }
+    Ok(signaled)
+}
+
 fn set_timer(emu: &mut Emu, api: &str, extended: bool) {
     let call = WinApi(Stdcall);
     let slots = if extended { 7 } else { 6 };
@@ -383,135 +514,24 @@ fn set_timer(emu: &mut Emu, api: &str, extended: bool) {
     if period < 0 {
         return return_win(emu, slots, Err(ERROR_INVALID_PARAMETER), 0);
     }
-    if due > 0 || args[3] != 0 || args[5] != 0 || extended && args[6] != 0 {
+    if args[5] != 0 || extended && args[6] != 0 {
         policy::unsupported(emu, "kernel32", api, emu.pc());
         return;
     }
-    if lacks_timer_access(emu, args[0]) {
-        return return_win(emu, slots, Err(ERROR_ACCESS_DENIED), 0);
-    }
-    let now = emu.tick as u64;
-    let result = match mutable_state(emu, args[0]) {
-        Ok(State::Timer(timer) | State::Timer2(timer)) => {
-            timer.arm_relative(now, due, period as u32);
-            Ok(1)
-        }
-        _ => Err(ERROR_INVALID_HANDLE),
+    let setting = TimerSetting {
+        due,
+        period: period as u64,
+        routine: args[3],
+        context: args[4],
     };
+    let result = modify_timer(emu, args[0], Some(setting)).map(|_| 1);
     return_win(emu, slots, result, 0);
 }
 
-enum Target {
-    Object(u64),
-    Thread(usize),
-    Process,
-}
-enum WaitError {
+pub(crate) enum WaitError {
     Win(u64),
     WouldBlock,
-}
-
-fn wait(emu: &mut Emu, handles: &[u64], all: bool, timeout: Option<u64>) -> Result<u64, WaitError> {
-    let tid = emu.current_thread().id;
-    let mut targets = Vec::with_capacity(handles.len());
-    for &handle in handles {
-        let target = if let Some((id, access)) = emu.handle_management.waitable_handle(handle) {
-            if access & (SYNCHRONIZE | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED) == 0 {
-                return Err(WaitError::Win(ERROR_ACCESS_DENIED));
-            }
-            Target::Object(id)
-        } else if let Some(index) = threads::thread_index(emu, handle) {
-            Target::Thread(index)
-        } else if process::query_current_process(emu, handle) {
-            Target::Process
-        } else {
-            return Err(WaitError::Win(ERROR_INVALID_HANDLE));
-        };
-        if all
-            && let Target::Object(id) = target
-            && targets
-                .iter()
-                .any(|previous| matches!(previous,Target::Object(other) if *other == id))
-        {
-            return Err(WaitError::Win(ERROR_INVALID_PARAMETER));
-        }
-        targets.push(target);
-    }
-    let start = emu.tick as u64;
-    let end = timeout.map(|t| start.saturating_add(t));
-    let mut now = start;
-    loop {
-        let mut first = None;
-        let mut count = 0;
-        let mut next = None::<u64>;
-        for (index, target) in targets.iter().enumerate() {
-            let ready = match *target {
-                Target::Process => false,
-                Target::Thread(i) => emu.threads[i].exit_value.is_some(),
-                Target::Object(id) => {
-                    let state = &mut emu
-                        .handle_management
-                        .waitable(id)
-                        .ok_or(WaitError::Win(ERROR_INVALID_HANDLE))?
-                        .state;
-                    let ready = state.ready(tid, now);
-                    if !ready
-                        && let State::Timer(timer) | State::Timer2(timer) = state
-                        && let Some(due) = timer.deadline
-                    {
-                        next = Some(next.map_or(due, |v| v.min(due)));
-                    }
-                    ready
-                }
-            };
-            if ready {
-                first.get_or_insert(index);
-                count += 1;
-            }
-        }
-        if let Some(index) = first
-            && (!all || count == targets.len())
-        {
-            for (i, t) in targets.iter().enumerate() {
-                if (all || i == index)
-                    && let Target::Object(id) = *t
-                {
-                    emu.handle_management
-                        .waitable(id)
-                        .ok_or(WaitError::Win(ERROR_INVALID_HANDLE))?
-                        .state
-                        .acquire(tid);
-                }
-            }
-            emu.advance_to_guest_tick(usize::try_from(now).unwrap_or(usize::MAX));
-            return Ok(if all {
-                WAIT_OBJECT_0
-            } else {
-                WAIT_OBJECT_0 + index as u64
-            });
-        }
-        if end != Some(now)
-            && emu
-                .threads
-                .iter()
-                .any(|thread| thread.id != tid && thread.exit_value.is_none())
-        {
-            return Err(WaitError::WouldBlock);
-        }
-        if let Some(due) = next
-            && end.is_none_or(|end| due <= end)
-        {
-            now = due;
-            continue;
-        }
-        if let Some(end) = end {
-            if !emu.cfg.short_circuit_sleep {
-                emu.advance_guest_time(Duration::from_millis(end - start));
-            }
-            return Ok(WAIT_TIMEOUT);
-        }
-        return Err(WaitError::WouldBlock);
-    }
+    Interrupted,
 }
 
 fn handles(emu: &Emu, count: u32, pointer: u64) -> Result<Vec<u64>, u64> {
@@ -536,10 +556,7 @@ fn win_wait(emu: &mut Emu, library: &str, api: &str, multiple: bool, extended: b
     let base = if multiple { 4 } else { 2 };
     let slots = base + usize::from(extended);
     let args = api_try!(emu, arguments(call, emu, slots));
-    if extended && args[base] as u32 != 0 {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
-    }
+    let alertable = extended && args[base] as u32 != 0;
     let list = if multiple {
         handles(emu, args[0] as u32, args[1])
     } else {
@@ -552,14 +569,17 @@ fn win_wait(emu: &mut Emu, library: &str, api: &str, multiple: bool, extended: b
             multiple && args[2] as u32 != 0,
             match args[base - 1] as u32 {
                 INFINITE => None,
-                ms => Some(u64::from(ms)),
+                ms => Some(ms as u64),
             },
+            alertable,
         ),
         Err(e) => Err(WaitError::Win(e)),
     };
     match result {
-        Ok(value) => return_win(emu, slots, Ok(value), WAIT_FAILED),
+        Ok(Some(value)) => return_win(emu, slots, Ok(value), WAIT_FAILED),
+        Ok(None) => call.cleanup_args(emu, slots),
         Err(WaitError::Win(e)) => return_win(emu, slots, Err(e), WAIT_FAILED),
+        Err(WaitError::Interrupted) => {}
         Err(WaitError::WouldBlock) => policy::unsupported(emu, library, api, emu.pc()),
     }
 }
@@ -623,6 +643,7 @@ pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
     }
     let call = WinApi(Stdcall);
     match api {
+        "QueueUserAPC" => apc::queue(emu, library),
         "WaitForSingleObject"
         | "WaitForSingleObjectEx"
         | "WaitForMultipleObjects"
@@ -856,9 +877,10 @@ fn set_timer2(emu: &mut Emu, api: &str, call: WindowsAbi) {
         } else {
             emu.maps.read_qword(period).ok_or(STATUS_ACCESS_VIOLATION)?
         };
-        if due > 0 || interval != 0 {
-            return Err(STATUS_NOT_IMPLEMENTED);
+        if (interval as i64) < 0 {
+            return Err(STATUS_INVALID_PARAMETER_3);
         }
+        let period = interval.div_ceil(FILETIME_TICKS_PER_MILLISECOND);
         let (id, access) = emu
             .handle_management
             .waitable_handle(handle)
@@ -869,7 +891,7 @@ fn set_timer2(emu: &mut Emu, api: &str, call: WindowsAbi) {
                     STATUS_INVALID_HANDLE
                 }
             })?;
-        let now = emu.tick as u64;
+        let at = (emu.tick as u64).saturating_add(timeout_ms(emu, due));
         let Some(WaitObject {
             state: State::Timer2(timer),
             ..
@@ -881,12 +903,10 @@ fn set_timer2(emu: &mut Emu, api: &str, call: WindowsAbi) {
             return Err(STATUS_ACCESS_DENIED);
         }
         // Guest time advances while the CPU is awake, so the earliest permitted expiry is valid.
-        timer.arm_relative(now, due, 0);
+        timer.arm(at, period, None);
+        apc::cancel_timer(emu, id);
         Ok(())
     })();
-    if result == Err(STATUS_NOT_IMPLEMENTED) {
-        return policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
-    }
     let status = result.err().unwrap_or(STATUS_SUCCESS);
     log_red!(
         emu,
@@ -907,7 +927,7 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
     let result = match op {
         "Close" => {
             emu.handle_management.close_handle(args[0]);
-            Ok(STATUS_SUCCESS)
+            Ok(Some(STATUS_SUCCESS))
         }
         "Wait" | "WaitMultiple" => {
             let multiple = op == "WaitMultiple";
@@ -916,21 +936,16 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
             } else {
                 (args[1], args[2])
             };
-            if alertable as u8 != 0 {
-                Err(WaitError::WouldBlock)
-            } else if multiple && args[2] as u32 > 1 {
+            if multiple && args[2] as u32 > 1 {
                 Err(WaitError::Win(ERROR_INVALID_PARAMETER))
             } else {
                 let timeout = if time == 0 {
                     Ok(None)
                 } else {
-                    match emu.maps.read_qword(time).map(|v| v as i64) {
-                        Some(v) if v <= 0 => Ok(Some(
-                            v.unsigned_abs().div_ceil(FILETIME_TICKS_PER_MILLISECOND),
-                        )),
-                        Some(_) => Err(WaitError::WouldBlock),
-                        None => Err(WaitError::Win(ERROR_NOACCESS)),
-                    }
+                    emu.maps
+                        .read_qword(time)
+                        .map(|v| Some(timeout_ms(emu, v as i64)))
+                        .ok_or(WaitError::Win(ERROR_NOACCESS))
                 };
                 timeout.and_then(|timeout| {
                     let list = if multiple {
@@ -938,7 +953,13 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
                     } else {
                         vec![args[0]]
                     };
-                    wait(emu, &list, multiple && args[2] as u32 == 0, timeout)
+                    wait(
+                        emu,
+                        &list,
+                        multiple && args[2] as u32 == 0,
+                        timeout,
+                        alertable as u8 != 0,
+                    )
                 })
             }
         }
@@ -949,12 +970,14 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
                 _ => (op, 0, args[1]),
             };
             change(emu, operation, args[0], amount, previous)
-                .map(|()| STATUS_SUCCESS)
+                .map(|()| Some(STATUS_SUCCESS))
                 .map_err(WaitError::Win)
         }
     };
     let status = match result {
-        Ok(value) => value,
+        Ok(Some(value)) => value,
+        Ok(None) => return call.cleanup_args(emu, slots),
+        Err(WaitError::Interrupted) => return,
         Err(WaitError::WouldBlock) => {
             policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
             return;
@@ -970,71 +993,6 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
     };
     call.set_return(emu, status);
     call.cleanup_args(emu, slots);
-}
-
-fn create_completion_stub(
-    emu: &mut Emu,
-    call: WindowsAbi,
-    api: &str,
-    object: NativeObject,
-    slots: usize,
-) {
-    let output = api_try!(emu, call.arg(emu, 0));
-    let attributes = api_try!(emu, call.arg(emu, 2));
-    if attributes != 0 {
-        return policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
-    }
-    let status = if memory::writable_pointer(emu, output) {
-        let handle = emu.handle_management.insert_native_object(object);
-        memory::write_pointer(emu, output, handle);
-        STATUS_SUCCESS
-    } else {
-        STATUS_ACCESS_VIOLATION
-    };
-    log_red!(emu, "ntdll!{api} (stub) output={output:#x} => {status:#x}");
-    call.set_return(emu, status);
-    call.cleanup_args(emu, slots);
-}
-
-// Bootstrap creates these associations without consuming completion records.
-fn associate_wait_completion_stub(emu: &mut Emu, call: WindowsAbi, api: &str) {
-    let [
-        packet,
-        port,
-        target,
-        _key,
-        _context,
-        _io_status,
-        _information,
-        already_signaled,
-    ] = api_try!(emu, call.args(emu));
-    let tid = emu.current_thread().id;
-    let now = emu.tick as u64;
-    let status = if emu.handle_management.native_object(packet)
-        != Some(NativeObject::WaitCompletionPacket)
-        || emu.handle_management.native_object(port) != Some(NativeObject::IoCompletion)
-    {
-        STATUS_INVALID_HANDLE
-    } else if already_signaled != 0 && !emu.maps.validate_write_range(already_signaled, 1) {
-        STATUS_ACCESS_VIOLATION
-    } else {
-        match mutable_state(emu, target) {
-            Ok(state) => {
-                let ready = state.ready(tid, now);
-                if already_signaled != 0 {
-                    emu.maps.write_byte(already_signaled, ready as u8);
-                }
-                STATUS_SUCCESS
-            }
-            Err(_) => STATUS_INVALID_HANDLE,
-        }
-    };
-    log_red!(
-        emu,
-        "ntdll!{api} (stub) packet={packet:#x} port={port:#x} target={target:#x} => {status:#x}"
-    );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 8);
 }
 
 pub(crate) fn is_notification_event(emu: &mut Emu, handle: u64) -> bool {
@@ -1058,14 +1016,17 @@ pub(crate) fn dispatch_nt(api: &str, emu: &mut Emu, call: WindowsAbi) -> bool {
     let name = normalized.as_ref();
     match name {
         "NtDelayExecution" => native_delay(emu, call),
-        "NtCreateIoCompletion" => {
-            create_completion_stub(emu, call, api, NativeObject::IoCompletion, 4)
-        }
-        "NtCreateWaitCompletionPacket" => {
-            create_completion_stub(emu, call, api, NativeObject::WaitCompletionPacket, 3)
-        }
+        "NtQueueApcThread" => apc::queue_nt(emu, api, call),
+        "NtCreateIoCompletion"
+        | "NtCreateWaitCompletionPacket"
+        | "NtAssociateWaitCompletionPacket"
+        | "NtRemoveIoCompletion"
+        | "NtSetIoCompletion"
+        | "NtCancelWaitCompletionPacket"
+        | "NtRemoveIoCompletionEx"
+        | "NtSetIoCompletionEx" => return completion::dispatch(emu, name, call),
+        "NtSetTimer" | "NtCancelTimer" => set_timer_nt(emu, api, call, name == "NtCancelTimer"),
         "NtSetTimer2" => set_timer2(emu, api, call),
-        "NtAssociateWaitCompletionPacket" => associate_wait_completion_stub(emu, call, api),
         "NtSetWnfProcessNotificationEvent" => register_wnf_event_stub(emu, call, api),
         _ => return dispatch_wait(emu, call, api, name),
     }
@@ -1108,7 +1069,7 @@ fn dispatch_wait(emu: &mut Emu, call: WindowsAbi, api: &str, name: &str) -> bool
 }
 
 macro_rules! public_wait_handlers {
-    () => { $crate::winapi::common::wait::public_wait_handlers!(CancelWaitableTimer, CreateEventA, CreateEventExA, CreateEventExW, CreateEventW, CreateMutexA, CreateMutexExA, CreateMutexExW, CreateMutexW, CreateSemaphoreA, CreateSemaphoreExA, CreateSemaphoreExW, CreateSemaphoreW, CreateWaitableTimerA, CreateWaitableTimerExA, CreateWaitableTimerExW, CreateWaitableTimerW, OpenEventA, OpenEventW, OpenMutexA, OpenMutexW, OpenSemaphoreA, OpenSemaphoreW, OpenWaitableTimerA, OpenWaitableTimerW, ReleaseMutex, ReleaseSemaphore, ResetEvent, SetEvent, SetWaitableTimer, SetWaitableTimerEx, WaitForMultipleObjects, WaitForMultipleObjectsEx, WaitForSingleObject, WaitForSingleObjectEx); };
+    () => { $crate::winapi::common::wait::public_wait_handlers!(CancelWaitableTimer, CreateEventA, CreateEventExA, CreateEventExW, CreateEventW, CreateMutexA, CreateMutexExA, CreateMutexExW, CreateMutexW, CreateSemaphoreA, CreateSemaphoreExA, CreateSemaphoreExW, CreateSemaphoreW, CreateWaitableTimerA, CreateWaitableTimerExA, CreateWaitableTimerExW, CreateWaitableTimerW, OpenEventA, OpenEventW, OpenMutexA, OpenMutexW, OpenSemaphoreA, OpenSemaphoreW, OpenWaitableTimerA, OpenWaitableTimerW, QueueUserAPC, ReleaseMutex, ReleaseSemaphore, ResetEvent, SetEvent, SetWaitableTimer, SetWaitableTimerEx, WaitForMultipleObjects, WaitForMultipleObjectsEx, WaitForSingleObject, WaitForSingleObjectEx); };
     ($($name:ident),+ $(,)?) => {$(
         pub fn $name(emu: &mut $crate::emu::Emu) {
             $crate::winapi::common::wait::dispatch(stringify!($name), "kernel32", emu);
@@ -1120,57 +1081,38 @@ pub(crate) use public_wait_handlers;
 pub(crate) fn address_wait(emu: &mut Emu, library: &str, api: &str) {
     let call = WinApi(Stdcall);
     let address = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{api} address={address:#x}");
     if api != "WaitOnAddress" {
-        // Blocking waits enter policy, so there are no registered waiters to wake.
-        call.cleanup_args(emu, 1);
-        return;
+        log_red!(emu, "{library}!{api} address={address:#x}");
+        pending::wake_address(emu, address, api == "WakeByAddressAll");
+        return call.cleanup_args(emu, 1);
     }
     let compare = api_try!(emu, call.arg(emu, 1));
     let size = api_try!(emu, call.arg(emu, 2));
     let timeout = api_try!(emu, call.arg_u32(emu, 3));
-    let result = (|| {
-        if !matches!(size, 1 | 2 | 4 | 8) {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        let get = |ptr: u64| {
-            if ptr == 0 {
-                None
-            } else {
-                memory::read_guest_bytes(emu, ptr, size as usize)
-            }
-        };
-        let expected = get(compare).ok_or(ERROR_NOACCESS)?;
-        let actual = get(address).ok_or(ERROR_NOACCESS)?;
-        if actual != expected {
-            return Ok(Some(()));
-        }
-        let id = emu.threads[emu.current_thread_id].id;
-        if timeout == INFINITE
-            || timeout != 0
-                && emu
-                    .threads
-                    .iter()
-                    .any(|t| t.id != id && t.exit_value.is_none())
-        {
-            return Ok(None);
-        }
-        if !emu.cfg.short_circuit_sleep {
-            emu.advance_guest_time(Duration::from_millis(timeout as u64));
-        }
-        Err(ERROR_TIMEOUT)
-    })();
-    let value = match result {
-        Ok(Some(())) => 1,
-        Ok(None) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
-        }
-        Err(error) => {
-            emu.set_last_error(error);
-            0
+    log_red!(
+        emu,
+        "{library}!{api} address={address:#x} compare={compare:#x} size={size} timeout={timeout}"
+    );
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return return_win(emu, 4, Err(ERROR_INVALID_PARAMETER), 0);
+    }
+    let bytes = |ptr: u64| {
+        if ptr == 0 {
+            None
+        } else {
+            memory::read_guest_bytes(emu, ptr, size as usize)
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 4);
+    let (Some(expected), Some(actual)) = (bytes(compare), bytes(address)) else {
+        return return_win(emu, 4, Err(ERROR_NOACCESS), 0);
+    };
+    if actual != expected {
+        return return_win(emu, 4, Ok(1), 0);
+    }
+    let timeout = (timeout != INFINITE).then_some(timeout as u64);
+    match pending::wait_on_address(emu, address, timeout) {
+        Ok(Some(_)) => return_win(emu, 4, Err(ERROR_TIMEOUT), 0),
+        Ok(None) => call.cleanup_args(emu, 4),
+        Err(_) => policy::unsupported(emu, library, api, emu.pc()),
+    }
 }

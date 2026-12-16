@@ -33,6 +33,28 @@ fn prepare(is64: bool, guard: bool) -> (Emu, u64, u64) {
 }
 
 #[test]
+fn process_heap_can_retry_after_guest_memory_limit() {
+    for mut emu in [emu32(), emu64()] {
+        let used = emu.maps.backing_bytes_used();
+        emu.maps.set_guest_memory_limit(Some(used + 1)).unwrap();
+        heap::GetProcessHeap(&mut emu);
+        assert_eq!(emu.regs().rax, 0);
+        assert!(emu.handle_management.heap_handle_keys().is_empty());
+        assert!(emu.heap_arena_mut(0).is_none());
+        assert_eq!(emu.heap_addr, 0);
+        assert!(emu.heap_arenas.is_empty());
+        assert_eq!(emu.maps.backing_bytes_used(), used);
+
+        emu.maps.set_guest_memory_limit(None).unwrap();
+        heap::GetProcessHeap(&mut emu);
+        let base = emu.heap_arena_mut(0).unwrap().base();
+        assert_eq!(emu.regs().rax, base);
+        assert!(emu.maps.is_mapped(base));
+        assert_eq!(emu.heap_addr, base);
+    }
+}
+
+#[test]
 fn heap_ownership_and_zero_initialization_are_shared_across_modes() {
     for (is64, guard) in iproduct!([false, true], [false, true]) {
         let (mut emu, first, second) = prepare(is64, guard);

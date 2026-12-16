@@ -186,6 +186,12 @@ impl Maps {
     const CODE_WRITES_CAP: usize = 64;
     const CODE_WRITES_ALL: (u64, u64) = (0, u64::MAX);
 
+    pub(crate) fn invalidate_code_cache(&self) {
+        let mut writes = self.code_writes.borrow_mut();
+        writes.clear();
+        writes.push(Self::CODE_WRITES_ALL);
+    }
+
     /// Record a write of `len` bytes at `addr` that hit an executable map.
     #[inline]
     pub(crate) fn note_code_write(&self, addr: u64, len: u64) {
@@ -312,7 +318,7 @@ impl Maps {
         if map.get_base() != base {
             return;
         }
-        let executable = map.has_permission(Permission::EXECUTE);
+        let executable = map.may_contain_code();
         let Some(page) = map
             .private_backing_mut()
             .and_then(|bytes| bytes.try_into().ok())
@@ -440,7 +446,7 @@ impl Maps {
                 let mut buf = [0u8; 16];
                 value.write_le(&mut buf);
                 mem.write_bytes(addr, &buf[..T::SIZE]);
-                let exec = mem.has_permission(Permission::EXECUTE);
+                let exec = mem.may_contain_code();
                 if exec {
                     self.note_code_write(addr, T::SIZE as u64);
                 }
@@ -539,7 +545,7 @@ impl Maps {
                 return false;
             };
             let len = (mem.get_bottom() - cursor).min((data.len() - offset) as u64) as usize;
-            let executable = mem.has_permission(Permission::EXECUTE);
+            let executable = mem.may_contain_code();
             mem.write_bytes(cursor, &data[offset..offset + len]);
             if executable {
                 self.note_code_write(cursor, len as u64);
@@ -968,7 +974,7 @@ impl Maps {
         };
         let end = mem.get_bottom();
         let name = mem.get_name().to_string();
-        let executable = mem.has_permission(Permission::EXECUTE);
+        let executable = mem.may_contain_code();
         let size = mem.size() as u64;
         self.buffers
             .retain(|_, buffer| buffer.base < addr || buffer.base >= end);

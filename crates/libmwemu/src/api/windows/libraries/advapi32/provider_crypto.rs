@@ -1,5 +1,6 @@
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
+use crate::winapi::common::crypto_state::{CSP_PROVIDERS, DEFAULT_CSP_NAME};
 use crate::winapi::common::{memory, trace::input_string};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
@@ -7,8 +8,6 @@ use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 
 const MAX_CRYPTO_BUFFER: usize = 16 << 20;
-pub(super) const BASE_PROVIDER_NAME: &str = "Microsoft Base Cryptographic Provider v1.0";
-pub(super) const PROVIDER_URI: &str = "cryptctx://";
 
 pub(super) fn is_csp_key(emu: &Emu, handle: u64) -> bool {
     let uri = emu.crypto.name(handle);
@@ -19,7 +18,7 @@ pub(super) fn is_csp_hash(emu: &Emu, handle: u64) -> bool {
     emu.crypto.name(handle).starts_with("crypthash:")
 }
 
-fn result(emu: &mut Emu, operation: Result<(), u64>, arguments: usize) {
+pub(super) fn return_bool(emu: &mut Emu, operation: Result<(), u64>, arguments: usize) {
     let call = WinApi(Stdcall);
     if let Err(error) = operation {
         emu.set_last_error(error);
@@ -39,28 +38,37 @@ fn acquire(emu: &mut Emu, api: &str, wide: bool) {
         input_string(emu, provider_name, encoding)
     );
     if output == 0 || !memory::writable_pointer(emu, output) {
-        result(emu, Err(ERROR_NOACCESS), 5);
+        return_bool(emu, Err(ERROR_NOACCESS), 5);
         return;
     }
-    let known_provider = provider_name == 0
-        || match encoding.read(emu, provider_name) {
-            Ok(name) => String::from_utf16_lossy(&name).eq_ignore_ascii_case(BASE_PROVIDER_NAME),
+    let provider = if provider_name == 0 {
+        Some(DEFAULT_CSP_NAME)
+    } else {
+        let name = match encoding.read(emu, provider_name) {
+            Ok(name) => String::from_utf16_lossy(&name),
             Err(error) => {
-                result(emu, Err(error), 5);
+                return_bool(emu, Err(error), 5);
                 return;
             }
         };
+        CSP_PROVIDERS
+            .iter()
+            .find_map(|&(_, candidate)| candidate.eq_ignore_ascii_case(&name).then_some(candidate))
+    };
+    let Some(provider) = provider else {
+        policy::unsupported(emu, "advapi32", api, emu.pc());
+        return;
+    };
     if provider_type as u32 != PROV_RSA_FULL
         || container != 0
-        || !known_provider
-        || (flags as u32) & !(CRYPT_VERIFYCONTEXT | CRYPT_SILENT) != 0
+        || flags as u32 & !(CRYPT_VERIFYCONTEXT | CRYPT_SILENT) != 0
     {
         policy::unsupported(emu, "advapi32", api, emu.pc());
         return;
     }
-    let provider = emu.crypto.open(PROVIDER_URI);
+    let provider = emu.crypto.open(provider);
     memory::write_pointer(emu, output, provider);
-    result(emu, Ok(()), 5);
+    return_bool(emu, Ok(()), 5);
 }
 
 pub fn CryptAcquireContextA(emu: &mut Emu) {
@@ -80,7 +88,7 @@ pub fn CryptCreateHash(emu: &mut Emu) {
     );
     let operation = if output == 0 || !memory::writable_pointer(emu, output) {
         Err(ERROR_NOACCESS)
-    } else if emu.crypto.name(provider) != PROVIDER_URI {
+    } else if emu.crypto.provider(provider).is_none() {
         Err(ERROR_INVALID_HANDLE)
     } else if flags as u32 != 0
         || key != 0
@@ -100,22 +108,23 @@ pub fn CryptCreateHash(emu: &mut Emu) {
             Err(ERROR_INVALID_PARAMETER)
         }
     };
-    result(emu, operation, 5);
+    return_bool(emu, operation, 5);
 }
 
 pub fn CryptHashData(emu: &mut Emu) {
     let call = WinApi(Stdcall);
-    let [hash, data, length, flags] = api_try!(emu, call.args(emu));
-    let length = length as u32 as usize;
+    let [hash, data] = api_try!(emu, call.args(emu));
+    let length = api_try!(emu, call.arg_u32(emu, 2)) as usize;
+    let flags = api_try!(emu, call.arg_u32(emu, 3));
     log_red!(
         emu,
         "advapi32!CryptHashData hash={hash:#x} data={data:#x} length={length} flags={flags:#x}"
     );
     if !is_csp_hash(emu, hash) {
-        result(emu, Err(NTE_BAD_HASH), 4);
+        return_bool(emu, Err(NTE_BAD_HASH), 4);
         return;
     }
-    if flags as u32 != 0 || length > MAX_CRYPTO_BUFFER {
+    if flags != 0 || length > MAX_CRYPTO_BUFFER {
         policy::unsupported(emu, "advapi32", "CryptHashData", emu.pc());
         return;
     }
@@ -132,28 +141,27 @@ pub fn CryptHashData(emu: &mut Emu) {
             Err(NTE_BAD_HASH_STATE)
         }
     });
-    result(emu, operation, 4);
+    return_bool(emu, operation, 4);
 }
 
 fn transform(emu: &mut Emu, api: &str, encrypt: bool) {
     let call = WinApi(Stdcall);
     let [key, hash, final_block, flags, data, length_out] = api_try!(emu, call.args(emu));
-    let capacity = if encrypt {
-        api_try!(emu, call.arg_u32(emu, 6))
+    let (capacity, nargs) = if encrypt {
+        (api_try!(emu, call.arg_u32(emu, 6)), 7)
     } else {
-        u32::MAX
+        (u32::MAX, 6)
     };
-    let nargs = 6 + usize::from(encrypt);
     log_red!(
         emu,
         "advapi32!{api} key={key:#x} hash={hash:#x} final_block={final_block} flags={flags:#x} data={data:#x} data_length={length_out:#x}"
     );
     if !is_csp_key(emu, key) {
-        result(emu, Err(NTE_BAD_KEY), nargs);
+        return_bool(emu, Err(NTE_BAD_KEY), nargs);
         return;
     }
     if hash != 0 && !is_csp_hash(emu, hash) {
-        result(emu, Err(NTE_BAD_HASH), nargs);
+        return_bool(emu, Err(NTE_BAD_HASH), nargs);
         return;
     }
     let Some(length) = emu.maps.read_dword(length_out).filter(|_| {
@@ -162,7 +170,7 @@ fn transform(emu: &mut Emu, api: &str, encrypt: bool) {
                 .maps
                 .validate_write_range(length_out, size_of::<u32>() as u64)
     }) else {
-        result(emu, Err(ERROR_NOACCESS), nargs);
+        return_bool(emu, Err(ERROR_NOACCESS), nargs);
         return;
     };
     let algorithm = emu
@@ -171,12 +179,10 @@ fn transform(emu: &mut Emu, api: &str, encrypt: bool) {
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes);
     let Some(algorithm) = algorithm else {
-        result(emu, Err(NTE_BAD_KEY), nargs);
+        return_bool(emu, Err(NTE_BAD_KEY), nargs);
         return;
     };
-    // The stream model resets after a final call. Chaining, padding and hash updates need a complete CSP model.
     if algorithm != CALG_RC4
-        || final_block as u32 == 0
         || flags as u32 != 0
         || hash != 0
         || length as usize > MAX_CRYPTO_BUFFER
@@ -194,12 +200,10 @@ fn transform(emu: &mut Emu, api: &str, encrypt: bool) {
         memory::read_guest_bytes(emu, data, length as usize)
             .ok_or(ERROR_NOACCESS)
             .and_then(|mut bytes| {
-                let success = if encrypt {
-                    emu.crypto.encrypt_data(key, &mut bytes)
-                } else {
-                    emu.crypto.decrypt_data(key, &mut bytes)
-                };
-                if !success {
+                if !emu
+                    .crypto
+                    .transform_rc4(key, &mut bytes, final_block as u32 != 0)
+                {
                     return Err(NTE_BAD_KEY);
                 }
                 if !bytes.is_empty() && !emu.maps.write_bytes(data, &bytes) {
@@ -208,7 +212,7 @@ fn transform(emu: &mut Emu, api: &str, encrypt: bool) {
                 Ok(())
             })
     };
-    result(emu, operation, nargs);
+    return_bool(emu, operation, nargs);
 }
 
 pub fn CryptEncrypt(emu: &mut Emu) {
@@ -228,10 +232,10 @@ pub fn CryptReleaseContext(emu: &mut Emu) {
     );
     let operation = if flags as u32 != 0 {
         Err(ERROR_INVALID_PARAMETER)
-    } else if emu.crypto.name(provider) == PROVIDER_URI && emu.crypto.close(provider) {
+    } else if emu.crypto.provider(provider).is_some() && emu.crypto.close(provider) {
         Ok(())
     } else {
         Err(ERROR_INVALID_HANDLE)
     };
-    result(emu, operation, 2);
+    return_bool(emu, operation, 2);
 }

@@ -7,8 +7,10 @@ use tempfile::Builder;
 
 use crate::config::Config;
 use crate::emu::Emu;
+use crate::emu::winver::{cache_folder, resolve_build};
 use crate::maps::mem64::Permission;
 use crate::syscall::windows::syscall64::memory::nt_open_section;
+use crate::tests::helpers::roundtrip_snapshot;
 
 use crate::windows::peb::{peb32, peb64};
 use crate::{emu32, emu64};
@@ -97,6 +99,56 @@ fn dll_image(is_x64: bool) -> Vec<u8> {
     // Distinguish this disk image from an automatically generated fallback stub.
     image[pe_offset + 8..pe_offset + 12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     image
+}
+
+#[test]
+fn offline_winver_checks_startup_and_late_dlls_in_the_selected_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let build = resolve_build("win11");
+    for is_x64 in [false, true] {
+        let mut emu = if is_x64 { emu64() } else { emu32() };
+        emu.cfg.set_winver_downloads(false);
+        let folder = root.path().join(cache_folder(&build, is_x64));
+        fs::create_dir_all(&folder).unwrap();
+        for dll in ["ntdll.dll", "kernel32.dll"] {
+            fs::write(folder.join(dll), b"cached").unwrap();
+        }
+        let error = emu
+            .set_maps_from_winver_in("win11", root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("offline") && error.contains("kernelbase.dll"),
+            "{error}"
+        );
+        assert!(emu.cfg.winver.is_none());
+
+        fs::write(folder.join("kernelbase.dll"), b"cached").unwrap();
+        emu.set_maps_from_winver_in("win11", root.path()).unwrap();
+        assert_eq!(emu.cfg.winver.as_deref(), Some(build.as_str()));
+        assert_eq!(Path::new(&emu.cfg.maps_folder), folder);
+        if is_x64 {
+            peb64::init_peb(&mut emu);
+        } else {
+            peb32::init_peb(&mut emu);
+        }
+        assert_eq!(emu.link_library("probe.dll"), 0);
+        assert!(!folder.join("probe.dll").exists());
+        fs::write(folder.join("probe.dll"), dll_image(is_x64)).unwrap();
+        assert_ne!(emu.link_library("probe.dll"), 0);
+        assert!(!root.path().join("maps/winver/.index").exists());
+    }
+}
+
+#[test]
+fn winver_restore_keeps_the_build_without_download_permission() {
+    let mut emu = emu64();
+    emu.cfg
+        .set_winver(Some(resolve_build("win11")))
+        .set_winver_downloads(true);
+    let restored = roundtrip_snapshot(&emu);
+    assert_eq!(restored.cfg.winver, emu.cfg.winver);
+    assert!(!restored.cfg.winver_downloads);
 }
 
 #[test]

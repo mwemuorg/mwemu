@@ -68,6 +68,7 @@ impl Emu {
                     return Ok(self.pc());
                 }
 
+                self.memory_breakpoint_hit = false;
                 let step_ok = self.traced_step(Self::step_scheduled_thread);
                 self.check_execution_stop()?;
 
@@ -116,6 +117,9 @@ impl Emu {
                     }
                 }
 
+                if self.memory_breakpoint_hit {
+                    return Ok(self.pc());
+                }
                 if self.run_until_ret
                     && self
                         .last_decoded

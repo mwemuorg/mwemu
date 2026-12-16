@@ -1,11 +1,63 @@
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
-use crate::winapi::policy::api_try;
-use crate::windows::constants::errors::ERROR_NOACCESS;
+use crate::winapi::common::process::query_current_process;
+use crate::winapi::policy::{self, api_try};
+use crate::windows::constants::errors::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_NOACCESS, ERROR_NOT_GUI_PROCESS,
+};
+use crate::windows::constants::process::WAIT_FAILED;
 
 const KEYBOARD_BYTES: usize = 256;
 const DESKTOP_CENTER: [i32; 2] = [960, 540];
+
+pub fn WaitForInputIdle(emu: &mut Emu) {
+    let call = WinApi(Stdcall);
+    let process = api_try!(emu, call.arg(emu, 0));
+    let timeout = api_try!(emu, call.arg_u32(emu, 1));
+    log_red!(
+        emu,
+        "user32!WaitForInputIdle process={process:#x} timeout_ms={timeout}"
+    );
+    // Only the immediate failure paths are modeled. A GUI wait needs the
+    // target process's startup event, independent of the caller's queue.
+    let current = query_current_process(emu, process);
+    let windows = &emu.guest_windows;
+    let error = if !current && emu.handle_management.process_handle_id(process).is_none() {
+        ERROR_INVALID_HANDLE
+    } else if current && windows.user.gui_threads.is_empty() && windows.enumerate(0).is_empty() {
+        ERROR_NOT_GUI_PROCESS
+    } else {
+        policy::unsupported(emu, "user32", "WaitForInputIdle", emu.pc());
+        return;
+    };
+    emu.set_last_error(error);
+    call.set_return(emu, WAIT_FAILED);
+    call.cleanup_args(emu, 2);
+}
+
+pub fn BlockInput(emu: &mut Emu) {
+    let call = WinApi(Stdcall);
+    let block = api_try!(emu, call.arg_u32(emu, 0)) != 0;
+    let thread = emu.current_thread().id;
+    let owner = emu.guest_windows.user.input_blocked_by;
+    let ok = if block {
+        owner.is_none()
+    } else {
+        owner == Some(thread)
+    };
+    log_red!(
+        emu,
+        "user32!BlockInput block={block} thread={thread} => {ok}"
+    );
+    if ok {
+        emu.guest_windows.user.input_blocked_by = block.then_some(thread);
+    } else {
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+    }
+    call.set_return(emu, ok.into());
+    call.cleanup_args(emu, 1);
+}
 
 pub fn GetKeyboardState(emu: &mut Emu) {
     let call = WinApi(Stdcall);

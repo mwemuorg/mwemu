@@ -52,8 +52,8 @@ pub use char_conversion::{
 
 mod input_state;
 pub use input_state::{
-    GetCursorPos, GetKeyState, GetKeyboardState, GetPhysicalCursorPos, IsGUIThread,
-    IsProcessDPIAware, SetKeyboardState, SetProcessDPIAware,
+    BlockInput, GetCursorPos, GetKeyState, GetKeyboardState, GetPhysicalCursorPos, IsGUIThread,
+    IsProcessDPIAware, SetKeyboardState, SetProcessDPIAware, WaitForInputIdle,
 };
 
 mod load_string;

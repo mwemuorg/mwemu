@@ -13,7 +13,6 @@ use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE, align_up};
 use crate::threading::context::{ArchThreadState, ThreadContext};
 use crate::winapi::common::trace;
 use crate::winapi::common::{fls, handles, memory, process};
-use crate::winapi::helper;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
@@ -30,16 +29,7 @@ pub(super) fn thread_index(emu: &Emu, handle: u64) -> Option<usize> {
     {
         return Some(emu.current_thread_id);
     }
-    let id = emu.handle_management.thread_handle_id(handle).or_else(|| {
-        // Retain handles created by older entry paths while they migrate.
-        let uri = helper::handler_get_uri(handle);
-        let id = uri.strip_prefix("tid://")?;
-        if let Some(hex) = id.strip_prefix("0x") {
-            u64::from_str_radix(hex, 16).ok()
-        } else {
-            id.parse().ok()
-        }
-    })?;
+    let id = emu.handle_management.thread_handle_id(handle)?;
     emu.threads.iter().position(|thread| thread.id == id)
 }
 
@@ -408,6 +398,9 @@ fn terminate_thread(emu: &mut Emu, index: usize, code: u32) {
     let thread = &mut emu.threads[index];
     thread.exit_value = Some(u64::from(code));
     emu.user_timers.remove_thread(thread.id);
+    if emu.guest_windows.user.input_blocked_by == Some(thread.id) {
+        emu.guest_windows.user.input_blocked_by = None;
+    }
     if (index == emu.current_thread_id && !emu.cfg.enable_threading)
         || emu.threads.iter().all(|thread| thread.exit_value.is_some())
     {
@@ -793,13 +786,15 @@ pub(crate) fn create_remote(emu: &mut Emu, library: &str, api: &str) {
     let start = api_try!(emu, call.arg(emu, 3));
     let parameter = api_try!(emu, call.arg(emu, 4));
     let flags = api_try!(emu, call.arg_u32(emu, 5));
-    let extended = api.ends_with("Ex");
-    let attribute_list = if extended {
-        api_try!(emu, call.arg(emu, 6))
+    let (attribute_list, thread_id, arguments) = if api == "CreateRemoteThreadEx" {
+        (
+            api_try!(emu, call.arg(emu, 6)),
+            api_try!(emu, call.arg(emu, 7)),
+            8,
+        )
     } else {
-        0
+        (0, api_try!(emu, call.arg(emu, 6)), 7)
     };
-    let thread_id = api_try!(emu, call.arg(emu, 6 + usize::from(extended)));
     log_red!(
         emu,
         "{library}!{api} process={process:#x} stack_size={size} start={start:#x} parameter={parameter:#x} flags={flags:#x} thread_id={thread_id:#x}"
@@ -818,5 +813,5 @@ pub(crate) fn create_remote(emu: &mut Emu, library: &str, api: &str) {
         Err(STATUS_INVALID_HANDLE) => Err(ERROR_INVALID_HANDLE),
         Err(_) => Err(ERROR_ACCESS_DENIED),
     };
-    finish(emu, result, 0, 7 + usize::from(extended));
+    finish(emu, result, 0, arguments);
 }

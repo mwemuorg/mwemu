@@ -1,6 +1,7 @@
 pub(crate) mod automation;
 pub(crate) mod bstr;
 pub(crate) mod buffers;
+pub(crate) mod completion;
 pub(crate) mod critical_section;
 pub(crate) mod crt;
 pub(crate) mod crt_arguments;

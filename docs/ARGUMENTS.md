@@ -15,7 +15,11 @@ But it will try to locate the maps files in "maps/" if the maps are not there se
 
 ## Memory maps
 
-mwemu looks for the memory maps folder in "maps/"  but also can be configured with `-M` or `--maps` 
+Use `-M` or `--maps` to select a local folder instead of the bundled maps.
+
+`--winver win11` selects a Windows build and downloads missing DLLs on demand. Add `--winver-offline` to use only `maps/winver/<build>/<arch>/`. The loader checks `ntdll.dll`, `kernel32.dll` and `kernelbase.dll` at startup. Later DLL requests also stay offline. A missing DLL follows the usual guest loading rules.
+
+In Rust, call `emu.cfg.set_winver_downloads(false)` before `emu.set_maps_from_winver("win11")`. The C equivalent is `mwemu_set_winver_downloads(emu, 0)`. Restoring a library snapshot keeps its build and disables downloads.
 
 The maps are TEB and PEB and other structures, and also memory headers and library code mapped in different memory maps.
 

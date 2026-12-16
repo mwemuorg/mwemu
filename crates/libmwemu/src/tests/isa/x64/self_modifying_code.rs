@@ -7,6 +7,8 @@
 use iced_x86::{Decoder, DecoderOptions};
 use itertools::iproduct;
 
+use crate::arch::OperatingSystem;
+use crate::maps::mem64::Permission;
 use crate::tests::helpers::{call_winapi_export as call, prepare_winapi as prepare};
 use crate::windows::constants::process::PROCESS_QUERY_INFORMATION;
 use crate::*;
@@ -42,12 +44,26 @@ fn store_to_next_instruction_is_executed() {
     // The block decoder stops 16 bytes before the end of the map; pad so the
     // three instructions above land in one cached block.
     code.extend(std::iter::repeat_n(0x90u8, 0x400));
-    let emu = run_code(&code);
-    assert_eq!(
-        emu.regs().get_eax(),
-        2,
-        "the patched immediate must be executed, not the cached decode"
-    );
+    // Exercise the readable-only fetch path on a guest without Windows x64 DEP.
+    for (os, permission) in [
+        (OperatingSystem::Windows, Permission::READ_WRITE_EXECUTE),
+        (OperatingSystem::Linux, Permission::READ_WRITE),
+    ] {
+        let mut emu = emu64();
+        emu.set_os(os);
+        emu.load_code_bytes(&code);
+        let pc = emu.pc();
+        emu.maps
+            .get_mem_by_addr_mut(pc)
+            .unwrap()
+            .set_permission(permission);
+        emu.run(None).unwrap();
+        assert_eq!(
+            emu.regs().get_eax(),
+            2,
+            "stale instruction in {permission:?}"
+        );
+    }
 }
 
 /// Layout shared by the `rep movsb` tests: call stub, copy `count` bytes of a
@@ -134,7 +150,6 @@ fn host_write_from_hook_is_executed() {
 
 #[test]
 fn observing_a_write_through_an_alias_keeps_the_executable_view_coherent() {
-    use crate::maps::mem64::Permission;
     use crate::maps::virtual_memory::PAGE_SIZE;
     use crate::maps::writes::WriteOrigin;
 

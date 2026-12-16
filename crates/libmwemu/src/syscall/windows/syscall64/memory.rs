@@ -6,7 +6,6 @@ use crate::emu::loaders::image_regions;
 use crate::emu::object_handle::SectionHandle;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, MemoryKind, PAGE_SIZE, align_up};
-use crate::syscall::windows::syscall64::resolve_maps_dll;
 use crate::syscall::windows::syscall64::sync::next_handle;
 use crate::winapi::common::process::require_memory_access;
 use crate::winapi::policy::{self, api_try};
@@ -787,7 +786,7 @@ fn map_file_section(emu: &mut Emu, dll: &str, requested_base: u64) -> Result<(u6
         if dll.is_empty() || dll.contains(['/', '\\', ':']) || !dll.ends_with(".dll") {
             return Err(STATUS_INVALID_IMAGE_FORMAT);
         }
-        let raw = match resolve_maps_dll(emu, dll) {
+        let raw = match emu.ensure_maps_dll(dll) {
             Some(path) => fs::read(path).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?,
             None if emu.virtual_system32_dlls.contains(dll) => {
                 // Virtual SYSTEM32 stub: the DLL is not in maps_folder but

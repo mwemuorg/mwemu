@@ -11,6 +11,19 @@ pub mod syscall64;
 const X86_PROLOGUE: &[u8] = &[0xb8]; // mov eax, service number
 const X64_PROLOGUE: &[u8] = &[0x4c, 0x8b, 0xd1, 0xb8]; // mov r10, rcx; mov eax, number
 
+pub(crate) fn service_prefix_len(arch: Arch) -> Option<u64> {
+    let prefix = service_prefix(arch)?;
+    Some((prefix.len() + size_of::<u32>()) as u64)
+}
+
+fn service_prefix(arch: Arch) -> Option<&'static [u8]> {
+    match arch {
+        Arch::X86 => Some(X86_PROLOGUE),
+        Arch::X86_64 => Some(X64_PROLOGUE),
+        Arch::Aarch64 => None,
+    }
+}
+
 fn dispatch(emu: &mut Emu, module: &str, number: u64, name: &str, handler: impl FnOnce(&mut Emu)) {
     if emu.api_policy.stopped() {
         return;
@@ -32,10 +45,8 @@ pub(crate) fn index_syscall_names(emu: &Emu) -> HashMap<u64, String> {
 }
 
 fn index_module_services(emu: &Emu, module: &str) -> HashMap<u64, String> {
-    let prologue = match emu.cfg.arch {
-        Arch::X86 => X86_PROLOGUE,
-        Arch::X86_64 => X64_PROLOGUE,
-        Arch::Aarch64 => return HashMap::new(),
+    let Some(prologue) = service_prefix(emu.cfg.arch) else {
+        return HashMap::new();
     };
     let Some(module) = emu.export_indexes.get_by_name(module) else {
         return HashMap::new();
