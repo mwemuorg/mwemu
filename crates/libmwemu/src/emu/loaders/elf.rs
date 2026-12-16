@@ -46,18 +46,15 @@ impl Emu {
             log::trace!("static elf64 detected.");
         }
 
-        // Decide up front whether the real ld.so will drive the bootstrap: in
-        // that case the main executable must also be mapped by PT_LOAD segments
-        // so its ELF header / program headers (AT_PHDR) are visible to ld.so.
-        let interp = elf64.get_interp();
-        // Only drive the real ld.so when its host file is actually available;
-        // otherwise gracefully fall back to the in-Rust libc-hook path.
-        let host_interp = interp.as_deref().and_then(|p| self.resolve_host_lib(p));
-        let ld_bootstrap = dyn_link
-            && self.cfg.linux_real_libc
-            && !self.cfg.arch.is_aarch64()
-            && host_interp.is_some();
-        if ld_bootstrap {
+        // The interpreter needs the program headers mapped at their PT_LOAD addresses.
+        let host_interp = if dyn_link && self.can_load_host_libs() {
+            elf64
+                .get_interp()
+                .and_then(|path| self.resolve_host_lib(&path))
+        } else {
+            None
+        };
+        if host_interp.is_some() {
             elf64.segment_mode = true;
         }
 
@@ -76,14 +73,8 @@ impl Emu {
         }
         self.check_guest_memory_limit()?;
 
-        // --- Real ld.so bootstrap path (counterpart of --ssdt for Linux) ---
-        // If the program has an interpreter and we're in --libc mode, hand the
-        // whole job (mapping libc, relocations, TLS, ifunc) to the real ld.so,
-        // exactly like the kernel does: map ld.so, build the initial stack with
-        // a full auxv, and start executing at ld.so's entry point.
-        if ld_bootstrap {
-            let interp_str = interp.unwrap_or_default();
-            self.setup_ld_so_bootstrap(&mut elf64, &interp_str);
+        if let Some(interpreter) = host_interp {
+            self.setup_ld_so_bootstrap(&mut elf64, &interpreter);
             self.elf64 = Some(elf64.into());
             return Ok(());
         }
@@ -275,6 +266,10 @@ impl Emu {
         self.pos = saved_pos;
     }
 
+    fn can_load_host_libs(&self) -> bool {
+        self.uses_linux_host_files() && self.cfg.linux_real_libc && self.cfg.arch == Arch::X86_64
+    }
+
     /// Resolve a library/interpreter path to an existing host file.
     fn resolve_host_lib(&self, path: &str) -> Option<String> {
         if Path::new(path).exists() {
@@ -301,16 +296,8 @@ impl Emu {
     /// stack with a full auxiliary vector, then start execution at ld.so's entry
     /// point — exactly like the Linux kernel does. ld.so then maps libc, applies
     /// every relocation, resolves ifuncs and sets up TLS by itself.
-    fn setup_ld_so_bootstrap(&mut self, elf64: &mut Elf64, interp_path: &str) {
-        let Some(host) = self.resolve_host_lib(interp_path) else {
-            log::error!(
-                "ld.so bootstrap: interpreter {} not found on host",
-                interp_path
-            );
-            return;
-        };
-
-        let mut ld = match parse_elf64_file(&host) {
+    fn setup_ld_so_bootstrap(&mut self, elf64: &mut Elf64, host: &str) {
+        let mut ld = match parse_elf64_file(host) {
             Ok(l) => l,
             Err(err) => {
                 log::error!("ld.so bootstrap: failed to parse {}: {}", host, err);
@@ -443,7 +430,7 @@ impl Emu {
 
         // Real-libc mode: prefer the genuine system libraries so the real
         // machine code (not a hand-crafted stub) gets mapped and executed.
-        if self.cfg.linux_real_libc && !self.cfg.arch.is_aarch64() {
+        if self.can_load_host_libs() {
             for dir in [
                 "/usr/lib/x86_64-linux-gnu",
                 "/lib/x86_64-linux-gnu",
@@ -468,7 +455,7 @@ impl Emu {
         }
 
         // The map exports modeled libc entry points for the active architecture.
-        if !self.cfg.linux_real_libc
+        if !self.can_load_host_libs()
             && lib_name.starts_with("libc.musl-")
             && lib_name.ends_with(".so.1")
         {

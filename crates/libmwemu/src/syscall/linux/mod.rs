@@ -1,23 +1,46 @@
 use crate::api::abi::unix::LinuxSyscall;
 use crate::arch::Arch;
 use crate::emu::Emu;
-use crate::syscall::linux::constants::errors::{EFAULT, EINVAL, ENOSYS};
+use crate::syscall::linux::constants::errors::{EFAULT, EINVAL};
 
 pub mod constants;
+mod dispatch;
 pub mod files;
 pub(crate) mod io;
 pub(crate) mod mappings;
+mod net;
+mod poll;
 pub(crate) mod process;
-pub mod syscall32;
-pub mod syscall64;
-pub mod syscall_aarch64;
+mod signal;
+pub(crate) mod thread;
 mod time;
 pub(crate) mod tls32;
 
-pub(super) fn unsupported(emu: &mut Emu, name: &str) {
-    let call = LinuxSyscall;
-    log::trace!("{} syscall {name}: unsupported", emu.pos);
-    call.set_return(emu, ENOSYS);
+pub(crate) use dispatch::gateway;
+
+// Keep the entry points used by the instruction handlers and library clients.
+pub mod syscall32 {
+    use super::{Arch, Emu, LinuxSyscall, dispatch};
+
+    pub fn gateway(emu: &mut Emu) {
+        dispatch::gateway(emu, LinuxSyscall::new(Arch::X86));
+    }
+}
+
+pub mod syscall64 {
+    use super::{Arch, Emu, LinuxSyscall, dispatch};
+
+    pub fn gateway(emu: &mut Emu) {
+        dispatch::gateway(emu, LinuxSyscall::new(Arch::X86_64));
+    }
+}
+
+pub mod syscall_aarch64 {
+    use super::{Arch, Emu, LinuxSyscall, dispatch};
+
+    pub fn gateway(emu: &mut Emu) {
+        dispatch::gateway(emu, LinuxSyscall::new(Arch::Aarch64));
+    }
 }
 
 pub(crate) fn current_tid(emu: &Emu) -> u64 {
@@ -28,38 +51,33 @@ pub(crate) fn current_tid(emu: &Emu) -> u64 {
     }
 }
 
-fn getpid(emu: &mut Emu) {
-    let call = LinuxSyscall;
-    log::trace!("{} syscall getpid: {}", emu.pos, emu.processes.pid);
+fn getpid(emu: &mut Emu, call: LinuxSyscall) {
+    log::trace!("linux getpid pid={}", emu.processes.pid);
     call.set_return(emu, emu.processes.pid);
 }
 
-fn getppid(emu: &mut Emu) {
-    let call = LinuxSyscall;
-    log::trace!("{} syscall getppid: {}", emu.pos, emu.processes.ppid);
+fn getppid(emu: &mut Emu, call: LinuxSyscall) {
+    log::trace!("linux getppid ppid={}", emu.processes.ppid);
     call.set_return(emu, emu.processes.ppid);
 }
 
-fn gettid(emu: &mut Emu) {
-    let call = LinuxSyscall;
+fn gettid(emu: &mut Emu, call: LinuxSyscall) {
     let tid = current_tid(emu);
-    log::trace!("{} syscall gettid: {tid}", emu.pos);
+    log::trace!("linux gettid tid={tid}");
     call.set_return(emu, tid);
 }
 
-fn set_tid_address(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let address = call.args_for(emu, arch)[0];
+fn set_tid_address(emu: &mut Emu, call: LinuxSyscall) {
+    let address = call.args(emu)[0];
     let tid = current_tid(emu);
     emu.threads[emu.current_thread_id].clear_child_tid = address;
-    log::trace!("{} syscall set_tid_address({address:#x}): {tid}", emu.pos);
+    log::trace!("linux set_tid_address address={address:#x} tid={tid}");
     call.set_return(emu, tid);
 }
 
-pub(super) fn uname(emu: &mut Emu, arch: Arch) {
+fn uname(emu: &mut Emu, call: LinuxSyscall) {
     const FIELD_SIZE: usize = 65;
-    let call = LinuxSyscall;
-    let [address, ..] = call.args_for(emu, arch);
+    let [address, ..] = call.args(emu);
     let fields = match emu.cfg.arch {
         Arch::Aarch64 => ["Linux", "mwemu", "5.15.0", "#1 SMP", "aarch64", "(none)"],
         arch => {
@@ -81,16 +99,15 @@ pub(super) fn uname(emu: &mut Emu, arch: Arch) {
     let ok = address != 0
         && emu.maps.validate_write_range(address, data.len() as u64)
         && emu.maps.write_bytes(address, &data);
-    log::trace!("Linux uname({address:#x})");
+    log::trace!("linux uname address={address:#x}");
     call.set_return(emu, if ok { 0 } else { EFAULT });
 }
 
-pub(super) fn getrandom(emu: &mut Emu, arch: Arch) {
+fn getrandom(emu: &mut Emu, call: LinuxSyscall) {
     const GRND_NONBLOCK: u32 = 1;
     const GRND_RANDOM: u32 = 2;
     const GRND_INSECURE: u32 = 4;
-    let call = LinuxSyscall;
-    let [address, size, flags, ..] = call.args_for(emu, arch);
+    let [address, size, flags, ..] = call.args(emu);
     let flags = flags as u32;
     let incompatible = GRND_RANDOM | GRND_INSECURE;
     let result =
@@ -107,14 +124,12 @@ pub(super) fn getrandom(emu: &mut Emu, arch: Arch) {
 
 pub(crate) const GUEST_ID: u32 = 1000;
 
-fn get_identity(emu: &mut Emu) {
-    let call = LinuxSyscall;
-    call.set_return(emu, GUEST_ID.into());
+fn get_identity(emu: &mut Emu, call: LinuxSyscall) {
+    call.set_return(emu, GUEST_ID as u64);
 }
 
-fn get_res_ids(emu: &mut Emu, arch: Arch, legacy: bool) {
-    let call = LinuxSyscall;
-    let [real, effective, saved, ..] = call.args_for(emu, arch);
+fn get_res_ids(emu: &mut Emu, call: LinuxSyscall, legacy: bool) {
+    let [real, effective, saved, ..] = call.args(emu);
     let bytes = GUEST_ID.to_le_bytes();
     let id = if legacy {
         &bytes[..size_of::<u16>()]
@@ -127,9 +142,8 @@ fn get_res_ids(emu: &mut Emu, arch: Arch, legacy: bool) {
     call.set_return(emu, if ok { 0 } else { EFAULT });
 }
 
-fn get_groups(emu: &mut Emu, arch: Arch, legacy: bool) {
-    let call = LinuxSyscall;
-    let [size, out, ..] = call.args_for(emu, arch);
+fn get_groups(emu: &mut Emu, call: LinuxSyscall, legacy: bool) {
+    let [size, out, ..] = call.args(emu);
     let bytes = GUEST_ID.to_le_bytes();
     let id = if legacy {
         &bytes[..size_of::<u16>()]
@@ -143,4 +157,21 @@ fn get_groups(emu: &mut Emu, arch: Arch, legacy: bool) {
         _ => EFAULT,
     };
     call.set_return(emu, result);
+}
+
+/// Threads still able to run or be woken (an exited thread stays in the
+/// vector, suspended, because the scheduler indexes by position).
+fn live_threads(emu: &Emu) -> usize {
+    emu.threads.iter().filter(|t| !t.suspended).count()
+}
+
+/// Park the current thread until all others are blocked or sleeping, then
+/// let it run again: the emulator's tick only advances when nothing else is
+/// runnable, so this is "lowest priority", which is what a yield, a sleep or
+/// a timed wait want from a scheduler without real time.
+fn yield_current(emu: &mut Emu) {
+    if live_threads(emu) > 1 {
+        let tick = emu.tick;
+        emu.threads[emu.current_thread_id].wake_tick = tick.saturating_add(1);
+    }
 }

@@ -1,4 +1,5 @@
 //! Linux libc stubs, called directly through the libc gateway.
+
 use rs_header::elf::elf64::Elf64;
 
 use super::unix_api_helpers::{aarch64_env, put_str, ret, scratch, set_args, stdout_text};
@@ -318,4 +319,49 @@ fn libc_syscall_uses_kernel_return_and_sets_errno_on_failure() {
         emu.maps.read_dword(ret(&emu)),
         Some(ENOSYS.wrapping_neg() as u32)
     );
+}
+
+#[test]
+fn libc_syscall_publishes_all_six_arguments_before_the_hook() {
+    const NUMBER: u64 = 1_000_000;
+    const ARGS: [u64; 6] = [11, 22, 33, 44, 55, 66];
+    const RESULT: u64 = 77;
+    let (arm, _) = aarch64_env();
+    for mut emu in [emu64(), arm] {
+        if emu.cfg.arch.is_aarch64() {
+            set_args(&mut emu, &[NUMBER, 11, 22, 33, 44, 55, 66]);
+        } else {
+            let stack = scratch(&mut emu, "syscall argument", 8);
+            let regs = emu.regs_mut();
+            [regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.r8, regs.r9] =
+                [NUMBER, 11, 22, 33, 44, 55];
+            regs.rsp = stack;
+            emu.maps.write_qword(stack, ARGS[5]);
+        }
+        emu.hooks.on_syscall(|emu, nr| {
+            assert_eq!(nr, NUMBER);
+            if emu.cfg.arch.is_aarch64() {
+                let regs = emu.regs_aarch64_mut();
+                assert_eq!(regs.x[8], NUMBER);
+                assert_eq!(regs.x[..6], ARGS);
+                regs.x[0] = RESULT;
+            } else {
+                let regs = emu.regs_mut();
+                assert_eq!(regs.rax, NUMBER);
+                assert_eq!(
+                    [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+                    ARGS
+                );
+                regs.rax = RESULT;
+            }
+            false
+        });
+        gateway("syscall", &mut emu);
+        let value = if emu.cfg.arch.is_aarch64() {
+            ret(&emu)
+        } else {
+            emu.regs().rax
+        };
+        assert_eq!(value, RESULT);
+    }
 }

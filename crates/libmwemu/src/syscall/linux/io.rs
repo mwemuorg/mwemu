@@ -1,14 +1,15 @@
-use crate::arch::Arch;
 use std::borrow::Cow;
 use std::io::Write;
 
 use crate::api::abi::unix::LinuxSyscall;
-use crate::api::windows::helper;
+use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::syscall::linux::constants::errors::{EAGAIN, EBADF, EFAULT, EINVAL, ENOSYS, EPIPE};
+use crate::syscall::linux::constants::errors::{
+    EAGAIN, EBADF, EFAULT, EINVAL, ENOSYS, ENOTTY, EPIPE, ESPIPE,
+};
 use crate::syscall::linux::constants::io::*;
-use crate::syscall::linux::files::external_descriptor;
+use crate::syscall::linux::files::{self, Resource};
 
 // Bound host work and buffering per call; callers can retry a short write.
 const WRITE_CHUNK_BYTES: usize = 64 * 1024;
@@ -16,59 +17,6 @@ const IOVEC_FIELDS: usize = 2;
 const PIPE_CAPACITY: usize = 64 * 1024;
 const EVENT_BYTES: usize = size_of::<u64>();
 const EVENT_MAX: u64 = u64::MAX - 1;
-const PIPE_READ_PREFIX: &str = "pipe:r:";
-const PIPE_WRITE_PREFIX: &str = "pipe:w:";
-const EVENT_PREFIX: &str = "eventfd:";
-
-#[derive(Clone, Copy)]
-enum Descriptor {
-    PipeRead { flags: u32 },
-    PipeWrite { reader: u64, flags: u32 },
-    Event { flags: u32 },
-}
-
-impl Descriptor {
-    fn flags(self) -> u32 {
-        match self {
-            Self::PipeRead { flags } | Self::PipeWrite { flags, .. } | Self::Event { flags } => {
-                flags
-            }
-        }
-    }
-
-    fn access(self) -> u64 {
-        match self {
-            Self::PipeRead { .. } => O_RDONLY,
-            Self::PipeWrite { .. } => O_WRONLY,
-            Self::Event { .. } => O_RDWR,
-        }
-    }
-}
-
-pub(super) fn is_modeled_descriptor(fd: u32) -> bool {
-    descriptor(fd as u64).is_some()
-}
-
-fn descriptor(fd: u64) -> Option<Descriptor> {
-    let uri = helper::handler_get_uri(fd);
-    if let Some(flags) = uri.strip_prefix(PIPE_READ_PREFIX) {
-        return flags
-            .parse()
-            .ok()
-            .map(|flags| Descriptor::PipeRead { flags });
-    }
-    if let Some(rest) = uri.strip_prefix(PIPE_WRITE_PREFIX) {
-        let (reader, flags) = rest.split_once(':')?;
-        return Some(Descriptor::PipeWrite {
-            reader: reader.parse().ok()?,
-            flags: flags.parse().ok()?,
-        });
-    }
-    uri.strip_prefix(EVENT_PREFIX)?
-        .parse()
-        .ok()
-        .map(|flags| Descriptor::Event { flags })
-}
 
 fn would_block(flags: u32) -> u64 {
     // Blocking scheduler integration is not modeled; never fabricate EOF or success.
@@ -79,25 +27,18 @@ fn would_block(flags: u32) -> u64 {
     }
 }
 
-fn event_count(fd: u64) -> Result<u64, u64> {
-    let bytes: [u8; EVENT_BYTES] = helper::handler_get_bytes(fd)
-        .try_into()
-        .map_err(|_| ENOSYS)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-pub(super) fn eventfd(emu: &mut Emu, arch: Arch, has_flags: bool) {
-    let call = LinuxSyscall;
-    let [initial, flags, ..] = call.args_for(emu, arch);
+pub(super) fn eventfd(emu: &mut Emu, call: LinuxSyscall, has_flags: bool) {
+    let [initial, flags, ..] = call.args(emu);
     let flags = if has_flags { flags as u32 } else { 0 };
     let result = if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
         EINVAL
     } else {
-        let fd = external_descriptor(emu, Some(&format!("{EVENT_PREFIX}{flags}")));
-        if fd <= u32::MAX as u64 {
-            helper::handler_put_bytes(fd, &u64::from(initial as u32).to_le_bytes());
-        }
-        fd
+        let event = Resource::Event {
+            value: initial as u32 as u64,
+            semaphore: flags & EFD_SEMAPHORE != 0,
+        };
+        emu.linux_fds_mut()
+            .allocate(event, flags & !EFD_SEMAPHORE | O_RDWR as u32)
     };
     log::trace!(
         "syscall eventfd(initial:{initial} flags:{flags:#x}) ={}",
@@ -106,35 +47,27 @@ pub(super) fn eventfd(emu: &mut Emu, arch: Arch, has_flags: bool) {
     call.set_return(emu, result);
 }
 
-pub(super) fn pipe(emu: &mut Emu, arch: Arch, has_flags: bool) {
-    let call = LinuxSyscall;
-    let [output, flags, ..] = call.args_for(emu, arch);
+pub(super) fn pipe(emu: &mut Emu, call: LinuxSyscall, has_flags: bool) {
+    let [output, flags, ..] = call.args(emu);
     let flags = if has_flags { flags as u32 } else { 0 };
     let result = if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         EINVAL
-    } else if !writable(emu, arch, output, 2 * size_of::<u32>()) {
+    } else if !writable(emu, call.arch, output, 2 * size_of::<u32>()) {
         EFAULT
     } else {
-        let reader = external_descriptor(emu, Some(&format!("{PIPE_READ_PREFIX}{flags}")));
-        if (reader as i64) < 0 {
-            call.set_return(emu, reader);
-            return;
-        }
-        let writer =
-            external_descriptor(emu, Some(&format!("{PIPE_WRITE_PREFIX}{reader}:{flags}")));
-        if (writer as i64) < 0 {
-            close_external(emu, reader);
-            call.set_return(emu, writer);
-            return;
-        }
-        let mut bytes = [0; 2 * size_of::<u32>()];
-        bytes[..size_of::<u32>()].copy_from_slice(&(reader as u32).to_le_bytes());
-        bytes[size_of::<u32>()..].copy_from_slice(&(writer as u32).to_le_bytes());
-        if emu.maps.write_bytes(output, &bytes) {
+        let [reader, writer] = match emu.linux_fds_mut().pipe(flags) {
+            Ok(pair) => pair,
+            Err(error) => {
+                call.set_return(emu, error);
+                return;
+            }
+        };
+        let pair = reader as u64 | (writer as u64) << u32::BITS;
+        if emu.maps.write_qword(output, pair) {
             0
         } else {
-            close_external(emu, reader);
-            close_external(emu, writer);
+            close_fd(emu, reader);
+            close_fd(emu, writer);
             EFAULT
         }
     };
@@ -145,120 +78,77 @@ pub(super) fn pipe(emu: &mut Emu, arch: Arch, has_flags: bool) {
     call.set_return(emu, result);
 }
 
-fn close_external(emu: &mut Emu, fd: u64) {
-    if let Some(files) = &mut emu.linux_files {
-        files.close_external(fd as u32);
-    } else {
-        helper::handler_close(fd);
-    }
-}
-
-pub(super) fn close(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let [fd, ..] = call.args_for(emu, arch);
-    let result = close_fd(fd as u32);
+pub(super) fn close(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, ..] = call.args(emu);
+    let result = close_fd(emu, fd as u32);
     log::trace!("syscall close(fd:{fd}) ={}", result as i64);
     call.set_return(emu, result);
 }
 
-pub(crate) fn close_fd(fd: u32) -> u64 {
-    if fd <= STDERR_FILENO {
-        // The standard streams are fixed for the lifetime of this guest model.
-        return ENOSYS;
-    }
-    let handle = u64::from(fd);
-    if helper::handler_close(handle) {
-        0
-    } else if helper::socket_exist(handle) {
-        helper::socket_close(handle);
-        0
-    } else {
-        EBADF
-    }
+pub(crate) fn close_fd(emu: &mut Emu, fd: u32) -> u64 {
+    emu.linux_fds_mut()
+        .close(fd)
+        .map_or_else(|error| error, |_| 0)
 }
 
-pub(super) fn read_descriptor(
-    emu: &mut Emu,
-    arch: Arch,
-    fd: u64,
-    address: u64,
-    count: u64,
-) -> Option<u64> {
-    let kind = descriptor(fd)?;
-    let result = (|| {
-        match kind {
-            Descriptor::PipeWrite { .. } => Err(EBADF),
-            Descriptor::Event { flags } => {
-                if count < EVENT_BYTES as u64 {
-                    return Err(EINVAL);
-                }
-                let current = event_count(fd)?;
-                if current == 0 {
-                    return Err(would_block(flags));
-                }
-                let value = if flags & EFD_SEMAPHORE != 0 {
-                    1
-                } else {
-                    current
-                };
-                // Linux consumes the counter before copying the result to user memory.
-                helper::handler_put_bytes(fd, &(current - value).to_le_bytes());
-                if !writable(emu, arch, address, EVENT_BYTES)
-                    || !emu.maps.write_bytes(address, &value.to_le_bytes())
-                {
-                    return Err(EFAULT);
-                }
-                Ok(EVENT_BYTES as u64)
-            }
-            Descriptor::PipeRead { flags } => {
-                if count == 0 {
-                    return Ok(0);
-                }
-                let bytes = helper::handler_get_bytes(fd);
-                if bytes.is_empty() {
-                    let writer = format!("{PIPE_WRITE_PREFIX}{fd}:{flags}");
-                    return if helper::handler_find_by_uri(&writer).is_some() {
-                        Err(would_block(flags))
-                    } else {
-                        Ok(0)
-                    };
-                }
-                let size = count.min(bytes.len() as u64) as usize;
-                if !writable(emu, arch, address, size)
-                    || !emu.maps.write_bytes(address, &bytes[..size])
-                {
-                    return Err(EFAULT);
-                }
-                helper::handler_put_bytes(fd, &bytes[size..]);
-                Ok(size as u64)
-            }
+fn read_object(emu: &mut Emu, arch: Arch, fd: u32, address: u64, count: u64) -> Result<u64, u64> {
+    let table = emu.linux_fds();
+    let flags = table.status(fd)?;
+    match table.resource(fd).ok_or(EBADF)? {
+        Resource::Host { .. } => {
+            files::read_host(emu, LinuxSyscall::new(arch), fd, address, count, None)
         }
-    })()
-    .unwrap_or_else(|error| error);
-    Some(result)
-}
-
-fn descriptor_error(fd: u32) -> u64 {
-    if helper::handler_exist(fd as u64) || helper::socket_exist(fd as u64) {
-        ENOSYS
-    } else {
-        EBADF
+        Resource::Stream(STDIN_FILENO) => Ok(0),
+        Resource::Stream(_) | Resource::PipeWriter { .. } => Err(EBADF),
+        Resource::Event { value, semaphore } => {
+            if count < EVENT_BYTES as u64 {
+                return Err(EINVAL);
+            }
+            if *value == 0 {
+                return Err(would_block(flags));
+            }
+            let result = if *semaphore { 1 } else { *value };
+            // Linux consumes the counter before copying the result to user memory.
+            if let Some(Resource::Event { value, .. }) = emu.linux_fds_mut().resource_mut(fd) {
+                *value -= result;
+            }
+            if !writable(emu, arch, address, EVENT_BYTES) || !emu.maps.write_qword(address, result)
+            {
+                return Err(EFAULT);
+            }
+            Ok(EVENT_BYTES as u64)
+        }
+        Resource::PipeReader { bytes } => {
+            if count == 0 {
+                return Ok(0);
+            }
+            if bytes.is_empty() {
+                return if table.has_writer(fd) {
+                    Err(would_block(flags))
+                } else {
+                    Ok(0)
+                };
+            }
+            let size = count.min(bytes.len() as u64) as usize;
+            if !writable(emu, arch, address, size) {
+                return Err(EFAULT);
+            }
+            let data = bytes[..size].to_vec();
+            if !emu.maps.write_bytes(address, &data) {
+                return Err(EFAULT);
+            }
+            if let Some(Resource::PipeReader { bytes }) = emu.linux_fds_mut().resource_mut(fd) {
+                bytes.drain(..size);
+            }
+            Ok(size as u64)
+        }
+        _ => Err(ENOSYS),
     }
 }
 
-/// The default model has an empty stdin and no generic source of file/socket data.
-pub(super) fn unbacked_read(fd: u32) -> u64 {
-    match fd {
-        STDIN_FILENO => 0,
-        STDOUT_FILENO | STDERR_FILENO => EBADF,
-        _ => descriptor_error(fd),
-    }
-}
-
-pub(super) fn read(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let [fd, buffer, count, ..] = call.args_for(emu, arch);
-    let result = read_fd(emu, arch, fd as u32, buffer, count);
+pub(super) fn read(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, buffer, count, ..] = call.args(emu);
+    let result = read_fd(emu, call.arch, fd as u32, buffer, count);
     log::trace!(
         "syscall read(fd:{fd} buf:{buffer:#x} count:{count}) ={}",
         result as i64
@@ -267,27 +157,21 @@ pub(super) fn read(emu: &mut Emu, arch: Arch) {
 }
 
 pub(crate) fn read_fd(emu: &mut Emu, arch: Arch, fd: u32, buffer: u64, count: u64) -> u64 {
-    read_descriptor(emu, arch, u64::from(fd), buffer, count).unwrap_or_else(|| unbacked_read(fd))
+    read_object(emu, arch, fd, buffer, count).unwrap_or_else(|error| error)
 }
 
-fn writable_descriptor(fd: u32) -> Result<(), u64> {
-    match fd {
-        STDOUT_FILENO | STDERR_FILENO => Ok(()),
-        STDIN_FILENO => Err(EBADF),
-        _ => match descriptor(fd as u64) {
-            Some(Descriptor::PipeWrite { .. } | Descriptor::Event { .. }) => Ok(()),
-            Some(Descriptor::PipeRead { .. }) => Err(EBADF),
-            None => Err(descriptor_error(fd)),
-        },
+fn writable_descriptor(emu: &Emu, fd: u32) -> Result<(), u64> {
+    match emu.linux_fds().resource(fd).ok_or(EBADF)? {
+        Resource::Stream(STDOUT_FILENO | STDERR_FILENO)
+        | Resource::PipeWriter { .. }
+        | Resource::Event { .. } => Ok(()),
+        Resource::Stream(_) | Resource::PipeReader { .. } => Err(EBADF),
+        _ => Err(ENOSYS),
     }
 }
 
 fn accessible(emu: &Emu, arch: Arch, address: u64, size: usize, permission: Permission) -> bool {
-    size == 0
-        || (address
-            .checked_add(size as u64 - 1)
-            .is_some_and(|last| arch.is_64bits() || last <= u32::MAX as u64)
-            && emu.maps.can_access_range(address, size, permission))
+    LinuxSyscall::new(arch).accessible(emu, address, size, permission)
 }
 
 fn writable(emu: &Emu, arch: Arch, address: u64, size: usize) -> bool {
@@ -360,9 +244,9 @@ fn gather(emu: &Emu, arch: Arch, buffers: &[(u64, u64)]) -> Result<Vec<u8>, u64>
 }
 
 fn write_event(
-    emu: &Emu,
+    emu: &mut Emu,
     arch: Arch,
-    fd: u64,
+    fd: u32,
     flags: u32,
     address: u64,
     count: u64,
@@ -377,18 +261,20 @@ fn write_event(
     if value == u64::MAX {
         return Err(EINVAL);
     }
-    let next = event_count(fd)?
+    let Some(Resource::Event { value: current, .. }) = emu.linux_fds_mut().resource_mut(fd) else {
+        return Err(EBADF);
+    };
+    *current = current
         .checked_add(value)
         .filter(|value| *value <= EVENT_MAX)
         .ok_or_else(|| would_block(flags))?;
-    helper::handler_put_bytes(fd, &next.to_le_bytes());
     Ok(EVENT_BYTES as u64)
 }
 
 fn write_events(
-    emu: &Emu,
+    emu: &mut Emu,
     arch: Arch,
-    fd: u64,
+    fd: u32,
     flags: u32,
     buffers: &[(u64, u64)],
 ) -> Result<u64, u64> {
@@ -416,42 +302,43 @@ pub(crate) fn write_buffers(
     buffers: &[(u64, u64)],
     output: fn(&mut Emu, u32, &[u8]),
 ) -> Result<u64, u64> {
-    writable_descriptor(fd)?;
-    if let Some(Descriptor::Event { flags }) = descriptor(fd as u64) {
-        return write_events(emu, arch, fd as u64, flags, buffers);
-    }
-    let bytes = gather(emu, arch, buffers)?;
-    match descriptor(fd as u64) {
-        Some(Descriptor::PipeWrite { reader, flags }) => {
+    writable_descriptor(emu, fd)?;
+    let flags = emu.linux_fds().status(fd)?;
+    match emu.linux_fds().resource(fd) {
+        Some(Resource::Event { .. }) => write_events(emu, arch, fd, flags, buffers),
+        Some(Resource::PipeWriter { reader }) => {
+            let reader = *reader;
+            let bytes = gather(emu, arch, buffers)?;
             if bytes.is_empty() {
                 return Ok(0);
             }
-            if !matches!(descriptor(reader), Some(Descriptor::PipeRead { .. })) {
+            let Some(Resource::PipeReader { bytes: queue }) = emu.linux_fds_mut().by_id_mut(reader)
+            else {
                 return Err(EPIPE);
-            }
-            let mut queue = helper::handler_get_bytes(reader);
+            };
             let capacity = PIPE_CAPACITY.saturating_sub(queue.len());
             if capacity == 0 || (bytes.len() <= PIPE_BUF && bytes.len() > capacity) {
                 return Err(would_block(flags));
             }
             let size = bytes.len().min(capacity);
             queue.extend_from_slice(&bytes[..size]);
-            helper::handler_put_bytes(reader, &queue);
             Ok(size as u64)
         }
-        _ => {
+        Some(Resource::Stream(stream)) => {
+            let stream = *stream;
+            let bytes = gather(emu, arch, buffers)?;
             let count = bytes.len() as u64;
-            output(emu, fd, &bytes);
+            output(emu, stream, &bytes);
             Ok(count)
         }
+        _ => Err(EBADF),
     }
 }
 
-pub(super) fn write(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let [fd, buffer, count, ..] = call.args_for(emu, arch);
-    let result =
-        write_buffers(emu, arch, fd as u32, &[(buffer, count)], emit).unwrap_or_else(|error| error);
+pub(super) fn write(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, buffer, count, ..] = call.args(emu);
+    let result = write_buffers(emu, call.arch, fd as u32, &[(buffer, count)], emit)
+        .unwrap_or_else(|error| error);
     log::trace!(
         "syscall write(fd:{fd} buf:{buffer:#x} count:{count}) ={}",
         result as i64
@@ -503,16 +390,43 @@ pub(super) fn read_iovecs(
     Ok(buffers)
 }
 
-pub(super) fn writev(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let [fd, address, count, ..] = call.args_for(emu, arch);
-    let result = writable_descriptor(fd as u32)
-        .and_then(|()| read_iovecs(emu, arch, address, count))
+pub(super) fn readv(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, address, count, ..] = call.args(emu);
+    let result = emu
+        .linux_fds()
+        .status(fd as u32)
+        .and_then(|_| read_iovecs(emu, call.arch, address, count))
+        .and_then(|buffers| {
+            let mut total = 0;
+            for (buffer, len) in buffers {
+                if len == 0 {
+                    continue;
+                }
+                match read_object(emu, call.arch, fd as u32, buffer, len) {
+                    Ok(bytes) => {
+                        total += bytes;
+                        if bytes < len {
+                            break;
+                        }
+                    }
+                    Err(errno) if total == 0 => return Err(errno),
+                    Err(_) => break,
+                }
+            }
+            Ok(total)
+        });
+    call.set_result(emu, result);
+}
+
+pub(super) fn writev(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, address, count, ..] = call.args(emu);
+    let result = writable_descriptor(emu, fd as u32)
+        .and_then(|()| read_iovecs(emu, call.arch, address, count))
         .and_then(|buffers| {
             if buffers.iter().all(|(_, count)| *count == 0) {
                 Ok(0)
             } else {
-                write_buffers(emu, arch, fd as u32, &buffers, emit)
+                write_buffers(emu, call.arch, fd as u32, &buffers, emit)
             }
         })
         .unwrap_or_else(|error| error);
@@ -523,31 +437,68 @@ pub(super) fn writev(emu: &mut Emu, arch: Arch) {
     call.set_return(emu, result);
 }
 
-pub(super) fn fcntl(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let [fd, command, argument, ..] = call.args_for(emu, arch);
+pub(super) fn ioctl(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, request, ..] = call.args(emu);
+    // No terminal is attached to the emulated streams.
+    let result = if emu.linux_fds().resource(fd as u32).is_some() {
+        ENOTTY
+    } else {
+        EBADF
+    };
+    log::trace!(
+        "linux ioctl fd={fd} request={request:#x} result={}",
+        result as i64
+    );
+    call.set_return(emu, result);
+}
+
+pub(super) fn seek_offset(
+    cursor: &mut u64,
+    offset: i64,
+    whence: u64,
+    end: Option<u64>,
+) -> Result<u64, u64> {
+    let base = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => *cursor,
+        SEEK_END => end.ok_or(EINVAL)?,
+        _ => return Err(EINVAL),
+    };
+    *cursor = base
+        .checked_add_signed(offset)
+        .filter(|off| *off <= i64::MAX as u64)
+        .ok_or(EINVAL)?;
+    Ok(*cursor)
+}
+
+pub(super) fn lseek(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, offset, whence, ..] = call.args(emu);
+    let offset = if call.arch == Arch::X86 {
+        offset as i32 as i64
+    } else {
+        offset as i64
+    };
+    let result = match emu.linux_fds().resource(fd as u32) {
+        Some(Resource::Host { .. }) => {
+            files::seek_host(emu, fd as u32, offset, whence).unwrap_or_else(|errno| errno)
+        }
+        Some(_) => ESPIPE,
+        None => EBADF,
+    };
+    log::trace!(
+        "linux lseek fd={fd} offset={offset} whence={whence} result={}",
+        result as i64
+    );
+    call.set_return(emu, result);
+}
+
+pub(super) fn fcntl(emu: &mut Emu, call: LinuxSyscall) {
+    let [fd, command, argument, ..] = call.args(emu);
     let fd = fd as u32;
-    let flags = match fd {
-        STDIN_FILENO => Some((0, O_RDONLY)),
-        STDOUT_FILENO | STDERR_FILENO => Some((0, O_WRONLY)),
-        _ => descriptor(fd as u64).map(|kind| {
-            let descriptor_flags = if kind.flags() & O_CLOEXEC != 0 {
-                FD_CLOEXEC
-            } else {
-                0
-            };
-            let status_flags = kind.access() | (kind.flags() & O_NONBLOCK) as u64;
-            (descriptor_flags, status_flags)
-        }),
-    };
-    let result = match (command as u32, flags) {
-        (F_GETFD, Some((current, _))) => current,
-        (F_GETFL, Some((_, status))) => status,
-        // Go clears close-on-exec on inherited stdin before exec. An unchanged flag needs no mutation.
-        (F_SETFD, Some((current, _))) if argument & FD_CLOEXEC == current => 0,
-        (_, Some(_)) => ENOSYS,
-        (_, None) => descriptor_error(fd),
-    };
+    let result = emu
+        .linux_fds_mut()
+        .fcntl(fd, command as u32, argument)
+        .unwrap_or_else(|e| e);
     log::trace!("syscall fcntl(fd:{fd} cmd:{command}) ={}", result as i64);
     call.set_return(emu, result);
 }

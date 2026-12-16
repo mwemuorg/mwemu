@@ -1793,6 +1793,8 @@ fn sysenter_simulation_returns_through_the_guest_stub() {
 
 #[test]
 fn linux_unknown_and_trace_only_syscalls_return_enosys() {
+    use crate::syscall::linux::constants::syscalls::*;
+
     const UNKNOWN_SYSCALL: u64 = 1_000_000;
     const FIRST_ARGUMENT: u64 = 0x1234;
     for (arch, instruction) in [
@@ -1817,24 +1819,16 @@ fn linux_unknown_and_trace_only_syscalls_return_enosys() {
         let numbers: &[(&str, u64)] = match arch {
             Arch::X86 => &[
                 ("unknown", UNKNOWN_SYSCALL),
-                ("creat", 8),
-                ("execve", 11),
-                ("chdir", 12),
-                ("lseek", 19),
-                ("mount", 21),
-                ("mremap", 163),
+                ("mount", NR32_MOUNT),
+                ("mremap", NR32_MREMAP),
             ],
             Arch::X86_64 => &[
                 ("unknown", UNKNOWN_SYSCALL),
-                ("chdir", 80),
-                ("chmod", 90),
-                ("mremap", 25),
-                ("dup", 32),
-                ("dup2", 33),
-                ("kill", 62),
-                ("restart_syscall", 219),
+                ("mremap", NR64_MREMAP),
+                ("kill", NR64_KILL),
+                ("restart_syscall", NR64_RESTART_SYSCALL),
             ],
-            Arch::Aarch64 => &[("unknown", UNKNOWN_SYSCALL), ("mremap", 216)],
+            Arch::Aarch64 => &[("unknown", UNKNOWN_SYSCALL), ("mremap", NRA64_MREMAP)],
         };
         for &(name, number) in numbers {
             emu.set_pc(CODE);

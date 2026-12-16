@@ -1,8 +1,10 @@
 use crate::api::windows::export_index::ModuleExportIndex;
 use crate::emu::loaders::guest_dll::GuestDll;
-use crate::syscall::linux::files::LinuxFiles;
+use crate::syscall::linux::files::{FileTable, LinuxFiles};
+use crate::syscall::linux::thread::LinuxThreadState;
 use crate::syscall::linux::tls32::Tls32;
 use crate::syscall::windows::syscall64::wnf::WnfSubscriptions;
+use crate::threading::process::LinuxProcessState;
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -127,6 +129,7 @@ impl TryFrom<NativeSnapshotV5> for Emu {
 #[derive(Serialize, Deserialize)]
 struct ThreadState {
     signal_stack: SignalStack,
+    linux: LinuxThreadState,
     linux_tls32: Tls32,
     windows: WindowsThreadState,
     error_mode: u32,
@@ -137,6 +140,8 @@ struct ThreadState {
 pub(crate) struct NativeSnapshotUnstable {
     submillis_ns: u32,
     linux_files: Option<LinuxFiles>,
+    default_fds: FileTable,
+    linux_process: LinuxProcessState,
     state: NativeSnapshotV5,
     threads: Vec<ThreadState>,
     windows_handles: Vec<(usize, WindowsHandle)>,
@@ -182,12 +187,15 @@ impl From<&Emu> for NativeSnapshotUnstable {
         Self {
             submillis_ns: emu.submillis_ns,
             linux_files: emu.linux_files.clone(),
+            default_fds: emu.processes.default_fds.clone(),
+            linux_process: emu.processes.linux.clone(),
             state: NativeSnapshotV5::from(emu),
             threads: emu
                 .threads
                 .iter()
                 .map(|thread| ThreadState {
                     signal_stack: thread.signal_stack,
+                    linux: thread.linux,
                     linux_tls32: thread.linux_tls32,
                     windows: thread.windows,
                     error_mode: thread.error_mode,
@@ -251,6 +259,7 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         let mut emu: Emu = snapshot.state.try_into()?;
         for (thread, saved) in emu.threads.iter_mut().zip(snapshot.threads) {
             thread.signal_stack = saved.signal_stack;
+            thread.linux = saved.linux;
             thread.linux_tls32 = saved.linux_tls32;
             thread.windows = saved.windows;
             thread.error_mode = saved.error_mode;
@@ -259,6 +268,8 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.handle_management
             .restore_windows_snapshot(snapshot.windows_handles);
         emu.linux_files = snapshot.linux_files;
+        emu.processes.default_fds = snapshot.default_fds;
+        emu.processes.linux = snapshot.linux_process;
         emu.advance_guest_time(Duration::from_nanos(snapshot.submillis_ns as u64));
         if let Some(files) = &mut emu.linux_files {
             files.restore_mappings(&emu.maps);

@@ -1,4 +1,4 @@
-use crate::api::abi::unix::{ArgumentError, UnixApi, VariadicConvention::SystemV};
+use crate::api::abi::unix::{ArgumentError, LinuxSyscall, UnixApi, VariadicConvention::SystemV};
 use crate::api::dispatch_api;
 use crate::api::printf;
 use crate::api::strconv::integer;
@@ -7,11 +7,10 @@ use crate::emu::Emu;
 use crate::kernel::heap::Region;
 use crate::maps::mem64::Permission;
 use crate::syscall::linux::constants::errors::{EFAULT, ENAMETOOLONG, ENOENT, ENOSYS};
-use crate::syscall::linux::{current_tid, files, io, mappings, syscall_aarch64, syscall64};
-
-use crate::syscall::linux::GUEST_ID;
+use crate::syscall::linux::{self, GUEST_ID, current_tid, files, io, mappings};
 
 pub fn gateway(symbol: &str, emu: &mut Emu) {
+    emu.select_linux_descriptors(emu.current_thread().linux.files);
     if memory::dispatch(emu, symbol, false) {
         return;
     }
@@ -119,13 +118,7 @@ fn api_libc_start_main(emu: &mut Emu) {
 
     match call_result {
         Ok(status) => {
-            // Model glibc/musl startup minimally: after main returns, set the
-            // exit status in the first argument register and terminate.
-            if emu.cfg.arch.is_aarch64() {
-                emu.regs_aarch64_mut().x[0] = status;
-            } else {
-                emu.regs_mut().rdi = status;
-            }
+            call.enter_exit(emu, status);
             api_exit(emu);
         }
         Err(err) => {
@@ -239,7 +232,7 @@ fn flush_stdout(emu: &mut Emu) {
 
 fn api_exit(emu: &mut Emu) {
     let call = UnixApi;
-    let status = api_try!(emu, call.arg(emu, 0));
+    let status = api_try!(emu, call.arg_i32(emu, 0));
     flush_stdout(emu);
     trace(emu, &format!("exit({})", status));
     emu.stop();
@@ -460,7 +453,7 @@ fn api_open(emu: &mut Emu) {
     let path = api_try!(emu, call.arg(emu, 0));
     let flags = api_try!(emu, call.arg_u32(emu, 1));
     if emu.linux_files.is_some() {
-        let mode = if files::open_needs_mode(flags) {
+        let mode = if files::open_needs_mode(emu.cfg.arch, flags) {
             api_try!(emu, call.arg_u32(emu, 2))
         } else {
             0
@@ -486,7 +479,7 @@ fn api_open(emu: &mut Emu) {
 fn api_close(emu: &mut Emu) {
     let call = UnixApi;
     let fd = api_try!(emu, call.arg_u32(emu, 0));
-    let result = files::close(emu, fd).unwrap_or_else(|| io::close_fd(fd));
+    let result = files::close(emu, fd).unwrap_or_else(|| io::close_fd(emu, fd));
     trace(emu, &format!("close(fd={fd}) = {}", result as i64));
     set_io_result(emu, result);
 }
@@ -643,22 +636,10 @@ fn api_syscall(emu: &mut Emu) {
     for (i, arg) in args.iter_mut().enumerate() {
         *arg = api_try!(emu, call.arg(emu, i + 1));
     }
-    // The libc shim passes the System V arguments to the arch-specific kernel ABI.
-    let result = if emu.cfg.arch.is_aarch64() {
-        let regs = emu.regs_aarch64_mut();
-        regs.x[..6].copy_from_slice(&args);
-        regs.x[8] = number;
-        syscall_aarch64::gateway(emu);
-        emu.regs_aarch64().x[0]
-    } else if emu.cfg.is_x64() {
-        let regs = emu.regs_mut();
-        [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9] = args;
-        regs.rax = number;
-        syscall64::gateway(emu);
-        emu.regs().rax
-    } else {
-        ENOSYS
-    };
+    let syscall = LinuxSyscall::new(emu.cfg.arch);
+    syscall.enter(emu, number, args);
+    linux::gateway(emu, syscall);
+    let result = syscall.result(emu);
     set_io_result(emu, result);
 }
 

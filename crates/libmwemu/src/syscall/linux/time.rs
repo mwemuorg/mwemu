@@ -3,7 +3,9 @@ use std::time::Duration;
 use crate::api::abi::unix::LinuxSyscall;
 use crate::arch::Arch;
 use crate::emu::Emu;
+use crate::maps::mem64::Permission;
 use crate::syscall::linux::constants::errors::{EFAULT, EINVAL, EOPNOTSUPP, EOVERFLOW};
+use crate::syscall::linux::process;
 
 const CLOCK_REALTIME: u32 = 0;
 const CLOCK_MONOTONIC: u32 = 1;
@@ -17,6 +19,89 @@ const CLOCK_BOOTTIME: u32 = 7;
 pub(super) enum Timespec {
     Time32,
     Time64,
+}
+
+impl Timespec {
+    pub(super) fn native(arch: Arch) -> Self {
+        if arch == Arch::X86 {
+            Self::Time32
+        } else {
+            Self::Time64
+        }
+    }
+
+    fn read(self, emu: &Emu, call: LinuxSyscall, request: u64) -> Result<Duration, u64> {
+        let size = match self {
+            Self::Time32 => 8,
+            Self::Time64 => 16,
+        };
+        if !call.accessible(emu, request, size, Permission::READ) {
+            return Err(EFAULT);
+        }
+        let (seconds, nanos) = match self {
+            Self::Time32 => (
+                emu.maps.read_dword(request).ok_or(EFAULT)? as i32 as i64,
+                emu.maps.read_dword(request + 4).ok_or(EFAULT)? as i32 as i64,
+            ),
+            Self::Time64 => (
+                emu.maps.read_qword(request).ok_or(EFAULT)? as i64,
+                emu.maps.read_qword(request + 8).ok_or(EFAULT)? as i64,
+            ),
+        };
+        if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+            return Err(EINVAL);
+        }
+        Ok(Duration::new(seconds as u64, nanos as u32))
+    }
+}
+
+pub(super) fn nanosleep(emu: &mut Emu, call: LinuxSyscall) {
+    let [request, ..] = call.args(emu);
+    let duration = Timespec::native(call.arch).read(emu, call, request);
+    sleep(emu, call, duration);
+}
+
+pub(super) fn clock_nanosleep(emu: &mut Emu, call: LinuxSyscall, layout: Timespec) {
+    const TIMER_ABSTIME: u32 = 1;
+    let [clock, flags, request, ..] = call.args(emu);
+    let clock = clock as u32;
+    let duration = layout.read(emu, call, request).and_then(|value| {
+        match clock {
+            CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME => {}
+            CLOCK_PROCESS_CPUTIME_ID
+            | CLOCK_MONOTONIC_RAW
+            | CLOCK_REALTIME_COARSE
+            | CLOCK_MONOTONIC_COARSE => return Err(EOPNOTSUPP),
+            _ => return Err(EINVAL),
+        }
+        if flags as u32 & TIMER_ABSTIME != 0 {
+            Ok(value.saturating_sub(stamp(emu, clock)?))
+        } else {
+            Ok(value)
+        }
+    });
+    sleep(emu, call, duration);
+}
+
+fn sleep(emu: &mut Emu, call: LinuxSyscall, request: Result<Duration, u64>) {
+    let duration = match request {
+        Ok(d) => d,
+        Err(errno) => {
+            call.set_return(emu, errno);
+            return;
+        }
+    };
+    if !duration.is_zero() && emu.processes.in_child() {
+        let Some(next_pc) = process::next_instruction(emu) else {
+            call.set_return(emu, EFAULT);
+            return;
+        };
+        emu.set_pc(next_pc);
+    }
+    call.set_return(emu, 0);
+    if !duration.is_zero() {
+        emu.sleep_linux_process(duration);
+    }
 }
 
 fn stamp(emu: &Emu, id: u32) -> Result<Duration, u64> {
@@ -55,21 +140,19 @@ fn write_pair(
     if written { Ok(()) } else { Err(EFAULT) }
 }
 
-pub(super) fn clock_gettime(emu: &mut Emu, arch: Arch, layout: Timespec) {
-    let call = LinuxSyscall;
-    let [id, address, ..] = call.args_for(emu, arch);
+pub(super) fn clock_gettime(emu: &mut Emu, call: LinuxSyscall, layout: Timespec) {
+    let [id, address, ..] = call.args(emu);
     let result = stamp(emu, id as u32)
         .and_then(|t| write_pair(emu, address, t.as_secs(), t.subsec_nanos(), layout));
     log::trace!(
         "{} syscall clock_gettime({id}, {address:#x}): {result:?}",
         emu.pos
     );
-    call.set_return(emu, result.err().unwrap_or(0));
+    call.set_status(emu, result);
 }
 
-pub(super) fn gettimeofday(emu: &mut Emu, arch: Arch, layout: Timespec) {
-    let call = LinuxSyscall;
-    let [tv, tz, ..] = call.args_for(emu, arch);
+pub(super) fn gettimeofday(emu: &mut Emu, call: LinuxSyscall, layout: Timespec) {
+    let [tv, tz, ..] = call.args(emu);
     let t = emu.guest_unix_time();
     let mut value = if tv == 0 {
         Ok(())
@@ -86,5 +169,33 @@ pub(super) fn gettimeofday(emu: &mut Emu, arch: Arch, layout: Timespec) {
         "{} syscall gettimeofday({tv:#x}, {tz:#x}): {value:?}",
         emu.pos
     );
-    call.set_return(emu, value.err().unwrap_or(0));
+    call.set_status(emu, value);
+}
+
+pub(super) fn clock_getres(emu: &mut Emu, call: LinuxSyscall, layout: Timespec) {
+    let [id, address, ..] = call.args(emu);
+    let result = stamp(emu, id as u32).and_then(|_| {
+        if address == 0 {
+            return Ok(());
+        }
+        let resolution = match id as u32 {
+            CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => 1_000_000,
+            _ => 1,
+        };
+        write_pair(emu, address, 0, resolution, layout)
+    });
+    call.set_status(emu, result);
+}
+
+pub(super) fn time(emu: &mut Emu, call: LinuxSyscall) {
+    let [ptr, ..] = call.args(emu);
+    let seconds = emu.guest_unix_time().as_secs();
+    let result = if call.arch == Arch::X86 && seconds > i32::MAX as u64 {
+        EOVERFLOW
+    } else if ptr == 0 || call.write_word(emu, ptr, seconds) {
+        seconds
+    } else {
+        EFAULT
+    };
+    call.set_return(emu, result);
 }

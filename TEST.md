@@ -91,7 +91,7 @@ Use `cargo test --locked -p libmwemu --lib --features host-tests` followed by th
 
 ## Manual checks and other test tools
 
-- The ignored Windows ARM64 test needs ARM64 DLLs. The ignored Winver shellcode test provisions its own symbol cache. Linux x86-64 also has explicit checks for the host’s `/bin/ls` and the built emulator.
+- The ignored Windows ARM64 test needs ARM64 DLLs. The ignored Winver shellcode test provisions its own symbol cache. The Linux x86-64 tests for `/bin/ls` and the built emulator explicitly enable [host file access](docs/API.md#linux-and-macos-hooks).
 - Set `RS_HEADER_CORPUS_DIR` to an external PE/ELF corpus before running `cargo test --locked -p rs-header --test bulk_parse -- --ignored`.
 - Run `cargo bench -p libmwemu --bench lazy_flags` for flag timings. With prepared assets, `cargo bench-pe` measures a 20-million-instruction packed PE run. The [x86 instruction harness](crates/mwemu-x86-test/README.md) compares instruction results with a reference. Standalone fuzz targets live under `fuzz/`.
 - For the optional Rosetta check on Apple Silicon, rebuild the Python bindings after changing `libmwemu` (`maturin develop --release` in `crates/pymwemu` with its virtual environment active). From the workspace root, run `scripts/rosetta-difftest/run.sh`. Both sweeps must finish. Review their mismatch reports even if the script exits with status 0. The [Rosetta guide](scripts/rosetta-difftest/README.md) lists the known differences for `cmpxchg`, `adcx`/`adox` and 16-bit `shld`/`shrd` with counts above 16.
@@ -99,7 +99,9 @@ Use `cargo test --locked -p libmwemu --lib --features host-tests` followed by th
 
 On x86-64 Linux with glibc, run `cargo test --release --locked -p mwemu --test self_emulation -- --ignored`. Cargo builds the CLI and passes its path to the test. The emulator loads the CLI as an ELF guest with the host’s dynamic loader and libc. The test passes once the guest has executed at least 900,000 instructions, regardless of how the run ends.
 
-For a manual directory-listing trace on Linux, use `cargo run --release -p mwemu -- -f /bin/ls -6 --args=-l`. On Apple Silicon, use `--aarch64` in place of `-6`. For a MessageBox syscall trace, prepare the release fixture and run `cargo run --release -p mwemu -- -f test/exe64win_msgbox.bin -6 --syscall-mode --winver win11`.
+On x86-64 Linux, run `cargo test --release --locked -p libmwemu --lib elf64lin_real_ls -- --ignored` to check `/bin/ls` with the host loader and libraries. On Apple Silicon, use `cargo run --release -p mwemu -- -f /bin/ls --aarch64 --args=-l` for a directory-listing trace.
+
+For a MessageBox syscall trace, prepare the release fixture and run `cargo run --release -p mwemu -- -f test/exe64win_msgbox.bin -6 --syscall-mode --winver win11`.
 
 ## CI
 

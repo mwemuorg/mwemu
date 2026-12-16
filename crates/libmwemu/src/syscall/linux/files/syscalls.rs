@@ -9,22 +9,28 @@ use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::syscall::linux::constants::errors::*;
-use crate::syscall::linux::constants::io::{F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC};
+use crate::syscall::linux::constants::io::{O_CLOEXEC, O_WRONLY};
 use crate::syscall::linux::constants::syscalls::*;
-use crate::syscall::linux::{io, process};
+use crate::syscall::linux::{io, process, thread};
 
+use super::host;
 use super::proc_maps::proc_maps;
 use super::process::PendingExec;
-use super::{AT_FDCWD, LinuxFiles, MAX_IO, MAX_PATH, Node, O_ACCMODE, O_CLOEXEC, S_IFDIR, S_IFMT};
+use super::stat::Metadata;
+use super::{
+    AT_FDCWD, FileTable, LinuxFiles, MAX_IO, MAX_PATH, MAX_STORAGE, Node, O_ACCMODE, O_CREAT,
+    O_TRUNC, Resource, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
+};
 
-const AT_EMPTY_PATH: u64 = 0x1000;
-const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub(super) const AT_EMPTY_PATH: u64 = 0x1000;
+pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
 
 #[derive(Clone, Copy, Debug)]
-enum Op {
+pub(super) enum Op {
     Open,
     OpenAt,
+    Creat,
     Chdir,
     Getcwd,
     Symlink,
@@ -60,6 +66,8 @@ enum Op {
     Statx,
     Chmod,
     Fchmod,
+    FchmodAt,
+    FchmodAt2,
     Access,
     AccessAt,
     Exec,
@@ -69,129 +77,77 @@ enum Op {
 }
 
 fn operation(arch: Arch, nr: u64) -> Option<Op> {
-    Some(match arch {
-        Arch::X86 => match nr {
-            NR32_READ => Op::Read,
-            NR32_WRITE => Op::Write,
-            NR32_OPEN => Op::Open,
-            NR32_DUP => Op::Dup,
-            NR32_DUP2 => Op::Dup2,
-            NR32_DUP3 => Op::Dup3,
-            NR32_CLOSE => Op::Close,
-            NR32_UNLINK => Op::Unlink,
-            NR32_EXECVE => Op::Exec,
-            NR32_CHMOD => Op::Chmod,
-            NR32_LSEEK => Op::Seek,
-            NR32_ACCESS => Op::Access,
-            NR32_MKDIR => Op::Mkdir,
-            NR32_RMDIR => Op::Rmdir,
-            NR32_FCNTL => Op::Fcntl,
-            NR32_READLINK => Op::Readlink,
-            NR32_FTRUNCATE => Op::Truncate,
-            NR32_FCHMOD => Op::Fchmod,
-            NR32_STAT => Op::Stat,
-            NR32_FSTAT => Op::Fstat,
-            NR32_LLSEEK => Op::LongSeek,
-            NR32_READV => Op::Readv,
-            NR32_WRITEV => Op::Writev,
-            NR32_PREAD64 => Op::Pread,
-            NR32_FTRUNCATE64 => Op::Truncate64,
-            NR32_STAT64 => Op::Stat64,
-            NR32_FSTAT64 => Op::Fstat64,
-            NR32_GETDENTS64 => Op::GetDents,
-            NR32_FCNTL64 => Op::Fcntl,
-            NR32_CHDIR => Op::Chdir,
-            NR32_GETCWD => Op::Getcwd,
-            NR32_SYMLINK => Op::Symlink,
-            NR32_SYMLINKAT => Op::SymlinkAt,
-            NR32_LSTAT => Op::Lstat,
-            NR32_LSTAT64 => Op::Lstat64,
-            NR32_OPENAT => Op::OpenAt,
-            NR32_MKDIRAT => Op::MkdirAt,
-            NR32_NEWFSTATAT => Op::FstatAt,
-            NR32_UNLINKAT => Op::UnlinkAt,
-            NR32_READLINKAT => Op::ReadlinkAt,
-            NR32_FACCESSAT => Op::AccessAt,
-            NR32_MEMFD_CREATE => Op::Memfd,
-            NR32_EXECVEAT => Op::ExecAt,
-            NR32_STATX => Op::Statx,
-            _ => return None,
-        },
-        Arch::X86_64 => match nr {
-            NR64_READ => Op::Read,
-            NR64_WRITE => Op::Write,
-            NR64_OPEN => Op::Open,
-            NR64_DUP => Op::Dup,
-            NR64_DUP2 => Op::Dup2,
-            NR64_DUP3 => Op::Dup3,
-            NR64_CLOSE => Op::Close,
-            NR64_STAT => Op::Stat,
-            NR64_FSTAT => Op::Fstat,
-            NR64_LSEEK => Op::Seek,
-            NR64_PREAD64 => Op::Pread,
-            NR64_READV => Op::Readv,
-            NR64_WRITEV => Op::Writev,
-            NR64_ACCESS => Op::Access,
-            NR64_EXECVE => Op::Exec,
-            NR64_FCNTL => Op::Fcntl,
-            NR64_FTRUNCATE => Op::Truncate,
-            NR64_MKDIR => Op::Mkdir,
-            NR64_RMDIR => Op::Rmdir,
-            NR64_UNLINK => Op::Unlink,
-            NR64_READLINK => Op::Readlink,
-            NR64_CHMOD => Op::Chmod,
-            NR64_FCHMOD => Op::Fchmod,
-            NR64_GETDENTS64 => Op::GetDents,
-            NR64_CHDIR => Op::Chdir,
-            NR64_GETCWD => Op::Getcwd,
-            NR64_SYMLINK => Op::Symlink,
-            NR64_SYMLINKAT => Op::SymlinkAt,
-            NR64_LSTAT => Op::Lstat,
-            NR64_OPENAT => Op::OpenAt,
-            NR64_MKDIRAT => Op::MkdirAt,
-            NR64_NEWFSTATAT => Op::FstatAt,
-            NR64_UNLINKAT => Op::UnlinkAt,
-            NR64_READLINKAT => Op::ReadlinkAt,
-            NR64_FACCESSAT => Op::AccessAt,
-            NR64_MEMFD_CREATE => Op::Memfd,
-            NR64_EXECVEAT => Op::ExecAt,
-            NR64_STATX => Op::Statx,
-            _ => return None,
-        },
-        Arch::Aarch64 => match nr {
-            NRA64_FCNTL => Op::Fcntl,
-            NRA64_MKDIRAT => Op::MkdirAt,
-            NRA64_UNLINKAT => Op::UnlinkAt,
-            NRA64_FTRUNCATE => Op::Truncate,
-            NRA64_FACCESSAT => Op::AccessAt,
-            NRA64_FCHMOD => Op::Fchmod,
-            NRA64_CHDIR => Op::Chdir,
-            NRA64_GETCWD => Op::Getcwd,
-            NRA64_SYMLINKAT => Op::SymlinkAt,
-            NRA64_OPENAT => Op::OpenAt,
-            NRA64_DUP => Op::Dup,
-            NRA64_DUP3 => Op::Dup3,
-            NRA64_CLOSE => Op::Close,
-            NRA64_GETDENTS64 => Op::GetDents,
-            NRA64_LSEEK => Op::Seek,
-            NRA64_READ => Op::Read,
-            NRA64_WRITE => Op::Write,
-            NRA64_READV => Op::Readv,
-            NRA64_WRITEV => Op::Writev,
-            NRA64_PREAD64 => Op::Pread,
-            NRA64_READLINKAT => Op::ReadlinkAt,
-            NRA64_NEWFSTATAT => Op::FstatAt,
-            NRA64_FSTAT => Op::Fstat,
-            NRA64_EXECVE => Op::Exec,
-            NRA64_MEMFD_CREATE => Op::Memfd,
-            NRA64_EXECVEAT => Op::ExecAt,
-            NRA64_STATX => Op::Statx,
-            _ => return None,
-        },
+    use Arch::{Aarch64, X86, X86_64};
+    Some(match (arch, nr) {
+        (X86, NR32_READ) | (X86_64, NR64_READ) | (Aarch64, NRA64_READ) => Op::Read,
+        (X86, NR32_WRITE) | (X86_64, NR64_WRITE) | (Aarch64, NRA64_WRITE) => Op::Write,
+        (X86, NR32_CREAT) | (X86_64, NR64_CREAT) => Op::Creat,
+        (X86, NR32_OPEN) | (X86_64, NR64_OPEN) => Op::Open,
+        (X86, NR32_DUP) | (X86_64, NR64_DUP) | (Aarch64, NRA64_DUP) => Op::Dup,
+        (X86, NR32_DUP2) | (X86_64, NR64_DUP2) => Op::Dup2,
+        (X86, NR32_DUP3) | (X86_64, NR64_DUP3) | (Aarch64, NRA64_DUP3) => Op::Dup3,
+        (X86, NR32_CLOSE) | (X86_64, NR64_CLOSE) | (Aarch64, NRA64_CLOSE) => Op::Close,
+        (X86, NR32_UNLINK) | (X86_64, NR64_UNLINK) => Op::Unlink,
+        (X86, NR32_EXECVE) | (X86_64, NR64_EXECVE) | (Aarch64, NRA64_EXECVE) => Op::Exec,
+        (X86, NR32_CHMOD) | (X86_64, NR64_CHMOD) => Op::Chmod,
+        (X86, NR32_LSEEK) | (X86_64, NR64_LSEEK) | (Aarch64, NRA64_LSEEK) => Op::Seek,
+        (X86, NR32_ACCESS) | (X86_64, NR64_ACCESS) => Op::Access,
+        (X86, NR32_MKDIR) | (X86_64, NR64_MKDIR) => Op::Mkdir,
+        (X86, NR32_RMDIR) | (X86_64, NR64_RMDIR) => Op::Rmdir,
+        (X86, NR32_FCNTL) | (X86, NR32_FCNTL64) | (X86_64, NR64_FCNTL) | (Aarch64, NRA64_FCNTL) => {
+            Op::Fcntl
+        }
+        (X86, NR32_READLINK) | (X86_64, NR64_READLINK) => Op::Readlink,
+        (X86, NR32_FTRUNCATE) | (X86_64, NR64_FTRUNCATE) | (Aarch64, NRA64_FTRUNCATE) => {
+            Op::Truncate
+        }
+        (X86, NR32_FCHMOD) | (X86_64, NR64_FCHMOD) | (Aarch64, NRA64_FCHMOD) => Op::Fchmod,
+        (X86, NR32_FCHMODAT) | (X86_64, NR64_FCHMODAT) | (Aarch64, NRA64_FCHMODAT) => Op::FchmodAt,
+        (X86, NR32_FCHMODAT2) | (X86_64, NR64_FCHMODAT2) | (Aarch64, NRA64_FCHMODAT2) => {
+            Op::FchmodAt2
+        }
+        (X86, NR32_STAT) | (X86_64, NR64_STAT) => Op::Stat,
+        (X86, NR32_FSTAT) | (X86_64, NR64_FSTAT) | (Aarch64, NRA64_FSTAT) => Op::Fstat,
+        (X86, NR32_LLSEEK) => Op::LongSeek,
+        (X86, NR32_READV) | (X86_64, NR64_READV) | (Aarch64, NRA64_READV) => Op::Readv,
+        (X86, NR32_WRITEV) | (X86_64, NR64_WRITEV) | (Aarch64, NRA64_WRITEV) => Op::Writev,
+        (X86, NR32_PREAD64) | (X86_64, NR64_PREAD64) | (Aarch64, NRA64_PREAD64) => Op::Pread,
+        (X86, NR32_FTRUNCATE64) => Op::Truncate64,
+        (X86, NR32_STAT64) => Op::Stat64,
+        (X86, NR32_FSTAT64) => Op::Fstat64,
+        (X86, NR32_GETDENTS64) | (X86_64, NR64_GETDENTS64) | (Aarch64, NRA64_GETDENTS64) => {
+            Op::GetDents
+        }
+        (X86, NR32_CHDIR) | (X86_64, NR64_CHDIR) | (Aarch64, NRA64_CHDIR) => Op::Chdir,
+        (X86, NR32_GETCWD) | (X86_64, NR64_GETCWD) | (Aarch64, NRA64_GETCWD) => Op::Getcwd,
+        (X86, NR32_SYMLINK) | (X86_64, NR64_SYMLINK) => Op::Symlink,
+        (X86, NR32_SYMLINKAT) | (X86_64, NR64_SYMLINKAT) | (Aarch64, NRA64_SYMLINKAT) => {
+            Op::SymlinkAt
+        }
+        (X86, NR32_LSTAT) | (X86_64, NR64_LSTAT) => Op::Lstat,
+        (X86, NR32_LSTAT64) => Op::Lstat64,
+        (X86, NR32_OPENAT) | (X86_64, NR64_OPENAT) | (Aarch64, NRA64_OPENAT) => Op::OpenAt,
+        (X86, NR32_MKDIRAT) | (X86_64, NR64_MKDIRAT) | (Aarch64, NRA64_MKDIRAT) => Op::MkdirAt,
+        (X86, NR32_NEWFSTATAT) | (X86_64, NR64_NEWFSTATAT) | (Aarch64, NRA64_NEWFSTATAT) => {
+            Op::FstatAt
+        }
+        (X86, NR32_UNLINKAT) | (X86_64, NR64_UNLINKAT) | (Aarch64, NRA64_UNLINKAT) => Op::UnlinkAt,
+        (X86, NR32_READLINKAT) | (X86_64, NR64_READLINKAT) | (Aarch64, NRA64_READLINKAT) => {
+            Op::ReadlinkAt
+        }
+        (X86, NR32_FACCESSAT) | (X86_64, NR64_FACCESSAT) | (Aarch64, NRA64_FACCESSAT) => {
+            Op::AccessAt
+        }
+        (X86, NR32_MEMFD_CREATE) | (X86_64, NR64_MEMFD_CREATE) | (Aarch64, NRA64_MEMFD_CREATE) => {
+            Op::Memfd
+        }
+        (X86, NR32_EXECVEAT) | (X86_64, NR64_EXECVEAT) | (Aarch64, NRA64_EXECVEAT) => Op::ExecAt,
+        (X86, NR32_STATX) | (X86_64, NR64_STATX) | (Aarch64, NRA64_STATX) => Op::Statx,
+        _ => return None,
     })
 }
 
-fn text(emu: &Emu, ptr: u64) -> Result<String, u64> {
+pub(super) fn text(emu: &Emu, ptr: u64) -> Result<String, u64> {
     if ptr == 0 {
         return Err(EFAULT);
     }
@@ -207,7 +163,7 @@ fn text(emu: &Emu, ptr: u64) -> Result<String, u64> {
     Err(ENAMETOOLONG)
 }
 
-fn put(emu: &mut Emu, address: u64, bytes: &[u8]) -> Result<u64, u64> {
+pub(super) fn put(emu: &mut Emu, address: u64, bytes: &[u8]) -> Result<u64, u64> {
     if !bytes.is_empty()
         && (!emu
             .maps
@@ -281,7 +237,7 @@ fn exec_args(emu: &Emu, arch: Arch, address: u64) -> Result<Vec<String>, u64> {
     Err(E2BIG)
 }
 
-fn split_offset(low: u64, high: u64) -> u64 {
+pub(super) fn split_offset(low: u64, high: u64) -> u64 {
     ((high as u32 as u64) << 32) | (low as u32 as u64)
 }
 
@@ -295,13 +251,13 @@ fn transfer(
     offset: Option<u64>,
 ) -> Result<u64, u64> {
     let flags = fs.open.get(&fd).ok_or(EBADF)?.flags & O_ACCMODE;
-    if (read && flags == super::O_WRONLY) || (!read && flags == 0) {
+    if (read && flags == O_WRONLY as u32) || (!read && flags == 0) {
         return Err(EBADF);
     }
     let mut total = 0u64;
     for &(address, size) in buffers {
         let mut done = 0;
-        let available = size.min(super::MAX_STORAGE as u64 - total);
+        let available = size.min(MAX_STORAGE as u64 - total);
         while done < available {
             let count = (available - done).min(MAX_IO as u64) as usize;
             let result = (|| {
@@ -359,6 +315,21 @@ fn transfer(
     Ok(total)
 }
 
+pub(super) fn dirent(record: &mut Vec<u8>, inode: u64, cookie: u64, kind: u8, name: &[u8]) {
+    const RECORD_ALIGNMENT: usize = 8;
+    record.clear();
+    record.extend_from_slice(&inode.to_le_bytes());
+    record.extend_from_slice(&cookie.to_le_bytes());
+    let length_offset = record.len();
+    record.extend_from_slice(&0u16.to_le_bytes());
+    record.push(kind);
+    record.extend_from_slice(name);
+    let len = (record.len() + 1).next_multiple_of(RECORD_ALIGNMENT);
+    record.resize(len, 0);
+    record[length_offset..length_offset + size_of::<u16>()]
+        .copy_from_slice(&(len as u16).to_le_bytes());
+}
+
 fn getdents64(
     fs: &mut LinuxFiles,
     emu: &mut Emu,
@@ -366,8 +337,6 @@ fn getdents64(
     address: u64,
     count: u32,
 ) -> Result<u64, u64> {
-    const NAME_OFFSET: usize = 19;
-    const RECORD_ALIGNMENT: usize = 8;
     const S_DT_SHIFT: u32 = 12;
 
     let file = *fs.open.get(&fd).ok_or(EBADF)?;
@@ -406,20 +375,15 @@ fn getdents64(
         .chain(children)
         .filter(|entry| entry.0 >= file.offset)
     {
-        let length = (NAME_OFFSET + name.len() + 1).next_multiple_of(RECORD_ALIGNMENT);
+        let kind = ((mode & S_IFMT) >> S_DT_SHIFT) as u8;
+        dirent(&mut record, inode, cookie + 1, kind, name.as_bytes());
+        let length = record.len();
         if length as u64 > count as u64 - written {
             if written == 0 {
                 return Err(EINVAL);
             }
             break;
         }
-        record.clear();
-        record.extend_from_slice(&inode.to_le_bytes());
-        record.extend_from_slice(&(cookie + 1).to_le_bytes());
-        record.extend_from_slice(&(length as u16).to_le_bytes());
-        record.push(((mode & S_IFMT) >> S_DT_SHIFT) as u8);
-        record.extend_from_slice(name.as_bytes());
-        record.resize(length, 0);
         let copied = address
             .checked_add(written)
             .ok_or(EFAULT)
@@ -435,63 +399,6 @@ fn getdents64(
     }
     fs.open.get_mut(&fd).ok_or(EBADF)?.offset = cursor;
     Ok(written)
-}
-
-fn stat(
-    emu: &mut Emu,
-    arch: Arch,
-    node: &Node,
-    inode: u64,
-    address: u64,
-    large: bool,
-) -> Result<u64, u64> {
-    let size = node.bytes.len() as u64;
-    let mut bytes = [0u8; 144];
-    let len = match arch {
-        Arch::X86_64 => {
-            bytes[0..8].copy_from_slice(&1u64.to_le_bytes());
-            bytes[8..16].copy_from_slice(&inode.to_le_bytes());
-            bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
-            bytes[24..28].copy_from_slice(&node.mode.to_le_bytes());
-            bytes[48..56].copy_from_slice(&size.to_le_bytes());
-            bytes[56..64].copy_from_slice(&4096u64.to_le_bytes());
-            bytes[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
-            144
-        }
-        Arch::Aarch64 => {
-            bytes[0..8].copy_from_slice(&1u64.to_le_bytes());
-            bytes[8..16].copy_from_slice(&inode.to_le_bytes());
-            bytes[16..20].copy_from_slice(&node.mode.to_le_bytes());
-            bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-            bytes[48..56].copy_from_slice(&size.to_le_bytes());
-            bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
-            bytes[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
-            128
-        }
-        Arch::X86 if large => {
-            bytes[0..8].copy_from_slice(&1u64.to_le_bytes());
-            bytes[12..16].copy_from_slice(&(inode as u32).to_le_bytes());
-            bytes[16..20].copy_from_slice(&node.mode.to_le_bytes());
-            bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-            bytes[44..52].copy_from_slice(&size.to_le_bytes());
-            bytes[52..56].copy_from_slice(&4096u32.to_le_bytes());
-            bytes[56..64].copy_from_slice(&size.div_ceil(512).to_le_bytes());
-            bytes[88..96].copy_from_slice(&inode.to_le_bytes());
-            96
-        }
-        Arch::X86 => {
-            bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
-            bytes[4..8].copy_from_slice(&(inode as u32).to_le_bytes());
-            bytes[8..10].copy_from_slice(&(node.mode as u16).to_le_bytes());
-            bytes[10..12].copy_from_slice(&1u16.to_le_bytes());
-            bytes[20..24].copy_from_slice(&(size as u32).to_le_bytes());
-            bytes[24..28].copy_from_slice(&4096u32.to_le_bytes());
-            bytes[28..32].copy_from_slice(&(size.div_ceil(512) as u32).to_le_bytes());
-            64
-        }
-    };
-    put(emu, address, &bytes[..len])?;
-    Ok(0)
 }
 
 fn handle(
@@ -532,17 +439,19 @@ fn handle(
             if target.is_empty() {
                 return Err(ENOENT);
             }
-            if target.len() > super::MAX_STORAGE - fs.allocated {
+            if target.len() > MAX_STORAGE - fs.allocated {
                 return Err(ENOSPC);
             }
-            let id = fs.create(link, super::S_IFLNK | 0o777, true)?;
+            let id = fs.create(link, S_IFLNK | 0o777, true)?;
             let node = fs.nodes.get_mut(&id).ok_or(ENOENT)?;
             fs.allocated += target.len();
             node.bytes = target.into_bytes();
             Ok(0)
         }
-        Op::Open | Op::OpenAt => {
-            let (dir, path, flags, mode) = if matches!(op, Op::Open) {
+        Op::Open | Op::OpenAt | Op::Creat => {
+            let (dir, path, flags, mode) = if matches!(op, Op::Creat) {
+                (AT_FDCWD, a, (O_CREAT | O_TRUNC) as u64 | O_WRONLY, b)
+            } else if matches!(op, Op::Open) {
                 (AT_FDCWD, a, b, c)
             } else {
                 (a as i32, b, c, d)
@@ -552,7 +461,7 @@ fn handle(
             if path == "/proc/self/maps" {
                 return fs.proc_snapshot(path, proc_maps(emu, fs), flags as u32);
             }
-            fs.open_path(path, flags as u32, mode as u32)
+            fs.open_path(arch, path, flags as u32, mode as u32)
         }
         Op::Read | Op::Pread | Op::Write => {
             let offset = if matches!(op, Op::Pread) {
@@ -581,13 +490,12 @@ fn handle(
             let buffers = io::read_iovecs(emu, arch, b, c)?;
             transfer(fs, emu, arch, fd, &buffers, matches!(op, Op::Readv), None)
         }
-        Op::Dup => fs.duplicate(fd, None, false),
-        Op::Dup2 => fs.duplicate(fd, Some(b as u32), false),
-        Op::Dup3 => {
-            if fd == b as u32 || c & !(O_CLOEXEC as u64) != 0 {
-                return Err(EINVAL);
+        Op::Dup | Op::Dup2 | Op::Dup3 => {
+            let (new_fd, replaced) = duplicate(&mut fs.open, op, fd, b as u32, c)?;
+            if let Some(inode) = replaced {
+                fs.release(inode);
             }
-            fs.duplicate(fd, Some(b as u32), c != 0)
+            Ok(new_fd as u64)
         }
         Op::Close => fs.close(fd),
         Op::Seek => fs.seek(
@@ -661,17 +569,12 @@ fn handle(
         }
         Op::Fstat | Op::Fstat64 => {
             let f = fs.open.get(&fd).ok_or(EBADF)?;
-            stat(
-                emu,
-                arch,
-                fs.node(fd)?,
-                f.inode,
-                b,
-                matches!(op, Op::Fstat64),
-            )
+            Metadata::node(f.inode, fs.node(fd)?).write(emu, arch, b, matches!(op, Op::Fstat64))
         }
-        Op::Stat | Op::Stat64 | Op::Lstat | Op::Lstat64 | Op::FstatAt => {
-            let (dir, path, buf, flags) = if matches!(op, Op::FstatAt) {
+        Op::Stat | Op::Stat64 | Op::Lstat | Op::Lstat64 | Op::FstatAt | Op::Statx => {
+            let (dir, path, buf, flags) = if matches!(op, Op::Statx) {
+                (a as i32, b, e, c)
+            } else if matches!(op, Op::FstatAt) {
                 (a as i32, b, c, d)
             } else {
                 (AT_FDCWD, a, b, 0)
@@ -687,26 +590,45 @@ fn handle(
                     fs.lookup(&path)?
                 }
             };
-            stat(
-                emu,
-                arch,
-                fs.nodes.get(&inode).ok_or(ENOENT)?,
-                inode,
-                buf,
-                !matches!(op, Op::Stat | Op::Lstat),
-            )
-        }
-        Op::Chmod | Op::Fchmod => {
-            let inode = if matches!(op, Op::Fchmod) {
-                fs.open.get(&fd).ok_or(EBADF)?.inode
+            let info = Metadata::node(inode, fs.nodes.get(&inode).ok_or(ENOENT)?);
+            if matches!(op, Op::Statx) {
+                info.write_statx(emu, buf)
             } else {
-                fs.lookup(&fs.path(AT_FDCWD, &text(emu, a)?)?)?
+                info.write(emu, arch, buf, !matches!(op, Op::Stat | Op::Lstat))
+            }
+        }
+        Op::Chmod | Op::Fchmod | Op::FchmodAt | Op::FchmodAt2 => {
+            let (inode, mode) = match op {
+                Op::Fchmod => (fs.open.get(&fd).ok_or(EBADF)?.inode, b),
+                Op::Chmod => (fs.lookup(&fs.path(AT_FDCWD, &text(emu, a)?)?)?, b),
+                _ => {
+                    let flags = if matches!(op, Op::FchmodAt2) { d } else { 0 };
+                    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                        return Err(EINVAL);
+                    }
+                    let name = text(emu, b)?;
+                    let inode = if name.is_empty() && flags & AT_EMPTY_PATH != 0 {
+                        fs.open.get(&fd).ok_or(EBADF)?.inode
+                    } else {
+                        let path = fs.path(a as i32, &name)?;
+                        if flags & AT_SYMLINK_NOFOLLOW == 0 {
+                            fs.lookup(&path)?
+                        } else {
+                            fs.lookup_raw(&path)?
+                        }
+                    };
+                    (inode, c)
+                }
             };
-            let n = fs.nodes.get_mut(&inode).ok_or(ENOENT)?;
-            if !n.output {
+            let node = fs.nodes.get_mut(&inode).ok_or(ENOENT)?;
+            if node.mode & S_IFMT == S_IFLNK {
+                return Err(EOPNOTSUPP);
+            }
+            if !node.output {
                 return Err(EROFS);
             }
-            n.mode = (n.mode & !0o7777) | (b as u32 & 0o7777);
+            const MODE_BITS: u32 = 0o7777;
+            node.mode = (node.mode & !MODE_BITS) | (mode as u32 & MODE_BITS);
             Ok(0)
         }
         Op::Access | Op::AccessAt => {
@@ -730,18 +652,7 @@ fn handle(
             }
             Ok(0)
         }
-        Op::Fcntl => match b as u32 {
-            F_GETFD => Ok(if fs.open.close_on_exec(fd)? {
-                FD_CLOEXEC
-            } else {
-                0
-            }),
-            F_SETFD => fs.open.set_close_on_exec(fd, c & FD_CLOEXEC != 0),
-            F_GETFL => {
-                Ok((fs.open.get(&fd).ok_or(EBADF)?.flags & (O_ACCMODE | super::O_APPEND)) as u64)
-            }
-            _ => Err(ENOSYS),
-        },
+        Op::Fcntl => fs.open.fcntl(fd, b as u32, c),
         Op::Exec | Op::ExecAt => {
             let (dir, ptr, argv, envp, flags) = if matches!(op, Op::Exec) {
                 (AT_FDCWD, a, b, c, 0)
@@ -766,62 +677,139 @@ fn handle(
                 fs.lookup(&path)?
             };
             let node = fs.nodes.get(&inode).ok_or(ENOENT)?;
-            if node.mode & super::S_IFMT != super::S_IFREG || node.mode & 0o111 == 0 {
+            if node.mode & S_IFMT != S_IFREG || node.mode & 0o111 == 0 {
                 return Err(EACCES);
             }
             let argv = exec_args(emu, arch, argv)?;
             let envp = exec_args(emu, arch, envp)?;
             let elf = Elf::parse(&node.bytes).map_err(|_| ENOEXEC)?;
             validate_exec_image(arch, &elf, node.bytes.len())?;
-            if arch.is_x86() {
-                let filename =
-                    if !matches!(op, Op::ExecAt) || dir == AT_FDCWD || path.starts_with('/') {
-                        path
-                    } else if path.is_empty() {
-                        format!("/dev/fd/{dir}")
-                    } else {
-                        format!("/dev/fd/{dir}/{path}")
-                    };
-                fs.pending_exec = Some(PendingExec {
-                    inode,
-                    filename,
-                    argv,
-                    envp,
-                });
-                return Ok(0);
-            }
-            if node.output {
-                fs.record_exec(inode);
-                fs.exec_handoff = true;
-                emu.stop();
-            }
-            Err(ENOSYS)
+            let filename = if !matches!(op, Op::ExecAt) || dir == AT_FDCWD || path.starts_with('/')
+            {
+                path
+            } else if path.is_empty() {
+                format!("/dev/fd/{dir}")
+            } else {
+                format!("/dev/fd/{dir}/{path}")
+            };
+            fs.pending_exec = Some(PendingExec {
+                inode,
+                filename,
+                argv,
+                envp,
+            });
+            Ok(0)
         }
         Op::GetDents => getdents64(fs, emu, fd, b, c as u32),
-        Op::Statx => Err(ENOSYS),
     }
 }
 
-pub(crate) fn dispatch(emu: &mut Emu, arch: Arch, nr: u64) -> bool {
-    if emu.linux_files.is_none() {
-        return false;
+fn duplicate(
+    table: &mut FileTable,
+    op: Op,
+    source: u32,
+    target: u32,
+    flags: u64,
+) -> Result<(u32, Option<u64>), u64> {
+    let dup3 = matches!(op, Op::Dup3);
+    if dup3 && (source == target || flags & !(O_CLOEXEC as u64) != 0) {
+        return Err(EINVAL);
     }
-    let Some(op) = operation(arch, nr) else {
+    table.duplicate(
+        source,
+        (!matches!(op, Op::Dup)).then_some(target),
+        dup3 && flags != 0,
+    )
+}
+
+fn fallback(emu: &mut Emu, call: LinuxSyscall, op: Op, args: [u64; 6]) -> bool {
+    let [a, b, ..] = args;
+    if emu.uses_linux_host_files()
+        && let Some(result) = host::handle(emu, call, op, args)
+    {
+        call.set_return(emu, result);
+        return true;
+    }
+    match op {
+        Op::Read => io::read(emu, call),
+        Op::Write => io::write(emu, call),
+        Op::Readv => io::readv(emu, call),
+        Op::Writev => io::writev(emu, call),
+        Op::Seek => io::lseek(emu, call),
+        Op::Close => io::close(emu, call),
+        Op::Fcntl => io::fcntl(emu, call),
+        Op::Open
+        | Op::OpenAt
+        | Op::Stat
+        | Op::Stat64
+        | Op::Lstat
+        | Op::Lstat64
+        | Op::FstatAt
+        | Op::Statx
+        | Op::Access
+        | Op::AccessAt
+        | Op::Readlink
+        | Op::ReadlinkAt => {
+            let path = if matches!(
+                op,
+                Op::OpenAt | Op::FstatAt | Op::Statx | Op::AccessAt | Op::ReadlinkAt
+            ) {
+                b
+            } else {
+                a
+            };
+            call.set_return(emu, text(emu, path).err().unwrap_or(ENOENT));
+        }
+        Op::Pread | Op::GetDents => {
+            let errno = match emu.linux_fds().resource(a as u32) {
+                None | Some(Resource::Host { .. }) => EBADF,
+                Some(_) if matches!(op, Op::Pread) => ESPIPE,
+                Some(_) => ENOTDIR,
+            };
+            call.set_return(emu, errno);
+        }
+        Op::Exec if thread::vfork_parent(emu).is_some() => {
+            // Without a guest filesystem there is no replacement image to run.
+            log::info!("linux vfork execve path={:?}", text(emu, a));
+            thread::retire_current_thread(emu, 0);
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub(crate) fn dispatch(emu: &mut Emu, call: LinuxSyscall, nr: u64) -> bool {
+    let Some(op) = operation(call.arch, nr) else {
         return false;
     };
-    let args = LinuxSyscall.args_for(emu, arch);
-    let Some(result) = emulate(emu, arch, op, args) else {
-        return false;
+    let mut args = call.args(emu);
+    // An empty fstatat path addresses the descriptor, including pipes and sockets.
+    let op = if matches!(op, Op::FstatAt)
+        && args[3] & AT_EMPTY_PATH != 0
+        && args[0] as i32 != AT_FDCWD
+        && (args[1] == 0 || emu.maps.read_byte(args[1]) == Some(0))
+    {
+        args[1] = args[2];
+        if call.arch == Arch::X86 {
+            Op::Fstat64
+        } else {
+            Op::Fstat
+        }
+    } else {
+        op
+    };
+    let Some(result) = emulate(emu, call.arch, op, args) else {
+        return fallback(emu, call, op, args);
     };
     if result == 0 && matches!(op, Op::Exec | Op::ExecAt) {
         if let Err(errno) = process::exec_image(emu) {
             if let Some(files) = &mut emu.linux_files {
                 files.pending_exec = None;
             }
-            LinuxSyscall.set_return(emu, errno);
+            call.set_return(emu, errno);
         }
     } else {
-        LinuxSyscall.set_return(emu, result);
+        call.set_return(emu, result);
     }
     true
 }
@@ -859,20 +847,48 @@ pub(crate) fn close(emu: &mut Emu, fd: u32) -> Option<u64> {
 
 fn emulate(emu: &mut Emu, arch: Arch, op: Op, args: [u64; 6]) -> Option<u64> {
     let fd = args[0] as u32;
-    let files = emu.linux_files.as_mut()?;
-    if files.external.contains(&fd) {
-        if matches!(op, Op::GetDents) {
-            return Some(ENOTDIR);
+    if matches!(op, Op::Fstat | Op::Fstat64) {
+        let mode = match emu.linux_fds().resource(fd) {
+            None => return Some(EBADF),
+            Some(Resource::Node(_)) => None,
+            // The host adapter reads metadata only when enabled.
+            Some(Resource::Host { .. }) if emu.uses_linux_host_files() => {
+                return None;
+            }
+            Some(Resource::Host { .. }) => return Some(EBADF),
+            Some(Resource::Stream(_)) => Some(S_IFCHR),
+            Some(Resource::PipeReader { .. } | Resource::PipeWriter { .. }) => Some(S_IFIFO),
+            Some(Resource::Socket { .. }) => Some(S_IFSOCK),
+            Some(Resource::Event { .. } | Resource::Epoll) => Some(0),
+        };
+        if let Some(mode) = mode {
+            let Some(inode) = emu.linux_fds().description_id(fd) else {
+                return Some(EBADF);
+            };
+            return Some(
+                Metadata::descriptor(inode, mode, 0)
+                    .write(emu, arch, args[1], matches!(op, Op::Fstat64))
+                    .unwrap_or_else(|errno| errno),
+            );
         }
-        if matches!(op, Op::Close) {
-            return Some(files.close_external(fd));
-        }
-        if matches!(
-            op,
-            Op::Read | Op::Write | Op::Readv | Op::Writev | Op::Fcntl
-        ) && io::is_modeled_descriptor(fd)
-        {
-            return None;
+    }
+    if emu.linux_files.is_none() {
+        return match op {
+            Op::Dup | Op::Dup2 | Op::Dup3 => Some(
+                duplicate(emu.linux_fds_mut(), op, fd, args[1] as u32, args[2])
+                    .map_or_else(|e| e, |(fd, _)| fd as u64),
+            ),
+            _ => None,
+        };
+    }
+    if let Some(resource) = emu.linux_fds().resource(fd)
+        && !matches!(resource, Resource::Node(_))
+    {
+        match op {
+            Op::GetDents => return Some(ENOTDIR),
+            Op::Seek | Op::LongSeek => return Some(ESPIPE),
+            Op::Read | Op::Write | Op::Readv | Op::Writev => return None,
+            _ => {}
         }
     }
     let mut fs = emu.linux_files.take()?;
