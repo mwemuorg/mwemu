@@ -39,3 +39,4 @@ pub const ELOOP: u64 = -40i64 as u64;
 pub const EOVERFLOW: u64 = -75i64 as u64;
 pub const ENOTSOCK: u64 = -88i64 as u64; /* Socket operation on non-socket */
 pub const EOPNOTSUPP: u64 = -95i64 as u64;
+pub const ENOTCONN: u64 = -107i64 as u64;

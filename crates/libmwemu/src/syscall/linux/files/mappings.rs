@@ -1,11 +1,13 @@
 //! VFS nodes retain their logical length. Shared views cover whole guest pages.
+
 use std::collections::BTreeSet;
 
 use crate::maps::Maps;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::syscall::linux::constants::errors::{EACCES, EBADF, EFBIG, EISDIR, ENOMEM};
 
-use super::{LinuxFiles, MAX_STORAGE, Node, O_ACCMODE, O_RDWR, O_WRONLY};
+use super::{LinuxFiles, MAX_STORAGE, Node, O_ACCMODE};
+use crate::syscall::linux::constants::io::{O_RDWR, O_WRONLY};
 
 impl Node {
     fn mapping_parts(&self, offset: usize, count: usize) -> (&[u8], &[u8]) {
@@ -27,7 +29,7 @@ impl LinuxFiles {
         size: usize,
     ) -> Result<Vec<u8>, u64> {
         let file = self.open.get(&fd).ok_or(EBADF)?;
-        if file.flags & O_ACCMODE == O_WRONLY {
+        if file.flags & O_ACCMODE == O_WRONLY as u32 {
             return Err(EACCES);
         }
         let node = self.nodes.get(&file.inode).ok_or(EBADF)?;
@@ -47,7 +49,9 @@ impl LinuxFiles {
         write: bool,
     ) -> Result<u64, u64> {
         let file = self.open.get(&fd).ok_or(EBADF)?;
-        if file.flags & O_ACCMODE == O_WRONLY || (write && file.flags & O_ACCMODE != O_RDWR) {
+        if file.flags & O_ACCMODE == O_WRONLY as u32
+            || (write && file.flags & O_ACCMODE != O_RDWR as u32)
+        {
             return Err(EACCES);
         }
         let inode = file.inode;

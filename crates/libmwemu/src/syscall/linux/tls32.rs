@@ -1,5 +1,4 @@
 use crate::api::abi::unix::LinuxSyscall;
-use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::syscall::linux::constants::errors::{EFAULT, EINVAL, ESRCH};
 use iced_x86::Register;
@@ -83,11 +82,10 @@ impl Tls32 {
     }
 }
 
-pub(super) fn thread_area(emu: &mut Emu, get: bool) {
-    let call = LinuxSyscall;
-    let [address, ..] = call.args_for(emu, Arch::X86);
+pub(super) fn thread_area(emu: &mut Emu, call: LinuxSyscall, get: bool) {
+    let [address, ..] = call.args(emu);
     let result = access_descriptor(emu, address, get);
-    call.set_return(emu, result.unwrap_or_else(|errno| errno));
+    call.set_result(emu, result);
 }
 
 fn access_descriptor(emu: &mut Emu, address: u64, get: bool) -> Result<u64, u64> {
@@ -121,6 +119,39 @@ fn access_descriptor(emu: &mut Emu, address: u64, get: bool) -> Result<u64, u64>
             .then_some(0)
             .ok_or(EFAULT);
     }
+    let (index, descriptor) = read_descriptor(emu, address, entry)?;
+    if entry == u32::MAX
+        && !emu
+            .maps
+            .write_dword(address, FIRST_TLS_ENTRY + index as u32)
+    {
+        return Err(EFAULT);
+    }
+    emu.current_thread_mut().linux_tls32.entries[index] = descriptor;
+    Ok(0)
+}
+
+pub(super) fn clone_tls(emu: &Emu, address: u64) -> Result<Tls32, u64> {
+    let entry = emu.maps.read_dword(address).ok_or(EFAULT)?;
+    if entry == u32::MAX {
+        return Err(EINVAL);
+    }
+    let (index, descriptor) = read_descriptor(emu, address, entry)?;
+    let mut tls = emu.current_thread().linux_tls32;
+    tls.entries[index] = descriptor;
+    Ok(tls)
+}
+
+fn read_descriptor(
+    emu: &Emu,
+    address: u64,
+    entry: u32,
+) -> Result<(usize, Option<Descriptor>), u64> {
+    let read = |offset| {
+        emu.maps
+            .read_dword(address.checked_add(offset).ok_or(EFAULT)?)
+            .ok_or(EFAULT)
+    };
     let base = read(4)?;
     let limit = read(8)?;
     let flags = read(12)? & DESC_FLAGS;
@@ -131,14 +162,7 @@ fn access_descriptor(emu: &mut Emu, address: u64, get: bool) -> Result<u64, u64>
     }
     let entries = &emu.current_thread().linux_tls32.entries;
     let index = if entry == u32::MAX {
-        let index = entries.iter().position(Option::is_none).ok_or(ESRCH)?;
-        if !emu
-            .maps
-            .write_dword(address, FIRST_TLS_ENTRY + index as u32)
-        {
-            return Err(EFAULT);
-        }
-        index
+        entries.iter().position(Option::is_none).ok_or(ESRCH)?
     } else {
         let index = entry.checked_sub(FIRST_TLS_ENTRY).ok_or(EINVAL)? as usize;
         if index >= TLS_ENTRIES {
@@ -146,10 +170,12 @@ fn access_descriptor(emu: &mut Emu, address: u64, get: bool) -> Result<u64, u64>
         }
         index
     };
-    emu.current_thread_mut().linux_tls32.entries[index] = (!clear).then_some(Descriptor {
-        base,
-        limit: limit & LIMIT_MASK,
-        flags,
-    });
-    Ok(0)
+    Ok((
+        index,
+        (!clear).then_some(Descriptor {
+            base,
+            limit: limit & LIMIT_MASK,
+            flags,
+        }),
+    ))
 }

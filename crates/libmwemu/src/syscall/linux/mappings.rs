@@ -8,7 +8,6 @@ use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::syscall::linux::constants::elf::PT_LOAD;
 use crate::syscall::linux::constants::errors::{EBADF, EEXIST, EFAULT, EINVAL, EIO, ENOMEM};
-use crate::winapi::helper;
 
 const MAP_TYPE: u64 = 0x0f;
 const MAP_SHARED: u64 = 1;
@@ -34,33 +33,35 @@ fn size_in_pages(len: u64) -> Result<u64, u64> {
     len.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)
 }
 
-pub(super) fn mmap(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let mut args = call.args_for(emu, arch);
-    if arch == Arch::X86 {
+pub(super) fn mmap(emu: &mut Emu, call: LinuxSyscall) {
+    let mut args = call.args(emu);
+    if call.arch == Arch::X86 {
         // mmap2's final argument counts 4 KiB pages; both other ABIs use bytes.
         args[5] *= PAGE_SIZE;
     }
-    finish_mmap(emu, arch, args);
+    finish_mmap(emu, call, args);
 }
 
-pub(super) fn old_mmap(emu: &mut Emu) {
-    let call = LinuxSyscall;
-    let ptr = call.args_for(emu, Arch::X86)[0];
+pub(super) fn old_mmap(emu: &mut Emu, call: LinuxSyscall) {
+    let ptr = call.args(emu)[0];
+    const ARG_BYTES: u64 = size_of::<u32>() as u64;
+    if ptr + 6 * ARG_BYTES > u32::MAX as u64 + 1 {
+        call.set_return(emu, EFAULT);
+        return;
+    }
     let mut args = [0; 6];
     for (index, value) in args.iter_mut().enumerate() {
-        let Some(arg) = emu.maps.read_dword(ptr + index as u64 * 4) else {
+        let Some(arg) = emu.maps.read_dword(ptr + index as u64 * ARG_BYTES) else {
             call.set_return(emu, EFAULT);
             return;
         };
         *value = arg as u64;
     }
-    finish_mmap(emu, Arch::X86, args);
+    finish_mmap(emu, call, args);
 }
 
-fn finish_mmap(emu: &mut Emu, arch: Arch, args: [u64; 6]) {
-    let call = LinuxSyscall;
-    let value = map(emu, arch, args).unwrap_or_else(|errno| errno);
+fn finish_mmap(emu: &mut Emu, call: LinuxSyscall, args: [u64; 6]) {
+    let value = map(emu, call.arch, args).unwrap_or_else(|errno| errno);
     let [addr, len, prot, flags, fd, offset] = args;
     log::trace!(
         "mmap(addr={addr:#x} len={len:#x} prot={prot:#x} flags={flags:#x} fd={} offset={offset:#x}) = {value:#x}",
@@ -69,12 +70,9 @@ fn finish_mmap(emu: &mut Emu, arch: Arch, args: [u64; 6]) {
     call.set_return(emu, value);
 }
 
-// The legacy x86-64 loader opens backing files through its host library adapter.
-fn library_bytes(fd: u64, offset: u64, len: u64) -> Result<Vec<u8>, u64> {
-    if !helper::handler_exist(fd) {
-        return Err(EBADF);
-    }
-    let path = helper::handler_get_uri(fd);
+// Only the read-only host adapter can supply a library without a guest filesystem.
+fn library_bytes(emu: &Emu, fd: u64, offset: u64, len: u64) -> Result<Vec<u8>, u64> {
+    let path = emu.linux_fds().host_path(fd as u32).ok_or(EBADF)?;
     if !path.contains(".so") {
         return Err(EBADF);
     }
@@ -149,8 +147,8 @@ pub(crate) fn map(emu: &mut Emu, arch: Arch, args: [u64; 6]) -> Result<u64, u64>
         } else {
             files.private_mapping_bytes(fd as u32, offset, size as usize)?
         }
-    } else if arch == Arch::X86_64 {
-        library_bytes(fd, offset, size)?
+    } else if emu.uses_linux_host_files() {
+        library_bytes(emu, fd, offset, size)?
     } else {
         return Err(EBADF);
     };
@@ -183,9 +181,8 @@ pub(crate) fn map(emu: &mut Emu, arch: Arch, args: [u64; 6]) -> Result<u64, u64>
     Ok(base)
 }
 
-pub(super) fn munmap(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let [addr, len, ..] = call.args_for(emu, arch);
+pub(super) fn munmap(emu: &mut Emu, call: LinuxSyscall) {
+    let [addr, len, ..] = call.args(emu);
     let result = unmap(emu, addr, len).unwrap_or_else(|errno| errno);
     call.set_return(emu, result);
 }
@@ -206,9 +203,8 @@ pub(crate) fn unmap(emu: &mut Emu, addr: u64, len: u64) -> Result<u64, u64> {
     }
 }
 
-pub(super) fn mprotect(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let [addr, len, prot, ..] = call.args_for(emu, arch);
+pub(super) fn mprotect(emu: &mut Emu, call: LinuxSyscall) {
+    let [addr, len, prot, ..] = call.args(emu);
     let result = protect(emu, addr, len, prot).unwrap_or_else(|errno| errno);
     call.set_return(emu, result);
 }
@@ -240,12 +236,11 @@ pub(crate) fn protect(emu: &mut Emu, addr: u64, len: u64, prot: u64) -> Result<u
     Ok(0)
 }
 
-pub(super) fn msync(emu: &mut Emu, arch: Arch) {
+pub(super) fn msync(emu: &mut Emu, call: LinuxSyscall) {
     const MS_ASYNC: u64 = 1;
     const MS_INVALIDATE: u64 = 2;
     const MS_SYNC: u64 = 4;
-    let call = LinuxSyscall;
-    let [addr, len, flags, ..] = call.args_for(emu, arch);
+    let [addr, len, flags, ..] = call.args(emu);
     let result = if !addr.is_multiple_of(PAGE_SIZE)
         || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
         || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
@@ -266,9 +261,8 @@ pub(super) fn msync(emu: &mut Emu, arch: Arch) {
     call.set_return(emu, result);
 }
 
-pub(super) fn brk32(emu: &mut Emu) {
-    let call = LinuxSyscall;
-    let requested = call.args_for(emu, Arch::X86)[0];
+pub(super) fn brk32(emu: &mut Emu, call: LinuxSyscall) {
+    let requested = call.args(emu)[0];
     let start = emu
         .elf32
         .as_ref()
@@ -285,9 +279,8 @@ pub(super) fn brk32(emu: &mut Emu) {
     call.set_return(emu, result);
 }
 
-pub(super) fn brk64(emu: &mut Emu, arch: Arch) {
-    let call = LinuxSyscall;
-    let requested = call.args_for(emu, arch)[0];
+pub(super) fn brk64(emu: &mut Emu, call: LinuxSyscall) {
+    let requested = call.args(emu)[0];
     let start = emu
         .elf64
         .as_ref()
@@ -312,19 +305,19 @@ pub(super) fn brk64(emu: &mut Emu, arch: Arch) {
 }
 
 fn move_program_break(emu: &mut Emu, requested: u64, start: u64, limit: u64) -> u64 {
-    if emu.heap_addr == 0 {
-        emu.heap_addr = start;
+    if emu.processes.linux.program_break < start || emu.processes.linux.program_break >= limit {
+        emu.processes.linux.program_break = start;
     }
-    let old = emu.heap_addr;
+    let old = emu.processes.linux.program_break;
     if requested >= start && requested < limit {
         let (Ok(first), Ok(last)) = (size_in_pages(old), size_in_pages(requested)) else {
             return old;
         };
         if last == first {
-            emu.heap_addr = requested;
+            emu.processes.linux.program_break = requested;
         } else if last < first {
             emu.maps.unmap_range(last, first - last);
-            emu.heap_addr = requested;
+            emu.processes.linux.program_break = requested;
         } else if last - start <= MAX_MAPPING {
             let name = emu.maps.unique_map_name(&format!("brk_{first:x}"));
             if emu
@@ -332,10 +325,13 @@ fn move_program_break(emu: &mut Emu, requested: u64, start: u64, limit: u64) -> 
                 .create_map(&name, first, last - first, Permission::READ_WRITE)
                 .is_ok()
             {
-                emu.heap_addr = requested;
+                emu.processes.linux.program_break = requested;
             }
         }
     }
-    log::trace!("brk({requested:#x}) = {:#x}", emu.heap_addr);
-    emu.heap_addr
+    log::trace!(
+        "brk({requested:#x}) = {:#x}",
+        emu.processes.linux.program_break
+    );
+    emu.processes.linux.program_break
 }

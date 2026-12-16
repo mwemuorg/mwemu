@@ -1,7 +1,14 @@
 mod crypto_compression_unit_tests;
+mod linux_exec_tests;
+mod linux_files_tests;
 mod linux_go_runtime_syscalls;
 mod linux_io_tests;
 mod linux_libc_tests;
+mod linux_memory_tests;
+mod linux_process_tests;
+mod linux_signal_tests;
+mod linux_syscall;
+mod linux_time_tests;
 mod macos_libsystem_tests;
 mod macos_process_tests;
 mod syscall64_ssdt_tests;

@@ -1,4 +1,5 @@
 //! Unix function-hook conventions; syscall entry is a separate adapter.
+
 use serde::{Deserialize, Serialize};
 
 use crate::api::abi::{
@@ -7,6 +8,8 @@ use crate::api::abi::{
 };
 use crate::arch::Arch;
 use crate::emu::Emu;
+use crate::maps::mem64::Permission;
+use crate::threading::context::ThreadContext;
 
 const SYSTEM_V_REGISTER_ARGS: usize = 6;
 
@@ -25,6 +28,15 @@ pub enum VariadicConvention {
 pub type ArgumentError = abi::ArgumentError<UnixApi>;
 
 impl UnixApi {
+    /// Forward main's return value as the first argument of the exit hook.
+    pub fn enter_exit(self, emu: &mut Emu, status: u64) {
+        if emu.cfg.arch.is_aarch64() {
+            emu.regs_aarch64_mut().x[0] = status;
+        } else {
+            emu.regs_mut().rdi = status;
+        }
+    }
+
     pub fn arg(self, emu: &Emu, index: usize) -> Result<u64, ArgumentError> {
         self.integer_arg(emu, index, QWORD_BYTES)
     }
@@ -128,17 +140,88 @@ impl UnixApi {
     }
 }
 
-/// Linux syscall register frames; no guest stack reads or function-call cleanup.
+/// The trap selects the syscall ABI. In particular, int 0x80 still uses
+/// the i386 number and arguments in an x86-64 process.
 #[derive(Clone, Copy, Debug)]
-pub struct LinuxSyscall;
+pub(crate) struct LinuxSyscall {
+    pub arch: Arch,
+}
 
 impl LinuxSyscall {
-    pub fn args(self, emu: &Emu) -> [u64; 6] {
-        self.args_for(emu, emu.cfg.arch)
+    pub const fn new(arch: Arch) -> Self {
+        Self { arch }
     }
 
-    pub(crate) fn args_for(self, emu: &Emu, arch: Arch) -> [u64; 6] {
-        match arch {
+    pub fn trap_size(self) -> u64 {
+        match self.arch {
+            Arch::X86 | Arch::X86_64 => 2, // int 0x80 or syscall without prefixes
+            Arch::Aarch64 => 4,            // svc
+        }
+    }
+
+    pub fn word_size(self) -> usize {
+        if self.arch == Arch::X86 {
+            DWORD_BYTES
+        } else {
+            QWORD_BYTES
+        }
+    }
+
+    pub fn accessible(self, emu: &Emu, addr: u64, size: usize, permission: Permission) -> bool {
+        size == 0
+            || (addr != 0
+                && addr
+                    .checked_add(size as u64 - 1)
+                    .is_some_and(|last| self.arch.is_64bits() || last <= u32::MAX as u64)
+                && emu.maps.can_access_range(addr, size, permission))
+    }
+
+    pub fn read_word(self, emu: &Emu, address: u64) -> Option<u64> {
+        if self.arch == Arch::X86 {
+            emu.maps.read_dword(address).map(u64::from)
+        } else {
+            emu.maps.read_qword(address)
+        }
+    }
+
+    pub fn write_word(self, emu: &mut Emu, address: u64, value: u64) -> bool {
+        if self.arch == Arch::X86 {
+            emu.maps.write_dword(address, value as u32)
+        } else {
+            emu.maps.write_qword(address, value)
+        }
+    }
+
+    pub fn resume_child(self, thread: &mut ThreadContext, pc: u64, stack: u64) {
+        match self.arch {
+            Arch::Aarch64 => {
+                let regs = thread.regs_aarch64_mut();
+                regs.pc = pc;
+                regs.x[0] = 0;
+                if stack != 0 {
+                    regs.sp = stack;
+                }
+            }
+            Arch::X86 | Arch::X86_64 => {
+                let regs = thread.regs_x86_mut();
+                regs.rip = pc;
+                regs.rax = 0;
+                if stack != 0 {
+                    regs.rsp = stack;
+                }
+            }
+        }
+    }
+
+    pub fn number(self, emu: &Emu) -> u64 {
+        match self.arch {
+            Arch::X86 | Arch::X86_64 => emu.regs().get_eax(),
+            Arch::Aarch64 => emu.regs_aarch64().x[8] as u32 as u64,
+        }
+    }
+
+    pub fn args(self, emu: &Emu) -> [u64; 6] {
+        match self.arch {
             Arch::X86 => {
                 let regs = emu.regs();
                 [
@@ -163,11 +246,55 @@ impl LinuxSyscall {
         }
     }
 
+    /// Publish the libc syscall frame before the observer runs.
+    pub fn enter(self, emu: &mut Emu, number: u64, args: [u64; 6]) {
+        match self.arch {
+            Arch::X86 => {
+                let r = emu.regs_mut();
+                r.set_eax(number);
+                let [a, b, c, d, e, f] = args;
+                r.set_ebx(a);
+                r.set_ecx(b);
+                r.set_edx(c);
+                r.set_esi(d);
+                r.set_edi(e);
+                r.set_ebp(f);
+            }
+            Arch::X86_64 => {
+                let r = emu.regs_mut();
+                r.rax = number;
+                [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9] = args;
+            }
+            Arch::Aarch64 => {
+                let r = emu.regs_aarch64_mut();
+                r.x[8] = number;
+                r.x[..args.len()].copy_from_slice(&args);
+            }
+        }
+    }
+
+    pub fn result(self, emu: &Emu) -> u64 {
+        match self.arch {
+            Arch::X86 if !emu.cfg.arch.is_64bits() => emu.regs().get_eax() as i32 as i64 as u64,
+            Arch::X86 | Arch::X86_64 => emu.regs().rax,
+            Arch::Aarch64 => emu.regs_aarch64().x[0],
+        }
+    }
+
+    pub fn set_result(self, emu: &mut Emu, result: Result<u64, u64>) {
+        self.set_return(emu, result.unwrap_or_else(|errno| errno));
+    }
+
+    pub fn set_status(self, emu: &mut Emu, status: Result<(), u64>) {
+        self.set_return(emu, status.err().unwrap_or(0));
+    }
+
     pub fn set_return(self, emu: &mut Emu, value: u64) {
-        if emu.cfg.arch.is_64bits() {
-            set_integer_return(emu, value);
-        } else {
+        // A 64-bit caller of int 0x80 sees the signed error in the whole register.
+        if self.arch == Arch::X86 && !emu.cfg.arch.is_64bits() {
             emu.regs_mut().set_eax(value);
+        } else {
+            set_integer_return(emu, value);
         }
     }
 }

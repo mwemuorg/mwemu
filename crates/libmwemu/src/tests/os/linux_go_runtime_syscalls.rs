@@ -1,34 +1,24 @@
-//! Linux x64 syscall semantics the Go runtime depends on, exercised with
-//! hand-assembled snippets (nasm source in the comments, bytes inline) so
-//! nothing needs a sample bundle: mmap/munmap page semantics and reservations,
-//! clone + futex + per-thread exit, vfork + execve + wait4, and the netpoll
-//! fds (epoll, eventfd, pipe) plus clock_gettime.
+//! End-to-end amd64 programs exercising the Linux runtime's memory, thread and I/O paths.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::arch::OperatingSystem;
-use crate::maps::mem64::Permission;
-use crate::serialization::Serialization;
-use crate::serialization::native::NativeSnapshotV5;
-use crate::syscall::linux::constants::errors::{EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, EPERM};
-use crate::syscall::linux::constants::io::F_GETFD;
-use crate::syscall::linux::constants::syscalls::*;
-use crate::syscall::linux::constants::system::{
-    MINSIGSTKSZ, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK,
-};
-use crate::syscall::linux::syscall64;
-use crate::tests::helpers::{self, roundtrip_snapshot};
-use crate::*;
+use crate::emu::Emu;
+use crate::emu64;
+use crate::syscall::linux::constants::syscalls::{NR64_EXECVE, NR64_EXIT_GROUP};
+use crate::tests::helpers;
 
 /// Run raw x64 code as a Linux process until exit_group; returns the emu.
-fn run_linux(code: &[u8]) -> emu::Emu {
+fn run_linux(code: &[u8]) -> Emu {
     helpers::setup();
     let mut emu = emu64();
     emu.os = OperatingSystem::Linux;
     emu.max_pos = Some(100_000);
-    emu.load_code_bytes(code);
-    let _ = emu.run(None);
+    emu.load_code_bytes(code).unwrap();
+    emu.run(None)
+        .expect("Linux snippet must execute successfully");
+    assert_eq!(emu.processes.exit_status, Some(0));
     assert!(
         emu.pos < 100_000,
         "snippet did not reach exit_group (pos {})",
@@ -37,7 +27,7 @@ fn run_linux(code: &[u8]) -> emu::Emu {
     emu
 }
 
-fn code_base(emu: &emu::Emu) -> u64 {
+fn code_base(emu: &Emu) -> u64 {
     emu.cfg.code_base_addr
 }
 
@@ -153,332 +143,8 @@ fn mmap_page_semantics_reservations_and_fixed_remap() {
     );
 }
 
-#[test]
-fn i386_mmap_abis_and_mprotect_preserve_adjacent_pages() {
-    use crate::maps::virtual_memory::PAGE_SIZE;
-    use crate::syscall::linux::syscall32;
-
-    const ARGS: u64 = 0x70000;
-    const PRIVATE_ANON: u64 = 0x22;
-    let mut emu = emu32();
-    emu.maps
-        .create_map("arguments", ARGS, PAGE_SIZE, Permission::READ_WRITE)
-        .unwrap();
-
-    // old_mmap receives a pointer to six words. mmap2 receives six registers.
-    let arguments = [
-        0,
-        2 * PAGE_SIZE,
-        Permission::READ_WRITE.bits() as u64,
-        PRIVATE_ANON,
-        u32::MAX as u64,
-        0,
-    ];
-    for (i, value) in arguments.into_iter().enumerate() {
-        emu.maps.write_dword(ARGS + 4 * i as u64, value as u32);
-    }
-    emu.regs_mut().rax = NR32_OLD_MMAP;
-    emu.regs_mut().rbx = ARGS;
-    syscall32::gateway(&mut emu);
-    let base = emu.regs().get_eax();
-    assert!(base.is_multiple_of(PAGE_SIZE));
-    assert!(emu.maps.write_byte(base + PAGE_SIZE, 0xab));
-
-    let regs = emu.regs_mut();
-    regs.rax = NR32_MPROTECT;
-    [regs.rbx, regs.rcx, regs.rdx] = [base, PAGE_SIZE, Permission::READ_EXECUTE.bits() as u64];
-    syscall32::gateway(&mut emu);
-    assert_eq!(emu.regs().get_eax(), 0);
-    assert!(emu.maps.can_access_range(base, 1, Permission::EXECUTE));
-    assert!(!emu.maps.can_access_range(base, 1, Permission::WRITE));
-    assert!(
-        emu.maps
-            .can_access_range(base + PAGE_SIZE, 1, Permission::WRITE)
-    );
-
-    let regs = emu.regs_mut();
-    regs.rax = NR32_MMAP2;
-    [regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.rbp] = [
-        base,
-        1,
-        Permission::READ.bits() as u64,
-        PRIVATE_ANON | 0x10,
-        u32::MAX as u64,
-        0,
-    ];
-    syscall32::gateway(&mut emu);
-    assert_eq!(emu.regs().get_eax(), base);
-    assert_eq!(emu.maps.read_byte(base), Some(0));
-    assert_eq!(emu.maps.read_byte(base + PAGE_SIZE), Some(0xab));
-
-    let regs = emu.regs_mut();
-    regs.rax = NR32_MUNMAP;
-    [regs.rbx, regs.rcx] = [base, 1];
-    syscall32::gateway(&mut emu);
-    assert_eq!(emu.regs().get_eax(), 0);
-    assert!(!emu.maps.is_mapped(base));
-    assert_eq!(emu.maps.read_byte(base + PAGE_SIZE), Some(0xab));
-}
-
-#[test]
-fn i386_mmap2_reads_a_guest_descriptor_at_a_page_offset() {
-    use crate::maps::virtual_memory::PAGE_SIZE;
-    use crate::syscall::linux::syscall32;
-
-    let mut emu = emu32();
-    let mut file = vec![0x55; PAGE_SIZE as usize];
-    file.extend_from_slice(b"page two");
-    emu.set_linux_files(Vec::new(), file);
-    let regs = emu.regs_mut();
-    regs.rax = NR32_MMAP2;
-    [regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.rbp] =
-        [0, PAGE_SIZE, Permission::READ.bits() as u64, 2, 0, 1];
-    syscall32::gateway(&mut emu);
-    let addr = emu.regs().get_eax();
-    assert_eq!(emu.maps.read_string(addr), "page two");
-    assert!(!emu.maps.can_access_range(addr, 1, Permission::WRITE));
-}
-
-#[test]
-fn i386_gettimeofday_writes_two_guest_words() {
-    use crate::syscall::linux::syscall32;
-
-    const TIMEVAL: u64 = 0x70000;
-    const CANARY: u32 = 0x01234567;
-    let mut emu = emu32();
-    emu.maps
-        .create_map("timeval", TIMEVAL, 12, Permission::READ_WRITE)
-        .unwrap();
-    emu.maps.write_dword(TIMEVAL + 8, CANARY);
-    let regs = emu.regs_mut();
-    regs.rax = NR32_GETTIMEOFDAY;
-    regs.rbx = TIMEVAL;
-    regs.rcx = 0;
-    syscall32::gateway(&mut emu);
-    assert_eq!(emu.regs().get_eax(), 0);
-    assert!(emu.maps.read_dword(TIMEVAL).unwrap() > 0);
-    assert!(emu.maps.read_dword(TIMEVAL + 4).unwrap() < 1_000_000);
-    assert_eq!(emu.maps.read_dword(TIMEVAL + 8), Some(CANARY));
-}
-
-#[test]
-fn linux_shared_file_views_follow_descriptor_io_and_private_copies() {
-    use crate::maps::virtual_memory::PAGE_SIZE;
-    use crate::maps::writes::WriteOrigin;
-
-    const BUF: u64 = 0x60000;
-    const MAP_SHARED: u64 = 1;
-    const MAP_PRIVATE: u64 = 2;
-    const MAP_FIXED: u64 = 0x10;
-    const MS_SYNC: u64 = 4;
-    let mut emu = emu64();
-    emu.set_linux_files(Vec::new(), Vec::new());
-    emu.maps
-        .create_map("syscall_buf", BUF, PAGE_SIZE, Permission::READ_WRITE)
-        .unwrap();
-    emu.maps.write_bytes(BUF, b"test\0");
-    let fd = syscall(&mut emu, NR64_MEMFD_CREATE, &[BUF, 0]);
-    assert_eq!(syscall(&mut emu, NR64_FTRUNCATE, &[fd, PAGE_SIZE + 1]), 0);
-    let read = Permission::READ.bits() as u64;
-    let rw = Permission::READ_WRITE.bits() as u64;
-    let writer = syscall(
-        &mut emu,
-        NR64_MMAP,
-        &[0, PAGE_SIZE, rw, MAP_SHARED, fd, PAGE_SIZE],
-    );
-    let alias = syscall(
-        &mut emu,
-        NR64_MMAP,
-        &[0, PAGE_SIZE, read, MAP_SHARED, fd, PAGE_SIZE],
-    );
-    let private = syscall(
-        &mut emu,
-        NR64_MMAP,
-        &[0, PAGE_SIZE, read, MAP_PRIVATE, fd, PAGE_SIZE],
-    );
-    assert!(emu.maps.write_byte(writer, b'x'));
-    assert_eq!(emu.maps.read_byte(alias), Some(b'x'));
-    assert_eq!(emu.maps.read_byte(private), Some(0));
-    // The CPU drains pending instruction-cache invalidations on its next step.
-    emu.maps.drain_code_writes(&mut Vec::new());
-    let mut restored = roundtrip_snapshot(&emu);
-    assert_eq!(
-        syscall(&mut restored, NR64_PREAD64, &[fd, BUF, 1, PAGE_SIZE]),
-        1
-    );
-    assert_eq!(restored.maps.read_byte(BUF), Some(b'x'));
-    assert_eq!(
-        syscall(&mut emu, NR64_MSYNC, &[writer, PAGE_SIZE, MS_SYNC]),
-        0
-    );
-    assert_eq!(syscall(&mut emu, NR64_PREAD64, &[fd, BUF, 4, PAGE_SIZE]), 1);
-    assert_eq!(emu.maps.read_byte(BUF), Some(b'x'));
-    assert_eq!(
-        syscall(&mut emu, NR64_LSEEK, &[fd, PAGE_SIZE, 0]),
-        PAGE_SIZE
-    );
-    emu.maps.write_byte(BUF, b'y');
-    let mut cursor = emu.maps.observe_writes();
-    assert_eq!(syscall(&mut emu, NR64_WRITE, &[fd, BUF, 1]), 1);
-    assert_eq!(emu.maps.read_byte(alias), Some(b'y'));
-    let published = cursor.read().writes;
-    assert_eq!(published.len(), 1);
-    assert_eq!(published[0].origin, WriteOrigin::FileSync);
-    assert_eq!(
-        Some(published[0].backing),
-        cursor.location(&emu.maps, alias)
-    );
-    assert_eq!(published[0].len, 1);
-    assert!(emu.maps.has_code_writes());
-    let rx = Permission::READ_EXECUTE.bits() as u64;
-    assert_eq!(
-        syscall(
-            &mut emu,
-            NR64_MMAP,
-            &[alias, PAGE_SIZE, rx, MAP_FIXED | MAP_SHARED, fd, PAGE_SIZE]
-        ),
-        alias
-    );
-    assert!(
-        emu.maps
-            .get_mem_by_addr(alias)
-            .is_some_and(|view| view.read_code(alias, 1).as_ref() == b"y")
-    );
-    emu.maps.write_string(BUF, "/proc/self/maps");
-    let map_fd = syscall(&mut emu, NR64_OPEN, &[BUF, 0, 0]);
-    let len = syscall(&mut emu, NR64_READ, &[map_fd, BUF, PAGE_SIZE]);
-    assert!(len < PAGE_SIZE);
-    let listing = String::from_utf8(emu.maps.read_buffer(BUF, len as usize)).unwrap();
-    for (address, permissions) in [(writer, "rw-s"), (alias, "r-xs")] {
-        let prefix = format!(
-            "{address:08x}-{:08x} {permissions} {PAGE_SIZE:08x}",
-            address + PAGE_SIZE
-        );
-        assert!(
-            listing
-                .lines()
-                .any(|line| line.starts_with(&prefix) && line.ends_with("memfd:test")),
-            "{listing}"
-        );
-    }
-    assert_eq!(syscall(&mut emu, NR64_CLOSE, &[map_fd]), 0);
-    assert_eq!(syscall(&mut emu, NR64_CLOSE, &[fd]), 0);
-    assert!(emu.maps.write_byte(writer, b'z'));
-    assert_eq!(emu.maps.read_byte(alias), Some(b'z'));
-    assert_eq!(syscall(&mut emu, NR64_MUNMAP, &[writer, PAGE_SIZE]), 0);
-    assert_eq!(emu.maps.read_byte(alias), Some(b'z'));
-}
-
-#[test]
-fn linux_memfd_survives_instruction_cache_flush_and_last_view_unmap() {
-    use crate::maps::virtual_memory::PAGE_SIZE;
-    const MAP_SHARED: u64 = 1;
-    const MAP_PRIVATE: u64 = 2;
-    const MEMORY: u64 = 0x60000;
-    let mut emu = emu64();
-    emu.set_linux_files(Vec::new(), Vec::new());
-    emu.maps
-        .create_map("scratch", MEMORY, PAGE_SIZE, Permission::READ_WRITE)
-        .unwrap();
-    emu.maps.write_string(MEMORY, "dynamic code");
-    let fd = syscall(&mut emu, NR64_MEMFD_CREATE, &[MEMORY, 0]);
-    assert_eq!(syscall(&mut emu, NR64_FTRUNCATE, &[fd, 1]), 0);
-    let writer = syscall(
-        &mut emu,
-        NR64_MMAP,
-        &[
-            0,
-            PAGE_SIZE,
-            Permission::READ_WRITE.bits() as u64,
-            MAP_SHARED,
-            fd,
-            0,
-        ],
-    );
-    assert!(emu.maps.write_bytes(writer, &[0xc3, 0xcc])); // ret, then a byte in the last page past EOF
-    emu.maps.drain_code_writes(&mut Vec::new());
-    const MS_SYNC: u64 = 4;
-    assert_eq!(
-        syscall(&mut emu, NR64_MSYNC, &[writer, PAGE_SIZE, MS_SYNC]),
-        0
-    );
-    assert_eq!(syscall(&mut emu, NR64_PREAD64, &[fd, MEMORY, 2, 0]), 1);
-    assert_eq!(syscall(&mut emu, NR64_MUNMAP, &[writer, PAGE_SIZE]), 0);
-    let code = syscall(
-        &mut emu,
-        NR64_MMAP,
-        &[
-            writer,
-            PAGE_SIZE,
-            Permission::READ_EXECUTE.bits() as u64,
-            MAP_PRIVATE,
-            fd,
-            0,
-        ],
-    );
-    assert_eq!(code, writer);
-    assert!(
-        emu.maps
-            .get_mem_by_addr(code)
-            .is_some_and(|map| map.read_code(code, 2).as_ref() == [0xc3, 0xcc])
-    );
-}
-
-#[test]
-fn program_break_backs_the_requested_pages_and_preserves_the_old_break_on_failure() {
-    use crate::maps::mem64::Permission;
-    use crate::maps::virtual_memory::PAGE_SIZE;
-    use crate::syscall::linux::{syscall_aarch64, syscall32};
-
-    fn brk(emu: &mut emu::Emu, address: u64) -> u64 {
-        if emu.cfg.arch.is_aarch64() {
-            let regs = emu.regs_aarch64_mut();
-            regs.x[8] = NRA64_BRK;
-            regs.x[0] = address;
-            syscall_aarch64::gateway(emu);
-            emu.regs_aarch64().x[0]
-        } else if emu.cfg.is_x64() {
-            let regs = emu.regs_mut();
-            regs.rax = NR64_BRK;
-            regs.rdi = address;
-            syscall64::gateway(emu);
-            emu.regs().rax
-        } else {
-            let regs = emu.regs_mut();
-            regs.rax = NR32_BRK;
-            regs.rbx = address;
-            syscall32::gateway(emu);
-            emu.regs().get_eax()
-        }
-    }
-    let mut interpreter = emu64();
-    interpreter.cfg.linux_real_libc = false;
-    interpreter.ld_bootstrap = true;
-    for mut emu in [emu32(), interpreter, emu_aarch64()] {
-        let base = brk(&mut emu, 0);
-        assert_ne!(base, 0);
-        assert!(base.is_multiple_of(PAGE_SIZE));
-        let top = base + PAGE_SIZE + 1;
-        assert_eq!(brk(&mut emu, top), top);
-        assert!(emu.maps.write_byte(top - 1, 1));
-        let occupied = base + 2 * PAGE_SIZE;
-        assert!(
-            emu.maps
-                .create_map("occupied", occupied, PAGE_SIZE, Permission::READ_WRITE)
-                .is_ok()
-        );
-        assert_eq!(brk(&mut emu, occupied + 1), top);
-        assert_eq!(brk(&mut emu, 0), top);
-        assert_eq!(emu.maps.read_byte(top - 1), Some(1));
-        assert_eq!(brk(&mut emu, base + 1), base + 1);
-        assert!(emu.maps.is_mapped(base));
-        assert!(!emu.maps.is_mapped(base + PAGE_SIZE));
-        assert!(emu.maps.is_mapped(occupied));
-        assert_eq!(brk(&mut emu, base - 1), base + 1);
-    }
-}
-
 const CLONE_FUTEX: &[u8] = // bits 64
+    // times 2 nop                       ; keep all futex words dword aligned
     // ; stack for the child
     // mov eax, 9
     // xor edi, edi
@@ -552,23 +218,24 @@ const CLONE_FUTEX: &[u8] = // bits 64
     // value: dd 0
     // ctid: dd 0
     &[
-        0xb8, 0x09, 0x00, 0x00, 0x00, 0x31, 0xff, 0xbe, 0x00, 0x00, 0x01, 0x00, 0xba, 0x03, 0x00,
-        0x00, 0x00, 0x41, 0xba, 0x22, 0x00, 0x00, 0x00, 0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
-        0x45, 0x31, 0xc9, 0x0f, 0x05, 0x48, 0x8d, 0xb0, 0x00, 0x00, 0x01, 0x00, 0x48, 0x8d, 0x3d,
-        0xc1, 0x00, 0x00, 0x00, 0xb8, 0xca, 0x00, 0x00, 0x00, 0x56, 0x31, 0xf6, 0xba, 0x01, 0x00,
-        0x00, 0x00, 0x45, 0x31, 0xd2, 0x0f, 0x05, 0x5e, 0x49, 0x89, 0xc5, 0xb8, 0x38, 0x00, 0x00,
-        0x00, 0xbf, 0x00, 0x0f, 0x25, 0x01, 0x31, 0xd2, 0x4c, 0x8d, 0x15, 0xa0, 0x00, 0x00, 0x00,
-        0x45, 0x31, 0xc0, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x74, 0x59, 0x48, 0x89, 0xc3, 0x83, 0x3d,
-        0x84, 0x00, 0x00, 0x00, 0x01, 0x74, 0x17, 0xb8, 0xca, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x3d,
-        0x76, 0x00, 0x00, 0x00, 0x31, 0xf6, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x0f, 0x05, 0xeb, 0xe0,
-        0x44, 0x8b, 0x25, 0x68, 0x00, 0x00, 0x00, 0x44, 0x8b, 0x35, 0x65, 0x00, 0x00, 0x00, 0x8b,
-        0x15, 0x5f, 0x00, 0x00, 0x00, 0x85, 0xd2, 0x74, 0x15, 0xb8, 0xca, 0x00, 0x00, 0x00, 0x48,
-        0x8d, 0x3d, 0x4f, 0x00, 0x00, 0x00, 0x31, 0xf6, 0x45, 0x31, 0xd2, 0x0f, 0x05, 0xeb, 0xe1,
-        0xb8, 0xe7, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05, 0xc7, 0x05, 0x2f, 0x00, 0x00, 0x00,
-        0x34, 0x12, 0x00, 0x00, 0xc7, 0x05, 0x21, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xb8,
-        0xca, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x3d, 0x15, 0x00, 0x00, 0x00, 0xbe, 0x01, 0x00, 0x00,
-        0x00, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x31, 0xff,
-        0x0f, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x90, 0x90, 0xb8, 0x09, 0x00, 0x00, 0x00, 0x31, 0xff, 0xbe, 0x00, 0x00, 0x01, 0x00, 0xba,
+        0x03, 0x00, 0x00, 0x00, 0x41, 0xba, 0x22, 0x00, 0x00, 0x00, 0x49, 0xc7, 0xc0, 0xff, 0xff,
+        0xff, 0xff, 0x45, 0x31, 0xc9, 0x0f, 0x05, 0x48, 0x8d, 0xb0, 0x00, 0x00, 0x01, 0x00, 0x48,
+        0x8d, 0x3d, 0xc1, 0x00, 0x00, 0x00, 0xb8, 0xca, 0x00, 0x00, 0x00, 0x56, 0x31, 0xf6, 0xba,
+        0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xd2, 0x0f, 0x05, 0x5e, 0x49, 0x89, 0xc5, 0xb8, 0x38,
+        0x00, 0x00, 0x00, 0xbf, 0x00, 0x0f, 0x25, 0x01, 0x31, 0xd2, 0x4c, 0x8d, 0x15, 0xa0, 0x00,
+        0x00, 0x00, 0x45, 0x31, 0xc0, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x74, 0x59, 0x48, 0x89, 0xc3,
+        0x83, 0x3d, 0x84, 0x00, 0x00, 0x00, 0x01, 0x74, 0x17, 0xb8, 0xca, 0x00, 0x00, 0x00, 0x48,
+        0x8d, 0x3d, 0x76, 0x00, 0x00, 0x00, 0x31, 0xf6, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x0f, 0x05,
+        0xeb, 0xe0, 0x44, 0x8b, 0x25, 0x68, 0x00, 0x00, 0x00, 0x44, 0x8b, 0x35, 0x65, 0x00, 0x00,
+        0x00, 0x8b, 0x15, 0x5f, 0x00, 0x00, 0x00, 0x85, 0xd2, 0x74, 0x15, 0xb8, 0xca, 0x00, 0x00,
+        0x00, 0x48, 0x8d, 0x3d, 0x4f, 0x00, 0x00, 0x00, 0x31, 0xf6, 0x45, 0x31, 0xd2, 0x0f, 0x05,
+        0xeb, 0xe1, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05, 0xc7, 0x05, 0x2f, 0x00,
+        0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0xc7, 0x05, 0x21, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0xb8, 0xca, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x3d, 0x15, 0x00, 0x00, 0x00, 0xbe, 0x01,
+        0x00, 0x00, 0x00, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xb8, 0x3c, 0x00, 0x00, 0x00,
+        0x31, 0xff, 0x0f, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
     ];
 
 #[test]
@@ -591,7 +258,8 @@ fn clone_creates_thread_futex_blocks_and_wakes_exit_ends_only_child() {
     );
     assert!(emu.threads[1].suspended, "exit() retired the child only");
     assert_eq!(
-        emu.maps.read_dword(base + 0xfa),
+        emu.maps
+            .read_dword(base + CLONE_FUTEX.len() as u64 - size_of::<u32>() as u64),
         Some(0),
         "CLONE_CHILD_CLEARTID zeroed ctid at exit, which is what released the join"
     );
@@ -662,16 +330,18 @@ fn vfork_execve_is_logged_child_retired_parent_waits() {
     let mut emu = emu64();
     emu.os = OperatingSystem::Linux;
     emu.max_pos = Some(100_000);
-    emu.load_code_bytes(VFORK_EXEC);
+    emu.load_code_bytes(VFORK_EXEC).unwrap();
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&seen);
     emu.hooks.on_syscall(move |emu, nr| {
-        if nr == 59 {
+        if nr == NR64_EXECVE {
             sink.borrow_mut().push(emu.maps.read_string(emu.regs().rdi));
         }
         true
     });
-    let _ = emu.run(None);
+    emu.run(None)
+        .expect("Linux snippet must execute successfully");
+    assert_eq!(emu.processes.exit_status, Some(0));
     assert!(emu.pos < 100_000, "snippet did not reach exit_group");
     assert_eq!(
         *seen.borrow(),
@@ -748,7 +418,7 @@ fn vfork_guest_exec_preserves_parent_and_reports_the_child_status() {
                 .unwrap();
         }
         emu.max_pos = Some(1000);
-        emu.load_code_bytes(VFORK_EXEC);
+        emu.load_code_bytes(VFORK_EXEC).unwrap();
         emu.run(None).unwrap();
         assert_eq!(emu.processes.exit_status, Some(0));
         assert_eq!(emu.regs().r12, emu.regs().rbx, "wait4 returned child pid");
@@ -901,238 +571,6 @@ fn epoll_eventfd_pipe_pseudo_fds_and_clock_gettime() {
     assert!(mono_ns < 1_000_000_000, "tv_nsec in range");
     assert!(
         real_s > 1_600_000_000,
-        "CLOCK_REALTIME is the host wall clock"
+        "CLOCK_REALTIME includes the guest boot epoch"
     );
-}
-
-#[test]
-fn socket_operation_on_eventfd_returns_enotsock() {
-    const LINUX_ENOTSOCK: i64 = 88;
-    helpers::setup();
-    let mut emu = emu64();
-    emu.os = arch::OperatingSystem::Linux;
-    emu.regs_mut().rax = NR64_EVENTFD2;
-    emu.regs_mut().rdi = 0;
-    emu.regs_mut().rsi = 0;
-    syscall64::gateway(&mut emu);
-    let fd = emu.regs().rax;
-
-    emu.regs_mut().rax = NR64_LISTEN;
-    emu.regs_mut().rdi = fd;
-    emu.regs_mut().rsi = 1;
-    syscall64::gateway(&mut emu);
-    let result = emu.regs().rax as i64;
-
-    emu.regs_mut().rax = NR64_CLOSE;
-    emu.regs_mut().rdi = fd;
-    syscall64::gateway(&mut emu);
-    assert_eq!(result, -LINUX_ENOTSOCK);
-}
-
-fn syscall(emu: &mut emu::Emu, number: u64, args: &[u64]) -> u64 {
-    let mut registers = [0; 6];
-    registers[..args.len()].copy_from_slice(args);
-    let regs = emu.regs_mut();
-    regs.rax = number;
-    [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9] = registers;
-    syscall64::gateway(emu);
-    emu.regs().rax
-}
-
-#[test]
-fn fcntl_distinguishes_owned_unsupported_and_closed_descriptors() {
-    helpers::setup();
-    let mut emu = emu64();
-    let fd = syscall(&mut emu, NR64_EPOLL_CREATE1, &[]);
-    assert_eq!(syscall(&mut emu, NR64_FCNTL, &[fd, F_GETFD as u64]), ENOSYS);
-    assert_eq!(syscall(&mut emu, NR64_CLOSE, &[fd]), 0);
-    assert_eq!(syscall(&mut emu, NR64_FCNTL, &[fd, F_GETFD as u64]), EBADF);
-}
-
-const SIGNAL_DATA: u64 = 0x80000;
-const SIGNAL_OUTPUT: u64 = SIGNAL_DATA + 0x100;
-const SIGNAL_STACK: u64 = 0x90000;
-const SIGNAL_STACK_SIZE: u64 = 0x4000;
-
-fn signal_emu() -> emu::Emu {
-    helpers::setup();
-    let mut emu = emu64();
-    emu.maps
-        .create_map(
-            "signal data",
-            SIGNAL_DATA,
-            0x1000,
-            Permission::READ | Permission::WRITE,
-        )
-        .unwrap();
-    emu
-}
-
-fn write_signal_stack(emu: &mut emu::Emu, flags: u32, size: u64) {
-    assert!(emu.maps.write_qword(SIGNAL_DATA, SIGNAL_STACK));
-    assert!(emu.maps.write_dword(SIGNAL_DATA + 8, flags));
-    assert!(emu.maps.write_qword(SIGNAL_DATA + 16, size));
-}
-
-fn assert_signal_stack(emu: &emu::Emu, pointer: u64, flags: u32, size: u64) {
-    assert_eq!(emu.maps.read_qword(SIGNAL_OUTPUT), Some(pointer));
-    assert_eq!(emu.maps.read_dword(SIGNAL_OUTPUT + 8), Some(flags));
-    assert_eq!(emu.maps.read_dword(SIGNAL_OUTPUT + 12), Some(0), "padding");
-    assert_eq!(emu.maps.read_qword(SIGNAL_OUTPUT + 16), Some(size));
-}
-
-#[test]
-fn sigaltstack_query_registration_and_disable() {
-    let mut emu = signal_emu();
-    assert!(emu.maps.write_byte(SIGNAL_OUTPUT + 24, 0xa5));
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[0, SIGNAL_OUTPUT]), 0);
-    assert_signal_stack(&emu, 0, SS_DISABLE, 0);
-    write_signal_stack(&mut emu, SS_AUTODISARM, SIGNAL_STACK_SIZE);
-    assert_eq!(
-        syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA, SIGNAL_OUTPUT]),
-        0
-    );
-    assert_signal_stack(&emu, 0, SS_DISABLE, 0);
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[0, SIGNAL_OUTPUT]), 0);
-    assert_signal_stack(&emu, SIGNAL_STACK, SS_AUTODISARM, SIGNAL_STACK_SIZE);
-    write_signal_stack(&mut emu, SS_DISABLE, 1);
-    assert_eq!(
-        syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA, SIGNAL_OUTPUT]),
-        0
-    );
-    assert_signal_stack(&emu, SIGNAL_STACK, SS_AUTODISARM, SIGNAL_STACK_SIZE);
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[0, SIGNAL_OUTPUT]), 0);
-    assert_signal_stack(&emu, 0, SS_DISABLE, 0);
-    assert_eq!(emu.maps.read_byte(SIGNAL_OUTPUT + 24), Some(0xa5));
-}
-
-#[test]
-fn sigaltstack_errors_preserve_state_except_failed_old_stack_copy() {
-    let mut emu = signal_emu();
-    for (flags, size, error) in [
-        (SS_DISABLE | SS_ONSTACK, SIGNAL_STACK_SIZE, EINVAL),
-        (0, MINSIGSTKSZ - 1, ENOMEM),
-    ] {
-        write_signal_stack(&mut emu, flags, size);
-        assert_eq!(
-            syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA, SIGNAL_OUTPUT]),
-            error
-        );
-        assert_eq!(emu.current_thread().signal_stack.size, 0);
-    }
-    for pointer in [u64::MAX, SIGNAL_DATA + 0x1000 - 8] {
-        assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[pointer]), EFAULT);
-        assert_eq!(emu.current_thread().signal_stack.size, 0);
-    }
-    write_signal_stack(&mut emu, 0, SIGNAL_STACK_SIZE);
-    assert_eq!(
-        syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA, u64::MAX]),
-        EFAULT
-    );
-    assert_eq!(emu.current_thread().signal_stack.size, SIGNAL_STACK_SIZE);
-    emu.regs_mut().rsp = SIGNAL_STACK + 8;
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[0, SIGNAL_OUTPUT]), 0);
-    assert_signal_stack(&emu, SIGNAL_STACK, SS_ONSTACK, SIGNAL_STACK_SIZE);
-    write_signal_stack(&mut emu, SS_DISABLE, 0);
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA]), EPERM);
-    assert_eq!(emu.current_thread().signal_stack.size, SIGNAL_STACK_SIZE);
-}
-
-#[test]
-fn sigaltstack_is_per_thread_and_clone_resets_shared_vm_stack() {
-    const CLONE_VM: u64 = 0x100;
-    const CLONE_VFORK: u64 = 0x4000;
-    let mut emu = signal_emu();
-    write_signal_stack(&mut emu, 0, SIGNAL_STACK_SIZE);
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA]), 0);
-    let parent = emu.current_thread().signal_stack;
-    syscall(&mut emu, NR64_CLONE, &[CLONE_VM]);
-    assert_eq!(emu.threads[1].signal_stack.size, 0);
-    assert_eq!(emu.current_thread().signal_stack, parent);
-    syscall(&mut emu, NR64_CLONE, &[CLONE_VM | CLONE_VFORK]);
-    assert_eq!(emu.threads[2].signal_stack, parent);
-    emu.current_thread_id = 1;
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[0, SIGNAL_OUTPUT]), 0);
-    assert_signal_stack(&emu, 0, SS_DISABLE, 0);
-    write_signal_stack(&mut emu, SS_AUTODISARM, MINSIGSTKSZ);
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA]), 0);
-    assert_eq!(emu.threads[0].signal_stack, parent);
-}
-
-#[test]
-fn sigaltstack_survives_thread_snapshot() {
-    let mut emu = signal_emu();
-    write_signal_stack(&mut emu, SS_AUTODISARM, SIGNAL_STACK_SIZE);
-    assert_eq!(syscall(&mut emu, NR64_SIGALTSTACK, &[SIGNAL_DATA]), 0);
-    let restored = roundtrip_snapshot(&emu);
-    assert_eq!(
-        restored.current_thread().signal_stack,
-        emu.current_thread().signal_stack
-    );
-    let mut legacy = b"MWEMU\0\x05\0".to_vec();
-    legacy.extend(bitcode::serialize(&NativeSnapshotV5::from(&emu)).unwrap());
-    let restored = Serialization::deserialize(&legacy).expect("restore test snapshot");
-    assert_eq!(restored.current_thread().signal_stack.size, 0);
-}
-
-#[test]
-fn i386_thread_area_uses_the_selected_descriptor_for_sized_tls_access() {
-    use crate::arch::OperatingSystem;
-    use crate::emu32;
-    use crate::maps::mem64::Permission;
-    use crate::syscall::linux::constants::errors::{EFAULT, EINVAL, ESRCH};
-    use crate::syscall::linux::constants::syscalls::{NR32_GET_THREAD_AREA, NR32_SET_THREAD_AREA};
-    use crate::syscall::linux::syscall32;
-    use iced_x86::{Decoder, DecoderOptions};
-
-    const DATA: u64 = 0x80000;
-    const TLS: u64 = DATA + 0x100;
-    let mut emu = emu32();
-    emu.os = OperatingSystem::Linux;
-    emu.maps
-        .create_map("thread descriptor", DATA, 0x1000, Permission::READ_WRITE)
-        .unwrap();
-    let invoke = |emu: &mut crate::emu::Emu, nr, address| {
-        emu.regs_mut().rax = nr;
-        emu.regs_mut().rbx = address;
-        syscall32::gateway(emu);
-        emu.regs().get_eax() as u32
-    };
-    let instruction = |bytes: &[u8]| Decoder::new(32, bytes, DecoderOptions::NONE).decode();
-    assert_eq!(invoke(&mut emu, NR32_SET_THREAD_AREA, 0), EFAULT as u32);
-    emu.maps.write_dword(DATA, u32::MAX);
-    emu.maps.write_dword(DATA + 4, TLS as u32);
-    emu.maps.write_dword(DATA + 8, 0xfffff);
-    emu.maps.write_dword(DATA + 12, 0x51);
-    assert_eq!(invoke(&mut emu, NR32_SET_THREAD_AREA, DATA), 0);
-    let entry = emu.maps.read_dword(DATA).unwrap();
-    let selector = ((entry << 3) | 3) as u64;
-    let load_gs = instruction(&[0x8e, 0xe8]); // mov gs, ax
-    let store = instruction(&[0x65, 0x88, 0x43, 2]); // mov gs:[ebx+2], al
-    let load = instruction(&[0x65, 0x0f, 0xb6, 0x43, 2]); // movzx eax, byte ptr gs:[ebx+2]
-    assert!(emu.set_operand_value(&load_gs, 0, selector));
-    emu.regs_mut().rbx = 3;
-    emu.maps.write_dword(TLS + 5, 0xaabb_ccdd);
-    assert!(emu.set_operand_value(&store, 0, 0x11));
-    assert_eq!(emu.get_operand_value(&load, 1, true), Some(0x11));
-    assert_eq!(emu.maps.read_dword(TLS + 5), Some(0xaabb_cc11));
-    assert_eq!(emu.get_operand_value(&load, 1, false), Some(TLS + 5));
-    let lea = instruction(&[0x65, 0x8d, 0x43, 2]); // lea eax, gs:[ebx+2]
-    assert_eq!(emu.get_operand_value(&lea, 1, false), Some(5));
-    let xmm = instruction(&[0x65, 0xf3, 0x0f, 0x6f, 0x43, 2]); // movdqu xmm0, gs:[ebx+2]
-    assert_eq!(
-        emu.get_operand_xmm_value_128(&xmm, 1, true),
-        Some(0xaabb_cc11)
-    );
-    for _ in 0..2 {
-        emu.maps.write_dword(DATA, u32::MAX);
-        assert_eq!(invoke(&mut emu, NR32_SET_THREAD_AREA, DATA), 0);
-    }
-    emu.maps.write_dword(DATA, u32::MAX);
-    assert_eq!(invoke(&mut emu, NR32_SET_THREAD_AREA, DATA), ESRCH as u32);
-    assert_eq!(invoke(&mut emu, NR32_GET_THREAD_AREA, DATA), EINVAL as u32);
-    emu.maps.write_dword(DATA, entry);
-    emu.maps.write_dword(DATA + 4, 0);
-    assert_eq!(invoke(&mut emu, NR32_GET_THREAD_AREA, DATA), 0);
-    assert_eq!(emu.maps.read_dword(DATA + 4), Some(TLS as u32));
 }

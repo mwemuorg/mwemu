@@ -25,7 +25,7 @@ For `WinApi`, the function convention is mandatory: `Stdcall`, `Cdecl`, or non-v
 | `WinSysenter` | Existing x86 `SYSENTER` entry. EDX points to the fast-call frame, with two return addresses before the DWORD argument slots. |
 | `WinInterrupt` | Existing Windows x86 `INT 0x80` compatibility route. Supports generic results, with no declared argument layout. Argument reads report `UnsupportedConvention`. |
 | `UnixApi` | Linux/macOS function and kernel hooks. Fixed integer arguments use System V AMD64 register and stack slots or the supported AArch64 argument registers. |
-| `LinuxSyscall` | Direct Linux syscalls. The trap selects the x86, x86-64 or AArch64 argument registers. |
+| `LinuxSyscall` | The trap selects the syscall number, argument registers, return register and word size. `int 0x80` selects i386 even in an x86-64 process. |
 
 Kernel dispatch consumes the x64 return slot or obtains the AArch64 link register before calling the handler. A unit-returning handler uses its platform's `api_try!` to record a fault. Internal helpers propagate errors with `?`. Read required arguments before writing outputs, allocating memory or invoking callbacks.
 
@@ -47,7 +47,11 @@ Existing Banzai settings are preserved. Platform API state is separate from the 
 
 `UnixApi` models fixed integer arguments in System V AMD64 registers and stack slots. Fixed AArch64 arguments beyond its supported registers, floating-point arguments and aggregates need separate handling. For integer variadic calls, Linux AArch64 uses the remaining argument registers before the stack. Darwin AArch64 takes these arguments from the stack. Formatted output is published only after the required arguments have been read.
 
-Linux and macOS retain their existing unknown-library and kernel fallbacks. Unsupported Linux syscalls return `-ENOSYS` after runtime hooks and handlers have had a chance to run. A raw Linux syscall leaves libc `errno` alone. Windows `ApiMode` applies only to Windows calls.
+Linux and macOS retain their existing unknown-library and kernel fallbacks. The Linux dispatcher calls the syscall hook before the shared handler. Unsupported calls return `-ENOSYS`. The trace uses the name from the selected syscall table when available, even for an unsupported call. A raw Linux syscall leaves libc `errno` alone. Windows `ApiMode` applies only to Windows calls.
+
+Linux guests start without access to host paths on i386, x86-64 and AArch64. This also applies after snapshot restore. The ELF loader can read the input image and configured maps. It only searches the host for an interpreter or system libraries when host access is enabled. `--libc` alone grants no file access.
+
+For a trusted guest, call `emu.set_linux_host_files(true)` before loading to allow read-only access. `emu.set_linux_files(image, stdin)` selects the guest filesystem and takes precedence over that setting. A missing guest path stays missing even when it exists on the host.
 
 Linux and Darwin string/memory hooks share byte-oriented operations across x64 and AArch64. Bounded operations stop reading at the requested byte count or NUL where required. Checked variants validate destination object sizes. A checked hook that encounters invalid memory or exceeds an object bound records an emulator fault. This path does not deliver a Unix signal. Case-insensitive string comparisons use the existing C-locale profile.
 
@@ -146,7 +150,10 @@ The table summarizes selected models and their limits. Guest layouts still follo
 | Windows time and environment | Date and time conversions use a fixed UTC environment. Process variables and the two CRT environments have separate storage. Direct guest writes to environment tables do not update those models. |
 | MSVCRT/UCRT | Startup uses guest arguments. Streams and descriptors use the configured file root. Each runtime tracks thread-local `errno` and random state. Snapshots exclude open host-backed streams. |
 | Winsock | Successful startup calls increment a count. The final cleanup releases the modeled sockets. Local address and event queries work offline. The model refuses TCP connections and supplies no incoming packets. |
-| Unix libraries and Linux I/O | Hooks implement byte-oriented string operations and thread-local `errno`. Linux libc and raw syscalls share pipe and event descriptors. Registering an alternate signal stack does not deliver signals. |
+| Unix libraries | Hooks implement byte-oriented string operations and thread-local `errno`. Linux tracks signal dispositions per process and the signal mask and alternate stack per thread. Signal delivery remains unimplemented. |
+| Linux descriptors | Each emulator owns its descriptor tables. Linux libc and syscalls use the same table. After `dup` or `fork`, descriptors share file offsets, pipe contents and event counters. `F_SETFL` changes the shared append and nonblocking flags. `FD_CLOEXEC` belongs to the individual descriptor. Socket and `epoll` support is partial. |
+| Linux clocks | `nanosleep` and `clock_nanosleep` use guest time. Relative waits and absolute deadlines use the caller’s timespec layout, including i386 time64. |
+| Linux processes | On i386, x86-64 and AArch64, `clone` and `clone3` can start a child with a private address space. The child can run a guest ELF with `execve`. The parent can collect its exit status with `wait4` or `waitid`. On all three ABIs, `CLONE_VM` uses the thread scheduler. `CLONE_FILES` shares the descriptor table. Otherwise, each child inherits a separate table pointing to the same open files. `futex` supports wait and wake operations. A timed wait can wake early. |
 
 ## Adding or moving handlers
 

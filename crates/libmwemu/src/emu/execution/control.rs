@@ -58,6 +58,10 @@ impl Emu {
 
     #[inline(always)]
     pub(crate) fn reached_outer_run_limit(&self, pc: u64, end_addr: Option<u64>) -> Option<u64> {
+        // run_to must still stop after a guest syscall switches to the thread scheduler.
+        if self.max_pos.is_some_and(|limit| self.pos >= limit) {
+            return Some(pc);
+        }
         std::hint::select_unpredictable(
             end_addr.is_some_and(|end_addr| pc == end_addr),
             end_addr,

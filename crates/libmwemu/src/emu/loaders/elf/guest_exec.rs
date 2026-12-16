@@ -1,6 +1,6 @@
 use goblin::elf::{
     Elf,
-    header::{EM_386, EM_X86_64, ET_DYN, ET_EXEC},
+    header::{EM_386, EM_AARCH64, EM_X86_64, ET_DYN, ET_EXEC},
     program_header::{PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD},
 };
 use rs_header::elf::elf64::Elf64;
@@ -14,7 +14,7 @@ use crate::syscall::linux::constants::elf::{ELF64_DYN_BASE, LD_BASE};
 use crate::syscall::linux::constants::errors::{E2BIG, ENOEXEC, ENOMEM};
 
 pub(crate) const MAX_EXEC_BYTES: u64 = 128 << 20;
-const AMD64_TASK_SIZE: u64 = 1 << 47;
+const ELF64_TASK_SIZE: u64 = 1 << 47;
 const EXEC_STACK_SIZE: u64 = 1 << 20;
 
 pub(crate) fn exec_layout(
@@ -132,14 +132,19 @@ impl Emu {
         interpreter: Option<&[u8]>,
     ) -> Result<(), u64> {
         let has_interp = elf.program_headers.iter().any(|p| p.p_type == PT_INTERP);
-        if self.cfg.arch != Arch::X86_64 || interpreter.is_some() != has_interp {
+        let machine = match self.cfg.arch {
+            Arch::X86_64 => EM_X86_64,
+            Arch::Aarch64 => EM_AARCH64,
+            Arch::X86 => return Err(ENOEXEC),
+        };
+        if interpreter.is_some() != has_interp {
             return Err(ENOEXEC);
         }
         let kind = elf.header.e_type;
-        let (size, span, align) = exec_layout(elf, bytes.len(), kind, EM_X86_64, AMD64_TASK_SIZE)?;
+        let (size, span, align) = exec_layout(elf, bytes.len(), kind, machine, ELF64_TASK_SIZE)?;
         let bias = if kind == ET_DYN {
             self.maps
-                .find_free_range(span, align, ELF64_DYN_BASE, AMD64_TASK_SIZE)
+                .find_free_range(span, align, ELF64_DYN_BASE, ELF64_TASK_SIZE)
                 .ok_or(ENOMEM)?
         } else {
             0
@@ -152,7 +157,7 @@ impl Emu {
         let (pc, ld_base) = if let Some(raw) = interpreter {
             let ld = Elf::parse(raw).map_err(|_| ENOEXEC)?;
             let (ld_size, ld_span, ld_align) =
-                exec_layout(&ld, raw.len(), ET_DYN, EM_X86_64, AMD64_TASK_SIZE)?;
+                exec_layout(&ld, raw.len(), ET_DYN, machine, ELF64_TASK_SIZE)?;
             if ld_size > MAX_EXEC_BYTES - size
                 || phdr == 0
                 || ld.program_headers.iter().any(|p| p.p_type == PT_INTERP)
@@ -161,7 +166,7 @@ impl Emu {
             }
             let base = self
                 .maps
-                .find_free_range(ld_span, ld_align, LD_BASE, AMD64_TASK_SIZE)
+                .find_free_range(ld_span, ld_align, LD_BASE, ELF64_TASK_SIZE)
                 .ok_or(ENOMEM)?;
             map_segments(&mut self.maps, "ld-linux", &ld, raw, base)?;
             (base + ld.entry, base)
@@ -174,7 +179,7 @@ impl Emu {
                 EXEC_STACK_SIZE,
                 PAGE_SIZE,
                 PAGE_SIZE,
-                AMD64_TASK_SIZE - PAGE_SIZE,
+                ELF64_TASK_SIZE - PAGE_SIZE,
             )
             .ok_or(ENOMEM)?;
         self.maps

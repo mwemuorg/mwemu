@@ -374,6 +374,8 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
             api_policy: ApiPolicy::default(),
             unix_api: ApiState::default(),
             linux_files: None,
+            // Restoring guest state must never grant access to the host filesystem.
+            linux_host_files: false,
             crt_io: CrtIoState::default(),
             sockets: SocketState::default(),
             oem_file_names: false,

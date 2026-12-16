@@ -4,13 +4,15 @@
 //! concurrently with its parent. Instead `fork_begin` snapshots the parent and
 //! execution continues as the child; when the child exits, `process_exit`
 //! records its wait status and restores the parent, which then sees `fork()`
-//! return the child's pid. An i386 child in nanosleep yields to its parent;
+//! return the child's pid. A Linux child in nanosleep yields to its parent;
 //! it can resume at a syscall boundary or when its parent waits for it.
 //!
 //! Limitation: a child that blocks waiting on its parent (e.g. reading a pipe
 //! the parent writes after `fork()` returns) cannot make progress.
 
-use std::{mem, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, mem, sync::Arc, time::Duration};
+
+use serde::{Deserialize, Serialize};
 
 use crate::arch::Arch;
 use crate::emu::Emu;
@@ -19,12 +21,30 @@ use crate::maps::GuestMemoryLimitExceeded;
 use crate::maps::Maps;
 use crate::maps::heap_allocation::O1Heap;
 use crate::syscall::linux::constants::errors::{ENOEXEC, ENOMEM};
-use crate::syscall::linux::files::LinuxFileContext;
+use crate::syscall::linux::files::{FileTable, LinuxFileContext, SavedDescriptors};
 use crate::threading::context::ThreadContext;
 use rs_header::elf::{elf32::Elf32, elf64::Elf64};
 
 pub const INITIAL_PID: u64 = 1234;
 const INITIAL_PPID: u64 = 1;
+
+// A 64-bit caller can switch to the i386 layout through int 0x80.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct SignalAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct LinuxProcessState {
+    // The guest program break moves independently of the emulator's heap arenas.
+    pub program_break: u64,
+    pub signal_actions: BTreeMap<u32, SignalAction>,
+    pub active_files: u64,
+    pub parked_files: BTreeMap<u64, SavedDescriptors>,
+}
 
 /// Parent state that a child may clobber, saved at `fork()` time.
 struct ForkFrame {
@@ -35,6 +55,8 @@ struct ForkFrame {
     ppid: u64,
     maps: Maps,
     linux_files: Option<LinuxFileContext>,
+    default_fds: SavedDescriptors,
+    linux: LinuxProcessState,
     elf32: Option<Arc<Elf32>>,
     heap_addr: u64,
     threads: Vec<ThreadContext>,
@@ -68,6 +90,8 @@ struct SleepingProcess {
 }
 
 pub struct ProcessTable {
+    pub(crate) default_fds: FileTable,
+    pub(crate) linux: LinuxProcessState,
     pub pid: u64,
     pub ppid: u64,
     pub exit_status: Option<u64>, // wait status of the root process once it has ended
@@ -87,6 +111,8 @@ impl Default for ProcessTable {
 impl ProcessTable {
     pub fn new() -> Self {
         ProcessTable {
+            default_fds: FileTable::with_stdio(),
+            linux: LinuxProcessState::default(),
             pid: INITIAL_PID,
             ppid: INITIAL_PPID,
             exit_status: None,
@@ -136,6 +162,19 @@ impl ProcessTable {
         }
     }
 
+    pub(crate) fn wait_status(&mut self, pid: i64, reap: bool) -> Option<(u64, u64)> {
+        let index = self
+            .zombies
+            .iter()
+            .position(|z| z.ppid == self.pid && (pid <= 0 || z.pid == pid as u64))?;
+        let child = &self.zombies[index];
+        let result = (child.pid, child.status);
+        if reap {
+            self.zombies.remove(index);
+        }
+        Some(result)
+    }
+
     /// True while the emulator is running a forked child.
     pub fn in_child(&self) -> bool {
         !self.frames.is_empty()
@@ -165,25 +204,29 @@ impl Emu {
 
     /// Snapshot the parent and switch to the child. Returns the child's pid.
     pub fn fork_begin(&mut self) -> Result<u64, GuestMemoryLimitExceeded> {
-        self.fork_with_parent_continuation(|_, _| {})
+        self.fork_with_parent_continuation(|_, _, _| {})
     }
 
     /// Apply the parent's return state only after its address space can be copied.
     pub(crate) fn fork_with_parent_continuation(
         &mut self,
-        prepare_parent: impl FnOnce(&mut Self, u64),
+        prepare_parent: impl FnOnce(&mut Self, &mut Maps, u64),
     ) -> Result<u64, GuestMemoryLimitExceeded> {
-        let maps = self.maps.clone_for_guest()?;
+        let mut maps = self.maps.clone_for_guest()?;
         // The child inherits the caller's registers before we prepare the parent's return.
         let caller = self.threads[self.current_thread_id].clone();
         let child_pid = self.processes.next_pid;
-        prepare_parent(self, child_pid);
+        prepare_parent(self, &mut maps, child_pid);
         let frame = self.fork_frame(maps);
         self.processes.next_pid += 1;
 
         self.processes.frames.push(frame);
 
+        // The parent frame owns the other threads' tables. Only the caller survives fork.
+        self.processes.linux.parked_files.clear();
+        self.processes.linux.active_files = 0;
         self.threads = vec![caller];
+        self.threads[0].linux.files = 0;
         self.current_thread_id = 0;
 
         self.processes.ppid = self.processes.pid;
@@ -199,6 +242,8 @@ impl Emu {
             pid: self.processes.pid,
             ppid: self.processes.ppid,
             maps,
+            default_fds: self.processes.default_fds.inherit(),
+            linux: self.processes.linux.clone(),
             linux_files: self.linux_files.as_mut().map(|files| files.begin_child()),
             elf32: self.elf32.clone(),
             heap_addr: self.heap_addr,
@@ -232,18 +277,24 @@ impl Emu {
         };
         let files = self.linux_files.as_mut().ok_or(ENOEXEC)?;
         if let Err(errno) = files.enter_exec() {
-            if let Some((frame, _)) = parent
-                && let Some(context) = frame.linux_files
-            {
-                files.drop_context(context);
+            if let Some((frame, _)) = parent {
+                self.processes.default_fds.discard(frame.default_fds);
+                if let Some(context) = frame.linux_files {
+                    files.drop_context(context);
+                }
             }
             return Err(errno);
         }
         if let Some((frame, tid)) = parent {
+            // The saved vfork parent keeps the other tables until it resumes.
+            self.processes.linux.parked_files.clear();
             self.processes.frames.push(frame);
             self.processes.ppid = self.processes.pid;
             self.processes.pid = tid;
+        } else {
+            self.discard_parked_descriptors();
         }
+        self.processes.linux.active_files = 0;
         Ok(())
     }
 
@@ -251,12 +302,21 @@ impl Emu {
     // references, mappings and execution state travel with the address space.
     fn switch_process(&mut self, frame: &mut ForkFrame, keep_current: bool) {
         self.sync_linux_files();
+        if !keep_current {
+            self.discard_parked_descriptors();
+        }
+        let saved = mem::take(&mut frame.default_fds);
+        if keep_current {
+            frame.default_fds = self.processes.default_fds.inherit();
+        }
+        self.processes.default_fds.restore(saved);
         if let (Some(files), Some(saved)) = (&mut self.linux_files, frame.linux_files.take()) {
             if keep_current {
                 frame.linux_files = Some(files.begin_child());
             }
             files.restore_parent(saved);
         }
+        mem::swap(&mut self.processes.linux, &mut frame.linux);
         mem::swap(&mut self.processes.pid, &mut frame.pid);
         mem::swap(&mut self.processes.ppid, &mut frame.ppid);
         mem::swap(&mut self.cfg.arch, &mut frame.arch);
@@ -267,6 +327,7 @@ impl Emu {
         mem::swap(&mut self.elf32, &mut frame.elf32);
         mem::swap(&mut self.threads, &mut frame.threads);
         mem::swap(&mut self.current_thread_id, &mut frame.current_thread_id);
+        self.select_linux_descriptors(self.current_thread().linux.files);
         mem::swap(&mut self.heap_addr, &mut frame.heap_addr);
         mem::swap(&mut self.heap_arenas, &mut frame.heap_arenas);
         if let (Some(kernel), Some(heap)) = (&mut self.kernel, &mut frame.guard_heap) {
@@ -328,7 +389,11 @@ impl Emu {
     /// registers. The root records its wait status and stops the emulator.
     pub fn process_exit(&mut self, status: u64) -> Option<u64> {
         let Some(mut caller) = self.processes.frames.pop() else {
-            for task in self.processes.sleeping.drain(..) {
+            for task in mem::take(&mut self.processes.sleeping) {
+                for table in task.context.linux.parked_files.into_values() {
+                    self.release_linux_descriptors(table);
+                }
+                self.processes.default_fds.discard(task.context.default_fds);
                 if let (Some(files), Some(saved)) =
                     (&mut self.linux_files, task.context.linux_files)
                 {
@@ -357,13 +422,6 @@ impl Emu {
     /// Reap an exited child of the current process. `pid <= 0` matches any
     /// child. Returns `(pid, wait status)`.
     pub fn reap_child(&mut self, pid: i64) -> Option<(u64, u64)> {
-        let me = self.processes.pid;
-        let idx = self
-            .processes
-            .zombies
-            .iter()
-            .position(|z| z.ppid == me && (pid <= 0 || z.pid == pid as u64))?;
-        let zombie = self.processes.zombies.remove(idx);
-        Some((zombie.pid, zombie.status))
+        self.processes.wait_status(pid, true)
     }
 }

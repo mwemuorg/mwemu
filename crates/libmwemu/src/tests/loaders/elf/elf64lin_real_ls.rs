@@ -24,35 +24,30 @@ fn elf64lin_real_ls_full_emulation() {
     assert!(is_elf64_x64, "the host /bin/ls must be an x86-64 ELF");
 
     let mut emu = emu64();
-    // Run the genuine libc/ld.so and intercept only at `syscall` (the Linux
-    // counterpart of --ssdt). This is the default on Linux but set it
-    // explicitly so the test is independent of any future default change.
+    emu.set_linux_host_files(true);
     emu.cfg.linux_real_libc = true;
     // Guard against a runaway loop: a clean `ls` of a small directory settles
     // well under this many emulated instructions.
     emu.max_pos = Some(20_000_000);
-    emu.load_code(ls);
+    emu.load_code(ls).expect("load ls");
 
     assert!(emu.cfg.arch.is_x64());
     assert!(emu.os.is_linux(), "expected the Linux loader path");
+    assert!(emu.ld_bootstrap, "expected the host dynamic loader");
 
-    let _ = emu.run(None);
+    emu.run(None).expect("run ls");
 
     // The process must have reached the `exit`/`exit_group` syscall (which
     // calls `emu.stop()`), not hit the instruction cap.
     assert!(
-        emu.max_pos.map(|cap| emu.pos < cap).unwrap_or(true),
+        emu.max_pos.is_none_or(|cap| emu.pos < cap),
         "ls did not terminate: hit the {:?}-instruction cap at pos {}",
         emu.max_pos,
         emu.pos
     );
-    // `ls` of an accessible directory exits 0; the status lands in rdi at the
-    // exit syscall. A non-zero code here means the emulated libc hit an error
-    // path (e.g. a failed close()/write() on the std streams).
     assert_eq!(
-        emu.regs().rdi,
-        0,
-        "ls should exit(0); got exit({})",
-        emu.regs().rdi
+        emu.processes.exit_status,
+        Some(0),
+        "ls should exit successfully"
     );
 }

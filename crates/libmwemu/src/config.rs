@@ -181,10 +181,7 @@ impl Config {
             shellcode: false,
             emulate_winapi: false,
             emulate_winapi_once: false,
-            // On Linux, emulate the real libc/ld.so by default (executing the
-            // genuine interpreter + libc, intercepting only at `syscall`).
-            // Falls back to the in-Rust libc hooks when the host interpreter
-            // can't be located.
+            // Executing mapped libc code does not grant access to host paths.
             linux_real_libc: true,
             max_alloc_size: 0xffffff, // 16MB default
             module_name: MODULE_NAME.to_string(),

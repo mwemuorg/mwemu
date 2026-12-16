@@ -10,6 +10,7 @@ fn cli_startup_reaches_instruction_floor() {
 
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
     let mut emu = emu64();
+    emu.set_linux_host_files(true);
     emu.cfg.linux_real_libc = true;
     emu.load_code(env!("CARGO_BIN_EXE_mwemu"))
         .expect("load the mwemu CLI as a Linux guest");

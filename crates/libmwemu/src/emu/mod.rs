@@ -190,6 +190,7 @@ pub struct Emu {
     pub api_policy: ApiPolicy,
     pub unix_api: ApiState,
     pub linux_files: Option<LinuxFiles>,
+    pub(crate) linux_host_files: bool,
     pub(crate) crt_io: CrtIoState,
     pub(crate) sockets: SocketState,
     pub(crate) oem_file_names: bool,

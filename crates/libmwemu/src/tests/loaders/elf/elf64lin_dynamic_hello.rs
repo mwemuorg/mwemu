@@ -1,4 +1,9 @@
+use std::fs;
 use std::sync::atomic::Ordering;
+
+use goblin::elf::Elf;
+use goblin::elf::program_header::PT_INTERP;
+use tempfile::NamedTempFile;
 
 use crate::tests::helpers;
 use crate::*;
@@ -11,14 +16,13 @@ const ELF64_LINUX_X64_HELLO: &[u8] = include_bytes!("../../fixtures/elf64_x86_64
 fn elf64lin_dynamic_hello_puts_bridge() {
     helpers::setup();
 
-    let tmp = std::env::temp_dir().join("mwemu_test_elf64_x86_64_linux_hello.bin");
-    std::fs::write(&tmp, ELF64_LINUX_X64_HELLO).unwrap();
+    let tmp = NamedTempFile::new().unwrap();
+    fs::write(tmp.path(), ELF64_LINUX_X64_HELLO).unwrap();
 
     let mut emu = emu64();
-    // This test validates the in-Rust libc-hook fallback path specifically, so
-    // disable the default real-ld.so/libc emulation here.
     emu.cfg.linux_real_libc = false;
-    emu.load_code(tmp.to_str().unwrap());
+    emu.load_code(tmp.path().to_str().unwrap()).unwrap();
+    assert!(!emu.ld_bootstrap);
 
     assert!(emu.cfg.arch.is_x64());
     assert!(emu.os.is_linux(), "expected Linux loader path");
@@ -86,14 +90,64 @@ fn elf64lin_dynamic_hello_puts_bridge() {
 }
 
 #[test]
+fn host_interpreter_requires_explicit_file_access() {
+    helpers::setup();
+    // A short relative name fits in the existing PT_INTERP slot on every host.
+    let interpreter = NamedTempFile::new_in(".").unwrap();
+    // Only the interpreter mapping is tested. Use the repository's small shared object.
+    fs::copy("../../maps/linux/x86_64/libc.so.6", interpreter.path()).unwrap();
+    let name = interpreter
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .as_bytes();
+    let mut image = ELF64_LINUX_X64_HELLO.to_vec();
+    let program = Elf::parse(&image).unwrap();
+    let header = program
+        .program_headers
+        .iter()
+        .find(|h| h.p_type == PT_INTERP)
+        .unwrap();
+    let start = header.p_offset as usize;
+    let end = start + header.p_filesz as usize;
+    let slot = &mut image[start..end];
+    assert!(name.len() < slot.len());
+    slot.fill(0);
+    slot[..name.len()].copy_from_slice(name);
+    let executable = NamedTempFile::new().unwrap();
+    fs::write(executable.path(), image).unwrap();
+
+    for (allow_host, guest_fs, expected) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let mut emu = emu64();
+        emu.cfg.linux_real_libc = true;
+        if allow_host {
+            emu.set_linux_host_files(true);
+        }
+        if guest_fs {
+            emu.set_linux_files(Vec::new(), Vec::new());
+        }
+        emu.load_code(executable.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            emu.ld_bootstrap, expected,
+            "host={allow_host} guest_fs={guest_fs}"
+        );
+    }
+}
+
+#[test]
 fn guest_exec_starts_amd64_interpreter_with_main_entry_and_headers() {
     use std::collections::BTreeMap;
 
     use crate::syscall::linux::constants::elf::{AT_BASE, AT_ENTRY, AT_NULL, AT_PHDR};
     use crate::syscall::linux::constants::errors::ENOEXEC;
-    use goblin::elf::Elf;
     use goblin::elf::header::{ET_DYN, ET_EXEC};
-    use goblin::elf::program_header::{PT_INTERP, PT_LOAD, PT_NULL};
+    use goblin::elf::program_header::{PT_LOAD, PT_NULL};
 
     let program = Elf::parse(ELF64_LINUX_X64_HELLO).unwrap();
     let mut linker_bytes = ELF64_LINUX_X64_HELLO.to_vec();

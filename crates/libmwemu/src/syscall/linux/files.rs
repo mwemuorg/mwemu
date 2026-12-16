@@ -1,43 +1,45 @@
 //! The opt-in guest filesystem for Linux userspace. File contents stay in emulator memory.
+
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::windows::helper;
+use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::syscall::linux::constants::errors::*;
+use crate::syscall::linux::constants::io::{O_APPEND, O_CLOEXEC, O_RDWR, O_WRONLY};
+use crate::syscall::linux::io;
 
+mod descriptors;
+mod host;
 mod mappings;
-mod process;
-pub use process::LinuxFileContext;
-use process::{FileTable, PendingExec};
 mod proc_maps;
+mod process;
+mod stat;
 mod syscalls;
+
+pub(crate) use descriptors::{FileTable, Resource, SavedDescriptors};
+pub(super) use host::{read as read_host, seek as seek_host};
+pub use process::LinuxFileContext;
+use process::PendingExec;
 pub(super) use syscalls::dispatch;
 pub(crate) use syscalls::{close, open, read, write};
 
-pub(super) fn external_descriptor(emu: &mut Emu, uri: Option<&str>) -> u64 {
-    if let Some(files) = &mut emu.linux_files {
-        let Some(fd) = helper::linux_descriptor(
-            MAX_DESCRIPTORS as u32,
-            |fd| files.open.contains_key(&fd),
-            uri,
-        ) else {
-            return EMFILE;
-        };
-        files.external.insert(fd as u32);
-        files.external_refs.insert(fd as u32, 1);
-        return fd;
-    }
-    match uri {
-        Some(uri) => helper::handler_create(uri),
-        None => helper::socket_create(),
+pub(crate) fn open_needs_mode(arch: Arch, flags: u32) -> bool {
+    flags & O_CREAT != 0 || is_tmpfile(arch, flags)
+}
+
+pub(super) fn directory_flag(arch: Arch) -> u32 {
+    match arch {
+        Arch::Aarch64 => 1 << 14,
+        Arch::X86 | Arch::X86_64 => 1 << 16,
     }
 }
 
-pub(crate) fn open_needs_mode(flags: u32) -> bool {
-    flags & O_CREAT != 0 || flags & O_TMPFILE == O_TMPFILE
+fn is_tmpfile(arch: Arch, flags: u32) -> bool {
+    let mask = O_TMPFILE_BIT | directory_flag(arch);
+    flags & mask == mask
 }
 
 const AUXV: &str = "/proc/self/auxv";
@@ -51,21 +53,20 @@ const MAX_STORAGE: usize = 128 * 1024 * 1024;
 const MAX_IO: usize = 1024 * 1024;
 pub(super) const MAX_PATH: usize = 4096;
 const AT_FDCWD: i32 = -100;
+
 const O_ACCMODE: u32 = 3;
-const O_WRONLY: u32 = 1;
-const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
 const O_TRUNC: u32 = 0o1000;
-const O_APPEND: u32 = 0o2000;
-const O_DIRECTORY: u32 = 0o200000;
-const O_CLOEXEC: u32 = 0o2000000;
-const O_TMPFILE: u32 = 0o20200000;
-const S_IFDIR: u32 = 0o040000;
-const S_IFLNK: u32 = 0o120000;
-const S_IFMT: u32 = 0o170000;
+const O_TMPFILE_BIT: u32 = 1 << 22;
+
+const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFSOCK: u32 = 0o140000;
+const S_IFMT: u32 = 0o170000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Node {
@@ -86,7 +87,7 @@ impl Node {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-struct OpenFile {
+pub(crate) struct OpenFile {
     inode: u64,
     offset: u64,
     flags: u32,
@@ -100,16 +101,10 @@ pub struct LinuxFiles {
     paths: BTreeMap<String, u64>,
     nodes: BTreeMap<u64, Node>,
     open: FileTable,
-    // The legacy pipe, event and socket backings live only in the current host process.
-    #[serde(skip)]
-    external: BTreeSet<u32>,
-    #[serde(skip)]
-    external_refs: BTreeMap<u32, usize>,
     retired: VecDeque<(String, Vec<u8>)>,
     #[serde(skip)]
     pending_exec: Option<PendingExec>,
     observed_exec: Option<u64>,
-    exec_handoff: bool,
     executable_inode: u64,
     saved_inodes: BTreeMap<u64, usize>,
     executable: String,
@@ -121,6 +116,16 @@ pub struct LinuxFiles {
 }
 
 impl Emu {
+    /// Allow Linux file syscalls and the ELF loader to read host paths for trusted guests.
+    /// Off by default and after snapshot restore. A guest filesystem takes precedence.
+    pub fn set_linux_host_files(&mut self, enabled: bool) {
+        self.linux_host_files = enabled;
+    }
+
+    pub(crate) fn uses_linux_host_files(&self) -> bool {
+        self.linux_files.is_none() && self.linux_host_files
+    }
+
     /// Linux exposes the initial auxiliary vector even after userspace reuses its stack.
     pub(crate) fn save_linux_auxv(&mut self, address: u64, len: usize) {
         let Some(files) = &mut self.linux_files else {
@@ -184,12 +189,9 @@ impl LinuxFiles {
             paths: BTreeMap::new(),
             nodes: BTreeMap::new(),
             open: FileTable::default(),
-            external: BTreeSet::new(),
-            external_refs: BTreeMap::new(),
             retired: VecDeque::new(),
             pending_exec: None,
             observed_exec: None,
-            exec_handoff: false,
             executable_inode: 0,
             saved_inodes: BTreeMap::new(),
             executable: executable.clone(),
@@ -236,7 +238,7 @@ impl LinuxFiles {
                 OpenFile {
                     inode,
                     offset: 0,
-                    flags: O_WRONLY,
+                    flags: O_WRONLY as u32,
                 },
             );
         }
@@ -291,12 +293,12 @@ impl LinuxFiles {
             )
     }
 
-    /// True while the guest is stopped at an exec boundary that this architecture cannot enter.
+    /// Compatibility query for observers. All supported Linux ABIs now enter exec directly.
     pub fn exec_handoff(&self) -> bool {
-        self.exec_handoff
+        false
     }
 
-    /// The last guest-produced ELF accepted by exec, including an explicit observer handoff.
+    /// The last guest-produced ELF accepted by exec.
     pub fn attempted_exec(&self) -> Option<(&str, &[u8])> {
         let node = self.nodes.get(&self.observed_exec?)?;
         Some((&node.name, &node.bytes))
@@ -304,7 +306,7 @@ impl LinuxFiles {
 
     pub fn read_at(&self, fd: u32, offset: u64, length: usize) -> Result<&[u8], u64> {
         let file = self.open.get(&fd).ok_or(EBADF)?;
-        if file.flags & O_ACCMODE == O_WRONLY {
+        if file.flags & O_ACCMODE == O_WRONLY as u32 {
             return Err(EBADF);
         }
         let node = self.nodes.get(&file.inode).ok_or(EBADF)?;
@@ -439,7 +441,7 @@ impl LinuxFiles {
         if self.nodes.len() >= MAX_NODES || bytes.len() > MAX_STORAGE - self.allocated {
             return Err(ENOSPC);
         }
-        let fd = self.next_fd()?;
+        let fd = self.open.next_fd()?;
         let len = bytes.len();
         let inode = self.add_node(name, S_IFREG | 0o444, bytes, false, false);
         self.allocated += len;
@@ -454,37 +456,37 @@ impl LinuxFiles {
         Ok(fd as u64)
     }
 
-    fn next_fd(&self) -> Result<u32, u64> {
-        (0..MAX_DESCRIPTORS as u32)
-            .find(|fd| {
-                !self.open.contains_key(fd)
-                    && (*fd < 3
-                        || (!helper::handler_exist(*fd as u64)
-                            && !helper::socket_exist(*fd as u64)))
-            })
-            .ok_or(EMFILE)
-    }
-
     fn create_memfd(&mut self, label: String, flags: u32) -> Result<u64, u64> {
-        if flags & !3 != 0 || label.len() > 249 {
+        const MFD_CLOEXEC: u32 = 1;
+        const MFD_ALLOW_SEALING: u32 = 2;
+        const MAX_NAME_LEN: usize = 249;
+        if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 || label.len() > MAX_NAME_LEN {
             return Err(EINVAL);
         }
-        let fd = self.next_fd()?;
+        let fd = self.open.next_fd()?;
         let inode = self.create(format!("memfd:{label}"), S_IFREG | 0o777, false)?;
         self.open.insert(
             fd,
             OpenFile {
                 inode,
                 offset: 0,
-                flags: O_RDWR | if flags & 1 != 0 { O_CLOEXEC } else { 0 },
+                flags: O_RDWR as u32
+                    | if flags & MFD_CLOEXEC != 0 {
+                        O_CLOEXEC
+                    } else {
+                        0
+                    },
             },
         );
         Ok(fd as u64)
     }
 
-    fn open_path(&mut self, path: String, flags: u32, mode: u32) -> Result<u64, u64> {
-        let fd = self.next_fd()?;
-        let tmp = flags & O_TMPFILE == O_TMPFILE;
+    fn open_path(&mut self, arch: Arch, path: String, flags: u32, mode: u32) -> Result<u64, u64> {
+        let fd = self.open.next_fd()?;
+        let tmp = is_tmpfile(arch, flags);
+        if flags & O_TMPFILE_BIT != 0 && !tmp {
+            return Err(EINVAL);
+        }
         let inode = if tmp {
             if flags & O_ACCMODE == 0 {
                 return Err(EINVAL);
@@ -516,7 +518,7 @@ impl LinuxFiles {
             }
         };
         let node = self.nodes.get(&inode).ok_or(ENOENT)?;
-        if flags & O_DIRECTORY != 0 && !tmp && !node.directory() {
+        if flags & directory_flag(arch) != 0 && !tmp && !node.directory() {
             return Err(ENOTDIR);
         }
         if flags & O_ACCMODE != 0 && node.directory() {
@@ -574,7 +576,7 @@ impl LinuxFiles {
             return Err(EBADF);
         }
         let len = self.node(fd)?.bytes.len();
-        let offset = if f.flags & O_APPEND != 0 {
+        let offset = if self.open.status(fd)? & O_APPEND != 0 {
             len as u64
         } else {
             f.offset
@@ -599,17 +601,7 @@ impl LinuxFiles {
         }
         let end = (!node.directory()).then_some(node.bytes.len() as u64);
         let f = self.open.get_mut(&fd).ok_or(EBADF)?;
-        let base = match whence {
-            0 => 0,
-            1 => f.offset,
-            2 => end.ok_or(EINVAL)?,
-            _ => return Err(EINVAL),
-        };
-        f.offset = base
-            .checked_add_signed(offset)
-            .filter(|off| *off <= i64::MAX as u64)
-            .ok_or(EINVAL)?;
-        Ok(f.offset)
+        io::seek_offset(&mut f.offset, offset, whence, end)
     }
 
     fn release(&mut self, inode: u64) {
@@ -646,8 +638,9 @@ impl LinuxFiles {
     }
 
     fn close(&mut self, fd: u32) -> Result<u64, u64> {
-        let f = self.open.remove(&fd).ok_or(EBADF)?;
-        self.release(f.inode);
+        if let Some(inode) = self.open.close(fd)? {
+            self.release(inode);
+        }
         Ok(0)
     }
 
