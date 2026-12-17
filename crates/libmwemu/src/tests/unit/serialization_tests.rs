@@ -5,7 +5,7 @@ use rs_header::pe::pe64::PE64;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::{env, fs, thread};
-use tempdir::TempDir;
+use tempfile::TempDir;
 
 use crate::api::windows::policy::ApiMode;
 use crate::arch::Arch;
@@ -101,7 +101,7 @@ fn test_emu_32bit_registers() {
 
 #[test]
 fn test_x64_minidump_roundtrip() {
-    let temp_dir = TempDir::new("mwemu_minidump_x64").unwrap();
+    let temp_dir = TempDir::new().unwrap();
     let dump_path = temp_dir.path().join("sample64.dmp");
 
     let mut emu = emu64();
@@ -158,7 +158,7 @@ fn test_x64_minidump_roundtrip() {
 
 #[test]
 fn test_x86_minidump_roundtrip() {
-    let temp_dir = TempDir::new("mwemu_minidump_x86").unwrap();
+    let temp_dir = TempDir::new().unwrap();
     let dump_path = temp_dir.path().join("sample32.dmp");
 
     let mut emu = emu32();
@@ -202,7 +202,7 @@ fn test_x86_minidump_roundtrip() {
 
 #[test]
 fn test_aarch64_minidump_roundtrip() {
-    let temp_dir = TempDir::new("mwemu_minidump_aarch64_rt").unwrap();
+    let temp_dir = TempDir::new().unwrap();
     let dump_path = temp_dir.path().join("sample_aarch64.dmp");
 
     let mut emu = emu_aarch64();
@@ -297,7 +297,7 @@ fn test_aarch64_minidump_fixture_roundtrip() {
                 "mwemu_test_minidump_elf64_aarch64_add.bin",
                 ELF64_AARCH64_ADD,
             );
-            let temp_dir = TempDir::new("mwemu_minidump_aarch64_future").unwrap();
+            let temp_dir = TempDir::new().unwrap();
             let dump_path = temp_dir.path().join("elf64_aarch64_add.dmp");
 
             let mut emu = emu_aarch64();
@@ -396,7 +396,7 @@ fn unstable_snapshot_identifies_its_layout_and_restores_fls_callbacks() {
 
 #[test]
 fn snapshot_readers_report_io_and_format_errors() -> io::Result<()> {
-    let dir = TempDir::new("mwemu_snapshot_read")?;
+    let dir = TempDir::new()?;
     let path = dir.path().join("guest.bin");
     let filename = path.to_str().unwrap();
     let missing = Serialization::load(filename).err().expect("missing file");
@@ -477,7 +477,7 @@ fn map_dump_module(emu: &mut Emu, name: &str, base: u64, bytes: &[u8]) {
 fn minidump_keeps_captured_memory_and_context_without_complete_pe_headers() {
     const IMAGE_NAME: &str = "embedded.exe";
 
-    let dir = TempDir::new("mwemu_partial_module").unwrap();
+    let dir = TempDir::new().unwrap();
     let path = dir.path().join("partial.dmp");
     let path = path.to_str().unwrap();
     for (is64, raw) in [(false, helpers::LOADER32), (true, helpers::LOADER64)] {
@@ -510,7 +510,7 @@ fn minidump_keeps_captured_memory_and_context_without_complete_pe_headers() {
 fn minidump_keeps_the_main_image_separate_from_partial_or_complete_dlls() {
     const DLL_BASE: u64 = 0x0020_0000;
 
-    let dir = TempDir::new("mwemu_module_list").unwrap();
+    let dir = TempDir::new().unwrap();
     let path = dir.path().join("modules.dmp");
     let path = path.to_str().unwrap();
     let full = helpers::LOADER64;
@@ -539,7 +539,7 @@ fn minidump_restores_only_the_captured_part_of_a_larger_region() {
     const IMAGE_NAME: &str = "partial.exe";
     const CAPTURE_SIZE: u32 = b"MZ".len() as u32;
 
-    let dir = TempDir::new("mwemu_sparse_region").unwrap();
+    let dir = TempDir::new().unwrap();
     let path = dir.path().join("partial.dmp");
     let path = path.to_str().unwrap();
     let mut emu = emu64();
