@@ -1,11 +1,12 @@
 use crate::api::windows::common::memory::{read_pointer, write_pointer};
+use crate::emu64;
+use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, roundtrip_snapshot};
-use crate::winapi::winapi64;
+use crate::winapi::common::{buffers, memory};
+use crate::winapi::{registry_store as registry, winapi64};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::system::*;
-
-use crate::*;
 
 // ─── ole32 64-bit ───
 
@@ -130,7 +131,8 @@ fn variant_clear_64() {
 
     let variant = 0x30000u64;
     emu.maps
-        .create_map("variant", variant, 0x1000, Permission::READ_WRITE);
+        .create_map("variant", variant, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     const VT_UI4: u16 = 19;
     emu.maps.write_word(variant, VT_UI4);
     emu.maps.write_qword(variant + 8, 0xCAFEBABE);
@@ -151,7 +153,8 @@ fn sys_alloc_string_64() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("wide_buf", buf, 0x1000, Permission::READ_WRITE);
+        .create_map("wide_buf", buf, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     // Write "Hi" as wide string (H=0x48, i=0x69, null=0x00)
     emu.maps.write_word(buf, 0x48);
     emu.maps.write_word(buf + 2, 0x69);
@@ -204,7 +207,8 @@ fn variant_init_64() {
 
     let variant = 0x30000u64;
     emu.maps
-        .create_map("variant", variant, 0x1000, Permission::READ_WRITE);
+        .create_map("variant", variant, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     // Fill with non-zero data
     for i in 0..16u64 {
         emu.maps.write_byte(variant + i, 0xFF);
@@ -748,9 +752,6 @@ fn automation_fixed_point_uses_even_rounding_and_preserves_variant_tags() {
 
 #[test]
 fn com_identifiers_round_trip_with_native_layout_and_task_ownership() {
-    use crate::maps::buffers::BufferKind;
-    use crate::winapi::common::buffers;
-    use crate::winapi::registry_store as registry;
     use helpers::call_winapi_export as call;
     const TEXT: &str = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
     const GUID: [u8; 16] = [
@@ -831,8 +832,6 @@ fn com_identifiers_round_trip_with_native_layout_and_task_ownership() {
 
 #[test]
 fn scalar_safe_arrays_follow_guest_layout_bounds_and_lock_ownership() {
-    use crate::winapi::common::memory;
-    use crate::windows::constants::errors::{DISP_E_ARRAYISLOCKED, DISP_E_BADINDEX};
     const VT_UI1: u64 = 17;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -887,8 +886,6 @@ fn scalar_safe_arrays_follow_guest_layout_bounds_and_lock_ownership() {
 
 #[test]
 fn automation_strings_use_the_locale_slot_and_return_owned_bstrs() {
-    use crate::winapi::common::memory;
-    use crate::windows::constants::errors::DISP_E_TYPEMISMATCH;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let call = |emu: &mut _, api: &str, args: &[u64]| {
@@ -911,7 +908,7 @@ fn automation_strings_use_the_locale_slot_and_return_owned_bstrs() {
         let args = if is64 {
             vec![u64::MAX, 0x0409, 0, output]
         } else {
-            vec![u64::from(u32::MAX), u64::from(u32::MAX), 0x0409, 0, output]
+            vec![u32::MAX as u64, u32::MAX as u64, 0x0409, 0, output]
         };
         assert_eq!(call(&mut emu, "VarBstrFromUI8", &args), S_OK);
         let string = memory::read_pointer(&emu, output).unwrap();
@@ -936,7 +933,7 @@ fn empty_com_error_info_clears_a_guest_pointer_on_both_export_paths() {
 
     for is64 in [false, true] {
         let (mut emu, output) = helpers::prepare_winapi(is64);
-        let expected = if is64 { 0 } else { u64::from(u32::MAX) << 32 };
+        let expected = if is64 { 0 } else { (u32::MAX as u64) << 32 };
         for dll in ["ole32.dll", "oleaut32.dll"] {
             emu.set_api_mode(ApiMode::SimulateFail);
             assert_eq!(call(&mut emu, dll, "SetErrorInfo", &[0, output]), E_NOTIMPL);

@@ -1,5 +1,5 @@
+use super::layout;
 use super::unicode_string64::UnicodeString64;
-use crate::maps::Maps;
 
 /// `Flags` bit 0 is `RTL_USER_PROCESS_PARAMETERS_NORMALIZED`: `ImagePathName.Buffer` /
 /// `CommandLine.Buffer` are absolute pointers. If this is clear, ntdll treats `Buffer` as an
@@ -65,22 +65,17 @@ impl RtlUserProcessParameters64 {
         // ntdll accesses fields up to at least +0x428 (HeapPartitionName.Buffer).
         0x480
     }
+}
 
-    pub fn save(&mut self, addr: u64, maps: &mut Maps) {
-        maps.write_dword(addr, self.maximum_length);
-        maps.write_dword(addr + Self::LENGTH_OFFSET, self.length);
-        maps.write_dword(addr + Self::FLAGS_OFFSET, self.flags);
-        maps.write_dword(addr + Self::DEBUG_FLAGS_OFFSET, self.debug_flags);
-        for (i, val) in self.reserved2.iter().enumerate() {
-            maps.write_qword(
-                addr + Self::RESERVED2_OFFSET + (i * size_of::<u64>()) as u64,
-                *val,
-            );
-        }
-        self.dll_path.save(addr + Self::DLL_PATH_OFFSET, maps);
-        self.image_path_name
-            .save(addr + Self::IMAGE_PATH_NAME_OFFSET, maps);
-        self.command_line
-            .save(addr + Self::COMMAND_LINE_OFFSET, maps)
+layout::fields! {
+    RtlUserProcessParameters64 {
+        maximum_length: 0,
+        length: Self::LENGTH_OFFSET,
+        flags: Self::FLAGS_OFFSET,
+        debug_flags: Self::DEBUG_FLAGS_OFFSET,
+        reserved2: Self::RESERVED2_OFFSET,
+        dll_path: Self::DLL_PATH_OFFSET,
+        image_path_name: Self::IMAGE_PATH_NAME_OFFSET,
+        command_line: Self::COMMAND_LINE_OFFSET,
     }
 }

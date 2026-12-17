@@ -7,22 +7,19 @@
 //! of loading the full 64-bit qword into the high half — which corrupted
 //! pointer-pair copies in glibc/coreutils (`make test_linux` crash).
 
-use crate::*;
+use crate::emu::Emu;
+use crate::emu64;
+use crate::maps::mem64::Permission;
 
 const SCRATCH: u64 = 0x800000;
 
 fn run_code(code: &[u8]) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     // Scratch data region for the memory operands (created after load_code_bytes,
     // which calls init_cpu and resets maps).
     emu.maps
-        .create_map(
-            "scratch",
-            SCRATCH,
-            0x1000,
-            crate::maps::mem64::Permission::READ_WRITE,
-        )
+        .create_map("scratch", SCRATCH, 0x1000, Permission::READ_WRITE)
         .expect("scratch map");
     emu.run(None).unwrap();
     emu

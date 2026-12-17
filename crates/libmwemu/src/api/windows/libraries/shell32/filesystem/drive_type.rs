@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::files::drive_number_type;
 use crate::winapi::policy::api_try;
@@ -18,6 +19,7 @@ fn query(emu: &mut Emu, api: &str, extended: bool) {
 pub fn DriveType(emu: &mut Emu) {
     query(emu, "DriveType", false);
 }
+
 pub fn RealDriveType(emu: &mut Emu) {
     query(emu, "RealDriveType", true);
 }

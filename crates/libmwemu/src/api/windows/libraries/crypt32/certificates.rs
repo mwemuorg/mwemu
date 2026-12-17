@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::{pointer_size, read_array, read_guest_bytes, read_pointer};
@@ -257,12 +258,15 @@ fn open_system_store(emu: &mut Emu, api: &str, wide: bool) {
     call.set_return(emu, store);
     call.cleanup_args(emu, 2);
 }
+
 pub fn CertOpenSystemStore(emu: &mut Emu) {
     open_system_store(emu, "CertOpenSystemStore", false);
 }
+
 pub fn CertOpenSystemStoreA(emu: &mut Emu) {
     open_system_store(emu, "CertOpenSystemStoreA", false);
 }
+
 pub fn CertOpenSystemStoreW(emu: &mut Emu) {
     open_system_store(emu, "CertOpenSystemStoreW", true);
 }
@@ -286,6 +290,7 @@ pub fn CertFindCertificateInStore(emu: &mut Emu) {
     call.set_return(emu, 0);
     call.cleanup_args(emu, 6);
 }
+
 pub fn CertFreeCertificateContext(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let context = api_try!(emu, call.arg(emu, 0));

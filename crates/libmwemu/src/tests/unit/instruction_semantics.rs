@@ -8,6 +8,7 @@ use itertools::iproduct;
 
 use crate::arch::OperatingSystem;
 use crate::arch::x86::regs::{Regs64, U256};
+use crate::arch::x86::{XSAVE_AVX, XSAVE_SSE, XSAVE_X87};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::utils::bits::{low_bits_u64, low_bits_u128};
@@ -917,7 +918,6 @@ fn enter_restores_frame_registers_after_a_nested_frame_read_fault() {
 
 #[test]
 fn standard_xsave_round_trip_restores_only_requested_components() {
-    use crate::arch::x86::{XSAVE_AVX, XSAVE_SSE, XSAVE_X87};
     const XSAVE: &[u8] = &[0x0f, 0xae, 0x27]; // xsave [rdi]
     const XRSTOR: &[u8] = &[0x0f, 0xae, 0x2f]; // xrstor [rdi]
     let mut code = XSAVE.to_vec();
@@ -2101,7 +2101,7 @@ fn sub_equal_sets_zf() {
 
 /// `test rax, rax` must record operands in `last_flag_op`.
 #[test]
-fn test_records_last_flag_op() {
+fn x86_test_records_last_flag_op() {
     // test rax, rax  →  48 85 C0
     let code: &[u8] = &[0x48, 0x85, 0xC0];
     let mut emu = prepare(true, code);
@@ -2116,7 +2116,7 @@ fn test_records_last_flag_op() {
 
 /// `test rax, rax` with rax=0 sets ZF=1.
 #[test]
-fn test_zero_sets_zf() {
+fn x86_test_with_zero_sets_zf() {
     // test rax, rax  →  48 85 C0
     let code: &[u8] = &[0x48, 0x85, 0xC0];
     let mut emu = prepare(true, code);

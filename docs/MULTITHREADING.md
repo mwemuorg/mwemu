@@ -1,8 +1,6 @@
 # Multithreading support
 
-Status: partially implemented. The infrastructure (scheduler, context switch,
-per-thread registers) exists. What's missing is the synchronisation layer and
-a handful of fields that need to move from `Emu` to `ThreadContext`.
+Status: partially implemented. The infrastructure (scheduler, context switch, per-thread registers) exists. What's missing is the synchronisation layer and a handful of fields that need to move from `Emu` to `ThreadContext`.
 
 ## Current architecture
 
@@ -18,12 +16,9 @@ Emu (single instance)
 └── tick: usize                     global clock for sleep/wake
 ```
 
-`emu.regs()`, `emu.flags()`, `emu.fpu()` etc. read from
-`threads[current_thread_id]`. Context switch only changes the index — no copy.
+`emu.regs()`, `emu.flags()`, `emu.fpu()` etc. read from `threads[current_thread_id]`. Context switch only changes the index — no copy.
 
-The scheduler (`threading/scheduler.rs`) implements instruction-level
-round-robin with `is_runnable()` checks (suspended, wake_tick, blocked_on_cs,
-exit_value, joining, blocked_on_lock, cond_wait).
+The scheduler (`threading/scheduler.rs`) implements instruction-level round-robin with `is_runnable()` checks (suspended, wake_tick, blocked_on_cs, exit_value, joining, blocked_on_lock, cond_wait).
 
 ## Guest time
 
@@ -37,12 +32,9 @@ Windows retains its timing options. With `short_circuit_sleep`, a Win32 `Sleep` 
 
 ## What already works
 
-- `CreateThread` (32-bit and 64-bit) creates a real `ThreadContext` with its
-  own registers and stack.
-- `step_isa()` dispatches to `step_multi_threaded()` when
-  `cfg.enable_threading && threads.len() > 1`.
-- Thread states: runnable, suspended, sleeping (wake_tick), blocked on
-  critical section, exited.
+- `CreateThread` (32-bit and 64-bit) creates a real `ThreadContext` with its own registers and stack.
+- `step_isa()` dispatches to `step_multi_threaded()` when `cfg.enable_threading && threads.len() > 1`.
+- Thread states: runnable, suspended, sleeping (wake_tick), blocked on critical section, exited.
 - Deadlock detection and time-advance when all threads sleep.
 - TID prefix in `log_red!` / `log_orange!` output: `** {tid}> {pos}:{rip}`.
 
@@ -52,14 +44,11 @@ These are the minimum changes to make multi-threading actually run.
 
 ### 1.1 Enable threading by default
 
-Add `--threading` CLI flag or set `cfg.enable_threading = true` when
-`CreateThread` is called for the first time. Currently the thread is
-created but the scheduler ignores it unless `enable_threading` is on.
+Add `--threading` CLI flag or set `cfg.enable_threading = true` when `CreateThread` is called for the first time. Currently the thread is created but the scheduler ignores it unless `enable_threading` is on.
 
 ### 1.2 Default stack when stack_sz == 0
 
-Go (and some C runtimes) pass `stack_sz=0` to `CreateThread`, meaning
-"use default". Allocate 1 MB when `stack_sz == 0`:
+Go (and some C runtimes) pass `stack_sz=0` to `CreateThread`, meaning "use default". Allocate 1 MB when `stack_sz == 0`:
 
 ```rust
 let stack_sz = if stack_sz == 0 { 0x100000 } else { stack_sz };
@@ -67,16 +56,11 @@ let stack_sz = if stack_sz == 0 { 0x100000 } else { stack_sz };
 
 ### 1.3 ExitThread vs ExitProcess
 
-`ExitThread` should mark `exit_value = Some(code)` on the current thread
-and let the scheduler switch to another. Only `ExitProcess` stops the
-whole emulator. Currently both call `emu.stop()`.
+`ExitThread` should mark `exit_value = Some(code)` on the current thread and let the scheduler switch to another. Only `ExitProcess` stops the whole emulator. Currently both call `emu.stop()`.
 
 ### 1.4 WaitForSingleObject — basic thread wait
 
-Minimal implementation: if the handle is a thread handle and that thread
-has `exit_value.is_some()`, return `WAIT_OBJECT_0` immediately. Otherwise
-set `suspended = true` on the calling thread and record what it's waiting
-for, then let the scheduler switch.
+Minimal implementation: if the handle is a thread handle and that thread has `exit_value.is_some()`, return `WAIT_OBJECT_0` immediately. Otherwise set `suspended = true` on the calling thread and record what it's waiting for, then let the scheduler switch.
 
 ### 1.5 Verify TID in logs
 
@@ -84,9 +68,7 @@ Already done — `log_red!` and `log_orange!` print `** {tid:x}> ...`.
 
 ## Phase 2 — synchronisation primitives (~150 lines)
 
-This is the hard part. Each primitive needs a state object tracked by
-handle or address, and the scheduler must wake blocked threads when
-another thread signals the object.
+This is the hard part. Each primitive needs a state object tracked by handle or address, and the scheduler must wake blocked threads when another thread signals the object.
 
 ### 2.1 Events (CreateEvent / SetEvent / ResetEvent / WaitForSingleObject)
 
@@ -100,42 +82,34 @@ struct EmulatedEvent {
 ```
 
 - `CreateEvent` → allocate handle, store `EmulatedEvent`.
-- `SetEvent` → set `signaled = true`, wake all waiters (manual) or
-  first waiter (auto-reset, then `signaled = false`).
+- `SetEvent` → set `signaled = true`, wake all waiters (manual) or first waiter (auto-reset, then `signaled = false`).
 - `ResetEvent` → `signaled = false`.
-- `WaitForSingleObject(event)` → if signaled, return (auto-reset:
-  clear flag). If not, add to waiters + suspend thread.
+- `WaitForSingleObject(event)` → if signaled, return (auto-reset: clear flag). If not, add to waiters + suspend thread.
 
-Go uses events heavily for M parking (`runtime.semasleep` /
-`runtime.semawakeup`).
+Go uses events heavily for M parking (`runtime.semasleep` / `runtime.semawakeup`).
 
 ### 2.2 Critical sections (EnterCriticalSection / LeaveCriticalSection)
 
 `GlobalLocks` already exists. Needs:
 - Owner thread tracking (allow recursion by same thread).
 - `blocked_on_cs` on the waiter (already in ThreadContext).
-- `LeaveCriticalSection` must check if any thread is blocked on this CS
-  and wake it.
+- `LeaveCriticalSection` must check if any thread is blocked on this CS and wake it.
 
 ### 2.3 Mutexes (CreateMutex / ReleaseMutex)
 
-Similar to critical sections but handle-based. Lower priority — most
-Win32 malware uses CriticalSections for in-process sync.
+Similar to critical sections but handle-based. Lower priority — most Win32 malware uses CriticalSections for in-process sync.
 
 ### 2.4 Semaphores (CreateSemaphore / ReleaseSemaphore)
 
-Count-based. `WaitForSingleObject` decrements, `ReleaseSemaphore`
-increments and wakes waiters. Lower priority.
+Count-based. `WaitForSingleObject` decrements, `ReleaseSemaphore` increments and wakes waiters. Lower priority.
 
 ### 2.5 WaitForMultipleObjects
 
-Needs to check all handles and wake when any (WaitAny) or all (WaitAll)
-are signaled. Higher complexity. Can defer to just WaitAny first.
+Needs to check all handles and wake when any (WaitAny) or all (WaitAll) are signaled. Higher complexity. Can defer to just WaitAny first.
 
 ## Phase 3 — move per-thread state out of Emu
 
-These fields in `Emu` are logically per-thread and will cause bugs when
-threads interleave. Move them into `ThreadContext`:
+These fields in `Emu` are logically per-thread and will cause bugs when threads interleave. Move them into `ThreadContext`:
 
 ### Critical (will cause wrong behavior):
 
@@ -168,39 +142,28 @@ threads interleave. Move them into `ThreadContext`:
 
 ### Migration approach
 
-Add fields to `ThreadContext`, add accessor methods that read from
-`threads[current_thread_id]`, update callers. The `last_error` one is
-the most impactful — many API stubs call `SetLastError`.
+Add fields to `ThreadContext`, add accessor methods that read from `threads[current_thread_id]`, update callers. The `last_error` one is the most impactful — many API stubs call `SetLastError`.
 
 ## Go runtime specifics
 
 The Go runtime (`runtime.newm` → `newosproc` → `CreateThread`) needs:
 
 1. `CreateThread` with real scheduling (Phase 1).
-2. Events for M park/unpark: `runtime.semasleep` calls
-   `WaitForSingleObject(event)`, `runtime.semawakeup` calls
-   `SetEvent(event)` (Phase 2.1).
-3. Interlocked operations (`InterlockedCompareExchange`,
-   `InterlockedIncrement`) — already atomic for free in single-core
-   emulation since Maps is shared and execution is sequential.
+2. Events for M park/unpark: `runtime.semasleep` calls `WaitForSingleObject(event)`, `runtime.semawakeup` calls `SetEvent(event)` (Phase 2.1).
+3. Interlocked operations (`InterlockedCompareExchange`, `InterlockedIncrement`) — already atomic for free in single-core emulation since Maps is shared and execution is sequential.
 
-The Vidar crash (`runtime.gcenable` panic at 624k instructions) happens
-because Go creates a GC thread that never runs. With Phase 1 complete,
-the GC thread would execute and Go would get past initialization.
+The Vidar crash (`runtime.gcenable` panic at 624k instructions) happens because Go creates a GC thread that never runs. With Phase 1 complete, the GC thread would execute and Go would get past initialization.
 
 ## Risk: debugging deadlocks
 
-The real cost of Phase 2 is not the ~150 lines of code but the debugging
-when synchronisation semantics are slightly wrong:
+The real cost of Phase 2 is not the ~150 lines of code but the debugging when synchronisation semantics are slightly wrong:
 
 - Auto-reset event that doesn't reset → spurious wakeup.
 - Manual-reset event that resets too early → missed wakeup.
 - Critical section with wrong owner tracking → deadlock.
 - WaitForSingleObject timeout not advancing tick → thread starves.
 
-Each of these manifests as a silent hang, not a crash. Recommend adding
-a deadlock watchdog: if no thread makes progress for N ticks, dump all
-thread states and break.
+Each of these manifests as a silent hang, not a crash. Recommend adding a deadlock watchdog: if no thread makes progress for N ticks, dump all thread states and break.
 
 ## Execution order
 
@@ -212,6 +175,4 @@ Phase 3 (move per-thread state) ~100 lines, mechanical
 Phase 2 (sync primitives)       ~150 lines, high debug cost
 ```
 
-Phase 1 and 3 are independent. Phase 2 depends on Phase 1.
-Phase 3 can happen before or after Phase 2 but doing it before avoids
-having to debug per-thread state bugs on top of synchronisation bugs.
+Phase 1 and 3 are independent. Phase 2 depends on Phase 1. Phase 3 can happen before or after Phase 2 but doing it before avoids having to debug per-thread state bugs on top of synchronisation bugs.

@@ -1,9 +1,9 @@
-use crate::emu::Emu;
-use crate::windows::constants::memory::*;
-
 use yaxpeax_arm::armv8::a64::{Instruction, Opcode, Operand};
 
 use super::super::helpers::*;
+use crate::emu::Emu;
+use crate::macosapi;
+use crate::windows::constants::memory::*;
 
 pub fn execute(emu: &mut Emu, ins: &Instruction) -> bool {
     // RET {Xn} — default is X30 (LR)
@@ -27,5 +27,5 @@ pub fn execute(emu: &mut Emu, ins: &Instruction) -> bool {
 /// Returning into a macOS sentinel (end of `main` or of a thread routine)
 /// must be intercepted; ordinary returns never land in the library range.
 fn is_sentinel(emu: &Emu, target: u64) -> bool {
-    target >= LIBS64_MIN && emu.maps.get_addr_name(target) == Some(crate::macosapi::SENTINEL_MAP)
+    target >= LIBS64_MIN && emu.maps.get_addr_name(target) == Some(macosapi::SENTINEL_MAP)
 }

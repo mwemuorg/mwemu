@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::{self, WinApi};
 use crate::emu::Emu;
 use crate::emu::object_handle::NativeObject;
 use crate::exception::types::ExceptionType;
@@ -7,6 +8,7 @@ use crate::winapi::common::memory::{
 };
 use crate::winapi::common::{files, ipc, nt_api, process, sections, security, threads};
 use crate::winapi::environment_store::Encoding;
+use crate::winapi::libraries::kernel32;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
@@ -131,7 +133,6 @@ fn close(emu: &mut Emu, call: WindowsAbi, api: &str, native: bool) {
 }
 
 pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    use crate::winapi::libraries::kernel32;
     let shared: Option<fn(&mut Emu)> = match api {
         "GetConsoleMode" => Some(GetConsoleMode),
         "SetConsoleMode" => Some(SetConsoleMode),

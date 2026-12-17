@@ -6,19 +6,24 @@
 //! chunk is a use-after-free that no instruction-level check would see,
 //! because the copy happens inside the kernel.
 
+use std::cmp;
+
+use super::{memory_fault, memory_try, read_ansi_string, read_unicode_string};
 use crate::api::abi::CallFrame;
 use crate::api::abi::windows::ArgumentError;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
+use crate::api::strconv::parse_integer_with_limit;
 use crate::api::windows::common::memory::read_array;
 use crate::api::windows::policy::api_try;
+use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::kernel::guard::{ChunkOrigin, FindingKind};
 use crate::kernel::{HandlerRegistry, kernel_handlers, return_one, return_zero};
 use crate::maps::mem64::Permission;
 use crate::windows::constants::crt::{_TRUNCATE, EINVAL, ERANGE, STRUNCATE};
-
-use super::*;
+use crate::windows::constants::errors::*;
 
 /// How much of `[addr, addr + len)` is backed by mapped memory, stopping at
 /// the first unmapped page. A copy with a caller-controlled length runs off
@@ -455,11 +460,11 @@ fn checked_copy_bytes(emu: &mut Emu, dst: u64, bytes: &[u8]) {
     emu.maps.write_bytes(dst, bytes);
 }
 
-fn cmp_result(o: std::cmp::Ordering) -> u64 {
+fn cmp_result(o: cmp::Ordering) -> u64 {
     match o {
-        std::cmp::Ordering::Less => (-1i64) as u64,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
+        cmp::Ordering::Less => (-1i64) as u64,
+        cmp::Ordering::Equal => 0,
+        cmp::Ordering::Greater => 1,
     }
 }
 
@@ -499,13 +504,13 @@ pub const fn handlers() -> HandlerRegistry {
         "strncpy" | "strncpy_s" => strncpy,
         "strcat" | "strcat_s" | "strncat" | "strncat_s" => strcat,
         "strchr" | "strrchr" => strchr,
-        "strstr" => strstr,
+        "strstr" | "wcsstr" => find_substring,
         "_strlwr" | "_strupr" | "strlwr" | "strupr" => _strlwr,
         "toupper" | "tolower" | "_toupper" | "_tolower" => toupper,
         "isdigit" | "isspace" | "isalpha" | "isalnum" | "isupper" | "islower" | "isxdigit"
         | "isprint" => isdigit,
         "atoi" | "atol" | "_atoi64" | "strtol" | "strtoul" | "_strtoui64" | "_strtoi64"
-        | "strtoll" | "strtoull" => atoi,
+        | "strtoll" | "strtoull" => integer_from_string,
         "_itoa" | "_ltoa" | "_ultoa" | "_i64toa" | "_ui64toa" | "_itoa_s" | "_ultoa_s" => _itoa,
 
         // --- wide strings ---------------------------------------------------------------
@@ -516,12 +521,11 @@ pub const fn handlers() -> HandlerRegistry {
         "wcsncpy" | "wcsncpy_s" => wcsncpy,
         "wcscat" | "wcscat_s" | "wcsncat" | "wcsncat_s" => wcscat,
         "wcschr" | "wcsrchr" => wcschr,
-        "wcsstr" => wcsstr,
         "_wcslwr" | "_wcsupr" | "wcslwr" | "wcsupr" => _wcslwr,
         "towupper" | "towlower" => towupper,
         "iswdigit" | "iswspace" | "iswalpha" | "iswalnum" | "iswxdigit" => iswdigit,
         "_wtoi" | "_wtol" | "_wtoi64" | "wcstol" | "wcstoul" | "_wcstoui64" | "_wcstoi64"
-        | "wcstoll" | "wcstoull" => _wtoi,
+        | "wcstoll" | "wcstoull" => integer_from_string,
         "mbstowcs" | "wcstombs" => mbstowcs,
         "wcsspn" | "wcscspn" => wcsspn,
 
@@ -712,16 +716,15 @@ fn memcmp(emu: &mut Emu, _symbol: &str) {
     let rip = emu.pc();
     emu.kernel_guard_access(rip, a, len as u32, false);
     emu.kernel_guard_access(rip, b, len as u32, false);
-    let mut r = 0u64;
     for i in 0..len {
-        let x = emu.maps.read_byte(a + i).unwrap_or(0);
-        let y = emu.maps.read_byte(b + i).unwrap_or(0);
+        let x = memory_try!(emu, read_byte, a, i);
+        let y = memory_try!(emu, read_byte, b, i);
         if x != y {
-            r = cmp_result(x.cmp(&y));
-            break;
+            call.set_return(emu, cmp_result(x.cmp(&y)));
+            return;
         }
     }
-    call.set_return(emu, r);
+    call.set_return(emu, 0);
 }
 
 fn memchr(emu: &mut Emu, _symbol: &str) {
@@ -729,11 +732,14 @@ fn memchr(emu: &mut Emu, _symbol: &str) {
     let p = api_try!(emu, call.arg(emu, 0));
     let c = api_try!(emu, call.arg_u8(emu, 1));
     let len = api_try!(emu, call.arg(emu, 2));
-    let found = (0..len)
-        .find(|i| emu.maps.read_byte(p + i) == Some(c))
-        .map(|i| p + i)
-        .unwrap_or(0);
-    call.set_return(emu, found);
+    for i in 0..len {
+        let address = memory_try!(emu, p.checked_add(i));
+        if memory_try!(emu, emu.maps.read_byte(address)) == c {
+            call.set_return(emu, address);
+            return;
+        }
+    }
+    call.set_return(emu, 0);
 }
 
 fn unit_address(emu: &mut Emu, base: u64, index: u64, wide: bool) -> Option<u64> {
@@ -763,7 +769,7 @@ fn read_unit(emu: &mut Emu, base: u64, index: u64, wide: bool) -> Option<u16> {
     value
 }
 
-fn string_units(emu: &mut Emu, base: u64, limit: u64, wide: bool) -> Option<Vec<u16>> {
+pub(crate) fn string_units(emu: &mut Emu, base: u64, limit: u64, wide: bool) -> Option<Vec<u16>> {
     let mut units = Vec::new();
     for index in 0..limit {
         let value = read_unit(emu, base, index, wide)?;
@@ -979,13 +985,28 @@ fn strchr(emu: &mut Emu, symbol: &str) {
     find_string_unit(emu, symbol, false);
 }
 
-fn strstr(emu: &mut Emu, _symbol: &str) {
+fn find_substring(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
-    let p = api_try!(emu, call.arg(emu, 0));
-    let s = emu.maps.read_string(p);
-    let needle = emu.maps.read_string(api_try!(emu, call.arg(emu, 1)));
-    let r = s.find(&needle).map(|i| p + i as u64).unwrap_or(0);
-    call.set_return(emu, r);
+    let source = api_try!(emu, call.arg(emu, 0));
+    let pattern = api_try!(emu, call.arg(emu, 1));
+    let wide = symbol == "wcsstr";
+    let Some(needle) = string_units(emu, pattern, u64::MAX, wide) else {
+        return;
+    };
+    if needle.is_empty() {
+        call.set_return(emu, source);
+        return;
+    }
+    let Some(text) = string_units(emu, source, u64::MAX, wide) else {
+        return;
+    };
+    let Some(index) = text.windows(needle.len()).position(|units| units == needle) else {
+        call.set_return(emu, 0);
+        return;
+    };
+    if let Some(address) = unit_address(emu, source, index as u64, wide) {
+        call.set_return(emu, address);
+    }
 }
 
 fn _strlwr(emu: &mut Emu, symbol: &str) {
@@ -1028,24 +1049,53 @@ fn isdigit(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, r as u64);
 }
 
-fn atoi(emu: &mut Emu, symbol: &str) {
+fn integer_from_string(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
-    let s = emu.maps.read_string(api_try!(emu, call.arg(emu, 0)));
-    let (end_ptr, base) =
-        if symbol.starts_with("atoi") || symbol.starts_with("atol") || symbol == "_atoi64" {
-            (0, 10)
-        } else {
-            (
-                api_try!(emu, call.arg(emu, 1)),
-                api_try!(emu, call.arg_u32(emu, 2)),
-            )
-        };
-    let (v, used) = parse_int(&s, base);
-    if end_ptr != 0 {
-        emu.maps
-            .write_qword(end_ptr, api_try!(emu, call.arg(emu, 0)) + used as u64);
+    let source = api_try!(emu, call.arg(emu, 0));
+    let wide = symbol.starts_with("_wt") || symbol.contains("wcs");
+    let simple = matches!(
+        symbol,
+        "atoi" | "atol" | "_atoi64" | "_wtoi" | "_wtol" | "_wtoi64"
+    );
+    let (end_ptr, base) = if simple {
+        (0, 10)
+    } else {
+        (
+            api_try!(emu, call.arg(emu, 1)),
+            api_try!(emu, call.arg_u32(emu, 2)),
+        )
+    };
+    if base != 0 && !(2..=36).contains(&base) {
+        call.set_return(emu, 0);
+        return;
     }
-    call.set_return(emu, v as u64);
+
+    let unsigned = symbol.contains("tou");
+    let limit = if symbol.ends_with("64") || symbol.ends_with("ll") {
+        u64::MAX
+    } else {
+        u32::MAX as u64
+    };
+    let number = parse_integer_with_limit(
+        |index| {
+            let unit = read_unit(emu, source, index, wide).ok_or(())?;
+            // Non-ASCII UTF-16 units end the number.
+            Ok::<_, ()>(u8::try_from(unit).unwrap_or(0))
+        },
+        base,
+        unsigned,
+        limit,
+    );
+    let Ok(number) = number else { return };
+    if end_ptr != 0 {
+        let Some(end) = unit_address(emu, source, number.consumed, wide) else {
+            return;
+        };
+        if !emu.maps.write_qword(end_ptr, end) {
+            return memory_fault(emu);
+        }
+    }
+    call.set_return(emu, number.bits & limit);
 }
 
 fn _itoa(emu: &mut Emu, symbol: &str) {
@@ -1106,18 +1156,6 @@ fn wcschr(emu: &mut Emu, symbol: &str) {
     find_string_unit(emu, symbol, true);
 }
 
-fn wcsstr(emu: &mut Emu, _symbol: &str) {
-    let call = WinApi(Stdcall);
-    let p = api_try!(emu, call.arg(emu, 0));
-    let s = emu.maps.read_wide_string(p);
-    let needle = emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 1)));
-    let r = s
-        .find(&needle)
-        .map(|i| p + s[..i].encode_utf16().count() as u64 * 2)
-        .unwrap_or(0);
-    call.set_return(emu, r);
-}
-
 fn _wcslwr(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let p = api_try!(emu, call.arg(emu, 0));
@@ -1153,25 +1191,6 @@ fn iswdigit(emu: &mut Emu, symbol: &str) {
         _ => c.is_ascii_hexdigit(),
     };
     call.set_return(emu, r as u64);
-}
-
-fn _wtoi(emu: &mut Emu, symbol: &str) {
-    let call = WinApi(Stdcall);
-    let s = emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 0)));
-    let (end_ptr, base) = if symbol.starts_with("_wto") {
-        (0, 10)
-    } else {
-        (
-            api_try!(emu, call.arg(emu, 1)),
-            api_try!(emu, call.arg_u32(emu, 2)),
-        )
-    };
-    let (v, used) = parse_int(&s, base);
-    if end_ptr != 0 {
-        emu.maps
-            .write_qword(end_ptr, api_try!(emu, call.arg(emu, 0)) + used as u64 * 2);
-    }
-    call.set_return(emu, v as u64);
 }
 
 fn mbstowcs(emu: &mut Emu, symbol: &str) {
@@ -1391,31 +1410,4 @@ fn rand(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let v = emu.pos.wrapping_mul(1_103_515_245).wrapping_add(12345);
     call.set_return(emu, (v >> 16) & 0x7fff);
-}
-
-/// Parse a C-style integer with an optional sign and `0x` prefix. Returns the
-/// value and the number of characters consumed.
-fn parse_int(s: &str, base: u32) -> (i64, usize) {
-    let t = s.trim_start();
-    let skipped = s.len() - t.len();
-    let (neg, t2) = match t.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
-    let mut radix = base;
-    let mut digits = t2;
-    if (radix == 0 || radix == 16) && (digits.starts_with("0x") || digits.starts_with("0X")) {
-        digits = &digits[2..];
-        radix = 16;
-    } else if radix == 0 && digits.starts_with('0') && digits.len() > 1 {
-        radix = 8;
-    } else if radix == 0 {
-        radix = 10;
-    }
-    let end = digits
-        .find(|c: char| !c.is_digit(radix))
-        .unwrap_or(digits.len());
-    let v = u64::from_str_radix(&digits[..end], radix).unwrap_or(0) as i64;
-    let used = skipped + (t.len() - t2.len()) + (t2.len() - digits.len()) + end;
-    (if neg { -v } else { v }, used)
 }

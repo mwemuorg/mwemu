@@ -1,7 +1,6 @@
 use crate::maps::Maps;
 use crate::utils::bits::{low_bits_u64, low_bits_u128};
 use iced_x86::Register;
-use rand;
 use serde::{Deserialize, Serialize};
 use uint::construct_uint;
 

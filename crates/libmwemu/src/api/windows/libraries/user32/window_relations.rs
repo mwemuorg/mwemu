@@ -1,3 +1,5 @@
+use std::mem::replace;
+
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
@@ -36,7 +38,7 @@ pub fn SetParent(emu: &mut Emu) {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     } else if let Some(window) = emu.guest_windows.get_mut(hwnd) {
-        std::mem::replace(&mut window.parent, new_parent)
+        replace(&mut window.parent, new_parent)
     } else {
         0
     };
@@ -198,7 +200,7 @@ fn window_long(emu: &mut Emu, api: &str, setter: bool, pointer_width: bool) {
                     _ => &mut window.instance,
                 };
                 match value {
-                    Some(v) => std::mem::replace(slot, v),
+                    Some(v) => replace(slot, v),
                     None => *slot,
                 }
             }

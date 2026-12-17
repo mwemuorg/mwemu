@@ -1,11 +1,14 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use std::collections::btree_map::Entry;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{
     E_OUTOFMEMORY, HRESULT_E_INVALID_ARG, RPC_E_CALL_COMPLETE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::btree_map::Entry;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Apartment {
@@ -69,6 +72,7 @@ fn initialize(emu: &mut Emu, api: &str, extended: bool, ole: bool) {
     call.cleanup_args(emu, 1 + usize::from(extended));
     call.set_return(emu, status);
 }
+
 fn uninitialize(emu: &mut Emu, api: &str, ole: bool) {
     let thread = emu.current_thread().id;
     if let Entry::Occupied(mut slot) = emu.com_apartments.entry(thread)
@@ -85,26 +89,33 @@ fn uninitialize(emu: &mut Emu, api: &str, ole: bool) {
     }
     log_red!(emu, "ole32!{api} thread={thread}");
 }
+
 pub fn OleInitialize(emu: &mut Emu) {
     initialize(emu, "OleInitialize", false, true);
 }
+
 pub fn CoInitialize(emu: &mut Emu) {
     initialize(emu, "CoInitialize", false, false);
 }
+
 pub fn CoInitializeEx(emu: &mut Emu) {
     initialize(emu, "CoInitializeEx", true, false);
 }
+
 pub fn CoUninitialize(emu: &mut Emu) {
     uninitialize(emu, "CoUninitialize", false);
 }
+
 pub fn OleUninitialize(emu: &mut Emu) {
     uninitialize(emu, "OleUninitialize", true);
 }
+
 pub fn OleBuildVersion(emu: &mut Emu) {
     log_red!(emu, "ole32!OleBuildVersion");
     let call = WinApi(Stdcall);
     call.set_return(emu, (OLE_MAJOR_VERSION << 16) | OLE_BUILD);
 }
+
 pub fn CoTestCancel(emu: &mut Emu) {
     log_red!(emu, "ole32!CoTestCancel");
     let call = WinApi(Stdcall);

@@ -1,5 +1,5 @@
+use super::layout;
 use super::unicode_string::UnicodeString;
-use crate::maps::Maps;
 
 #[derive(Debug)]
 pub struct RtlUserProcessParameters32 {
@@ -34,18 +34,13 @@ impl RtlUserProcessParameters32 {
     pub fn size() -> usize {
         Self::ENVIRONMENT_OFFSET as usize + size_of::<u32>()
     }
+}
 
-    pub fn save(&mut self, addr: u64, maps: &mut Maps) {
-        maps.write_bytes(addr, &self.reserved1);
-        for (i, val) in self.reserved2.iter().enumerate() {
-            maps.write_dword(
-                addr + Self::RESERVED2_OFFSET + (i * size_of::<u32>()) as u64,
-                *val,
-            );
-        }
-        self.image_path_name
-            .save(addr + Self::IMAGE_PATH_NAME_OFFSET, maps);
-        self.command_line
-            .save(addr + Self::COMMAND_LINE_OFFSET, maps)
+layout::fields! {
+    RtlUserProcessParameters32 {
+        reserved1: 0,
+        reserved2: Self::RESERVED2_OFFSET,
+        image_path_name: Self::IMAGE_PATH_NAME_OFFSET,
+        command_line: Self::COMMAND_LINE_OFFSET,
     }
 }

@@ -1,3 +1,5 @@
+use std::io;
+
 use rs_header::pe::PeLoader;
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 
@@ -530,16 +532,16 @@ fn pe_loader_resolves_ordinals_within_the_requested_module() {
 }
 
 #[test]
-fn synthetic_system_dll_exports_match_the_guest_architecture() -> std::io::Result<()> {
+fn synthetic_system_dll_exports_match_the_guest_architecture() -> io::Result<()> {
     let maps = tempfile::tempdir()?;
     for is64 in [false, true] {
         let (mut emu, name) = prepare_winapi(is64);
         emu.cfg.maps_folder = maps.path().display().to_string();
         emu.cfg.winver = None;
         if is64 {
-            peb64::init_peb(&mut emu);
+            peb64::init_peb(&mut emu).unwrap();
         } else {
-            peb32::init_peb(&mut emu);
+            peb32::init_peb(&mut emu).unwrap();
         }
 
         for (dll, export, available) in [

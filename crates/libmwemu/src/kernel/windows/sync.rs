@@ -10,31 +10,37 @@
 //! `Emu::kernel_run_deferred()`.
 
 use super::structs::*;
-use super::*;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::{RegisteredCallback, new_handle, write_out_qword};
+use super::{memory_fault, memory_try};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
 use crate::api::windows::policy::api_try;
+use crate::emu::Emu;
 use crate::kernel::heap::Region;
 use crate::kernel::{DeferredCall, HandlerRegistry, kernel_handlers, return_one, return_zero};
+use crate::windows::constants::errors::*;
 use crate::windows::constants::time::{FILETIME_TICKS_PER_SECOND, SYSTEM_TIME_INCREMENT};
 use crate::windows::time::{guest_file_time, performance_count};
 
-fn dpc_routine(emu: &Emu, dpc: u64) -> (u64, u64) {
-    (
-        emu.maps
-            .read_qword(dpc + KDPC_DEFERRED_ROUTINE)
-            .unwrap_or(0),
-        emu.maps
-            .read_qword(dpc + KDPC_DEFERRED_CONTEXT)
-            .unwrap_or(0),
-    )
+fn dpc_routine(emu: &Emu, dpc: u64) -> Option<(u64, u64)> {
+    if dpc == 0 {
+        return Some((0, 0));
+    }
+    let routine = emu
+        .maps
+        .read_qword(dpc.checked_add(KDPC_DEFERRED_ROUTINE)?)?;
+    let context = emu
+        .maps
+        .read_qword(dpc.checked_add(KDPC_DEFERRED_CONTEXT)?)?;
+    Some((routine, context))
 }
 
-fn queue_dpc(emu: &mut Emu, kind: &str, dpc: u64, a1: u64, a2: u64) {
+fn queue_dpc(emu: &mut Emu, kind: &str, dpc: u64, callback: (u64, u64), a1: u64, a2: u64) {
     if dpc == 0 {
         return;
     }
-    let (routine, ctx) = dpc_routine(emu, dpc);
+    let (routine, ctx) = callback;
     emu.kernel_defer(DeferredCall {
         kind: kind.to_string(),
         func: routine,
@@ -382,32 +388,27 @@ fn KeInitializeEvent(emu: &mut Emu, _symbol: &str) {
 fn KeSetEvent(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let ev = api_try!(emu, call.arg(emu, 0));
-    let old = emu
-        .maps
-        .read_dword(ev + DISPATCHER_SIGNAL_STATE)
-        .unwrap_or(0);
-    emu.maps.write_dword(ev + DISPATCHER_SIGNAL_STATE, 1);
+    let old = memory_try!(emu, read_dword, ev, DISPATCHER_SIGNAL_STATE);
+    if !emu.maps.write_dword(ev + DISPATCHER_SIGNAL_STATE, 1) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old as u64);
 }
 
 fn KeResetEvent(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let ev = api_try!(emu, call.arg(emu, 0));
-    let old = emu
-        .maps
-        .read_dword(ev + DISPATCHER_SIGNAL_STATE)
-        .unwrap_or(0);
-    emu.maps.write_dword(ev + DISPATCHER_SIGNAL_STATE, 0);
+    let old = memory_try!(emu, read_dword, ev, DISPATCHER_SIGNAL_STATE);
+    if !emu.maps.write_dword(ev + DISPATCHER_SIGNAL_STATE, 0) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old as u64);
 }
 
 fn KeReadStateEvent(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let obj = api_try!(emu, call.arg(emu, 0));
-    let v = emu
-        .maps
-        .read_dword(obj + DISPATCHER_SIGNAL_STATE)
-        .unwrap_or(0);
+    let v = memory_try!(emu, read_dword, obj, DISPATCHER_SIGNAL_STATE);
     call.set_return(emu, v as u64);
 }
 
@@ -423,11 +424,10 @@ fn KeInitializeMutex(emu: &mut Emu, _symbol: &str) {
 fn KeReleaseMutex(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let m = api_try!(emu, call.arg(emu, 0));
-    let old = emu
-        .maps
-        .read_dword(m + DISPATCHER_SIGNAL_STATE)
-        .unwrap_or(0);
-    emu.maps.write_dword(m + DISPATCHER_SIGNAL_STATE, 1);
+    let old = memory_try!(emu, read_dword, m, DISPATCHER_SIGNAL_STATE);
+    if !emu.maps.write_dword(m + DISPATCHER_SIGNAL_STATE, 1) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old as u64);
 }
 
@@ -447,12 +447,13 @@ fn KeReleaseSemaphore(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let s = api_try!(emu, call.arg(emu, 0));
     let adj = api_try!(emu, call.arg_u32(emu, 2));
-    let old = emu
+    let old = memory_try!(emu, read_dword, s, DISPATCHER_SIGNAL_STATE);
+    if !emu
         .maps
-        .read_dword(s + DISPATCHER_SIGNAL_STATE)
-        .unwrap_or(0);
-    emu.maps
-        .write_dword(s + DISPATCHER_SIGNAL_STATE, old.wrapping_add(adj));
+        .write_dword(s + DISPATCHER_SIGNAL_STATE, old.wrapping_add(adj))
+    {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old as u64);
 }
 
@@ -460,23 +461,20 @@ fn KeWaitForSingleObject(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let obj = api_try!(emu, call.arg(emu, 0));
     let timeout = api_try!(emu, call.arg(emu, 4));
-    let t = emu.maps.read_byte(obj + DISPATCHER_TYPE).unwrap_or(0);
-    let state = emu
-        .maps
-        .read_dword(obj + DISPATCHER_SIGNAL_STATE)
-        .unwrap_or(0);
-    let signaled = state != 0 || t == MUTANT_OBJECT && state == 1;
+    let t = memory_try!(emu, read_byte, obj, DISPATCHER_TYPE);
+    let state = memory_try!(emu, read_dword, obj, DISPATCHER_SIGNAL_STATE);
+    let signaled = state != 0;
     // A synchronisation event, mutex or semaphore is consumed by the wait.
     if signaled {
-        match t {
-            SYNCHRONIZATION_EVENT | SYNCHRONIZATION_TIMER => {
-                emu.maps.write_dword(obj + DISPATCHER_SIGNAL_STATE, 0);
-            }
-            SEMAPHORE_OBJECT | MUTANT_OBJECT => {
-                emu.maps
-                    .write_dword(obj + DISPATCHER_SIGNAL_STATE, state.wrapping_sub(1));
-            }
-            _ => {}
+        let next_state = match t {
+            SYNCHRONIZATION_EVENT | SYNCHRONIZATION_TIMER => Some(0),
+            SEMAPHORE_OBJECT | MUTANT_OBJECT => Some(state - 1),
+            _ => None,
+        };
+        if let Some(next) = next_state
+            && !emu.maps.write_dword(obj + DISPATCHER_SIGNAL_STATE, next)
+        {
+            return memory_fault(emu);
         }
         call.set_return(emu, STATUS_SUCCESS);
     } else if timeout != 0 {
@@ -499,10 +497,7 @@ fn wait_stub(emu: &mut Emu, _symbol: &str) {
 fn KePulseEvent(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let ev = api_try!(emu, call.arg(emu, 0));
-    let old = emu
-        .maps
-        .read_dword(ev + DISPATCHER_SIGNAL_STATE)
-        .unwrap_or(0);
+    let old = memory_try!(emu, read_dword, ev, DISPATCHER_SIGNAL_STATE);
     call.set_return(emu, old as u64);
 }
 
@@ -523,14 +518,15 @@ fn KeInsertQueueDpc(emu: &mut Emu, _symbol: &str) {
     let dpc = api_try!(emu, call.arg(emu, 0));
     let a1 = api_try!(emu, call.arg(emu, 1));
     let a2 = api_try!(emu, call.arg(emu, 2));
-    queue_dpc(emu, "dpc", dpc, a1, a2);
+    let callback = memory_try!(emu, dpc_routine(emu, dpc));
+    queue_dpc(emu, "dpc", dpc, callback, a1, a2);
     call.set_return(emu, 1);
 }
 
 fn KeRemoveQueueDpc(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let dpc = api_try!(emu, call.arg(emu, 0));
-    let (routine, _) = dpc_routine(emu, dpc);
+    let (routine, _) = memory_try!(emu, dpc_routine(emu, dpc));
     let removed = emu
         .kernel
         .as_mut()
@@ -573,24 +569,33 @@ fn KeSetTimer(emu: &mut Emu, symbol: &str) {
     } else {
         api_try!(emu, call.arg_u32(emu, 2))
     };
-    let was_set = emu.maps.read_qword(t + KTIMER_DPC).unwrap_or(0) != 0;
+    let callback = memory_try!(emu, dpc_routine(emu, dpc));
+    if !emu
+        .maps
+        .validate_write_range(t, KTIMER_PERIOD + size_of::<u32>() as u64)
+    {
+        return memory_fault(emu);
+    }
+    let was_set = memory_try!(emu, read_qword, t, KTIMER_DPC) != 0;
     emu.maps.write_qword(t + KTIMER_DPC, dpc);
     emu.maps.write_dword(t + KTIMER_PERIOD, period);
     // The timer "fires": its DPC is queued once. A periodic timer is
     // not re-armed, which keeps a driver with a heartbeat from
     // queueing forever.
     emu.maps.write_dword(t + DISPATCHER_SIGNAL_STATE, 1);
-    queue_dpc(emu, "timer", dpc, 0, 0);
+    queue_dpc(emu, "timer", dpc, callback, 0, 0);
     call.set_return(emu, was_set as u64);
 }
 
 fn KeCancelTimer(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let t = api_try!(emu, call.arg(emu, 0));
-    let dpc = emu.maps.read_qword(t + KTIMER_DPC).unwrap_or(0);
-    let (routine, _) = dpc_routine(emu, dpc);
+    let dpc = memory_try!(emu, read_qword, t, KTIMER_DPC);
+    let (routine, _) = memory_try!(emu, dpc_routine(emu, dpc));
     let was_set = dpc != 0;
-    emu.maps.write_qword(t + KTIMER_DPC, 0);
+    if !emu.maps.write_qword(t + KTIMER_DPC, 0) {
+        return memory_fault(emu);
+    }
     if let Some(k) = emu.kernel.as_mut() {
         k.deferred
             .retain(|d| d.kind != "timer" || d.func != routine);
@@ -604,9 +609,9 @@ fn KeInsertQueueApc(emu: &mut Emu, _symbol: &str) {
     // the kernel routine was stored by KeInitializeApc at +0x30
     // (KernelRoutine) with NormalRoutine at +0x40, NormalContext +0x48.
     let apc = api_try!(emu, call.arg(emu, 0));
-    let kernel_routine = emu.maps.read_qword(apc + 0x30).unwrap_or(0);
-    let normal = emu.maps.read_qword(apc + 0x40).unwrap_or(0);
-    let ctx = emu.maps.read_qword(apc + 0x48).unwrap_or(0);
+    let kernel_routine = memory_try!(emu, read_qword, apc, KAPC_KERNEL_ROUTINE);
+    let normal = memory_try!(emu, read_qword, apc, KAPC_NORMAL_ROUTINE);
+    let ctx = memory_try!(emu, read_qword, apc, KAPC_NORMAL_CONTEXT);
     let a1 = api_try!(emu, call.arg(emu, 1));
     let a2 = api_try!(emu, call.arg(emu, 2));
     if kernel_routine != 0 {

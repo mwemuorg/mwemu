@@ -1,12 +1,39 @@
 use crate::maps::mem64::Permission;
-
-use crate::tests::helpers::{self, roundtrip_snapshot};
+use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
+use crate::winapi::common::memory::write_pointer;
 use crate::winapi::common::{heap, memory, strings};
 use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
-use crate::winapi::winapi64;
+use crate::winapi::{helper, winapi64};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
-use crate::*;
+use crate::windows::constants::process::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+use crate::{emu, emu64};
+
+#[test]
+fn host_lookup_writes_pointers_at_guest_width_and_checks_the_backing_lists() {
+    for is64 in [false, true] {
+        let (mut emu, name) = prepare_winapi(is64);
+        emu.maps.write_string(name, "localhost");
+        let host = call(&mut emu, "ws2_32.dll", "gethostbyname", &[name]);
+        assert_ne!(host, 0);
+        let width = memory::pointer_size(&emu);
+        let pointer = |addr| memory::read_pointer(&emu, addr).unwrap();
+        assert_eq!(emu.maps.read_string(pointer(host)), "localhost");
+        assert_eq!(pointer(pointer(host + width)), 0);
+        let family = host + 2 * width;
+        assert_eq!(emu.maps.read_word(family), Some(AF_INET as u16));
+        assert_eq!(
+            emu.maps.read_word(family + size_of::<u16>() as u64),
+            Some(4)
+        );
+        let list = pointer(host + 3 * width);
+        assert_eq!(
+            emu.maps.read_bytes(pointer(list), 4).as_ref(),
+            &[127, 0, 0, 1]
+        );
+        assert_eq!(pointer(list + width), 0);
+    }
+}
 
 #[test]
 fn legacy_ipv4_conversion_supports_classful_notation_and_thread_storage() {
@@ -54,7 +81,8 @@ fn getaddrinfo_creates_result_64() {
     let hostname = 0x30000u64;
     let result_ptr = 0x31000u64;
     emu.maps
-        .create_map("addrbuf", hostname, 0x2000, Permission::READ_WRITE);
+        .create_map("addrbuf", hostname, 0x2000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(hostname, "localhost");
     emu.maps.write_qword(result_ptr, 0);
 
@@ -76,8 +104,6 @@ fn getaddrinfo_creates_result_64() {
 
 #[test]
 fn handler_create_returns_unique_ids() {
-    use crate::winapi::helper;
-
     let h1 = helper::handler_create("file://test1");
     let h2 = helper::handler_create("file://test2");
     let h3 = helper::handler_create("cryptctx://prov");
@@ -92,8 +118,6 @@ fn handler_create_returns_unique_ids() {
 
 #[test]
 fn handler_exist_tracks_lifecycle() {
-    use crate::winapi::helper;
-
     let h = helper::handler_create("test://lifecycle");
     assert!(
         helper::handler_exist(h),
@@ -114,8 +138,6 @@ fn handler_exist_tracks_lifecycle() {
 
 #[test]
 fn handler_uri_lookup() {
-    use crate::winapi::helper;
-
     let h = helper::handler_create("file://C:\\Windows\\System32\\kernel32.dll");
     let uri = helper::handler_get_uri(h);
     assert_eq!(uri, "file://C:\\Windows\\System32\\kernel32.dll");
@@ -131,8 +153,6 @@ fn handler_uri_lookup() {
 
 #[test]
 fn handler_find_by_uri() {
-    use crate::winapi::helper;
-
     let unique_uri = format!("inet://test-find-{}", std::process::id());
     let h = helper::handler_create(&unique_uri);
     let found = helper::handler_find_by_uri(&unique_uri);
@@ -146,8 +166,6 @@ fn handler_find_by_uri() {
 
 #[test]
 fn handler_seek_and_tell() {
-    use crate::winapi::helper;
-
     let h = helper::handler_create("file://test_seek");
     helper::handler_put_bytes(h, &[0u8; 100]);
 
@@ -166,8 +184,6 @@ fn handler_seek_and_tell() {
 
 #[test]
 fn handler_put_and_read_bytes() {
-    use crate::winapi::helper;
-
     let h = helper::handler_create("file://data_test");
     let data = b"Hello, World!";
     helper::handler_put_bytes(h, data);
@@ -193,7 +209,8 @@ fn crypto_pipeline_md5_through_winapi_64() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("crypto_buf", buf, 0x2000, Permission::READ_WRITE);
+        .create_map("crypto_buf", buf, 0x2000, Permission::READ_WRITE)
+        .unwrap();
 
     // CryptAcquireContextA: out_handle at buf, null container, null provider, type=1, flags=0xF0000000
     emu.maps.write_qword(buf, 0);
@@ -251,7 +268,8 @@ fn crypto_genkey_encrypt_decrypt_64() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("crypto_buf", buf, 0x2000, Permission::READ_WRITE);
+        .create_map("crypto_buf", buf, 0x2000, Permission::READ_WRITE)
+        .unwrap();
 
     // CryptAcquireContextA
     emu.maps.write_qword(buf, 0);
@@ -321,7 +339,8 @@ fn crypto_gen_random_64() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("crypto_buf", buf, 0x2000, Permission::READ_WRITE);
+        .create_map("crypto_buf", buf, 0x2000, Permission::READ_WRITE)
+        .unwrap();
 
     // CryptAcquireContextA
     emu.maps.write_qword(buf, 0);
@@ -362,7 +381,8 @@ fn internet_open_a_creates_handle_64() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("inet_buf", buf, 0x1000, Permission::READ_WRITE);
+        .create_map("inet_buf", buf, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(buf, "Mozilla/5.0");
 
     let ret = helpers::call_winapi64(
@@ -380,7 +400,8 @@ fn internet_open_w_creates_handle_64() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("inet_buf", buf, 0x1000, Permission::READ_WRITE);
+        .create_map("inet_buf", buf, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_wide_string(buf, "Mozilla/5.0");
 
     let ret = helpers::call_winapi64(
@@ -398,7 +419,8 @@ fn internet_connect_a_creates_handle_64() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("inet_buf", buf, 0x2000, Permission::READ_WRITE);
+        .create_map("inet_buf", buf, 0x2000, Permission::READ_WRITE)
+        .unwrap();
 
     // First open an internet session
     emu.maps.write_string(buf, "Agent");
@@ -427,8 +449,6 @@ fn internet_connect_a_creates_handle_64() {
 
 #[test]
 fn advance_tick_increments_time() {
-    use crate::winapi::helper;
-
     helpers::setup();
     let mut emu = emu64();
     let tick_before = emu.tick;
@@ -1618,7 +1638,6 @@ fn socket_waits_use_the_selected_policy_without_creating_a_peer() {
 
 #[test]
 fn socket_byte_order_writes_the_declared_output_width() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let lib = "ws2_32.dll";
@@ -1648,9 +1667,6 @@ fn socket_byte_order_writes_the_declared_output_width() {
 
 #[test]
 fn winsock_events_share_the_windows_wait_state() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::write_pointer;
-    use crate::windows::constants::process::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     for is64 in [false, true] {
         let (mut emu, events) = prepare_winapi(is64);
         let library = "ws2_32.dll";
@@ -1685,7 +1701,6 @@ fn winsock_events_share_the_windows_wait_state() {
 
 #[test]
 fn textual_socket_endpoints_preserve_family_port_and_buffer_bounds() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let (address, length, out) = (data + 128, data + 256, data + 512);

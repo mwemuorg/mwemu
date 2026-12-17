@@ -1,7 +1,17 @@
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::error::Error;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+use std::{env, fs, io};
+
 use crate::emu::Emu;
 use crate::emu::object_handle::windows_path::WindowsPath;
 use crate::winapi::winapi64::kernel32::main_module_path;
 use crate::windows::constants::files::*;
+
 pub use crate::windows::constants::files::{
     CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
@@ -17,13 +27,6 @@ pub use crate::windows::constants::process::INVALID_HANDLE_VALUE;
 pub use crate::windows::constants::security::{
     GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE,
 };
-
-use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
-use std::{env, fs, io};
 
 use ahash::{AHashMap, HashSet, HashSetExt};
 use dunce::canonicalize;
@@ -154,7 +157,7 @@ impl Emu {
         let directory = fs
             .translate(&guest)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let mut entries = std::collections::BTreeMap::new();
+        let mut entries = BTreeMap::new();
         fs.access_mapped_entries(&guest, |path, backing| {
             if let Some(name) = path.leaf()
                 && let Ok(metadata) = fs::symlink_metadata(backing)
@@ -167,8 +170,7 @@ impl Emu {
                 for item in children {
                     let item = item?;
                     if let Some(name) = item.file_name().to_str()
-                        && let std::collections::btree_map::Entry::Vacant(slot) =
-                            entries.entry(name.to_lowercase())
+                        && let Entry::Vacant(slot) = entries.entry(name.to_lowercase())
                     {
                         slot.insert((name.to_owned(), fs::symlink_metadata(item.path())?));
                     }
@@ -294,7 +296,7 @@ impl FileHandle {
         creation_disposition: u32,
         flags_and_attributes: u32,
         sharing_mode: u32,
-    ) -> Result<FileHandle, Box<dyn std::error::Error>> {
+    ) -> Result<FileHandle, Box<dyn Error>> {
         Self::open(
             emu,
             name,
@@ -313,7 +315,7 @@ impl FileHandle {
         creation_disposition: u32,
         flags_and_attributes: u32,
         sharing_mode: u32,
-    ) -> Result<(Self, bool), Box<dyn std::error::Error>> {
+    ) -> Result<(Self, bool), Box<dyn Error>> {
         let windows_path = WindowsPath::from_path(&name)?;
         let fs = emu
             .windows_file_system
@@ -729,7 +731,7 @@ impl FileSystem {
             || path
                 .components()
                 .next()
-                .map(|c| c == std::path::Component::ParentDir)
+                .map(|c| c == Component::ParentDir)
                 .unwrap_or(false)
     }
 
@@ -768,7 +770,7 @@ impl FileSystem {
     }
 
     /// Translates a WindowsPath to a local filesystem path
-    pub fn translate(&self, win_path: &WindowsPath) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    pub fn translate(&self, win_path: &WindowsPath) -> Result<PathBuf, Box<dyn Error>> {
         if !win_path.is_absolute() {
             return Err(format!("Only absolute paths can be translated: {}", win_path).into());
         }
@@ -824,7 +826,7 @@ impl FileSystem {
     pub fn local_to_windows_path<P: AsRef<Path>>(
         &self,
         local_path: P,
-    ) -> Result<WindowsPath, Box<dyn std::error::Error>> {
+    ) -> Result<WindowsPath, Box<dyn Error>> {
         let local_path = local_path.as_ref();
 
         // Handle empty path
@@ -959,19 +961,22 @@ impl FileSystemBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::FileSystem;
+    use crate::emu::object_handle::windows_path::WindowsPath;
     use crate::emu32;
+    use dunce::canonicalize;
+    use std::{fs, io::ErrorKind, path::Path};
     use tempfile::tempdir;
 
     #[test]
-    fn test_file_system_creation() {
+    fn file_system_creation() {
         let temp_dir = tempdir().unwrap();
         let fs = FileSystem::new(temp_dir.path()).unwrap();
         assert!(fs.root().exists());
     }
 
     #[test]
-    fn test_is_escaping_relative_path() {
+    fn is_escaping_relative_path() {
         assert!(FileSystem::is_escaping_relative_path(""));
         assert!(FileSystem::is_escaping_relative_path(".."));
         assert!(FileSystem::is_escaping_relative_path("../test"));
@@ -980,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn test_is_subpath() {
+    fn is_subpath() {
         let base = Path::new("/home/user");
         let sub = Path::new("/home/user/documents");
         let not_sub = Path::new("/home/other");
@@ -990,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapping() {
+    fn mapping() {
         let temp_dir = tempdir().unwrap();
         let mut fs = FileSystem::new(temp_dir.path()).unwrap();
 
@@ -1004,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn test_local_to_windows_path() {
+    fn local_to_windows_path() {
         let temp_dir = tempdir().unwrap();
         let fs = FileSystem::new(temp_dir.path()).unwrap();
 

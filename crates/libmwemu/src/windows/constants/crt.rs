@@ -1,4 +1,5 @@
 //! Windows C runtime constants.
+
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;
 pub const EBADF: i32 = 9;
@@ -20,6 +21,10 @@ pub const CRT_ARGV_EXPANDED_ARGUMENTS: i32 = 2;
 
 pub const _ENABLE_PER_THREAD_LOCALE: i32 = 1;
 pub const _DISABLE_PER_THREAD_LOCALE: i32 = 2;
+
+pub const _IOFBF: i32 = 0x0000;
+pub const _IONBF: i32 = 0x0004;
+pub const _IOLBF: i32 = 0x0040;
 
 pub const EOF: u64 = 0xffff_ffff;
 pub const RAND_MAX: u32 = 0x7fff;

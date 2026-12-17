@@ -8,14 +8,20 @@
 //! chunk: it is readable and writable so the driver keeps running, and a
 //! stale use after `MmUnmapIoSpace` reports like any other use-after-free.
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::structs::*;
+use super::{
+    crt, data_symbol_size, io, is_implemented, memory_fault, memory_try, try_read_unicode_string,
+    view_size, write_out_qword,
+};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
 use crate::api::windows::policy::api_try;
-use crate::kernel::{HandlerRegistry, kernel_handlers, return_one, return_zero};
-
-use super::structs::*;
-use super::*;
+use crate::emu::Emu;
 use crate::kernel::heap::Region;
+use crate::kernel::{HandlerRegistry, kernel_handlers, return_one, return_zero};
+use crate::maps::mem64::Permission;
+use crate::windows::constants::errors::*;
 
 /// Model a physical-memory window: a pool-backed chunk that stands in for
 /// `[phys, phys + size)`. Reads see zero unless the driver wrote first.
@@ -160,8 +166,7 @@ pub const fn handlers() -> HandlerRegistry {
 
         // --- HAL -----------------------------------------------------------------
         // HalGetBusDataByOffset(BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length)
-        "HalGetBusDataByOffset" | "HalGetBusData" => HalGetBusDataByOffset,
-        "HalSetBusDataByOffset" | "HalSetBusData" => HalSetBusDataByOffset,
+        "HalGetBusDataByOffset" | "HalGetBusData" | "HalSetBusDataByOffset" | "HalSetBusData" => pci_transfer,
         // HalTranslateBusAddress(InterfaceType, BusNumber, BusAddress, *AddressSpace, *TranslatedAddress)
         "HalTranslateBusAddress" => HalTranslateBusAddress,
         "HalGetInterruptVector" => HalGetInterruptVector,
@@ -310,7 +315,10 @@ fn MmIsAddressValid(emu: &mut Emu, _symbol: &str) {
 
 fn MmGetSystemRoutineAddress(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    let name = read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)));
+    let name = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)))
+    );
     let addr = resolve_system_routine(emu, &name);
     log::info!("MmGetSystemRoutineAddress: '{}' -> 0x{:x}", name, addr);
     emu.kernel_log_line(format!("MmGetSystemRoutineAddress({})", name));
@@ -319,7 +327,10 @@ fn MmGetSystemRoutineAddress(emu: &mut Emu, _symbol: &str) {
 
 fn MmGetSystemRoutineAddressEx(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    let name = read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)));
+    let name = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)))
+    );
     let addr = resolve_system_routine(emu, &name);
     call.set_return(emu, addr);
 }
@@ -327,40 +338,53 @@ fn MmGetSystemRoutineAddressEx(emu: &mut Emu, _symbol: &str) {
 fn MmProbeAndLockPages(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let mdl = api_try!(emu, call.arg(emu, 0));
-    let flags = emu.maps.read_word(mdl + MDL_FLAGS).unwrap_or(0);
-    emu.maps
-        .write_word(mdl + MDL_FLAGS, flags | MDL_PAGES_LOCKED);
+    let flags = memory_try!(emu, read_word, mdl, MDL_FLAGS);
+    if !emu
+        .maps
+        .write_word(mdl + MDL_FLAGS, flags | MDL_PAGES_LOCKED)
+    {
+        return memory_fault(emu);
+    }
     call.set_return(emu, 0);
 }
 
 fn MmUnlockPages(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let mdl = api_try!(emu, call.arg(emu, 0));
-    let flags = emu.maps.read_word(mdl + MDL_FLAGS).unwrap_or(0);
-    emu.maps
-        .write_word(mdl + MDL_FLAGS, flags & !MDL_PAGES_LOCKED);
+    let flags = memory_try!(emu, read_word, mdl, MDL_FLAGS);
+    if !emu
+        .maps
+        .write_word(mdl + MDL_FLAGS, flags & !MDL_PAGES_LOCKED)
+    {
+        return memory_fault(emu);
+    }
     call.set_return(emu, 0);
 }
 
 fn MmMapLockedPagesSpecifyCache(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let mdl = api_try!(emu, call.arg(emu, 0));
-    let start = emu.maps.read_qword(mdl + MDL_START_VA).unwrap_or(0);
-    let off = emu.maps.read_dword(mdl + MDL_BYTE_OFFSET).unwrap_or(0) as u64;
-    let va = start + off;
-    let flags = emu.maps.read_word(mdl + MDL_FLAGS).unwrap_or(0);
+    let start = memory_try!(emu, read_qword, mdl, MDL_START_VA);
+    let off = memory_try!(emu, read_dword, mdl, MDL_BYTE_OFFSET) as u64;
+    let va = memory_try!(emu, start.checked_add(off));
+    let flags = memory_try!(emu, read_word, mdl, MDL_FLAGS);
+    let count = memory_try!(emu, read_dword, mdl, MDL_BYTE_COUNT);
+    if !emu
+        .maps
+        .validate_write_range(mdl + MDL_FLAGS, size_of::<u16>() as u64)
+        || !emu
+            .maps
+            .validate_write_range(mdl + MDL_MAPPED_SYSTEM_VA, size_of::<u64>() as u64)
+    {
+        return memory_fault(emu);
+    }
     emu.maps
         .write_word(mdl + MDL_FLAGS, flags | MDL_MAPPED_TO_SYSTEM_VA);
     emu.maps.write_qword(mdl + MDL_MAPPED_SYSTEM_VA, va);
     // Mapping an MDL built over physical pages (MmAllocatePagesForMdl)
     // or over an MmMapIoSpace window is still the physical primitive.
     if start >= MM_SYSTEM_RANGE_START {
-        emu.kernel_privop(
-            "map_locked_pages",
-            start,
-            va,
-            emu.maps.read_dword(mdl + MDL_BYTE_COUNT).unwrap_or(0) as u64,
-        );
+        emu.kernel_privop("map_locked_pages", start, va, count as u64);
     }
     call.set_return(emu, va);
 }
@@ -368,17 +392,24 @@ fn MmMapLockedPagesSpecifyCache(emu: &mut Emu, _symbol: &str) {
 fn MmGetSystemAddressForMdlSafe(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let mdl = api_try!(emu, call.arg(emu, 0));
-    let va = emu.maps.read_qword(mdl + MDL_MAPPED_SYSTEM_VA).unwrap_or(0);
+    let va = memory_try!(emu, read_qword, mdl, MDL_MAPPED_SYSTEM_VA);
     call.set_return(emu, va);
 }
 
 fn MmBuildMdlForNonPagedPool(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let mdl = api_try!(emu, call.arg(emu, 0));
-    let start = emu.maps.read_qword(mdl + MDL_START_VA).unwrap_or(0);
-    let off = emu.maps.read_dword(mdl + MDL_BYTE_OFFSET).unwrap_or(0) as u64;
-    let count = emu.maps.read_dword(mdl + MDL_BYTE_COUNT).unwrap_or(0) as u64;
-    io::build_mdl(emu, mdl, start + off, count);
+    let start = memory_try!(emu, read_qword, mdl, MDL_START_VA);
+    let off = memory_try!(emu, read_dword, mdl, MDL_BYTE_OFFSET) as u64;
+    let count = memory_try!(emu, read_dword, mdl, MDL_BYTE_COUNT) as u64;
+    let va = memory_try!(emu, start.checked_add(off));
+    if !emu
+        .maps
+        .validate_write_range(mdl, io::mdl_size_for(va, count))
+    {
+        return memory_fault(emu);
+    }
+    io::build_mdl(emu, mdl, va, count);
     call.set_return(emu, 0);
 }
 
@@ -415,7 +446,7 @@ fn MmAllocatePagesForMdl(emu: &mut Emu, symbol: &str) {
     };
     // Freshly allocated pages are not mapped until MmMapLockedPages.
     if mdl != 0 {
-        let flags = emu.maps.read_word(mdl + MDL_FLAGS).unwrap_or(0);
+        let flags = memory_try!(emu, read_word, mdl, MDL_FLAGS);
         emu.maps
             .write_word(mdl + MDL_FLAGS, flags & !MDL_MAPPED_TO_SYSTEM_VA);
         emu.maps.write_qword(mdl + MDL_MAPPED_SYSTEM_VA, 0);
@@ -426,7 +457,7 @@ fn MmAllocatePagesForMdl(emu: &mut Emu, symbol: &str) {
 fn MmFreePagesFromMdl(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let mdl = api_try!(emu, call.arg(emu, 0));
-    let start = emu.maps.read_qword(mdl + MDL_START_VA).unwrap_or(0);
+    let start = memory_try!(emu, read_qword, mdl, MDL_START_VA);
     if start != 0 {
         emu.kernel_free(start, symbol);
     }
@@ -437,7 +468,9 @@ fn MmMapViewInSystemSpace(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let base_out = api_try!(emu, call.arg(emu, 1));
     let size_ptr = api_try!(emu, call.arg(emu, 2));
-    let size = emu.maps.read_qword(size_ptr).unwrap_or(0x1000).max(0x1000);
+    let Some(size) = view_size(emu, base_out, size_ptr) else {
+        return call.set_return(emu, STATUS_ACCESS_VIOLATION);
+    };
     let va = emu.kernel_alloc(Region::Pages, size, "section-view", symbol, true);
     write_out_qword(emu, base_out, va);
     emu.maps.write_qword(size_ptr, size);
@@ -498,59 +531,51 @@ fn ProbeForRead(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn HalGetBusDataByOffset(emu: &mut Emu, symbol: &str) {
-    let call = WinApi(Stdcall);
-    // ULONG arguments on the stack carry stale upper halves: truncate.
-    let bus = api_try!(emu, call.arg_u32(emu, 1)) as u64;
-    let slot = api_try!(emu, call.arg_u32(emu, 2)) as u64;
-    let buf = api_try!(emu, call.arg(emu, 3));
-    let (off, len) = if symbol == "HalGetBusData" {
-        (0, api_try!(emu, call.arg_u32(emu, 4)) as u64)
-    } else {
-        (
-            api_try!(emu, call.arg_u32(emu, 4)) as u64,
-            api_try!(emu, call.arg_u32(emu, 5)) as u64,
-        )
-    };
-    // Configuration space is 4 KB per function; a longer request is
-    // the driver passing the caller's length straight through.
-    let n = crt::mapped_extent(emu, buf, len.min(0x1000));
-    for i in 0..n {
-        let v = emu.kernel_get_register(pci_key(bus, slot, off + i)) as u8;
-        emu.maps.write_byte(buf + i, v);
-    }
-    emu.kernel_privop("pci_read", pci_key(bus, slot, off) & 0xffff_ffff, buf, len);
-    call.set_return(emu, len);
-}
+const PCI_CONFIG_BYTES: u64 = 4096;
 
-fn HalSetBusDataByOffset(emu: &mut Emu, symbol: &str) {
+fn pci_transfer(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let bus = api_try!(emu, call.arg_u32(emu, 1)) as u64;
     let slot = api_try!(emu, call.arg_u32(emu, 2)) as u64;
     let buf = api_try!(emu, call.arg(emu, 3));
-    let (off, len) = if symbol == "HalSetBusData" {
-        (0, api_try!(emu, call.arg_u32(emu, 4)) as u64)
-    } else {
+    let (offset, requested) = if symbol.ends_with("ByOffset") {
         (
             api_try!(emu, call.arg_u32(emu, 4)) as u64,
             api_try!(emu, call.arg_u32(emu, 5)) as u64,
         )
+    } else {
+        (0, api_try!(emu, call.arg_u32(emu, 4)) as u64)
     };
-    let mut first = 0u64;
-    let n = crt::mapped_extent(emu, buf, len.min(0x1000));
-    for i in 0..n {
-        let v = emu.maps.read_byte(buf + i).unwrap_or(0) as u64;
-        if i < 8 {
-            first |= v << (8 * i);
-        }
-        emu.kernel_set_register(pci_key(bus, slot, off + i), v);
+    let len = requested.min(PCI_CONFIG_BYTES.saturating_sub(offset));
+    if len == 0 {
+        call.set_return(emu, 0);
+        return;
     }
-    emu.kernel_privop(
-        "pci_write",
-        pci_key(bus, slot, off) & 0xffff_ffff,
-        first,
-        len,
-    );
+    let key = pci_key(bus, slot, offset) & u32::MAX as u64;
+    if matches!(symbol, "HalSetBusData" | "HalSetBusDataByOffset") {
+        let bytes = memory_try!(emu, emu.maps.try_read_bytes(buf, len as usize)).into_owned();
+        let mut first = [0; size_of::<u64>()];
+        let count = bytes.len().min(first.len());
+        first[..count].copy_from_slice(&bytes[..count]);
+        for (i, byte) in bytes.into_iter().enumerate() {
+            emu.kernel_set_register(pci_key(bus, slot, offset + i as u64), byte as u64);
+        }
+        emu.kernel_privop("pci_write", key, u64::from_le_bytes(first), len);
+    } else {
+        if !emu
+            .maps
+            .can_access_range(buf, len as usize, Permission::WRITE)
+        {
+            return memory_fault(emu);
+        }
+        for i in 0..len {
+            let byte = emu.kernel_get_register(pci_key(bus, slot, offset + i)) as u8;
+            if !emu.maps.write_byte(buf + i, byte) {
+                return memory_fault(emu);
+            }
+        }
+        emu.kernel_privop("pci_read", key, buf, len);
+    }
     call.set_return(emu, len);
 }
 

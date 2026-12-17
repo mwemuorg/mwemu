@@ -1,8 +1,8 @@
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu32, emu64};
 
 #[test]
-fn test_mingw32() {
+fn mingw32_executes() {
     helpers::setup();
 
     let mut emu = emu32();
@@ -10,7 +10,7 @@ fn test_mingw32() {
 
     emu.cfg.skip_unimplemented = true;
     let sample = sample!("exe32win_mingw.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
     // Keep this test aligned with the CLI check window where execution reaches ~119.
     emu.run_to(119)
         .expect("mingw32 should reach the early execution window");
@@ -18,13 +18,13 @@ fn test_mingw32() {
 }
 
 #[test]
-fn test_mingw64() {
+fn mingw64_executes() {
     helpers::setup();
 
     let mut emu = emu64();
     emu.cfg.maps_folder = helpers::fixture_maps64();
 
     let sample = sample!("exe64win_mingw.bin");
-    emu.load_code(&sample);
-    emu.run_to(100);
+    emu.load_code(&sample).unwrap();
+    emu.run_to(100).unwrap();
 }

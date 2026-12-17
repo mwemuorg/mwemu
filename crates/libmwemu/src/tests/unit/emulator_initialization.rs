@@ -1,5 +1,5 @@
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu32, emu64};
 
 #[test]
 // test emulator initialization and basic operations

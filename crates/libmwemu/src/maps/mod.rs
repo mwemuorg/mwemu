@@ -12,27 +12,27 @@ mod utilities;
 pub mod virtual_memory;
 pub mod writes;
 
-use crate::maps::buffers::BufferAllocation;
-use crate::maps::mem64::Permission;
-use crate::maps::scalar::{LittleEndianScalar, ScalarKind};
-use crate::maps::shared::SharedStorage;
-use crate::maps::tlb::LPF_OF;
-use crate::maps::virtual_memory::{Allocation, MemoryKind, PAGE_SIZE, align_up};
-use crate::windows::constants::memory::*;
-pub use budget::GuestMemoryLimitExceeded;
-use budget::MemoryBudget;
-
-use ahash::AHashMap;
-use mem64::Mem64;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use slab::Slab;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::convert::TryInto;
 use std::fs::File;
 use std::rc::Weak;
+
+use ahash::AHashMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use slab::Slab;
+
+use budget::MemoryBudget;
+use buffers::BufferAllocation;
+use mem64::{Mem64, Permission};
+use scalar::{LittleEndianScalar, ScalarKind};
+use shared::SharedStorage;
 use tlb::TLB;
+use virtual_memory::{Allocation, MemoryKind, PAGE_SIZE, align_up, page_base};
 use writes::{Journal, WriteSource};
+
+use crate::windows::constants::memory::*;
+
+pub use budget::GuestMemoryLimitExceeded;
 
 /// Memory map manager: owns all memory regions, handles allocation, read/write, and address lookup.
 #[derive(Serialize, Deserialize)]
@@ -98,7 +98,7 @@ impl Default for Maps {
             is_64bits: false,
             banzai: false,
             tlb: RefCell::new(TLB::new()),
-            max_alloc_size: 0xffffff,
+            max_alloc_size: Self::DEFAULT_MAX_ALLOC_SIZE,
             code_writes: RefCell::new(Vec::new()),
             write_journal: Weak::new(),
         }
@@ -106,7 +106,7 @@ impl Default for Maps {
 }
 
 impl Maps {
-    const DEFAULT_ALIGNMENT: u64 = 0x1000; //16;
+    const DEFAULT_MAX_ALLOC_SIZE: u64 = 0xff_ffff;
 
     /// Create a Maps instance from pre-built storage. Typically called internally by `Emu::new`.
     pub fn new(
@@ -129,7 +129,7 @@ impl Maps {
             name_map,
             is_64bits,
             tlb,
-            max_alloc_size: 0xffffff,
+            max_alloc_size: Self::DEFAULT_MAX_ALLOC_SIZE,
             code_writes: RefCell::new(Vec::new()),
             write_journal: Weak::new(),
         };
@@ -619,18 +619,25 @@ impl Maps {
     }
 
     /// Get a memory region by name. Panics if the name doesn't exist.
+    #[allow(
+        clippy::expect_used,
+        reason = "The legacy reference API requires an existing map. Use get_map_by_name for fallible lookup"
+    )]
     pub fn get_mem_ref(&self, name: &str) -> &Mem64 {
         self.get_map_by_name(name)
             .expect("incorrect memory map name")
     }
 
-    // deprecated
+    /// Compatibility alias for `get_mem_ref`.
     pub fn get_mem(&self, name: &str) -> &Mem64 {
-        self.get_map_by_name(name)
-            .expect("incorrect memory map name")
+        self.get_mem_ref(name)
     }
 
     /// Get a mutable memory region by name. Panics if the name doesn't exist.
+    #[allow(
+        clippy::expect_used,
+        reason = "The legacy reference API requires an existing map. Use get_map_by_name for fallible lookup"
+    )]
     pub fn get_mem_mut(&mut self, name: &str) -> &mut Mem64 {
         self.get_map_by_name_mut(name)
             .expect("incorrect memory map name")
@@ -670,7 +677,7 @@ impl Maps {
         }
 
         // Update TLB
-        tlb_entry_mut.lpf = LPF_OF(addr);
+        tlb_entry_mut.lpf = page_base(addr);
         tlb_entry_mut.mem64 = mem_key;
 
         // Return back the memref
@@ -701,7 +708,7 @@ impl Maps {
 
         // --- Update TLB ---
         let tlb_entry_mut = binding.get_entry_of_mut(addr, 0);
-        tlb_entry_mut.lpf = LPF_OF(addr);
+        tlb_entry_mut.lpf = page_base(addr);
         tlb_entry_mut.mem64 = mem_key;
         Some(mem_ref)
     }
@@ -810,27 +817,15 @@ impl Maps {
         {
             return Some((allocation.base, allocation.size));
         }
-        for name in self.name_map.keys() {
-            if !name.ends_with(".pe") {
-                continue;
-            }
-            if let Some(pe_map) = self.get_map_by_name(name) {
-                let pe_base = pe_map.get_base();
-                let pe_hdr_off = self.read_dword(pe_base + 0x3c).unwrap_or(0) as u64;
-                if pe_hdr_off == 0 {
-                    continue;
-                }
-                let size_of_image =
-                    self.read_dword(pe_base + pe_hdr_off + 0x50).unwrap_or(0) as u64;
-                if size_of_image == 0 {
-                    continue;
-                }
-                if addr >= pe_base && addr < pe_base + size_of_image {
-                    return Some((pe_base, size_of_image));
-                }
-            }
-        }
-        None
+        self.name_map
+            .keys()
+            .filter(|name| name.ends_with(".pe"))
+            .find_map(|name| {
+                let base = self.get_map_by_name(name)?.get_base();
+                let offset = addr.checked_sub(base)?;
+                let size = self.pe_image_size(base)? as u64;
+                (offset < size).then_some((base, size))
+            })
     }
 
     /// Return the base address of the first mapped region that starts **after** `addr`,
@@ -883,7 +878,9 @@ impl Maps {
 
     #[inline(always)]
     pub fn show_addr_names(&self, addr: u64) {
-        self.get_mem_by_addr(addr).map(|mem| mem.get_name());
+        if let Some(name) = self.get_addr_name(addr) {
+            log::trace!("{addr:#x} {name}");
+        }
     }
 
     #[inline(always)]
@@ -893,7 +890,7 @@ impl Maps {
 
     #[inline(always)]
     pub fn get_addr_name_mut(&mut self, addr: u64) -> Option<&str> {
-        self.get_mem_by_addr(addr).map(|mem| mem.get_name())
+        self.get_addr_name(addr)
     }
 
     pub fn size(&self) -> usize {
@@ -1100,48 +1097,34 @@ impl Maps {
     }
 
     pub fn lib64_alloc(&self, sz: u64) -> Option<u64> {
-        self._alloc(sz, LIBS64_MIN, LIBS64_MAX, true)
+        self.allocation_base(sz, LIBS64_MIN, LIBS64_MAX)
     }
 
     /// Like `lib64_alloc` but the gap search honours the full `sz`, never the
     /// `max_alloc_size` cap: an mmap reservation must own its whole span even
     /// when the caller backs only part of it, or the next mapping lands inside.
     pub fn lib64_reserve(&self, sz: u64) -> Option<u64> {
-        self._alloc_uncapped(sz, LIBS64_MIN, LIBS64_MAX)
+        self.find_free_range(sz, PAGE_SIZE, LIBS64_MIN, LIBS64_MAX)
     }
 
     pub fn lib32_alloc(&self, sz: u64) -> Option<u64> {
-        self._alloc(sz, LIBS32_MIN, LIBS32_MAX, true)
+        self.allocation_base(sz, LIBS32_MIN, LIBS32_MAX)
     }
 
     /// Find a free address for `sz` bytes. Returns the base address; the caller must create the map.
     pub fn alloc(&self, sz: u64) -> Option<u64> {
         if self.is_64bits {
-            self._alloc(sz, ALLOC64_MIN, ALLOC64_MAX, false)
+            self.allocation_base(sz, ALLOC64_MIN, ALLOC64_MAX)
         } else {
-            self._alloc(sz, ALLOC32_MIN, ALLOC32_MAX, false)
+            self.allocation_base(sz, ALLOC32_MIN, ALLOC32_MAX)
         }
     }
 
-    fn _alloc(&self, size: u64, bottom: u64, top: u64, _lib: bool) -> Option<u64> {
+    fn allocation_base(&self, size: u64, bottom: u64, top: u64) -> Option<u64> {
         if size > self.max_alloc_size {
             return None;
         }
-        self.find_free_range(size, Self::DEFAULT_ALIGNMENT, bottom, top)
-    }
-
-    fn _alloc_uncapped(&self, size: u64, bottom: u64, top: u64) -> Option<u64> {
-        self.find_free_range(size, Self::DEFAULT_ALIGNMENT, bottom, top)
-    }
-
-    #[inline(always)]
-    fn align_up(&self, addr: u64, align: u64) -> u64 {
-        (addr + (align - 1)) & !(align - 1)
-    }
-
-    #[inline(always)]
-    fn align_down(&self, addr: u64, align: u64) -> u64 {
-        addr & !(align - 1)
+        self.find_free_range(size, PAGE_SIZE, bottom, top)
     }
 
     pub fn save_all_allocs(&mut self, path: String) {

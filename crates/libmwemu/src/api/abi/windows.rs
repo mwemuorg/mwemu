@@ -1,4 +1,7 @@
 //! Windows function-hook and syscall entry conventions.
+
+use CallingConvention::{Stdcall, Thiscall};
+use WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter};
 use serde::{Deserialize, Serialize};
 
 use crate::api::abi::{
@@ -7,15 +10,27 @@ use crate::api::abi::{
 };
 use crate::arch::Arch;
 use crate::emu::Emu;
-
-use CallingConvention::{Stdcall, Thiscall};
-use WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter};
+use crate::err::MwemuError;
 
 pub(crate) const X64_REGISTER_ARGS: usize = 4;
 pub(crate) const X64_SHADOW_SPACE: u64 = (X64_REGISTER_ARGS * QWORD_BYTES) as u64;
 pub(crate) const X64_STACK_ALIGNMENT: u64 = 16;
 
 const SYSENTER_RETURN_SLOTS: usize = 2;
+
+pub(crate) fn call_guest<const N: usize>(
+    emu: &mut Emu,
+    callback: u64,
+    args: [u64; N],
+) -> Result<u64, MwemuError> {
+    match emu.cfg.arch {
+        Arch::X86 => emu
+            .call32(callback, &args.map(|arg| arg as u32))
+            .map(u64::from),
+        Arch::X86_64 => emu.call64(callback, &args),
+        Arch::Aarch64 => emu.aarch64_call64(callback, &args),
+    }
+}
 
 /// Source-level function convention; x64/ARM64 use the native Windows ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

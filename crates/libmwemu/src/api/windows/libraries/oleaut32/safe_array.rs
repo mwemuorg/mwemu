@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::winapi::common::{buffers, memory};
@@ -111,12 +112,15 @@ fn create(emu: &mut Emu, api: &str, vector: bool, extended: bool) {
 pub fn SafeArrayCreate(emu: &mut Emu) {
     create(emu, "SafeArrayCreate", false, false);
 }
+
 pub fn SafeArrayCreateEx(emu: &mut Emu) {
     create(emu, "SafeArrayCreateEx", false, true);
 }
+
 pub fn SafeArrayCreateVector(emu: &mut Emu) {
     create(emu, "SafeArrayCreateVector", true, false);
 }
+
 pub fn SafeArrayCreateVectorEx(emu: &mut Emu) {
     create(emu, "SafeArrayCreateVectorEx", true, true);
 }
@@ -228,6 +232,7 @@ fn bound(emu: &mut Emu, api: &str, upper: bool) {
 pub fn SafeArrayGetLBound(emu: &mut Emu) {
     bound(emu, "SafeArrayGetLBound", false);
 }
+
 pub fn SafeArrayGetUBound(emu: &mut Emu) {
     bound(emu, "SafeArrayGetUBound", true);
 }
@@ -269,9 +274,11 @@ fn element(emu: &mut Emu, api: &str, access: ElementAccess) {
 pub fn SafeArrayGetElement(emu: &mut Emu) {
     element(emu, "SafeArrayGetElement", ElementAccess::Read);
 }
+
 pub fn SafeArrayPutElement(emu: &mut Emu) {
     element(emu, "SafeArrayPutElement", ElementAccess::Write);
 }
+
 pub fn SafeArrayPtrOfIndex(emu: &mut Emu) {
     element(emu, "SafeArrayPtrOfIndex", ElementAccess::Pointer);
 }
@@ -317,15 +324,19 @@ fn lock(emu: &mut Emu, api: &str, acquire: bool, return_data: bool) {
     call.set_return(emu, if ok { S_OK } else { HRESULT_E_INVALID_ARG });
     call.cleanup_args(emu, 1 + usize::from(return_data));
 }
+
 pub fn SafeArrayAccessData(emu: &mut Emu) {
     lock(emu, "SafeArrayAccessData", true, true);
 }
+
 pub fn SafeArrayUnaccessData(emu: &mut Emu) {
     lock(emu, "SafeArrayUnaccessData", false, false);
 }
+
 pub fn SafeArrayLock(emu: &mut Emu) {
     lock(emu, "SafeArrayLock", true, false);
 }
+
 pub fn SafeArrayUnlock(emu: &mut Emu) {
     lock(emu, "SafeArrayUnlock", false, false);
 }

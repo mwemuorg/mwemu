@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use byteorder::{LittleEndian, WriteBytesExt};
+use byteorder::{LE, WriteBytesExt};
 use minidump::format as md;
 
 use crate::arch::Arch;
@@ -45,40 +45,40 @@ pub(super) fn build_thread_context(input: ThreadContextInput<'_>) -> io::Result<
 
 fn build_x86_context(regs: &Regs64, flags: &Flags) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(CONTEXT_X86_SIZE);
-    output.write_u32::<LittleEndian>(md::ContextFlagsX86::CONTEXT_X86_ALL.bits())?;
-    output.write_u32::<LittleEndian>(regs.dr0 as u32)?;
-    output.write_u32::<LittleEndian>(regs.dr1 as u32)?;
-    output.write_u32::<LittleEndian>(regs.dr2 as u32)?;
-    output.write_u32::<LittleEndian>(regs.dr3 as u32)?;
-    output.write_u32::<LittleEndian>(regs.dr6 as u32)?;
-    output.write_u32::<LittleEndian>(regs.dr7 as u32)?;
+    output.write_u32::<LE>(md::ContextFlagsX86::CONTEXT_X86_ALL.bits())?;
+    output.write_u32::<LE>(regs.dr0 as u32)?;
+    output.write_u32::<LE>(regs.dr1 as u32)?;
+    output.write_u32::<LE>(regs.dr2 as u32)?;
+    output.write_u32::<LE>(regs.dr3 as u32)?;
+    output.write_u32::<LE>(regs.dr6 as u32)?;
+    output.write_u32::<LE>(regs.dr7 as u32)?;
 
-    output.write_u32::<LittleEndian>(0x027f)?;
-    output.write_u32::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0)?;
+    output.write_u32::<LE>(0x027f)?;
+    output.write_u32::<LE>(0)?;
+    output.write_u32::<LE>(0)?;
+    output.write_u32::<LE>(0)?;
+    output.write_u32::<LE>(0)?;
+    output.write_u32::<LE>(0)?;
+    output.write_u32::<LE>(0)?;
     output.extend_from_slice(&[0; 80]);
-    output.write_u32::<LittleEndian>(0)?;
+    output.write_u32::<LE>(0)?;
 
-    output.write_u32::<LittleEndian>(regs.gs as u32)?;
-    output.write_u32::<LittleEndian>(if regs.fs == 0 { 0x3b } else { regs.fs as u32 })?;
-    output.write_u32::<LittleEndian>(0x23)?;
-    output.write_u32::<LittleEndian>(0x23)?;
-    output.write_u32::<LittleEndian>(regs.get_edi() as u32)?;
-    output.write_u32::<LittleEndian>(regs.get_esi() as u32)?;
-    output.write_u32::<LittleEndian>(regs.get_ebx() as u32)?;
-    output.write_u32::<LittleEndian>(regs.get_edx() as u32)?;
-    output.write_u32::<LittleEndian>(regs.get_ecx() as u32)?;
-    output.write_u32::<LittleEndian>(regs.get_eax() as u32)?;
-    output.write_u32::<LittleEndian>(regs.get_ebp() as u32)?;
-    output.write_u32::<LittleEndian>(regs.get_eip() as u32)?;
-    output.write_u32::<LittleEndian>(0x1b)?;
-    output.write_u32::<LittleEndian>(flags.dump())?;
-    output.write_u32::<LittleEndian>(regs.get_esp() as u32)?;
-    output.write_u32::<LittleEndian>(0x23)?;
+    output.write_u32::<LE>(regs.gs as u32)?;
+    output.write_u32::<LE>(if regs.fs == 0 { 0x3b } else { regs.fs as u32 })?;
+    output.write_u32::<LE>(0x23)?;
+    output.write_u32::<LE>(0x23)?;
+    output.write_u32::<LE>(regs.get_edi() as u32)?;
+    output.write_u32::<LE>(regs.get_esi() as u32)?;
+    output.write_u32::<LE>(regs.get_ebx() as u32)?;
+    output.write_u32::<LE>(regs.get_edx() as u32)?;
+    output.write_u32::<LE>(regs.get_ecx() as u32)?;
+    output.write_u32::<LE>(regs.get_eax() as u32)?;
+    output.write_u32::<LE>(regs.get_ebp() as u32)?;
+    output.write_u32::<LE>(regs.get_eip() as u32)?;
+    output.write_u32::<LE>(0x1b)?;
+    output.write_u32::<LE>(flags.dump())?;
+    output.write_u32::<LE>(regs.get_esp() as u32)?;
+    output.write_u32::<LE>(0x23)?;
     output.extend_from_slice(&[0; 512]);
 
     debug_assert_eq!(output.len(), CONTEXT_X86_SIZE);
@@ -89,41 +89,41 @@ fn build_amd64_context(regs: &Regs64, flags: &Flags) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(CONTEXT_AMD64_SIZE);
 
     for _ in 0..6 {
-        output.write_u64::<LittleEndian>(0)?;
+        output.write_u64::<LE>(0)?;
     }
 
-    output.write_u32::<LittleEndian>(md::ContextFlagsAmd64::CONTEXT_AMD64_ALL.bits())?;
-    output.write_u32::<LittleEndian>(0x1f80)?;
-    output.write_u16::<LittleEndian>(0x33)?;
-    output.write_u16::<LittleEndian>(0)?;
-    output.write_u16::<LittleEndian>(0)?;
-    output.write_u16::<LittleEndian>(regs.fs as u16)?;
-    output.write_u16::<LittleEndian>(regs.gs as u16)?;
-    output.write_u16::<LittleEndian>(0x2b)?;
-    output.write_u32::<LittleEndian>(flags.dump())?;
-    output.write_u64::<LittleEndian>(regs.dr0)?;
-    output.write_u64::<LittleEndian>(regs.dr1)?;
-    output.write_u64::<LittleEndian>(regs.dr2)?;
-    output.write_u64::<LittleEndian>(regs.dr3)?;
-    output.write_u64::<LittleEndian>(regs.dr6)?;
-    output.write_u64::<LittleEndian>(regs.dr7)?;
-    output.write_u64::<LittleEndian>(regs.rax)?;
-    output.write_u64::<LittleEndian>(regs.rcx)?;
-    output.write_u64::<LittleEndian>(regs.rdx)?;
-    output.write_u64::<LittleEndian>(regs.rbx)?;
-    output.write_u64::<LittleEndian>(regs.rsp)?;
-    output.write_u64::<LittleEndian>(regs.rbp)?;
-    output.write_u64::<LittleEndian>(regs.rsi)?;
-    output.write_u64::<LittleEndian>(regs.rdi)?;
-    output.write_u64::<LittleEndian>(regs.r8)?;
-    output.write_u64::<LittleEndian>(regs.r9)?;
-    output.write_u64::<LittleEndian>(regs.r10)?;
-    output.write_u64::<LittleEndian>(regs.r11)?;
-    output.write_u64::<LittleEndian>(regs.r12)?;
-    output.write_u64::<LittleEndian>(regs.r13)?;
-    output.write_u64::<LittleEndian>(regs.r14)?;
-    output.write_u64::<LittleEndian>(regs.r15)?;
-    output.write_u64::<LittleEndian>(regs.rip)?;
+    output.write_u32::<LE>(md::ContextFlagsAmd64::CONTEXT_AMD64_ALL.bits())?;
+    output.write_u32::<LE>(0x1f80)?;
+    output.write_u16::<LE>(0x33)?;
+    output.write_u16::<LE>(0)?;
+    output.write_u16::<LE>(0)?;
+    output.write_u16::<LE>(regs.fs as u16)?;
+    output.write_u16::<LE>(regs.gs as u16)?;
+    output.write_u16::<LE>(0x2b)?;
+    output.write_u32::<LE>(flags.dump())?;
+    output.write_u64::<LE>(regs.dr0)?;
+    output.write_u64::<LE>(regs.dr1)?;
+    output.write_u64::<LE>(regs.dr2)?;
+    output.write_u64::<LE>(regs.dr3)?;
+    output.write_u64::<LE>(regs.dr6)?;
+    output.write_u64::<LE>(regs.dr7)?;
+    output.write_u64::<LE>(regs.rax)?;
+    output.write_u64::<LE>(regs.rcx)?;
+    output.write_u64::<LE>(regs.rdx)?;
+    output.write_u64::<LE>(regs.rbx)?;
+    output.write_u64::<LE>(regs.rsp)?;
+    output.write_u64::<LE>(regs.rbp)?;
+    output.write_u64::<LE>(regs.rsi)?;
+    output.write_u64::<LE>(regs.rdi)?;
+    output.write_u64::<LE>(regs.r8)?;
+    output.write_u64::<LE>(regs.r9)?;
+    output.write_u64::<LE>(regs.r10)?;
+    output.write_u64::<LE>(regs.r11)?;
+    output.write_u64::<LE>(regs.r12)?;
+    output.write_u64::<LE>(regs.r13)?;
+    output.write_u64::<LE>(regs.r14)?;
+    output.write_u64::<LE>(regs.r15)?;
+    output.write_u64::<LE>(regs.rip)?;
 
     write_xmm_save_area32(&mut output, regs)?;
 
@@ -132,7 +132,7 @@ fn build_amd64_context(regs: &Regs64, flags: &Flags) -> io::Result<Vec<u8>> {
     }
 
     for _ in 0..6 {
-        output.write_u64::<LittleEndian>(0)?;
+        output.write_u64::<LE>(0)?;
     }
 
     debug_assert_eq!(output.len(), CONTEXT_AMD64_SIZE);
@@ -143,21 +143,21 @@ fn build_arm64_context(regs: &RegsAarch64) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(CONTEXT_ARM64_SIZE);
 
     // context_flags (u32)
-    output.write_u32::<LittleEndian>(md::ContextFlagsArm64::CONTEXT_ARM64_ALL.bits())?;
+    output.write_u32::<LE>(md::ContextFlagsArm64::CONTEXT_ARM64_ALL.bits())?;
 
     // cpsr (u32) - NZCV flags packed into bits [31:28]
-    output.write_u32::<LittleEndian>(regs.nzcv.as_u64() as u32)?;
+    output.write_u32::<LE>(regs.nzcv.as_u64() as u32)?;
 
     // iregs[31] (x0-x28, fp=x29, lr=x30)
     for &val in &regs.x[..31] {
-        output.write_u64::<LittleEndian>(val)?;
+        output.write_u64::<LE>(val)?;
     }
 
     // sp (u64)
-    output.write_u64::<LittleEndian>(regs.sp)?;
+    output.write_u64::<LE>(regs.sp)?;
 
     // pc (u64)
-    output.write_u64::<LittleEndian>(regs.pc)?;
+    output.write_u64::<LE>(regs.pc)?;
 
     // float_regs[32] (V0-V31 as u128)
     for &val in &regs.v {
@@ -165,29 +165,29 @@ fn build_arm64_context(regs: &RegsAarch64) -> io::Result<Vec<u8>> {
     }
 
     // fpcr (u32)
-    output.write_u32::<LittleEndian>(regs.fpcr as u32)?;
+    output.write_u32::<LE>(regs.fpcr as u32)?;
 
     // fpsr (u32)
-    output.write_u32::<LittleEndian>(regs.fpsr as u32)?;
+    output.write_u32::<LE>(regs.fpsr as u32)?;
 
     // bcr[8] (u32 each) - breakpoint control registers
     for _ in 0..8 {
-        output.write_u32::<LittleEndian>(0)?;
+        output.write_u32::<LE>(0)?;
     }
 
     // bvr[8] (u64 each) - breakpoint value registers
     for _ in 0..8 {
-        output.write_u64::<LittleEndian>(0)?;
+        output.write_u64::<LE>(0)?;
     }
 
     // wcr[2] (u32 each) - watchpoint control registers
     for _ in 0..2 {
-        output.write_u32::<LittleEndian>(0)?;
+        output.write_u32::<LE>(0)?;
     }
 
     // wvr[2] (u64 each) - watchpoint value registers
     for _ in 0..2 {
-        output.write_u64::<LittleEndian>(0)?;
+        output.write_u64::<LE>(0)?;
     }
 
     debug_assert_eq!(output.len(), CONTEXT_ARM64_SIZE);
@@ -195,19 +195,19 @@ fn build_arm64_context(regs: &RegsAarch64) -> io::Result<Vec<u8>> {
 }
 
 fn write_xmm_save_area32(output: &mut Vec<u8>, regs: &Regs64) -> io::Result<()> {
-    output.write_u16::<LittleEndian>(0x027f)?;
-    output.write_u16::<LittleEndian>(0)?;
+    output.write_u16::<LE>(0x027f)?;
+    output.write_u16::<LE>(0)?;
     output.write_u8(0)?;
     output.write_u8(0)?;
-    output.write_u16::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0)?;
-    output.write_u16::<LittleEndian>(0)?;
-    output.write_u16::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0)?;
-    output.write_u16::<LittleEndian>(0)?;
-    output.write_u16::<LittleEndian>(0)?;
-    output.write_u32::<LittleEndian>(0x1f80)?;
-    output.write_u32::<LittleEndian>(0xffff)?;
+    output.write_u16::<LE>(0)?;
+    output.write_u32::<LE>(0)?;
+    output.write_u16::<LE>(0)?;
+    output.write_u16::<LE>(0)?;
+    output.write_u32::<LE>(0)?;
+    output.write_u16::<LE>(0)?;
+    output.write_u16::<LE>(0)?;
+    output.write_u32::<LE>(0x1f80)?;
+    output.write_u32::<LE>(0xffff)?;
 
     for mm in [
         regs.mm0, regs.mm1, regs.mm2, regs.mm3, regs.mm4, regs.mm5, regs.mm6, regs.mm7,

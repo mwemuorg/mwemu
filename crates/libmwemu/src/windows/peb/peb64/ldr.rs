@@ -1,17 +1,21 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use goblin::pe::header::PE_POINTER_OFFSET;
+
 use crate::emu;
+use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::modules::main_module_path;
+use crate::winapi::winapi64::kernel32::resolve_forwarded_export_string_depth;
 use crate::windows::peb::peb64::bootstrap::ensure_peb_system_dependent_07;
 use crate::windows::peb::{
-    ENTRY_POINT_RVA_OFFSET, EXPORT_DIRECTORY_OFFSET64, IMAGE_SIZE_OFFSET64, LDR_NAME_RESERVE,
-    LdrNames, unlink_dynamic_entry,
+    ENTRY_POINT_RVA_OFFSET, EXPORT_DIRECTORY_OFFSET64, LDR_NAME_RESERVE, LdrNames, named_export,
+    unlink_dynamic_entry,
 };
 use crate::windows::structures::{
     ImageExportDirectory, LdrDataTableEntry64, ListEntry64, OrdinalTable, Peb64, PebLdrData64,
-    UnicodeString64,
+    Structure, UnicodeString64,
 };
-use goblin::pe::header::PE_POINTER_OFFSET;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 const LDR_HASH_BUCKET_COUNT: u64 = 32;
 const LDR_HASH_MULTIPLIER: u32 = 65_599;
@@ -63,14 +67,13 @@ pub struct Flink {
 
 impl Flink {
     pub fn new(emu: &mut emu::Emu) -> Flink {
-        let peb = emu.maps.get_mem("peb");
-        let peb_base = peb.get_base();
-        let ldr = peb.read_qword(peb_base + Peb64::LDR_OFFSET);
         let flink = emu
             .maps
-            .read_qword(ldr + PebLdrData64::IN_LOAD_ORDER_MODULE_LIST_OFFSET)
+            .get_map_by_name("peb")
+            .and_then(|peb| emu.maps.read_qword(peb.get_base() + Peb64::LDR_OFFSET))
+            .and_then(|ldr| ldr.checked_add(PebLdrData64::IN_LOAD_ORDER_MODULE_LIST_OFFSET))
+            .and_then(|head| emu.maps.read_qword(head))
             .unwrap_or(0);
-
         Flink {
             flink_addr: flink,
             mod_base: 0,
@@ -105,9 +108,10 @@ impl Flink {
     }
 
     pub fn get_mod_base(&mut self, emu: &mut emu::Emu) {
-        self.mod_base = emu
-            .maps
-            .read_qword(self.flink_addr + LdrDataTableEntry64::DLL_BASE_OFFSET)
+        self.mod_base = self
+            .flink_addr
+            .checked_add(LdrDataTableEntry64::DLL_BASE_OFFSET)
+            .and_then(|address| emu.maps.read_qword(address))
             .unwrap_or(0);
     }
 
@@ -118,15 +122,14 @@ impl Flink {
     }
 
     pub fn get_mod_name(&mut self, emu: &mut emu::Emu) {
-        let mod_name_ptr = emu
-            .maps
-            .read_qword(
-                self.flink_addr
-                    + LdrDataTableEntry64::BASE_DLL_NAME_OFFSET
-                    + UnicodeString64::BUFFER_OFFSET,
-            )
-            .unwrap_or(0);
-        self.mod_name = emu.maps.read_wide_string(mod_name_ptr);
+        let offset = LdrDataTableEntry64::BASE_DLL_NAME_OFFSET + UnicodeString64::BUFFER_OFFSET;
+        self.mod_name = self
+            .flink_addr
+            .checked_add(offset)
+            .and_then(|address| emu.maps.read_qword(address))
+            .filter(|&buffer| buffer != 0)
+            .map(|buffer| emu.maps.read_wide_string(buffer))
+            .unwrap_or_default();
     }
 
     pub fn has_module(&self) -> bool {
@@ -134,49 +137,60 @@ impl Flink {
     }
 
     pub fn get_pe_hdr(&mut self, emu: &mut emu::Emu) {
-        self.pe_hdr = match emu
-            .maps
-            .read_dword(self.mod_base + PE_POINTER_OFFSET as u64)
-        {
-            Some(hdr) => hdr as u64,
-            None => 0,
-        };
+        self.pe_hdr = self
+            .mod_base
+            .checked_add(PE_POINTER_OFFSET as u64)
+            .and_then(|address| emu.maps.read_dword(address))
+            .map(u64::from)
+            .unwrap_or(0);
     }
 
     pub fn get_export_table(&mut self, emu: &mut emu::Emu) {
-        if self.pe_hdr == 0 {
+        self.export_table_rva = 0;
+        self.export_dir_size = 0;
+        self.export_table = 0;
+        self.num_of_funcs = 0;
+        self.func_name_tbl_rva = 0;
+        self.func_name_tbl = 0;
+        if self.pe_hdr == 0 || self.mod_base == 0 {
             return;
         }
-
-        self.export_table_rva = match emu
-            .maps
-            .read_dword(self.mod_base + self.pe_hdr + EXPORT_DIRECTORY_OFFSET64)
-        {
-            Some(rva) => rva as u64,
-            None => 0,
+        let Some(directory) = self
+            .mod_base
+            .checked_add(self.pe_hdr)
+            .and_then(|nt| nt.checked_add(EXPORT_DIRECTORY_OFFSET64))
+            .and_then(|slot| emu.maps.read_qword(slot))
+        else {
+            return;
         };
-
-        self.export_dir_size = emu
-            .maps
-            .read_dword(
-                self.mod_base + self.pe_hdr + EXPORT_DIRECTORY_OFFSET64 + size_of::<u32>() as u64,
-            )
-            .unwrap_or(0) as u64;
-
-        if self.export_table_rva == 0 {
+        let rva = directory & u32::MAX as u64;
+        let Some(table) = self.mod_base.checked_add(rva).filter(|_| rva != 0) else {
             return;
+        };
+        let field = |offset| {
+            table
+                .checked_add(offset)
+                .and_then(|address| emu.maps.read_dword(address))
+        };
+        let Some(count) = field(ImageExportDirectory::NUMBER_OF_NAMES_OFFSET) else {
+            return;
+        };
+        if count > 0 {
+            let Some(names) =
+                field(ImageExportDirectory::ADDRESS_OF_NAMES_OFFSET).filter(|&value| value != 0)
+            else {
+                return;
+            };
+            let Some(names_table) = self.mod_base.checked_add(names as u64) else {
+                return;
+            };
+            self.func_name_tbl_rva = names as u64;
+            self.func_name_tbl = names_table;
         }
-
-        self.export_table = self.export_table_rva + self.mod_base;
-        self.num_of_funcs = emu
-            .maps
-            .read_dword(self.export_table + ImageExportDirectory::NUMBER_OF_NAMES_OFFSET)
-            .unwrap_or(0) as u64;
-        self.func_name_tbl_rva = emu
-            .maps
-            .read_dword(self.export_table + ImageExportDirectory::ADDRESS_OF_NAMES_OFFSET)
-            .unwrap_or(0) as u64;
-        self.func_name_tbl = self.func_name_tbl_rva + self.mod_base;
+        self.export_table_rva = rva;
+        self.export_dir_size = directory >> u32::BITS;
+        self.export_table = table;
+        self.num_of_funcs = count as u64;
     }
 
     pub fn get_function_ordinal(&self, emu: &mut emu::Emu, function_id: u64) -> OrdinalTable {
@@ -189,50 +203,29 @@ impl Flink {
         function_id: u64,
         forward_depth: u32,
     ) -> OrdinalTable {
-        let mut ordinal = OrdinalTable::new();
-        let func_name_rva = emu
-            .maps
-            .read_dword(self.func_name_tbl + function_id * 4)
-            .unwrap_or(0) as u64;
-        ordinal.func_name = emu.maps.read_string(func_name_rva + self.mod_base);
-        ordinal.ordinal_tbl_rva = emu
-            .maps
-            .read_dword(self.export_table + ImageExportDirectory::ADDRESS_OF_ORDINALS_OFFSET)
-            .unwrap_or(0) as u64;
-        ordinal.ordinal_tbl = ordinal.ordinal_tbl_rva + self.mod_base;
-        ordinal.ordinal = emu
-            .maps
-            .read_word(ordinal.ordinal_tbl + 2 * function_id)
-            .unwrap_or(0) as u64;
-        ordinal.func_addr_tbl_rva = emu
-            .maps
-            .read_dword(self.export_table + ImageExportDirectory::ADDRESS_OF_FUNCTIONS_OFFSET)
-            .unwrap_or(0) as u64;
-        ordinal.func_addr_tbl = ordinal.func_addr_tbl_rva + self.mod_base;
-        ordinal.func_rva = emu
-            .maps
-            .read_dword(ordinal.func_addr_tbl + 4 * ordinal.ordinal)
-            .unwrap_or(0) as u64;
-
+        let Some(mut ordinal) = named_export(
+            &emu.maps,
+            self.mod_base,
+            self.export_table,
+            self.func_name_tbl,
+            function_id,
+        ) else {
+            return OrdinalTable::new();
+        };
         if self.export_dir_size > 0
             && ordinal.func_rva >= self.export_table_rva
             && ordinal.func_rva < self.export_table_rva.saturating_add(self.export_dir_size)
         {
             let forwarder = emu.maps.read_string(self.mod_base + ordinal.func_rva);
-            let resolved = crate::winapi::winapi64::kernel32::resolve_forwarded_export_string_depth(
+            let resolved = resolve_forwarded_export_string_depth(
                 emu,
                 &forwarder,
                 forward_depth.saturating_add(1),
             );
             if resolved != 0 {
                 ordinal.func_va = resolved;
-            } else {
-                ordinal.func_va = ordinal.func_rva + self.mod_base;
             }
-        } else {
-            ordinal.func_va = ordinal.func_rva + self.mod_base;
         }
-
         ordinal
     }
 
@@ -403,11 +396,14 @@ pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mu
     };
 
     // New entry: Flink = sentinel (end of list), Blink = current tail.
-    let space_addr = create_ldr_entry(emu, base, entry_point, libname, sentinel_load, last_load);
-
-    if space_addr == 0 {
-        return 0;
-    }
+    let space_addr =
+        match create_ldr_entry(emu, base, entry_point, libname, sentinel_load, last_load) {
+            Ok(address) => address,
+            Err(error) => {
+                log::error!("cannot link {libname}: {error}");
+                return 0;
+            }
+        };
 
     // Patch the old tail to point forward to the new entry.
     emu.maps.write_qword(last_load, space_addr);
@@ -440,11 +436,21 @@ pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mu
     space_addr
 }
 
+// These private loader RVAs belong to the x64 ntdll. The ARM64 DLL has a different layout.
+fn x64_ntdll_base(emu: &emu::Emu) -> Option<u64> {
+    if !emu.cfg.is_x64() {
+        return None;
+    }
+    emu.maps
+        .get_map_by_name("ntdll.pe")
+        .map(|map| map.get_base())
+}
+
 fn insert_ldr_hash_entry(emu: &mut emu::Emu, entry: u64, libname: &str) {
-    let Some(ntdll_map) = emu.maps.get_map_by_name("ntdll.pe") else {
+    let Some(ntdll_base) = x64_ntdll_base(emu) else {
         return;
     };
-    let table = ntdll_map.get_base() + NTDLL_LDRP_HASH_TABLE_RVA64;
+    let table = ntdll_base + NTDLL_LDRP_HASH_TABLE_RVA64;
     let bucket = ldr_hash_bucket_index(libname);
     let head = table + bucket * ListEntry64::SIZE;
 
@@ -482,24 +488,17 @@ pub fn create_ldr_entry(
     libname: &str,
     next_flink: u64,
     prev_flink: u64,
-) -> u64 {
-    let Some(names) = LdrNames::new(libname) else {
-        log::error!("module path exceeds the UNICODE_STRING length limit");
-        return 0;
-    };
+) -> Result<u64, MwemuError> {
+    let names = LdrNames::new(libname)
+        .ok_or_else(|| MwemuError::new("module path exceeds the UNICODE_STRING length limit"))?;
     let libname = names.base;
-    let base_addr;
     let sz = LdrDataTableEntry64::size() + names.storage_size().max(LDR_NAME_RESERVE);
-    let space_addr = match emu.maps.alloc(sz) {
-        Some(a) => a,
-        None => {
-            log::error!("cannot alloc LDR entry for {}", libname);
-            return 0;
-        }
-    };
+    let space_addr = emu
+        .maps
+        .alloc(sz)
+        .ok_or_else(|| MwemuError::new(&format!("cannot allocate loader entry for {libname}")))?;
     let mut lib = format!("{}.ldr", libname);
     if emu.maps.exists_mapname(&lib) {
-        use std::sync::atomic::{AtomicU32, Ordering};
         static LDR_SEQ: AtomicU32 = AtomicU32::new(0);
         lib = format!(
             "{}.ldr.{}",
@@ -507,30 +506,16 @@ pub fn create_ldr_entry(
             LDR_SEQ.fetch_add(1, Ordering::Relaxed)
         );
     }
-    let mut image_sz = 0;
-    if base > 0 {
-        let pe_hdr = emu
-            .maps
-            .read_dword(base + PE_POINTER_OFFSET as u64)
-            .unwrap_or(0) as u64;
-        image_sz = emu
-            .maps
-            .read_dword(base + pe_hdr + IMAGE_SIZE_OFFSET64)
-            .unwrap_or(0);
-        base_addr = base;
+    // Loader placeholders have a list entry but no mapped image header.
+    let (base_addr, image_sz) = if base != 0 {
+        (base, emu.maps.pe_image_size(base).unwrap_or_default())
     } else {
-        base_addr = space_addr
-    }
-    let mem = match emu
-        .maps
-        .create_map(lib.as_str(), space_addr, sz, Permission::READ_WRITE)
-    {
-        Ok(m) => m,
-        Err(e) => {
-            log::error!("cannot create ldr entry map for {}: {}", libname, e);
-            return 0;
-        }
+        (space_addr, 0)
     };
+    let mem = emu
+        .maps
+        .create_map(&lib, space_addr, sz, Permission::READ_WRITE)
+        .map_err(|error| MwemuError::new(&error))?;
     mem.write_byte(space_addr + sz - 1, 0x61);
 
     let mut ldr = LdrDataTableEntry64::new();
@@ -580,7 +565,7 @@ pub fn create_ldr_entry(
     ldr.tls_index = 0;
     mem.write_wide_string(ldr.full_dll_name.buffer, &names.full);
     mem.write_wide_string(ldr.base_dll_name.buffer, libname);
-    ldr.save(space_addr, &mut emu.maps);
+    ldr.save(space_addr, &mut emu.maps)?;
 
     // Create a DDAG node so Win11's parallel loader treats this module as
     // fully loaded (State = 9 = LdrModulesReadyToRun, LoadCount = -1).
@@ -610,7 +595,7 @@ pub fn create_ldr_entry(
         }
     }
 
-    space_addr
+    Ok(space_addr)
 }
 
 /// Patch the main image's `FullDllName`/`BaseDllName` in its LDR entry.
@@ -723,10 +708,10 @@ fn ldr_hash_bucket_index(libname: &str) -> u64 {
 }
 
 fn rebuild_ldr_hash_table(emu: &mut emu::Emu, modules: &[ModInfo], entries: &[u64]) {
-    let Some(ntdll_map) = emu.maps.get_map_by_name("ntdll.pe") else {
+    let Some(ntdll_base) = x64_ntdll_base(emu) else {
         return;
     };
-    let table = ntdll_map.get_base() + NTDLL_LDRP_HASH_TABLE_RVA64;
+    let table = ntdll_base + NTDLL_LDRP_HASH_TABLE_RVA64;
 
     for i in 0..LDR_HASH_BUCKET_COUNT {
         let head = table + i * ListEntry64::SIZE;
@@ -760,10 +745,10 @@ fn rebuild_ldr_hash_table(emu: &mut emu::Emu, modules: &[ModInfo], entries: &[u6
 /// `STATUS_ENTRYPOINT_NOT_FOUND`. Only entries 0x00..0x7F matter for
 /// imports/exports, which use ASCII names.
 pub fn populate_nls_upcase_table(emu: &mut emu::Emu) {
-    let Some(ntdll_map) = emu.maps.get_map_by_name("ntdll.pe") else {
+    let Some(ntdll_base) = x64_ntdll_base(emu) else {
         return;
     };
-    let global_ptr = ntdll_map.get_base() + NTDLL_NLS_UPCASE_TABLE_PTR_RVA;
+    let global_ptr = ntdll_base + NTDLL_NLS_UPCASE_TABLE_PTR_RVA;
     let table = emu.maps.read_qword(global_ptr).unwrap_or(0);
     if table == 0 || !emu.maps.is_mapped(table) {
         return;
@@ -779,10 +764,9 @@ pub fn populate_nls_upcase_table(emu: &mut emu::Emu) {
 }
 
 pub fn ensure_ntdll_loader_globals(emu: &mut emu::Emu) {
-    let Some(ntdll_map) = emu.maps.get_map_by_name("ntdll.pe") else {
+    let Some(base) = x64_ntdll_base(emu) else {
         return;
     };
-    let base = ntdll_map.get_base();
 
     let list_2680 = base + NTDLL_LDRP_GLOBAL_2680_RVA64;
     emu.maps.write_qword(list_2680, list_2680);
@@ -823,10 +807,9 @@ fn rebuild_ldrp_module_base_address_index(emu: &mut emu::Emu, entries: &[u64]) {
     if entries.is_empty() {
         return;
     }
-    let Some(ntdll_map) = emu.maps.get_map_by_name("ntdll.pe") else {
+    let Some(ntdll_base) = x64_ntdll_base(emu) else {
         return;
     };
-    let ntdll_base = ntdll_map.get_base();
 
     let tree_root_ptr = ntdll_base + NTDLL_LDRP_MODULE_BASE_ADDRESS_INDEX_RVA;
     let tree_min_ptr = ntdll_base + NTDLL_LDRP_MODULE_BASE_ADDRESS_INDEX_RVA + RB_TREE_MIN_OFFSET;
@@ -915,7 +898,7 @@ fn rebuild_ldrp_module_base_address_index(emu: &mut emu::Emu, entries: &[u64]) {
     );
 }
 
-pub fn rebuild_ldr_lists(emu: &mut emu::Emu) {
+pub fn rebuild_ldr_lists(emu: &mut emu::Emu) -> Result<(), MwemuError> {
     ensure_peb_system_dependent_07(emu);
     let peb_addr = emu.maps.get_mem("peb").get_base();
     let ldr_addr = emu
@@ -923,7 +906,7 @@ pub fn rebuild_ldr_lists(emu: &mut emu::Emu) {
         .read_qword(peb_addr + Peb64::LDR_OFFSET)
         .unwrap_or(0);
     if ldr_addr == 0 {
-        return;
+        return Ok(());
     }
 
     let exe_base = emu.base;
@@ -993,7 +976,7 @@ pub fn rebuild_ldr_lists(emu: &mut emu::Emu) {
     }
 
     if modules.is_empty() {
-        return;
+        return Ok(());
     }
 
     let mut entries: Vec<u64> = Vec::new();
@@ -1017,7 +1000,7 @@ pub fn rebuild_ldr_lists(emu: &mut emu::Emu) {
             0
         };
         let path = if i == 0 { &image_path } else { &m.name };
-        let addr = create_ldr_entry(emu, m.base, entry_point, path, 0, 0);
+        let addr = create_ldr_entry(emu, m.base, entry_point, path, 0, 0)?;
         entries.push(addr);
     }
 
@@ -1065,4 +1048,5 @@ pub fn rebuild_ldr_lists(emu: &mut emu::Emu) {
     }
 
     log::trace!("rebuild_ldr_lists: rebuilt with {} modules", modules.len());
+    Ok(())
 }

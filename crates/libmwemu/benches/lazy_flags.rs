@@ -1,3 +1,4 @@
+use std::env;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -79,7 +80,7 @@ fn run_mixed_eager(iterations: u64) -> (Duration, u64, u32) {
 }
 
 fn lazy_add32_flag_benchmark() {
-    let iterations = std::env::var("MWEMU_LAZY_FLAGS_BENCH_ITERS")
+    let iterations = env::var("MWEMU_LAZY_FLAGS_BENCH_ITERS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(20_000_000_u64);
@@ -96,7 +97,7 @@ fn lazy_add32_flag_benchmark() {
 }
 
 fn synthetic_x86_flag_loop_benchmark() {
-    let iterations = std::env::var("MWEMU_SYNTH_FLAG_LOOP_ITERS")
+    let iterations = env::var("MWEMU_SYNTH_FLAG_LOOP_ITERS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(1_000_000_u32);

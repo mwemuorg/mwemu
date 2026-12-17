@@ -82,7 +82,10 @@ fn update_stack(emu: &mut Emu, call: LinuxSyscall, input: u64, output: u64) -> R
 pub(super) fn sigaltstack(emu: &mut Emu, call: LinuxSyscall) {
     let [input, output, ..] = call.args(emu);
     let result = update_stack(emu, call, input, output);
-    log_red!(emu, "linux sigaltstack ss={input:#x} old_ss={output:#x} result={result:?}");
+    log_red!(
+        emu,
+        "linux sigaltstack ss={input:#x} old_ss={output:#x} result={result:?}"
+    );
     call.set_status(emu, result);
 }
 

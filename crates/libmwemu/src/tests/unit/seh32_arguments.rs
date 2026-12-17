@@ -1,12 +1,18 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::api::windows::policy::{ApiDisposition, ApiStopReason};
 use crate::emu::Emu;
+use crate::emu32;
 use crate::maps::mem64::Permission;
+use crate::tests::helpers;
+use crate::winapi::winapi32;
 use crate::windows::constants::errors::{
     STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION, STATUS_INTEGER_DIVIDE_BY_ZERO,
     STATUS_PRIVILEGED_INSTRUCTION, STATUS_SINGLE_STEP, STATUS_UNWIND,
 };
 use crate::windows::constants::exceptions::*;
 use crate::windows::constants::process::MEM_EXECUTE_OPTION_DISABLE;
-use crate::{emu32, tests::helpers};
 
 const CODE: u64 = 0x400000;
 const HANDLER: u64 = CODE + 0x100;
@@ -411,8 +417,6 @@ fn seh32_cyclic_chain_stops_with_bounded_dispatch() {
 }
 
 fn call_rtl_unwind(emu: &mut Emu, dll: &str, target: u32, record: u32) {
-    use crate::winapi::winapi32;
-
     for arg in [37, record, NEXT_HANDLER as u32, target] {
         assert!(emu.stack_push32(arg));
     }
@@ -724,10 +728,7 @@ fn xlat_fault_uses_the_wrapped_table_index() {
 
 #[test]
 fn seh4_search_validates_cookies_and_uses_the_compilers_filter_frame() {
-    use crate::api::windows::policy::{ApiDisposition, ApiStopReason};
     use crate::api::windows::winapi32;
-    use crate::windows::constants::exceptions::ExceptionDisposition;
-    use std::{cell::RefCell, rc::Rc};
     const TABLE: u64 = REGISTRATION + 0x200;
     const COOKIE: u64 = REGISTRATION + 0x300;
     const CHECK: u64 = CODE + 0x300;

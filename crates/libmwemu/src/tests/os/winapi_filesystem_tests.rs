@@ -1,10 +1,12 @@
 use std::fs;
+use std::slice;
 
+use goblin::pe::header::{COFF_MACHINE_X86, COFF_MACHINE_X86_64};
 use itertools::iproduct;
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 
-use crate::api::windows::common::guest_files::{self, GuestFileRead};
-use crate::api::windows::common::strings;
+use crate::api::windows::common::guest_files::GuestFileRead;
+use crate::api::windows::common::{guest_files, strings};
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
 use crate::maps::mem64::Permission;
@@ -13,15 +15,17 @@ use crate::tests::helpers::{
 };
 use crate::threading::scheduler::ThreadScheduler;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-use crate::winapi::policy::ApiMode;
+use crate::winapi::common::strings::encode_text;
+use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
 use crate::winapi::{helper, registry_store};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::memory::{PAGE_READONLY, SEC_COMMIT};
-use crate::windows::constants::nls::EN_US_LOCALE;
+use crate::windows::constants::nls::{CP_IBM437, EN_US_LOCALE};
 use crate::windows::constants::process::*;
-use crate::windows::constants::security::*;
+use crate::windows::constants::security::{GENERIC_READ, GENERIC_WRITE};
 use crate::windows::constants::shell::*;
+use crate::windows::structures::{VS_FIXEDFILEINFO, VS_VERSIONINFO};
 use crate::{emu32, emu64};
 
 const MARKER: u32 = 0xcccc_cccc;
@@ -297,7 +301,11 @@ fn object_type_queries_size_and_write_the_guest_string() {
             ),
             STATUS_INVALID_HANDLE
         );
-        let anonymous = if is64 { u64::MAX } else { u64::from(u32::MAX) };
+        let anonymous = if is64 {
+            INVALID_HANDLE_VALUE_64
+        } else {
+            INVALID_HANDLE_VALUE_32
+        };
         let section = call(
             &mut emu,
             "kernel32.dll",
@@ -1118,7 +1126,8 @@ fn write_file_32() {
     // BOOL WriteFile(hFile, lpBuffer, nBytes, lpNumberOfBytesWritten, lpOverlapped)
     let buf_addr = 0x20000u64;
     emu.maps
-        .create_map("buffer", buf_addr, 0x2000, Permission::READ_WRITE); // covers written_ptr too
+        .create_map("buffer", buf_addr, 0x2000, Permission::READ_WRITE)
+        .unwrap(); // covers written_ptr too
     let written_ptr = 0x21000u64;
     let stdout = call(
         &mut emu,
@@ -1151,12 +1160,14 @@ fn write_file() {
     // Setup buffer
     let buff_addr = 0x100000;
     emu.maps
-        .create_map("buffer", buff_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("buffer", buff_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(buff_addr, "Hello WinAPI");
 
     let written_ptr = 0x200000;
     emu.maps
-        .create_map("written", written_ptr, 0x1000, Permission::READ_WRITE);
+        .create_map("written", written_ptr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let stdout = call(
         &mut emu,
@@ -1327,7 +1338,8 @@ fn create_file_a_missing_path_returns_invalid_handle() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("file_buf", buf, 0x1000, Permission::READ_WRITE);
+        .create_map("file_buf", buf, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(buf, "C:\\test.txt");
 
     let ret = helpers::call_winapi_export(
@@ -1349,7 +1361,8 @@ fn create_file_w_missing_path_returns_invalid_handle() {
 
     let buf = 0x30000u64;
     emu.maps
-        .create_map("file_buf", buf, 0x1000, Permission::READ_WRITE);
+        .create_map("file_buf", buf, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_wide_string(buf, "C:\\test.txt");
 
     let ret = helpers::call_winapi_export(
@@ -2103,7 +2116,6 @@ fn resource_apis_reject_missing_keys_invalid_ranges_and_fabricated_handles() {
 
 #[test]
 fn version_queries_return_views_in_the_callers_resource_block() {
-    use crate::windows::structures::{VS_FIXEDFILEINFO, VS_VERSIONINFO};
     use minidump::format::VS_FFI_SIGNATURE;
 
     fn node(key: &str, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
@@ -2134,12 +2146,7 @@ fn version_queries_return_views_in_the_callers_resource_block() {
     let names = node("StringFileInfo", true, &[], &[table]);
     let mut fixed = vec![0; VS_FIXEDFILEINFO::size()];
     fixed[..4].copy_from_slice(&VS_FFI_SIGNATURE.to_le_bytes());
-    let root = node(
-        VS_VERSIONINFO::KEY,
-        false,
-        &fixed,
-        std::slice::from_ref(&names),
-    );
+    let root = node(VS_VERSIONINFO::KEY, false, &fixed, slice::from_ref(&names));
 
     for is64 in [false, true] {
         let (mut emu, base, data) = prepare_resource_image(is64, false);
@@ -2751,7 +2758,7 @@ fn file_paths_sizes_and_directory_handles_use_existing_entries() {
         );
         assert_eq!(
             emu.maps.read_qword(out),
-            Some(u64::from(u32::MAX) << u32::BITS)
+            Some((u32::MAX as u64) << u32::BITS)
         );
         emu.maps.write_wide_string(data, r"C:\file-path-family");
         let h = call(
@@ -2924,7 +2931,6 @@ fn completion_ports_wake_waiters_on_post_and_close() {
 
 #[test]
 fn unsupported_file_operations_stop_without_closing_the_input_handle() {
-    use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
     for (is64, library, (name, slots)) in iproduct!(
         [false, true],
         ["kernel32.dll", "kernelbase.dll"],
@@ -2973,7 +2979,7 @@ fn legacy_file_io_shares_contents_position_and_truncation_with_win32() {
         emu.maps.write_string(data, &format!("file-{is64}.txt"));
         let dll = "kernel32.dll";
         let h = call(&mut emu, dll, "_lcreat", &[data, 0]);
-        assert_ne!(h, u64::from(u32::MAX));
+        assert_ne!(h, u32::MAX as u64);
         let buffer = data + 128;
         emu.maps.write_string(buffer, "abcde");
         assert_eq!(call(&mut emu, dll, "_lwrite", &[h, buffer, 5]), 5);
@@ -2985,13 +2991,12 @@ fn legacy_file_io_shares_contents_position_and_truncation_with_win32() {
         assert_eq!(call(&mut emu, dll, "_hread", &[h, buffer, 8]), 3);
         assert_eq!(call(&mut emu, dll, "_lread", &[h, buffer, 8]), 0);
         assert_eq!(call(&mut emu, dll, "_lclose", &[h]), 0);
-        assert_eq!(call(&mut emu, dll, "_lclose", &[h]), u64::from(u32::MAX));
+        assert_eq!(call(&mut emu, dll, "_lclose", &[h]), u32::MAX as u64);
     }
 }
 
 #[test]
 fn filesystem_image_queries_use_guest_images_and_machine_types() {
-    use goblin::pe::header::{COFF_MACHINE_X86, COFF_MACHINE_X86_64};
     let sandbox = tempfile::tempdir().unwrap();
     let dir = sandbox.path().join("c/image-kind");
     fs::create_dir_all(&dir).unwrap();
@@ -3095,8 +3100,6 @@ fn explicit_file_search_returns_the_first_match_and_filename_pointer() {
 
 #[test]
 fn pipe_endpoints_preserve_queue_direction_and_broken_pipe() {
-    use crate::winapi::common::memory::read_pointer;
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let first = data;
@@ -3148,8 +3151,6 @@ fn pipe_endpoints_preserve_queue_direction_and_broken_pipe() {
 
 #[test]
 fn local_named_pipe_and_mailslot_clients_open_through_create_file() {
-    use crate::windows::constants::security::{GENERIC_READ, GENERIC_WRITE};
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let k = "kernel32.dll";
@@ -3234,8 +3235,6 @@ fn local_named_pipe_and_mailslot_clients_open_through_create_file() {
 
 #[test]
 fn shell_path_views_use_guest_character_offsets_on_both_dlls() {
-    use crate::winapi::common::memory::read_pointer;
-
     for is64 in [false, true] {
         let (mut emu, data) = prepare(is64);
         let output = data + 128;
@@ -3286,7 +3285,6 @@ fn shell_path_views_use_guest_character_offsets_on_both_dlls() {
 
 #[test]
 fn pathcch_capacity_and_optional_outputs_follow_the_selected_variant() {
-    use crate::winapi::common::memory::read_pointer;
     for is64 in [false, true] {
         let (mut emu, data) = prepare(is64);
         let dll = "kernelbase.dll";
@@ -3418,10 +3416,6 @@ fn standard_console_modes_share_the_output_buffer_and_validate_handles() {
 
 #[test]
 fn native_writes_validate_buffers_and_report_bytes_at_the_guest_pointer_width() {
-    use crate::winapi::common::memory::{pointer_size, read_pointer};
-    use crate::windows::constants::errors::{
-        STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_SUCCESS,
-    };
     for is64 in [false, true] {
         let (mut emu, data) = prepare(is64);
         let width = pointer_size(&emu);
@@ -3698,9 +3692,8 @@ fn native_path_open_read_and_close_share_the_guest_file() {
 
 #[test]
 fn kernel_console_cursor_round_trips_and_rejects_invalid_updates() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
-        let (mut emu, out) = prepare_winapi(is64);
+        let (mut emu, out) = prepare(is64);
         let dll = "kernel32.dll";
         let console = call(
             &mut emu,
@@ -3779,12 +3772,8 @@ fn string_resources_bound_copies_and_borrow_guest_utf16() {
 
 #[test]
 fn console_writes_use_console_handles_and_count_input_units() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::{
-        errors::ERROR_INVALID_HANDLE, files::STD_OUTPUT_HANDLE, nls::CP_IBM437,
-    };
     for is64 in [false, true] {
-        let (mut emu, data) = prepare_winapi(is64);
+        let (mut emu, data) = prepare(is64);
         let handle = call(
             &mut emu,
             "kernel32.dll",
@@ -3817,17 +3806,15 @@ fn console_writes_use_console_handles_and_count_input_units() {
 
 #[test]
 fn shell_string_exports_share_character_width_compare_and_reverse_search() {
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
-    use crate::winapi::common::strings::encode_text;
     for is64 in [false, true] {
-        let (mut emu, data) = prepare_winapi(is64);
+        let (mut emu, data) = prepare(is64);
         let needle = data + 0x80;
         for (suffix, wide, unit) in [("A", false, 1), ("W", true, 2)] {
             emu.maps.write_bytes(data, &encode_text("abABa\0", wide));
             emu.maps.write_bytes(needle, &encode_text("AB\0", wide));
             for dll in ["shell32.dll", "shlwapi.dll", "kernelbase.dll"] {
-                let call = |emu: &mut crate::emu::Emu, stem: &str, args: &[u64]| {
-                    call_winapi_export(emu, dll, &format!("{stem}{suffix}"), args)
+                let call = |emu: &mut Emu, stem: &str, args: &[u64]| {
+                    helpers::call_winapi_export(emu, dll, &format!("{stem}{suffix}"), args)
                 };
                 assert_eq!(
                     call(&mut emu, "StrChr", &[data, b'A' as u64]),

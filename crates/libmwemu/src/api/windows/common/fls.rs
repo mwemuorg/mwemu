@@ -2,7 +2,6 @@ use std::mem;
 
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
-use crate::threading::context::ArchThreadState;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
@@ -38,10 +37,11 @@ fn allocate(emu: &mut Emu, callback: u64) -> u64 {
 }
 
 fn take_value(emu: &mut Emu, thread: usize, index: usize) -> u64 {
-    match &mut emu.threads[thread].arch {
-        ArchThreadState::X86 { fls, .. } => fls.get_mut(index).map_or(0, mem::take),
-        _ => 0,
-    }
+    emu.threads[thread]
+        .windows
+        .fls
+        .get_mut(index)
+        .map_or(0, mem::take)
 }
 
 fn free(emu: &mut Emu, library: &str, index: usize, callback: u64) -> bool {

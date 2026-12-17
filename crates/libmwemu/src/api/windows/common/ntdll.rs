@@ -1,8 +1,7 @@
-use crate::api::abi::windows::{
-    CallingConvention::{Cdecl, Stdcall},
-    WindowsAbi,
-    WindowsAbi::WinApi,
-};
+use std::mem::offset_of;
+
+use crate::api::abi::windows::CallingConvention::{Cdecl, Stdcall};
+use crate::api::abi::windows::WindowsAbi::{self, WinApi};
 use crate::emu;
 use crate::exception::types::ExceptionType;
 use crate::kernel::windows::structs::NT_BUILD_NUMBER;
@@ -10,9 +9,8 @@ use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::{pointer_size, read_array, read_guest_bytes, read_pointer};
 use crate::winapi::common::process::query_current_process;
 use crate::winapi::common::{heap, memory, security};
-use crate::winapi::policy;
 use crate::winapi::policy::api_try;
-use crate::winapi::registry;
+use crate::winapi::{policy, registry};
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
@@ -20,8 +18,6 @@ use crate::windows::constants::system::{
     MANAGE_HOT_PATCH_CHECK_ENABLED, MANAGE_HOT_PATCH_QUERY_SINGLE_PATCH,
     MANAGE_HOT_PATCH_QUERY_VERSION,
 };
-use crate::windows::structures::{OsVersionInfoA, OsVersionInfoExA, OsVersionInfoExW};
-use std::mem::offset_of;
 
 // Counted strings reserve one code unit for the terminator in a USHORT capacity.
 const ANSI_STRING_MAX_BYTES: u16 = u16::MAX;
@@ -787,23 +783,21 @@ pub(crate) fn packed_version(emu: &mut emu::Emu, library: &str) {
 pub(crate) fn version_info(emu: &mut emu::Emu, api: &str) {
     const VERSION_HEADER: usize = 5 * size_of::<u32>();
     const SERVICE_PACK_UNITS: usize = 128;
-    const EXTENDED_FIELDS: usize = 8;
+    const EXTENDED_FIELDS: usize = 3 * size_of::<u16>() + 2;
+    const PRODUCT_TYPE: usize = 3 * size_of::<u16>();
     const VER_PLATFORM_WIN32_NT: u32 = 2;
     const VER_NT_WORKSTATION: u8 = 1;
+
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
     let native = api == "RtlGetVersion";
-    let width = if api == "GetVersionExA" { 1 } else { 2 };
-    let basic = if width == 1 {
-        OsVersionInfoA::SIZE as usize
+    let width = if api == "GetVersionExA" {
+        size_of::<u8>()
     } else {
-        OsVersionInfoExW::SIZE as usize - EXTENDED_FIELDS
+        size_of::<u16>()
     };
-    let extended = if width == 1 {
-        OsVersionInfoExA::SIZE
-    } else {
-        OsVersionInfoExW::SIZE
-    } as usize;
+    let basic = VERSION_HEADER + SERVICE_PACK_UNITS * width;
+    let extended = basic + EXTENDED_FIELDS;
     let result = (|| {
         let size = emu.maps.read_dword(out).ok_or(STATUS_ACCESS_VIOLATION)? as usize;
         if size != basic && size != extended {
@@ -813,18 +807,18 @@ pub(crate) fn version_info(emu: &mut emu::Emu, api: &str) {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         let build = build_number(emu);
-        let mut info = [0; VERSION_HEADER + 2 * SERVICE_PACK_UNITS + EXTENDED_FIELDS];
-        for (field, value) in info.as_chunks_mut::<4>().0.iter_mut().zip([
-            size as u32,
-            10,
-            0,
-            build,
-            VER_PLATFORM_WIN32_NT,
-        ]) {
+        let mut info =
+            [0; VERSION_HEADER + size_of::<u16>() * SERVICE_PACK_UNITS + EXTENDED_FIELDS];
+        for (field, value) in info
+            .as_chunks_mut::<{ size_of::<u32>() }>()
+            .0
+            .iter_mut()
+            .zip([size as u32, 10, 0, build, VER_PLATFORM_WIN32_NT])
+        {
             field.copy_from_slice(&value.to_le_bytes());
         }
         if size > basic {
-            info[basic + 6] = VER_NT_WORKSTATION;
+            info[basic + PRODUCT_TYPE] = VER_NT_WORKSTATION;
         }
         emu.maps
             .write_bytes(out, &info[..size])
@@ -861,6 +855,7 @@ pub fn event_enabled(emu: &mut emu::Emu) {
     call.set_return(emu, 0);
     call.cleanup_args(emu, 3);
 }
+
 pub(crate) fn etw(api: &str, emu: &mut emu::Emu) -> bool {
     match api {
         "EtwEventEnabled" => event_enabled(emu),
@@ -872,6 +867,7 @@ pub(crate) fn etw(api: &str, emu: &mut emu::Emu) -> bool {
     }
     true
 }
+
 pub(crate) fn byte_string(emu: &mut emu::Emu, api: &str) {
     let call = WinApi(Cdecl);
     let dst = api_try!(emu, call.arg(emu, 0));
@@ -934,6 +930,7 @@ pub fn RtlDecompressBuffer(emu: &mut emu::Emu) {
     call.set_return(emu, status);
     call.cleanup_args(emu, 6);
 }
+
 pub(crate) fn pointer_round_trip(emu: &mut emu::Emu, api: &str) {
     let call = WinApi(Stdcall);
     let ptr = api_try!(emu, call.arg(emu, 0));
@@ -942,6 +939,7 @@ pub(crate) fn pointer_round_trip(emu: &mut emu::Emu, api: &str) {
     call.set_return(emu, ptr);
     call.cleanup_args(emu, 1);
 }
+
 pub(crate) fn restore_last_error(emu: &mut emu::Emu) {
     let call = WinApi(Stdcall);
     let error = api_try!(emu, call.arg_u32(emu, 0));
@@ -949,16 +947,14 @@ pub(crate) fn restore_last_error(emu: &mut emu::Emu) {
     emu.set_last_error(u64::from(error));
     call.cleanup_args(emu, 1);
 }
+
 pub(crate) fn native_tick(emu: &mut emu::Emu) {
     let call = WinApi(Stdcall);
     log_red!(emu, "NtGetTickCount tick={}", emu.tick);
     call.set_return(emu, u64::from(emu.tick as u32));
 }
+
 pub(crate) fn set_exception_filter(emu: &mut emu::Emu) {
-    if emu.cfg.arch.is_aarch64() {
-        policy::unsupported(emu, "ntdll", "RtlSetUnhandledExceptionFilter", emu.pc());
-        return;
-    }
     let call = WinApi(Stdcall);
     let filter = api_try!(emu, call.arg(emu, 0));
     log_red!(emu, "RtlSetUnhandledExceptionFilter filter={filter:#x}");

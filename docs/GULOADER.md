@@ -8,22 +8,17 @@ Then there is a huge loop
 
 ## Vectored Exception Handler
 
-It programs a veh and triggers multiple times with int3.
-At the end of the veh routine, a cleanup is triggered that restores the contect which 
-has been modified by the malware altering the execution flow in this way.
+It programs a veh and triggers multiple times with int3. At the end of the veh routine, a cleanup is triggered that restores the contect which has been modified by the malware altering the execution flow in this way.
 
 Thats not a problem for mwemu.
 
 ## Cpuid
 
-At the begining there is a loop from 1 to 0x6e as an input of Cpuid.
-not all this inputs are implemented on the Cpuid instruction implementation, but it seems
-it continues well the execution.
+At the begining there is a loop from 1 to 0x6e as an input of Cpuid. not all this inputs are implemented on the Cpuid instruction implementation, but it seems it continues well the execution.
 
 ## Memory Scan
 
-It scans memory with ntdll!NtQueryVirtualMemory in a huge loop and exit the loop on address 0x7fffe000
-its about one day to emulate that loop arriving to the instruction number 78,574,913,778
+It scans memory with ntdll!NtQueryVirtualMemory in a huge loop and exit the loop on address 0x7fffe000 its about one day to emulate that loop arriving to the instruction number 78,574,913,778
 
 But the loop can be bypassed, hit Ctrl-C to spawn console and modify a register.
 

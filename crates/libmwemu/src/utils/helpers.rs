@@ -1,3 +1,4 @@
+use std::hint::cold_path;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,7 +9,7 @@ pub(crate) fn likely(b: bool) -> bool {
     if b {
         true
     } else {
-        std::hint::cold_path();
+        cold_path();
         false
     }
 }
@@ -16,7 +17,7 @@ pub(crate) fn likely(b: bool) -> bool {
 #[inline(always)]
 pub(crate) fn unlikely(b: bool) -> bool {
     if b {
-        std::hint::cold_path();
+        cold_path();
         true
     } else {
         false

@@ -5,21 +5,23 @@
 //! driver object exactly as the real I/O manager does; the harness in
 //! [`super::irp`] then delivers requests to it.
 
+use super::structs::*;
+use super::{KernelDevice, irp, new_handle, try_read_unicode_string, write_out_qword};
+use super::{memory_fault, memory_try};
 use crate::api::abi::windows::ArgumentError;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
 use crate::api::windows::common::ntdll::read_unicode_string as checked_unicode_string;
 use crate::api::windows::policy::api_try;
-use crate::kernel::{HandlerRegistry, kernel_handlers, return_zero};
-
-use super::structs::*;
-use super::*;
-use crate::kernel::DeferredCall;
+use crate::emu::Emu;
 use crate::kernel::heap::Region;
+use crate::kernel::{DeferredCall, HandlerRegistry, kernel_handlers, return_zero};
+use crate::windows::constants::errors::*;
 
 /// Size of the MDL for `length` bytes starting at `va`: header plus one PFN
 /// per page touched.
-fn mdl_size_for(va: u64, length: u64) -> u64 {
+pub(super) fn mdl_size_for(va: u64, length: u64) -> u64 {
     let first = va & !0xfff;
     let last = (va + length.max(1) - 1) & !0xfff;
     let pages = (last - first) / 0x1000 + 1;
@@ -61,11 +63,14 @@ pub fn alloc_mdl(emu: &mut Emu, va: u64, length: u64, api: &str) -> u64 {
     mdl
 }
 
-/// Address of the `IO_STACK_LOCATION` the current driver sees.
-pub fn current_stack_location(emu: &Emu, irp: u64) -> u64 {
+fn try_current_stack_location(emu: &Emu, irp: u64) -> Option<u64> {
     emu.maps
-        .read_qword(irp + IRP_CURRENT_STACK_LOCATION)
-        .unwrap_or(0)
+        .read_qword(irp.checked_add(IRP_CURRENT_STACK_LOCATION)?)
+}
+
+/// Return the stack location for inspection, or zero when the IRP is unavailable.
+pub fn current_stack_location(emu: &Emu, irp: u64) -> u64 {
+    try_current_stack_location(emu, irp).unwrap_or(0)
 }
 
 /// Initialise an IRP the way `IoInitializeIrp` does: type, size, stack
@@ -106,10 +111,32 @@ fn create_device(emu: &mut Emu, symbol: &str, out_index: usize) -> Result<(), Ar
     let chars = call.arg_u32(emu, 4)?;
     let exclusive = call.arg_u8(emu, 5)?;
     let out = call.arg(emu, out_index)?;
-    let name = read_unicode_string(emu, name_us);
+    let name = if name_us == 0 {
+        String::new()
+    } else if let Some(name) = try_read_unicode_string(emu, name_us) {
+        name
+    } else {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return Ok(());
+    };
     if symbol == "IoCreateDeviceSecure" {
-        let sddl = read_unicode_string(emu, call.arg(emu, 6)?);
-        log::info!("IoCreateDeviceSecure: SDDL '{}'", sddl);
+        let sddl = try_read_unicode_string(emu, call.arg(emu, 6)?);
+        log::info!("IoCreateDeviceSecure: SDDL {:?}", sddl);
+    }
+    let next = if drv == 0 {
+        0
+    } else if let Some(head) = drv.checked_add(DRVOBJ_DEVICE_OBJECT)
+        && emu.maps.validate_write_range(head, size_of::<u64>() as u64)
+        && let Some(next) = emu.maps.read_qword(head)
+    {
+        next
+    } else {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return Ok(());
+    };
+    if !emu.maps.validate_write_range(out, size_of::<u64>() as u64) {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return Ok(());
     }
     let total = DEVICE_OBJECT_SIZE + (ext as u64).next_multiple_of(16);
     let dev = emu.kernel_alloc(Region::Slab, total, "DEVICE_OBJECT", symbol, true);
@@ -136,7 +163,6 @@ fn create_device(emu: &mut Emu, symbol: &str, out_index: usize) -> Result<(), Ar
     emu.maps.write_dword(dev + DEVOBJ_ALIGNMENT_REQUIREMENT, 0);
     // Link at the head of the driver's device list.
     if drv != 0 {
-        let next = emu.maps.read_qword(drv + DRVOBJ_DEVICE_OBJECT).unwrap_or(0);
         emu.maps.write_qword(dev + DEVOBJ_NEXT_DEVICE, next);
         emu.maps.write_qword(drv + DRVOBJ_DEVICE_OBJECT, dev);
     }
@@ -350,16 +376,16 @@ fn IoDeleteDevice(emu: &mut Emu, symbol: &str) {
     let dev = api_try!(emu, call.arg(emu, 0));
     // Unlink from the driver's list, then return the object: a later
     // dereference of the device extension is a use-after-free.
-    let drv = emu.maps.read_qword(dev + DEVOBJ_DRIVER_OBJECT).unwrap_or(0);
+    let drv = memory_try!(emu, read_qword, dev, DEVOBJ_DRIVER_OBJECT);
     if drv != 0 {
-        let mut cur = emu.maps.read_qword(drv + DRVOBJ_DEVICE_OBJECT).unwrap_or(0);
-        let next = emu.maps.read_qword(dev + DEVOBJ_NEXT_DEVICE).unwrap_or(0);
+        let mut cur = memory_try!(emu, read_qword, drv, DRVOBJ_DEVICE_OBJECT);
+        let next = memory_try!(emu, read_qword, dev, DEVOBJ_NEXT_DEVICE);
         if cur == dev {
             emu.maps.write_qword(drv + DRVOBJ_DEVICE_OBJECT, next);
         } else {
             let mut guard = 0;
             while cur != 0 && guard < 64 {
-                let n = emu.maps.read_qword(cur + DEVOBJ_NEXT_DEVICE).unwrap_or(0);
+                let n = memory_try!(emu, read_qword, cur, DEVOBJ_NEXT_DEVICE);
                 if n == dev {
                     emu.maps.write_qword(cur + DEVOBJ_NEXT_DEVICE, next);
                     break;
@@ -380,8 +406,14 @@ fn IoDeleteDevice(emu: &mut Emu, symbol: &str) {
 
 fn IoCreateSymbolicLink(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
-    let link = read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)));
-    let target = read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)));
+    let link = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)))
+    );
+    let target = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)))
+    );
     log::info!("{}: {} -> {}", symbol, link, target);
     if let Some(k) = emu.kernel.as_mut() {
         k.win.symlinks.push((link, target));
@@ -391,7 +423,10 @@ fn IoCreateSymbolicLink(emu: &mut Emu, symbol: &str) {
 
 fn IoDeleteSymbolicLink(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    let link = read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)));
+    let link = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)))
+    );
     if let Some(k) = emu.kernel.as_mut() {
         k.win.symlinks.retain(|(l, _)| *l != link);
     }
@@ -400,7 +435,10 @@ fn IoDeleteSymbolicLink(emu: &mut Emu, _symbol: &str) {
 
 fn IoGetDeviceObjectPointer(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    let name = read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)));
+    let name = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)))
+    );
     let file_out = api_try!(emu, call.arg(emu, 2));
     let dev_out = api_try!(emu, call.arg(emu, 3));
     let dev = emu
@@ -484,11 +522,8 @@ fn io_predicate_stub(emu: &mut Emu, symbol: &str) {
 fn IofCompleteRequest(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let irp = api_try!(emu, call.arg(emu, 0));
-    let status = emu.maps.read_dword(irp + IRP_IOSTATUS_STATUS).unwrap_or(0);
-    let info = emu
-        .maps
-        .read_qword(irp + IRP_IOSTATUS_INFORMATION)
-        .unwrap_or(0);
+    let status = memory_try!(emu, read_dword, irp, IRP_IOSTATUS_STATUS);
+    let info = memory_try!(emu, read_qword, irp, IRP_IOSTATUS_INFORMATION);
     log::info!(
         "IofCompleteRequest: irp 0x{:x} status 0x{:x} information 0x{:x}",
         irp,
@@ -511,26 +546,26 @@ fn IofCompleteRequest(emu: &mut Emu, _symbol: &str) {
 fn IoGetCurrentIrpStackLocation(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let irp = api_try!(emu, call.arg(emu, 0));
-    let sl = current_stack_location(emu, irp);
+    let sl = memory_try!(emu, try_current_stack_location(emu, irp));
     call.set_return(emu, sl);
 }
 
 fn IoGetNextIrpStackLocation(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let irp = api_try!(emu, call.arg(emu, 0));
-    let sl = current_stack_location(emu, irp);
+    let sl = memory_try!(emu, try_current_stack_location(emu, irp));
     call.set_return(emu, sl.wrapping_sub(IO_STACK_LOCATION_SIZE));
 }
 
 fn IoSkipCurrentIrpStackLocation(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let irp = api_try!(emu, call.arg(emu, 0));
-    let sl = current_stack_location(emu, irp);
+    let loc = memory_try!(emu, read_byte, irp, IRP_CURRENT_LOCATION);
+    let sl = memory_try!(emu, try_current_stack_location(emu, irp));
     emu.maps.write_qword(
         irp + IRP_CURRENT_STACK_LOCATION,
         sl + IO_STACK_LOCATION_SIZE,
     );
-    let loc = emu.maps.read_byte(irp + IRP_CURRENT_LOCATION).unwrap_or(0);
     emu.maps
         .write_byte(irp + IRP_CURRENT_LOCATION, loc.wrapping_add(1));
     call.set_return(emu, 0);
@@ -539,7 +574,7 @@ fn IoSkipCurrentIrpStackLocation(emu: &mut Emu, _symbol: &str) {
 fn IoCopyCurrentIrpStackLocationToNext(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let irp = api_try!(emu, call.arg(emu, 0));
-    let sl = current_stack_location(emu, irp);
+    let sl = memory_try!(emu, try_current_stack_location(emu, irp));
     let next = sl.wrapping_sub(IO_STACK_LOCATION_SIZE);
     emu.maps
         .memcpy(next, sl, (IOSL_COMPLETION_ROUTINE) as usize);
@@ -594,11 +629,7 @@ fn IoBuildDeviceIoControlRequest(emu: &mut Emu, symbol: &str) {
     let out_len = api_try!(emu, call.arg_u32(emu, 5));
     let internal = api_try!(emu, call.arg_u8(emu, 6));
     let iosb = api_try!(emu, call.arg(emu, 8));
-    let stack = emu
-        .maps
-        .read_byte(dev + DEVOBJ_STACK_SIZE)
-        .unwrap_or(1)
-        .max(1);
+    let stack = memory_try!(emu, read_byte, dev, DEVOBJ_STACK_SIZE).max(1);
     let total = IRP_SIZE + stack as u64 * IO_STACK_LOCATION_SIZE;
     let irp = emu.kernel_alloc(Region::Slab, total, "IRP", symbol, true);
     if irp != 0 {
@@ -658,11 +689,12 @@ fn IoBuildSynchronousFsdRequest(emu: &mut Emu, symbol: &str) {
     let buffer = api_try!(emu, call.arg(emu, 2));
     let length = api_try!(emu, call.arg_u32(emu, 3));
     let offset_ptr = api_try!(emu, call.arg(emu, 4));
-    let stack = emu
-        .maps
-        .read_byte(dev + DEVOBJ_STACK_SIZE)
-        .unwrap_or(1)
-        .max(1);
+    let off = if offset_ptr == 0 {
+        0
+    } else {
+        memory_try!(emu, emu.maps.read_qword(offset_ptr))
+    };
+    let stack = memory_try!(emu, read_byte, dev, DEVOBJ_STACK_SIZE).max(1);
     let total = IRP_SIZE + stack as u64 * IO_STACK_LOCATION_SIZE;
     let irp = emu.kernel_alloc(Region::Slab, total, "IRP", symbol, true);
     if irp != 0 {
@@ -671,7 +703,6 @@ fn IoBuildSynchronousFsdRequest(emu: &mut Emu, symbol: &str) {
         emu.maps.write_byte(sl + IOSL_MAJOR_FUNCTION, major);
         emu.maps.write_dword(sl + IOSL_RW_LENGTH, length);
         if offset_ptr != 0 {
-            let off = emu.maps.read_qword(offset_ptr).unwrap_or(0);
             emu.maps.write_qword(sl + IOSL_RW_BYTE_OFFSET, off);
         }
         emu.maps.write_qword(sl + IOSL_DEVICE_OBJECT, dev);
@@ -687,21 +718,21 @@ fn IoBuildSynchronousFsdRequest(emu: &mut Emu, symbol: &str) {
 fn IofCallDriver(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let irp = api_try!(emu, call.arg(emu, 1));
-    let sl = current_stack_location(emu, irp);
+    let loc = memory_try!(emu, read_byte, irp, IRP_CURRENT_LOCATION);
+    let iosb = memory_try!(emu, read_qword, irp, IRP_USER_IOSB);
+    let event = memory_try!(emu, read_qword, irp, IRP_USER_EVENT);
+    let sl = memory_try!(emu, try_current_stack_location(emu, irp));
     let next = sl.wrapping_sub(IO_STACK_LOCATION_SIZE);
     emu.maps.write_qword(irp + IRP_CURRENT_STACK_LOCATION, next);
-    let loc = emu.maps.read_byte(irp + IRP_CURRENT_LOCATION).unwrap_or(1);
     emu.maps
         .write_byte(irp + IRP_CURRENT_LOCATION, loc.wrapping_sub(1));
     emu.maps.write_dword(irp + IRP_IOSTATUS_STATUS, 0);
-    let iosb = emu.maps.read_qword(irp + IRP_USER_IOSB).unwrap_or(0);
     if iosb != 0 {
         emu.maps.write_dword(iosb, 0);
         emu.maps.write_qword(iosb + 8, 0);
     }
     // Signal the caller's event so a KeWaitForSingleObject after
     // STATUS_PENDING returns.
-    let event = emu.maps.read_qword(irp + IRP_USER_EVENT).unwrap_or(0);
     if event != 0 {
         emu.maps.write_dword(event + DISPATCHER_SIGNAL_STATE, 1);
     }
@@ -713,8 +744,10 @@ fn IoSetCancelRoutine(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let irp = api_try!(emu, call.arg(emu, 0));
     let routine = api_try!(emu, call.arg(emu, 1));
-    let old = emu.maps.read_qword(irp + IRP_CANCEL_ROUTINE).unwrap_or(0);
-    emu.maps.write_qword(irp + IRP_CANCEL_ROUTINE, routine);
+    let old = memory_try!(emu, read_qword, irp, IRP_CANCEL_ROUTINE);
+    if !emu.maps.write_qword(irp + IRP_CANCEL_ROUTINE, routine) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old);
 }
 
@@ -753,11 +786,8 @@ fn IoBuildPartialMdl(emu: &mut Emu, _symbol: &str) {
     let mut len = api_try!(emu, call.arg_u32(emu, 3)) as u64;
     if len == 0 {
         let src = api_try!(emu, call.arg(emu, 0));
-        let count = emu.maps.read_dword(src + MDL_BYTE_COUNT).unwrap_or(0) as u64;
-        let start = emu
-            .maps
-            .read_qword(src + MDL_MAPPED_SYSTEM_VA)
-            .unwrap_or(va);
+        let count = memory_try!(emu, read_dword, src, MDL_BYTE_COUNT) as u64;
+        let start = memory_try!(emu, read_qword, src, MDL_MAPPED_SYSTEM_VA);
         len = count.saturating_sub(va.saturating_sub(start));
     }
     build_mdl(emu, target, va, len);
@@ -799,7 +829,7 @@ fn IoQueueWorkItem(emu: &mut Emu, symbol: &str) {
     let item = api_try!(emu, call.arg(emu, 0));
     let routine = api_try!(emu, call.arg(emu, 1));
     let ctx = api_try!(emu, call.arg(emu, 3));
-    let dev = emu.maps.read_qword(item + IO_WORKITEM_DEVICE).unwrap_or(0);
+    let dev = memory_try!(emu, read_qword, item, IO_WORKITEM_DEVICE);
     let args = if symbol == "IoQueueWorkItemEx" {
         vec![dev, ctx, item]
     } else {
@@ -816,14 +846,8 @@ fn IoQueueWorkItem(emu: &mut Emu, symbol: &str) {
 fn ExQueueWorkItem(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let item = api_try!(emu, call.arg(emu, 0));
-    let routine = emu
-        .maps
-        .read_qword(item + WORK_QUEUE_ITEM_ROUTINE)
-        .unwrap_or(0);
-    let param = emu
-        .maps
-        .read_qword(item + WORK_QUEUE_ITEM_PARAMETER)
-        .unwrap_or(0);
+    let routine = memory_try!(emu, read_qword, item, WORK_QUEUE_ITEM_ROUTINE);
+    let param = memory_try!(emu, read_qword, item, WORK_QUEUE_ITEM_PARAMETER);
     emu.kernel_defer(DeferredCall {
         kind: "ex_workitem".to_string(),
         func: routine,
@@ -919,12 +943,8 @@ fn file_creation_stub(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
     let attrs = api_try!(emu, call.arg(emu, 2));
-    let name = read_unicode_string(
-        emu,
-        emu.maps
-            .read_qword(attrs + OBJATTR_OBJECT_NAME)
-            .unwrap_or(0),
-    );
+    let descriptor = memory_try!(emu, read_qword, attrs, OBJATTR_OBJECT_NAME);
+    let name = memory_try!(emu, try_read_unicode_string(emu, descriptor));
     let iosb = api_try!(emu, call.arg(emu, 3));
     log::info!("{}: '{}'", symbol, name);
     let h = new_handle(emu, format!("file {}", name));

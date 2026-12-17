@@ -4,7 +4,7 @@ import re
 from struct import unpack_from
 
 
-MACHINES = {"x86": 0x014C, "x86_64": 0x8664}
+MACHINES = {"x86": 0x014C, "x86_64": 0x8664, "aarch64": 0xAA64}
 DLL_NAME = re.compile(r"[a-z0-9_][a-z0-9_.-]*\.dll")
 
 

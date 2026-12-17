@@ -33,6 +33,10 @@ pub(crate) struct Tls32 {
 }
 
 impl Tls32 {
+    #[expect(
+        clippy::unreachable,
+        reason = "The x86 TLS selector is only defined for FS and GS"
+    )]
     pub(crate) fn selector(&self, segment: Register) -> u16 {
         match segment {
             Register::FS => self.fs,

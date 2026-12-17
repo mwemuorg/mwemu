@@ -9,7 +9,7 @@ use crate::winapi::libraries::{gdi32, user32};
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::ERROR_INVALID_PARAMETER;
 use crate::windows::constants::memory::PAGE_READONLY;
-use crate::windows::structures::{Peb64, TEB64, UnicodeString64};
+use crate::windows::structures::{Peb64, Structure, TEB64, UnicodeString64};
 
 const GUI_SERVICE_TABLE: u64 = 1;
 const SERVICE_TABLE_SHIFT: u32 = 12;
@@ -134,12 +134,8 @@ fn register_window_message(emu: &mut Emu) {
     let call = WinSyscall;
     let descriptor = api_try!(emu, call.arg(emu, 0));
     let text = if descriptor != 0
-        && emu.maps.can_access_range(
-            descriptor,
-            UnicodeString64::size() as usize,
-            Permission::READ,
-        ) {
-        let name = UnicodeString64::load(descriptor, &emu.maps);
+        && let Ok(name) = UnicodeString64::load(descriptor, &emu.maps)
+    {
         // Win32k validates the descriptor, then interns the NUL-terminated name.
         if name.length.is_multiple_of(2) && name.length <= name.maximum_length && name.buffer != 0 {
             Encoding::Wide.read(emu, name.buffer).ok()

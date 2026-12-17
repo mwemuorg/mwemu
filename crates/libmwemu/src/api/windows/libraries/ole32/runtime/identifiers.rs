@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::common::{buffers, memory, strings};
@@ -140,9 +141,11 @@ fn from_text(emu: &mut Emu, api: &str, kind: Identifier) {
 pub fn CLSIDFromString(emu: &mut Emu) {
     from_text(emu, "ole32!CLSIDFromString", Identifier::Class);
 }
+
 pub fn IIDFromString(emu: &mut Emu) {
     from_text(emu, "ole32!IIDFromString", Identifier::Interface);
 }
+
 pub fn SHCLSIDFromString(emu: &mut Emu) {
     from_text(emu, "shell32!SHCLSIDFromString", Identifier::ShellClass);
 }
@@ -197,6 +200,7 @@ fn allocate_text(emu: &mut Emu, api: &str) {
 pub fn StringFromIID(emu: &mut Emu) {
     allocate_text(emu, "ole32!StringFromIID");
 }
+
 pub fn StringFromCLSID(emu: &mut Emu) {
     allocate_text(emu, "ole32!StringFromCLSID");
 }

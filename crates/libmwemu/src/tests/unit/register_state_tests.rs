@@ -1,8 +1,9 @@
 use crate::regs64::Regs64;
+use crate::{emu32, emu64};
 
 #[test]
-fn test_set_and_get_pre_op_regs() {
-    let mut emu = crate::emu64();
+fn set_and_get_pre_op_regs() {
+    let mut emu = emu64();
 
     // Create a register state
     let mut regs = Regs64::new();
@@ -21,8 +22,8 @@ fn test_set_and_get_pre_op_regs() {
 }
 
 #[test]
-fn test_set_and_get_post_op_regs() {
-    let mut emu = crate::emu64();
+fn set_and_get_post_op_regs() {
+    let mut emu = emu64();
 
     // Create a register state
     let mut regs = Regs64::new();
@@ -50,8 +51,8 @@ fn test_set_and_get_post_op_regs() {
 }
 
 #[test]
-fn test_pre_op_regs_mut() {
-    let mut emu = crate::emu64();
+fn pre_op_regs_mut() {
+    let mut emu = emu64();
 
     // Modify pre-op registers directly
     emu.pre_op_regs_mut().rax = 0x1234;
@@ -71,8 +72,8 @@ fn test_pre_op_regs_mut() {
 }
 
 #[test]
-fn test_post_op_regs_mut() {
-    let mut emu = crate::emu64();
+fn post_op_regs_mut() {
+    let mut emu = emu64();
 
     // Modify post-op registers directly
     emu.post_op_regs_mut().rax = 0xABCD;
@@ -92,8 +93,8 @@ fn test_post_op_regs_mut() {
 }
 
 #[test]
-fn test_pre_post_op_isolation() {
-    let mut emu = crate::emu64();
+fn pre_post_op_isolation() {
+    let mut emu = emu64();
 
     // Set different values in pre-op and post-op
     emu.pre_op_regs_mut().rax = 0x1111;
@@ -109,8 +110,8 @@ fn test_pre_post_op_isolation() {
 }
 
 #[test]
-fn test_regs_vs_pre_op_isolation() {
-    let mut emu = crate::emu64();
+fn regs_vs_pre_op_isolation() {
+    let mut emu = emu64();
 
     // Set different values in current regs vs pre-op
     emu.regs_mut().rax = 0xAAAA;
@@ -122,8 +123,8 @@ fn test_regs_vs_pre_op_isolation() {
 }
 
 #[test]
-fn test_regs_vs_post_op_isolation() {
-    let mut emu = crate::emu64();
+fn regs_vs_post_op_isolation() {
+    let mut emu = emu64();
 
     // Set different values in current regs vs post-op
     emu.regs_mut().rax = 0xCCCC;
@@ -139,8 +140,8 @@ fn test_regs_vs_post_op_isolation() {
 }
 
 #[test]
-fn test_all_register_fields_pre_op() {
-    let mut emu = crate::emu64();
+fn all_register_fields_pre_op() {
+    let mut emu = emu64();
 
     // Set all general-purpose registers in pre-op
     emu.pre_op_regs_mut().rax = 0x1;
@@ -165,8 +166,8 @@ fn test_all_register_fields_pre_op() {
 }
 
 #[test]
-fn test_all_register_fields_post_op() {
-    let mut emu = crate::emu64();
+fn all_register_fields_post_op() {
+    let mut emu = emu64();
 
     // Set all general-purpose registers in post-op
     emu.post_op_regs_mut().rax = 0xA;
@@ -191,8 +192,8 @@ fn test_all_register_fields_post_op() {
 }
 
 #[test]
-fn test_register_state_32bit() {
-    let mut emu = crate::emu32();
+fn register_state_32bit() {
+    let mut emu = emu32();
 
     // Set 32-bit register values
     emu.regs_mut().set_eax(0x12345678);

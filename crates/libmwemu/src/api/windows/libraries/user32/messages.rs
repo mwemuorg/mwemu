@@ -1,5 +1,6 @@
 use super::window_text::{copy_text, window_text};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::pointer_size;
 use crate::winapi::environment_store::Encoding;
@@ -8,10 +9,10 @@ use crate::winapi::window_table::{PostedMessage, WindowTable};
 use crate::windows::constants::controls::{
     PM_REMOVE, QS_TIMER, USER_TIMER_MINIMUM, WM_KEYFIRST, WM_KEYLAST, WM_QUIT, WM_TIMER,
 };
-use crate::windows::constants::process::WAIT_TIMEOUT;
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS, ERROR_NOT_ENOUGH_QUOTA,
 };
+use crate::windows::constants::process::WAIT_TIMEOUT;
 
 const MAX_POSTED_MESSAGES: usize = 10_000;
 
@@ -227,7 +228,7 @@ fn receive(emu: &mut Emu, api: &str, peek: bool) {
         emu,
         "user32!{api} output={output:#x} hwnd={window:#x} minimum={minimum:#x} maximum={maximum:#x} flags={flags:#x}"
     );
-    let failure = if peek { 0 } else { u64::from(u32::MAX) };
+    let failure = if peek { 0 } else { u32::MAX as u64 };
     let msg_size = if emu.cfg.arch.is_64bits() { 48 } else { 32 };
     let result = if output == 0 || !emu.maps.validate_write_range(output, msg_size) {
         emu.set_last_error(ERROR_NOACCESS);
@@ -392,6 +393,7 @@ fn default_message(emu: &mut Emu, api: &str, wide: bool, default_proc: bool) {
     call.set_return(emu, value as u64);
     call.cleanup_args(emu, 4);
 }
+
 pub fn SendMessageA(emu: &mut Emu) {
     default_message(emu, "SendMessageA", false, false);
 }
@@ -440,25 +442,27 @@ pub fn WaitMessage(emu: &mut Emu) {
 
 pub fn MsgWaitForMultipleObjects(emu: &mut Emu) {
     let call = WinApi(Stdcall);
-    let n_count = api_try!(emu, call.arg(emu, 0)) as u32;
-    let dw_milliseconds = api_try!(emu, call.arg(emu, 3)) as u32;
-    let dw_wake_mask = api_try!(emu, call.arg(emu, 4)) as u32;
+    let n_count = api_try!(emu, call.arg_u32(emu, 0));
+    let dw_milliseconds = api_try!(emu, call.arg_u32(emu, 3));
+    let dw_wake_mask = api_try!(emu, call.arg_u32(emu, 4));
     log_red!(
         emu,
         "user32!MsgWaitForMultipleObjects n_count={n_count} ms={dw_milliseconds} mask=0x{dw_wake_mask:x}"
     );
     call.set_return(emu, WAIT_TIMEOUT);
+    call.cleanup_args(emu, 5);
 }
 
 pub fn MsgWaitForMultipleObjectsEx(emu: &mut Emu) {
     let call = WinApi(Stdcall);
-    let n_count = api_try!(emu, call.arg(emu, 0)) as u32;
-    let dw_milliseconds = api_try!(emu, call.arg(emu, 2)) as u32;
-    let dw_wake_mask = api_try!(emu, call.arg(emu, 3)) as u32;
-    let dw_flags = api_try!(emu, call.arg(emu, 4)) as u32;
+    let n_count = api_try!(emu, call.arg_u32(emu, 0));
+    let dw_milliseconds = api_try!(emu, call.arg_u32(emu, 2));
+    let dw_wake_mask = api_try!(emu, call.arg_u32(emu, 3));
+    let dw_flags = api_try!(emu, call.arg_u32(emu, 4));
     log_red!(
         emu,
         "user32!MsgWaitForMultipleObjectsEx n_count={n_count} ms={dw_milliseconds} mask=0x{dw_wake_mask:x} flags=0x{dw_flags:x}"
     );
     call.set_return(emu, WAIT_TIMEOUT);
+    call.cleanup_args(emu, 5);
 }

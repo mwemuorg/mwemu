@@ -3,7 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::read_array;
@@ -555,6 +556,7 @@ pub fn ioctlsocket(emu: &mut Emu) {
 pub fn send(emu: &mut Emu) {
     transfer(emu, false);
 }
+
 pub fn recv(emu: &mut Emu) {
     transfer(emu, true);
 }
@@ -778,12 +780,15 @@ fn wsa_endpoint(emu: &mut Emu, api: &str, wide: bool, parse: bool) {
 pub fn WSAAddressToStringA(emu: &mut Emu) {
     wsa_endpoint(emu, "WSAAddressToStringA", false, false);
 }
+
 pub fn WSAAddressToStringW(emu: &mut Emu) {
     wsa_endpoint(emu, "WSAAddressToStringW", true, false);
 }
+
 pub fn WSAStringToAddressA(emu: &mut Emu) {
     wsa_endpoint(emu, "WSAStringToAddressA", false, true);
 }
+
 pub fn WSAStringToAddressW(emu: &mut Emu) {
     wsa_endpoint(emu, "WSAStringToAddressW", true, true);
 }

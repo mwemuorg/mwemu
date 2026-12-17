@@ -1,159 +1,210 @@
-use crate::tests::helpers;
-use crate::tests::loaders::{HELLO_WORLD_STEPS, write_hello_fixture};
-use crate::*;
+use std::collections::HashSet;
+
+use goblin::elf::Elf;
+
+use crate::api::abi::unix::SYSTEM_V_STACK_ALIGNMENT;
+use crate::api::linux::libc;
+use crate::api::unix::HOOK_STRIDE;
+use crate::arch::{Arch, OperatingSystem};
+use crate::syscall::linux::constants::syscalls::{NR32_GETPID, NR64_GETPID, NRA64_GETPID};
+use crate::tests::loaders::{check_hello, with_hello};
 
 const HELLO_LINUX_X86: &[u8] = include_bytes!("../../fixtures/hello_linux_x86");
 const HELLO_LINUX_X64: &[u8] = include_bytes!("../../fixtures/hello_linux_x64");
 const HELLO_LINUX_ARM64: &[u8] = include_bytes!("../../fixtures/hello_linux_arm64");
 
-/// Dynamic ELF32 hello world -- loads and steps without null-pointer write.
 #[test]
 fn hello_linux_x86() {
-    helpers::setup();
-    let path = write_hello_fixture("mwemu_hello_linux_x86", HELLO_LINUX_X86);
-
-    helpers::run_with_timeout(helpers::TEST_BUDGET, move || {
-        let mut emu = emu32();
-        emu.load_code(path.to_str().unwrap());
-
-        assert!(
-            matches!(emu.cfg.arch, crate::arch::Arch::X86),
-            "expected ELF32 x86 dispatch, got {:?}",
-            emu.cfg.arch
-        );
-        let entry = emu.regs().rip;
-        assert!(entry != 0, "entry point should be set");
-
-        for _ in 0..HELLO_WORLD_STEPS {
-            if !emu.step() {
-                break;
-            }
-        }
-    })
-    .expect("hello_linux_x86 exceeded wall-clock budget");
+    with_hello(
+        Arch::X86,
+        OperatingSystem::Linux,
+        "mwemu_hello_linux_x86",
+        HELLO_LINUX_X86,
+        check_hello,
+    );
 }
 
-/// Dynamic ELF64 x86_64 hello world -- loads and steps with stack layout.
 #[test]
 fn hello_linux_x64() {
-    helpers::setup();
-    let path = write_hello_fixture("mwemu_hello_linux_x64", HELLO_LINUX_X64);
-
-    helpers::run_with_timeout(helpers::TEST_BUDGET, move || {
-        let mut emu = emu64();
-        emu.load_code(path.to_str().unwrap());
-
-        assert!(emu.cfg.arch.is_x64(), "expected ELF64 x86_64 dispatch");
-        let entry = emu.regs().rip;
-        assert!(entry != 0, "entry point should be set");
-
-        for _ in 0..HELLO_WORLD_STEPS {
-            if !emu.step() {
-                break;
-            }
-        }
-    })
-    .expect("hello_linux_x64 exceeded wall-clock budget");
+    with_hello(
+        Arch::X86_64,
+        OperatingSystem::Linux,
+        "mwemu_hello_linux_x64",
+        HELLO_LINUX_X64,
+        check_hello,
+    );
 }
 
-/// Dynamic ELF64 AArch64 hello world — loads and steps correctly.
 #[test]
 fn hello_linux_arm64() {
-    helpers::setup();
-    let path = write_hello_fixture("mwemu_hello_linux_arm64", HELLO_LINUX_ARM64);
-
-    helpers::run_with_timeout(helpers::TEST_BUDGET, move || {
-        let mut emu = emu_aarch64();
-        emu.load_code(path.to_str().unwrap());
-
-        assert!(emu.cfg.arch.is_aarch64(), "expected ELF64 aarch64 dispatch");
-        let pc = emu.regs_aarch64().pc;
-        assert!(pc != 0, "pc should be set by loader");
-
-        for _ in 0..HELLO_WORLD_STEPS {
-            if !emu.step() {
-                break;
-            }
-        }
-    })
-    .expect("hello_linux_arm64 exceeded wall-clock budget");
+    with_hello(
+        Arch::Aarch64,
+        OperatingSystem::Linux,
+        "mwemu_hello_linux_arm64",
+        HELLO_LINUX_ARM64,
+        check_hello,
+    );
 }
 
-/// Regression test for the ELF32 entry-point bug: prior to the fix at
-/// `emu/loaders.rs:100-119`, `load_code` set `cfg.arch` and allocated a
-/// stack but never wrote `e_entry` into `regs_mut().rip`, so every ELF32
-/// load left `rip == 0`. This test loads the committed `hello_linux_x86`
-/// fixture, asserts `rip != 0`, and asserts `rip` falls inside a mapped,
-/// readable region — both previously false.
-#[test]
-fn hello_linux_x86_loads_entry_point() {
-    helpers::setup();
-    let path = write_hello_fixture("mwemu_hello_linux_x86_ep", HELLO_LINUX_X86);
-
-    helpers::run_with_timeout(helpers::TEST_BUDGET, move || {
-        let mut emu = emu32();
-        emu.load_code(path.to_str().unwrap());
-        let entry = emu.regs().rip;
-        assert!(
-            entry != 0,
-            "ELF32 loader must set rip from e_entry, got 0x{:x}",
-            entry
-        );
-        let code = match emu.maps.get_mem_by_addr(entry) {
-            Some(c) => c,
-            None => panic!(
-                "ELF32 entry 0x{:x} does not land in any mapped region",
-                entry
-            ),
-        };
-        assert!(
-            code.can_read(),
-            "ELF32 entry 0x{:x} lands in a non-readable region",
-            entry
-        );
-    })
-    .expect("hello_linux_x86_loads_entry_point exceeded wall-clock budget");
-}
-
-/// Regression test for the AArch64 `step()` hang: prior to the fix at
-/// `emu/execution/mod.rs::step_isa`, `step()` did not honor
-/// `cfg.max_instructions`. The committed `hello_linux_arm64` fixture is
-/// dynamically linked against libraries not present in the host stub-resolver
-/// map (`maps/linux/aarch64/` does not exist); the binary walks forever on
-/// PLT trampolines, and `step()` had no internal budget so the only ceiling
-/// was cargo's 60-s default. This test sets `cfg.max_instructions = 4096`,
-/// runs via `step()` (the path the previous bug hit), and asserts
-/// `instruction_count` stayed within the budget — both the fix in
-/// `step_isa` and the fix in `read_bytes` are needed for this to pass.
 #[test]
 fn hello_linux_arm64_respects_step_budget() {
-    helpers::setup();
-    let path = write_hello_fixture("mwemu_hello_linux_arm64_budget", HELLO_LINUX_ARM64);
+    // Stop before the first call into libc, even when stepping one instruction at a time.
+    const LIMIT: u64 = 5;
+    with_hello(
+        Arch::Aarch64,
+        OperatingSystem::Linux,
+        "mwemu_hello_linux_arm64_budget",
+        HELLO_LINUX_ARM64,
+        |emu| {
+            emu.cfg.max_instructions = Some(LIMIT);
+            for _ in 1..LIMIT {
+                assert!(emu.step());
+            }
+            assert!(!emu.step());
+            assert_eq!(emu.instruction_count, LIMIT);
+            assert!(emu.processes.exit_status.is_none());
+        },
+    );
+}
 
-    helpers::run_with_timeout(helpers::TEST_BUDGET, move || {
-        let mut emu = emu_aarch64();
-        // Cap the inner loop with the engine's per-step budget; this is the
-        // field the `step_isa` patch uses to break the loop on the very first
-        // call where the AArch64 PLT goes off the rails.
-        emu.cfg.max_instructions = Some(4096);
-        emu.load_code(path.to_str().unwrap());
+#[test]
+fn hello_linux_interrupted_main_does_not_report_exit() {
+    for (arch, name, bytes) in [
+        (Arch::X86, "mwemu_hello_interrupted_i386", HELLO_LINUX_X86),
+        (Arch::X86_64, "mwemu_hello_interrupted_x64", HELLO_LINUX_X64),
+        (
+            Arch::Aarch64,
+            "mwemu_hello_interrupted_arm64",
+            HELLO_LINUX_ARM64,
+        ),
+    ] {
+        with_hello(arch, OperatingSystem::Linux, name, bytes, |emu| {
+            emu.hooks.on_pre_instruction(|emu, _, _, _| {
+                if emu.call_depth != 0 {
+                    let return_slot = match emu.cfg.arch {
+                        Arch::X86 => size_of::<u32>(),
+                        Arch::X86_64 => size_of::<u64>(),
+                        Arch::Aarch64 => 0,
+                    };
+                    assert_eq!(
+                        (emu.sp() + return_slot as u64) % SYSTEM_V_STACK_ALIGNMENT,
+                        0
+                    );
+                    emu.cfg.max_instructions = Some(emu.instruction_count + 1);
+                }
+                true
+            });
+            emu.run(None).expect("stop on the budget inside main");
+            assert_eq!(Some(emu.instruction_count), emu.cfg.max_instructions);
+            assert!(emu.emulated_stdout.is_empty());
+            assert_eq!(emu.processes.exit_status, None);
+        });
+    }
+}
 
-        assert!(emu.cfg.arch.is_aarch64(), "expected ELF64 aarch64");
-        let pc = emu.regs_aarch64().pc;
-        assert!(pc != 0, "pc should be set by loader");
+/// Redirect the fixture's PLT import to an equally long name outside the old stub exports.
+fn with_atol_import(bytes: &[u8]) -> (Vec<u8>, u64) {
+    let elf = Elf::parse(bytes).unwrap();
+    let relocation = elf
+        .pltrelocs
+        .iter()
+        .chain(elf.dynrels.iter())
+        .chain(elf.dynrelas.iter())
+        .find(|rel| {
+            let symbol = elf.dynsyms.get(rel.r_sym).unwrap();
+            elf.dynstrtab.get_at(symbol.st_name) == Some("puts")
+        })
+        .unwrap();
+    let mut image = bytes.to_vec();
+    let name = image
+        .windows(b"puts\0".len())
+        .position(|s| s == b"puts\0")
+        .unwrap();
+    image[name..name + b"atol".len()].copy_from_slice(b"atol");
+    (image, relocation.r_offset - elf.entry)
+}
 
-        let mut steps = 0u64;
-        while emu.step() && steps < 10_000 {
-            steps += 1;
-        }
-        // The engine's runtime limit must have fired before our manual
-        // 10 000-step ceiling — otherwise `step()` is still ignoring the cap
-        // the fix put in.
-        assert!(
-            emu.instruction_count <= 4096 + 32, // 32 = slack for housekeeping
-            "step() did not honor max_instructions: ran {} instructions",
-            emu.instruction_count
-        );
-    })
-    .expect("hello_linux_arm64_respects_step_budget exceeded wall-clock budget");
+#[test]
+fn dynamic_elfs_share_the_libc_registry_and_return_to_the_guest() {
+    let names = libc::exports().collect::<Vec<_>>();
+    assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+    for (index, &name) in names.iter().enumerate() {
+        let offset = index as u64 * HOOK_STRIDE;
+        assert_eq!(libc::symbol_at(offset), Some(name));
+        assert_eq!(libc::symbol_at(offset + 1), None);
+    }
+    assert_eq!(libc::symbol_at(names.len() as u64 * HOOK_STRIDE), None);
+
+    for (arch, label, bytes) in [
+        (Arch::X86, "libc_i386", HELLO_LINUX_X86),
+        (Arch::X86_64, "libc_amd64", HELLO_LINUX_X64),
+        (Arch::Aarch64, "libc_arm64", HELLO_LINUX_ARM64),
+    ] {
+        let (image, slot_from_entry) = with_atol_import(bytes);
+        with_hello(arch, OperatingSystem::Linux, label, &image, move |emu| {
+            let map = emu.maps.get_map_by_name(libc::HOOK_MAP).unwrap();
+            let base = map.get_base();
+            let entry = emu.pc();
+            let stack = emu.sp();
+            let slot = entry + slot_from_entry;
+            let target = if arch == Arch::X86 {
+                emu.maps.read_dword(slot).map(u64::from)
+            } else {
+                emu.maps.read_qword(slot)
+            }
+            .expect("read GOT entry");
+            assert_eq!(libc::symbol_at(target - base), Some("atol"));
+            let text = stack - 256;
+            assert!(emu.maps.write_bytes(text, b"197bytes\0"));
+            // Exercise a shared string operation and a libc-to-kernel call through
+            // the architecture's normal branch path, including the return slot.
+            for (name, arg, expected) in [
+                ("atol", text, 197),
+                ("strlen", text, 8),
+                (
+                    "syscall",
+                    match arch {
+                        Arch::X86 => NR32_GETPID,
+                        Arch::X86_64 => NR64_GETPID,
+                        Arch::Aarch64 => NRA64_GETPID,
+                    },
+                    emu.processes.pid,
+                ),
+            ] {
+                let index = libc::exports().position(|symbol| symbol == name).unwrap();
+                let address = base + index as u64 * HOOK_STRIDE;
+                if let Some(elf) = &emu.elf64 {
+                    assert_eq!(elf.sym_to_addr.get(name), Some(&address));
+                    assert_eq!(elf.addr_to_symbol[&address], name);
+                }
+                let result = match arch {
+                    Arch::X86 => {
+                        emu.set_sp(stack - 64);
+                        assert!(emu.stack_push32(arg as u32));
+                        assert!(emu.stack_push32(entry as u32));
+                        assert!(emu.set_eip(address, false));
+                        assert_eq!(emu.sp(), stack - 64 - size_of::<u32>() as u64);
+                        emu.regs().get_eax()
+                    }
+                    Arch::X86_64 => {
+                        emu.regs_mut().rdi = arg;
+                        assert!(emu.stack_push64(entry));
+                        assert!(emu.set_rip_with_check(address, false));
+                        assert_eq!(emu.sp(), stack);
+                        emu.regs().rax
+                    }
+                    Arch::Aarch64 => {
+                        emu.regs_aarch64_mut().x[0] = arg;
+                        emu.regs_aarch64_mut().x[30] = entry;
+                        assert!(emu.set_pc_aarch64(address));
+                        assert_eq!(emu.sp(), stack);
+                        emu.regs_aarch64().x[0]
+                    }
+                };
+                assert_eq!(result, expected, "{arch:?} {name}");
+                assert_eq!(emu.pc(), entry);
+                assert!(!emu.api_stopped());
+            }
+        });
+    }
 }

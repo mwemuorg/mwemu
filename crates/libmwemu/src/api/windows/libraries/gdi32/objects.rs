@@ -1,6 +1,9 @@
+use std::array;
+
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::{memory, strings};
 use crate::winapi::policy::api_try;
@@ -572,7 +575,7 @@ fn rectangle(emu: &mut Emu, api: &str, indirect: bool) {
     let rect = if indirect {
         let source = api_try!(emu, call.arg(emu, 0));
         memory::read_array::<16>(emu, source).map(|bytes| {
-            std::array::from_fn(|index| {
+            array::from_fn(|index| {
                 let at = index * size_of::<i32>();
                 i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
             })
@@ -589,6 +592,7 @@ fn rectangle(emu: &mut Emu, api: &str, indirect: bool) {
 pub fn CreateRectRgn(emu: &mut Emu) {
     rectangle(emu, "CreateRectRgn", false);
 }
+
 pub fn CreateRectRgnIndirect(emu: &mut Emu) {
     rectangle(emu, "CreateRectRgnIndirect", true);
 }
@@ -651,12 +655,15 @@ fn create_font(emu: &mut Emu, api: &str, wide: bool, indirect: bool) {
 pub fn CreateFontA(emu: &mut Emu) {
     create_font(emu, "CreateFontA", false, false);
 }
+
 pub fn CreateFontW(emu: &mut Emu) {
     create_font(emu, "CreateFontW", true, false);
 }
+
 pub fn CreateFontIndirectA(emu: &mut Emu) {
     create_font(emu, "CreateFontIndirectA", false, true);
 }
+
 pub fn CreateFontIndirectW(emu: &mut Emu) {
     create_font(emu, "CreateFontIndirectW", true, true);
 }
@@ -693,6 +700,7 @@ fn get_object(emu: &mut Emu, api: &str, wide: bool) {
 pub fn GetObjectA(emu: &mut Emu) {
     get_object(emu, "GetObjectA", false);
 }
+
 pub fn GetObjectW(emu: &mut Emu) {
     get_object(emu, "GetObjectW", true);
 }
@@ -735,6 +743,7 @@ fn text_face(emu: &mut Emu, api: &str, wide: bool) {
 pub fn GetTextFaceA(emu: &mut Emu) {
     text_face(emu, "GetTextFaceA", false);
 }
+
 pub fn GetTextFaceW(emu: &mut Emu) {
     text_face(emu, "GetTextFaceW", true);
 }

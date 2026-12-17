@@ -1,4 +1,4 @@
-use crate::maps::Maps;
+use super::layout;
 
 #[derive(Debug, Default)]
 pub struct UnicodeString {
@@ -18,20 +18,12 @@ impl UnicodeString {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
-    pub fn load(addr: u64, maps: &Maps) -> UnicodeString {
-        UnicodeString {
-            length: maps.read_word(addr).unwrap_or(0),
-            maximum_length: maps
-                .read_word(addr + Self::MAXIMUM_LENGTH_OFFSET)
-                .unwrap_or(0),
-            buffer: maps.read_dword(addr + Self::BUFFER_OFFSET).unwrap_or(0),
-        }
-    }
-
-    pub fn save(&self, addr: u64, maps: &mut Maps) {
-        maps.write_word(addr, self.length);
-        maps.write_word(addr + Self::MAXIMUM_LENGTH_OFFSET, self.maximum_length);
-        maps.write_dword(addr + Self::BUFFER_OFFSET, self.buffer);
+layout::fields! {
+    UnicodeString {
+        length: 0,
+        maximum_length: Self::MAXIMUM_LENGTH_OFFSET,
+        buffer: Self::BUFFER_OFFSET,
     }
 }

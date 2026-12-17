@@ -3,11 +3,12 @@
 //! Threads interleave instruction by instruction, so the exclusive monitor is
 //! modelled per thread as compare-and-swap: an exclusive load records what it
 //! read, and the store-exclusive succeeds only if memory still holds it.
-use crate::emu::Emu;
-use crate::threading::context::Reservation;
+
 use yaxpeax_arm::armv8::a64::{Instruction, Opcode};
 
 use super::super::helpers::*;
+use crate::emu::Emu;
+use crate::threading::context::Reservation;
 
 /// LDXR/LDAXR/LDAR/LDAPR{B,H} Rt, [Xn]. `bytes` = None uses the register width.
 pub fn load(emu: &mut Emu, ins: &Instruction, bytes: Option<u64>) -> bool {

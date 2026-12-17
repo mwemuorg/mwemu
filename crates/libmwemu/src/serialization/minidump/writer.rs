@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use byteorder::{LittleEndian as LE, WriteBytesExt};
+use byteorder::{LE, WriteBytesExt};
 use minidump::format as md;
 
 use super::context::{ThreadContextInput, build_thread_context};

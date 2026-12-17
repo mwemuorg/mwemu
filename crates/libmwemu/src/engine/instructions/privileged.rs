@@ -1,7 +1,8 @@
 use crate::color;
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
-use iced_x86::Instruction;
+use byteorder::{LE, ReadBytesExt};
+use iced_x86::{Code, Instruction, Mnemonic};
 
 pub fn swapgs(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
     if emu.cfg.verbose >= 2 {
@@ -15,82 +16,72 @@ pub fn swapgs(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_ste
     true
 }
 
-pub fn sgdt(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
-    if emu.cfg.verbose >= 2 {
-        emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
-    }
-    let addr = match emu.get_operand_value(ins, 0, false) {
-        Some(a) => a,
-        None => return false,
-    };
-    let base = emu.regs().gdt_base;
-    let limit = emu.regs().gdt_limit;
-    emu.maps.write_word(addr, limit);
-    emu.maps.write_qword(addr + 2, base);
-    log::trace!(
-        "sgdt: stored base=0x{:x} limit=0x{:x} at 0x{:x}",
-        base,
-        limit,
-        addr
-    );
-    true
-}
+const LIMIT_SIZE: usize = size_of::<u16>();
+const TABLE_SIZE_32: usize = LIMIT_SIZE + size_of::<u32>();
+const TABLE_SIZE_64: usize = LIMIT_SIZE + size_of::<u64>();
+const TABLE_BASE_24: u64 = 0x00ff_ffff;
 
-pub fn sidt(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
+pub fn descriptor_table(
+    emu: &mut Emu,
+    ins: &Instruction,
+    _instruction_sz: usize,
+    _rep_step: bool,
+) -> bool {
     if emu.cfg.verbose >= 2 {
         emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
     }
-    let addr = match emu.get_operand_value(ins, 0, false) {
-        Some(a) => a,
-        None => return false,
+    let Some(address) = emu.get_operand_value(ins, 0, false) else {
+        return false;
     };
-    let base = emu.regs().idt_base;
-    let limit = emu.regs().idt_limit;
-    emu.maps.write_word(addr, limit);
-    emu.maps.write_qword(addr + 2, base);
-    log::trace!(
-        "sidt: stored base=0x{:x} limit=0x{:x} at 0x{:x}",
-        base,
-        limit,
-        addr
-    );
-    true
-}
-
-pub fn lgdt(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
-    if emu.cfg.verbose >= 2 {
-        emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
+    let width = ins.memory_size().size();
+    if !matches!(width, TABLE_SIZE_32 | TABLE_SIZE_64) {
+        return false;
     }
-    let addr = match emu.get_operand_value(ins, 0, false) {
-        Some(a) => a,
-        None => return false,
-    };
-    let limit = emu.maps.read_word(addr).unwrap_or(0);
-    let base = emu.maps.read_qword(addr + 2).unwrap_or(0);
-    emu.regs_mut().gdt_limit = limit;
-    emu.regs_mut().gdt_base = base;
-    log::info!("lgdt: base=0x{:x} limit=0x{:x}", base, limit);
-    true
-}
-
-pub fn lidt(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
-    if emu.cfg.verbose >= 2 {
-        emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
+    let mut buffer = [0; TABLE_SIZE_64];
+    match ins.mnemonic() {
+        Mnemonic::Sgdt | Mnemonic::Sidt => {
+            let regs = emu.regs();
+            let (limit, base) = if ins.mnemonic() == Mnemonic::Sgdt {
+                (regs.gdt_limit, regs.gdt_base)
+            } else {
+                (regs.idt_limit, regs.idt_base)
+            };
+            buffer[..LIMIT_SIZE].copy_from_slice(&limit.to_le_bytes());
+            buffer[LIMIT_SIZE..].copy_from_slice(&base.to_le_bytes());
+            log::trace!(
+                "{:?} address={address:#x} base={base:#x} limit={limit:#x}",
+                ins.mnemonic()
+            );
+            emu.maps.write_bytes(address, &buffer[..width])
+        }
+        Mnemonic::Lgdt | Mnemonic::Lidt => {
+            let Some(data) = emu.maps.try_read_bytes(address, width) else {
+                return false;
+            };
+            buffer[..width].copy_from_slice(&data);
+            let mut input = buffer.as_slice();
+            let (Ok(limit), Ok(mut base)) = (input.read_u16::<LE>(), input.read_u64::<LE>()) else {
+                return false;
+            };
+            if matches!(ins.code(), Code::Lgdt_m1632_16 | Code::Lidt_m1632_16) {
+                base &= TABLE_BASE_24;
+            }
+            log::trace!(
+                "{:?} address={address:#x} base={base:#x} limit={limit:#x}",
+                ins.mnemonic()
+            );
+            let regs = emu.regs_mut();
+            if ins.mnemonic() == Mnemonic::Lgdt {
+                regs.gdt_limit = limit;
+                regs.gdt_base = base;
+            } else {
+                regs.idt_limit = limit;
+                regs.idt_base = base;
+            }
+            true
+        }
+        _ => false,
     }
-    let addr = match emu.get_operand_value(ins, 0, false) {
-        Some(a) => a,
-        None => return false,
-    };
-    let limit = emu.maps.read_word(addr).unwrap_or(0);
-    let base = emu.maps.read_qword(addr + 2).unwrap_or(0);
-    emu.regs_mut().idt_limit = limit;
-    emu.regs_mut().idt_base = base;
-    log::info!(
-        "lidt: base=0x{:x} limit=0x{:x} — driver hooking IDT",
-        base,
-        limit
-    );
-    true
 }
 
 pub fn sldt(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {

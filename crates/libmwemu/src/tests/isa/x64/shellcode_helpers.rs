@@ -2,15 +2,17 @@
 //! assembles a small x86-64 program, runs it to `hlt` and checks registers,
 //! flags and memory against what the CPU produces. No sample binaries needed.
 
+use crate::emu::Emu;
+use crate::emu64;
 use crate::maps::mem64::Permission;
-use crate::*;
+
 /// Data buffer the memory tests map read-write.
 pub const BUF: u64 = 0x3000_0000;
 
 /// Load `code` and let `setup` prepare registers and memory, without running.
 pub fn prepare(code: &[u8], setup: impl FnOnce(&mut Emu)) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     setup(&mut emu);
     emu
 }

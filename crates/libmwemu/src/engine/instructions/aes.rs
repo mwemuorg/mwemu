@@ -55,6 +55,7 @@ lazy_static! {
 pub fn to_bytes(v: u128) -> [u8; 16] {
     v.to_le_bytes()
 }
+
 pub fn from_bytes(b: [u8; 16]) -> u128 {
     u128::from_le_bytes(b)
 }
@@ -65,6 +66,7 @@ pub fn sub_bytes(s: &mut [u8; 16]) {
         *x = SBOX[*x as usize];
     }
 }
+
 pub fn inv_sub_bytes(s: &mut [u8; 16]) {
     for x in s.iter_mut() {
         *x = INV_SBOX[*x as usize];
@@ -80,6 +82,7 @@ pub fn shift_rows(s: &[u8; 16]) -> [u8; 16] {
     }
     o
 }
+
 pub fn inv_shift_rows(s: &[u8; 16]) -> [u8; 16] {
     let mut o = [0u8; 16];
     for r in 0..4 {
@@ -101,6 +104,7 @@ pub fn mix_columns(s: &[u8; 16]) -> [u8; 16] {
     }
     o
 }
+
 pub fn inv_mix_columns(s: &[u8; 16]) -> [u8; 16] {
     let mut o = [0u8; 16];
     for c in 0..4 {

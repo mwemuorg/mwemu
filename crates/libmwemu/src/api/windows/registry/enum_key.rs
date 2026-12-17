@@ -1,7 +1,6 @@
-use super::finish;
-use super::key_path;
-use super::write_name;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::{finish, key_path, write_name};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::api_try;
@@ -63,9 +62,11 @@ fn enum_legacy(emu: &mut emu::Emu, api: &str, encoding: Encoding) {
     })();
     finish(emu, 4, api, "", result.err().unwrap_or(ERROR_SUCCESS));
 }
+
 pub fn RegEnumKeyA(emu: &mut emu::Emu) {
     enum_legacy(emu, "RegEnumKeyA", Encoding::Ansi);
 }
+
 pub fn RegEnumKeyW(emu: &mut emu::Emu) {
     enum_legacy(emu, "RegEnumKeyW", Encoding::Wide);
 }

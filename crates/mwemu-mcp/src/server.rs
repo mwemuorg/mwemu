@@ -98,14 +98,13 @@ impl Server {
                 id.unwrap_or(Value::Null),
                 self.tools_call(&params),
             )),
-            _ => match id {
-                Some(id) => Some(jsonrpc::error(
+            _ => id.map(|id| {
+                jsonrpc::error(
                     id,
                     jsonrpc::METHOD_NOT_FOUND,
                     &format!("method not found: {method}"),
-                )),
-                None => None,
-            },
+                )
+            }),
         }
     }
 

@@ -1,18 +1,19 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 
-use crate::maps::Maps;
+use super::layout;
 use crate::windows::constants::time::*;
 
 #[derive(Debug)]
+#[repr(C)]
 pub struct SystemTime {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    millis: u16,
+    pub(crate) year: u16,
+    pub(crate) month: u16,
+    pub(crate) day_of_week: u16,
+    pub(crate) day: u16,
+    pub(crate) hour: u16,
+    pub(crate) minute: u16,
+    pub(crate) second: u16,
+    pub(crate) millis: u16,
 }
 
 fn file_time_epoch() -> Option<NaiveDateTime> {
@@ -35,47 +36,6 @@ impl SystemTime {
             second: date.second() as u16,
             millis: (date.nanosecond() / NANOSECONDS_PER_MILLISECOND) as u16,
         }
-    }
-
-    pub(crate) fn from_bytes(bytes: [u8; SYSTEMTIME_BYTES]) -> Self {
-        let fields: [u16; SYSTEMTIME_FIELDS] = std::array::from_fn(|index| {
-            let offset = index * size_of::<u16>();
-            u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-        });
-        let [year, month, day_of_week, day, hour, minute, second, millis] = fields;
-        Self {
-            year,
-            month,
-            day_of_week,
-            day,
-            hour,
-            minute,
-            second,
-            millis,
-        }
-    }
-
-    pub(crate) fn to_bytes(&self) -> [u8; SYSTEMTIME_BYTES] {
-        let fields = [
-            self.year,
-            self.month,
-            self.day_of_week,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second,
-            self.millis,
-        ];
-        let mut bytes = [0; SYSTEMTIME_BYTES];
-        for (output, value) in bytes
-            .as_chunks_mut::<{ size_of::<u16>() }>()
-            .0
-            .iter_mut()
-            .zip(fields)
-        {
-            output.copy_from_slice(&value.to_le_bytes());
-        }
-        bytes
     }
 
     pub(crate) fn datetime(&self) -> Option<NaiveDateTime> {
@@ -112,8 +72,8 @@ impl SystemTime {
             .checked_mul(FILETIME_TICKS_PER_SECOND)?
             .checked_add(self.millis as u64 * FILETIME_TICKS_PER_MILLISECOND)
     }
+}
 
-    pub fn save(&self, address: u64, maps: &mut Maps) {
-        maps.write_bytes(address, &self.to_bytes());
-    }
+layout::fields! {
+    SystemTime { year, month, day_of_week, day, hour, minute, second, millis }
 }

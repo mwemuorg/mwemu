@@ -5,7 +5,7 @@ use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::system::*;
 use crate::windows::constants::time::SYSTEMTIME_BYTES;
-use crate::windows::structures::SystemTime;
+use crate::windows::structures::{Structure, SystemTime};
 use chrono::TimeDelta;
 
 const TIME_ZONE_NAME_UNITS: usize = 32;
@@ -150,7 +150,7 @@ pub(crate) fn local_system_time(emu: &mut Emu, library: &str) {
         if input == 0 || output == 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let utc = SystemTime::from_bytes(read_array(emu, input).ok_or(ERROR_NOACCESS)?);
+        let utc = SystemTime::load(input, &emu.maps).map_err(|_| ERROR_NOACCESS)?;
         let date = utc
             .datetime()
             .and_then(|dt| dt.checked_sub_signed(TimeDelta::minutes(i64::from(bias))))
@@ -159,13 +159,9 @@ pub(crate) fn local_system_time(emu: &mut Emu, library: &str) {
         if local.file_time().is_none() {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        if !emu
-            .maps
-            .validate_write_range(output, SYSTEMTIME_BYTES as u64)
-            || !emu.maps.write_bytes(output, &local.to_bytes())
-        {
-            return Err(ERROR_NOACCESS);
-        }
+        local
+            .save(output, &mut emu.maps)
+            .map_err(|_| ERROR_NOACCESS)?;
         Ok(())
     })();
     if let Err(error) = converted {

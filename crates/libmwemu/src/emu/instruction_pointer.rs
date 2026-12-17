@@ -1,6 +1,11 @@
+use std::hint::cold_path;
+
+use crate::api::abi::windows::X64_SHADOW_SPACE;
+use crate::api::linux::libc;
 use crate::api::unix;
 use crate::api::windows::policy::{self, ApiRoute};
 use crate::api::windows::prologue;
+use crate::maps::mem64::Permission;
 use crate::utils::helpers::unlikely;
 use crate::winapi::common::threads;
 use crate::windows::constants::memory::*;
@@ -19,11 +24,9 @@ fn is_linux_guest_mapping(name: &str) -> bool {
 }
 
 impl Emu {
-    fn resolve_unix_x64_symbol(&self, addr: u64) -> String {
+    fn resolve_unix_symbol(&self, addr: u64) -> String {
         let symbol = if self.os.is_macos() {
-            self.macho64
-                .as_ref()
-                .and_then(|m| m.addr_to_symbol.get(&addr).cloned())
+            self.macho_symbols().get(&addr).cloned()
         } else if self.os.is_linux() {
             self.elf64
                 .as_ref()
@@ -41,13 +44,26 @@ impl Emu {
         symbol.unwrap_or_else(|| format!("unknown_0x{:x}", addr))
     }
 
+    fn intercept_linux_libc(&mut self, addr: u64) -> bool {
+        let Some(map) = self.maps.get_mem_by_addr(addr) else {
+            return false;
+        };
+        let Some(symbol) = libc::symbol_at(addr - map.get_base()) else {
+            return false;
+        };
+        self.intercept_unix_api_call(addr, libc::HOOK_MAP, symbol)
+    }
+
     fn intercept_unix_x64_api_call(&mut self, addr: u64, section_name: &str) -> bool {
+        let symbol = self.resolve_unix_symbol(addr);
+        self.intercept_unix_api_call(addr, section_name, &symbol)
+    }
+
+    fn intercept_unix_api_call(&mut self, addr: u64, section_name: &str, symbol: &str) -> bool {
         if self.skip_apicall {
             self.its_apicall = Some(addr);
             return false;
         }
-
-        let symbol = self.resolve_unix_x64_symbol(addr);
 
         log::info!(
             "{}** {} API call: {} (in {}) at 0x{:x} {}",
@@ -59,12 +75,14 @@ impl Emu {
             self.colors.nc
         );
 
-        let previous = unix::begin_call(self, section_name, &symbol, addr);
-        if unix::consume_return(self) {
+        let previous = unix::begin_call(self, section_name, symbol, addr);
+        // The dyld sentinel is reached by RET, which has already popped the frame.
+        let returned_to_dyld = self.os.is_macos() && section_name == macosapi::SENTINEL_MAP;
+        if returned_to_dyld || unix::consume_return(self) {
             if self.os.is_macos() {
-                macosapi::gateway(addr, section_name, &symbol, self);
+                macosapi::gateway(addr, section_name, symbol, self);
             } else if self.os.is_linux() {
-                linuxapi::gateway(addr, section_name, &symbol, self);
+                linuxapi::gateway(addr, section_name, symbol, self);
             }
         }
         unix::end_call(self, previous);
@@ -218,7 +236,9 @@ impl Emu {
 
             self.regs_mut().rip = addr;
             true
-        } else if self.os.is_linux() && (self.ld_bootstrap || self.cfg.linux_real_libc) {
+        } else if self.os.is_linux() && name == libc::HOOK_MAP {
+            self.intercept_linux_libc(addr)
+        } else if self.os.is_linux() && (self.ld_bootstrap || self.can_load_host_libs()) {
             // Real-libc mode: execute the actual mapped libc/ld machine code.
             // Only `__libc_start_main` is still bootstrapped in Rust so we can
             // drive `main` without running glibc's full CSU init; everything
@@ -228,7 +248,7 @@ impl Emu {
             // real libc (including __libc_start_main) executes for real. Only in
             // the lighter "no ld.so" mode do we still bootstrap main in Rust.
             if !self.ld_bootstrap {
-                let symbol = self.resolve_unix_x64_symbol(addr);
+                let symbol = self.resolve_unix_symbol(addr);
                 if symbol == "__libc_start_main" {
                     let section_name = name.to_string();
                     return self.intercept_unix_x64_api_call(addr, &section_name);
@@ -242,17 +262,13 @@ impl Emu {
         } else {
             // Here we hit the winapi case
 
-            std::hint::cold_path();
+            cold_path();
             if self.cfg.verbose >= 2 && !self.cfg.emulate_winapi {
                 log::trace!("/!\\ changing RIP to {} ", name);
             }
 
-            // SSDT mode: always run the real DLL machine code; user-level APIs
-            // like `kernel32!LoadLibraryA` execute their full path down to the
-            // `syscall` instruction (which the syscall handler intercepts).
-            // No Rust winapi stubs are used here — the whole point of SSDT is
-            // to emulate the real DLLs and only implement the kernel syscall
-            // surface.
+            // In SSDT mode, leave unsupported conversions and incomplete inputs
+            // to the guest DLL. A shortcut must be able to complete the entire call.
             if unlikely(self.cfg.emulate_winapi) {
                 let api_name = winapi64::kernel32::guess_api_name(self, addr);
                 if !api_name.is_empty() && self.cfg.verbose >= 1 {
@@ -284,9 +300,7 @@ impl Emu {
                             let library = self
                                 .maps
                                 .get_addr_name(addr)
-                                .unwrap_or("unknown")
-                                .split('.')
-                                .next()
+                                .map(policy::library_from_map)
                                 .unwrap_or("unknown")
                                 .to_string();
                             policy::begin_call(
@@ -312,9 +326,7 @@ impl Emu {
             let library = self
                 .maps
                 .get_addr_name(addr)
-                .unwrap_or("unknown")
-                .split('.')
-                .next()
+                .map(policy::library_from_map)
                 .unwrap_or("unknown")
                 .to_string();
             policy::begin_call(self, &library, "", addr, ApiRoute::Address);
@@ -377,6 +389,7 @@ impl Emu {
         }
 
         let name = match self.maps.get_addr_name(addr) {
+            Some(libc::HOOK_MAP) if self.os.is_linux() => return self.intercept_linux_libc(addr),
             Some(name) if self.os.is_linux() && is_linux_guest_mapping(name) => {
                 self.regs_aarch64_mut().pc = addr;
                 return true;
@@ -389,17 +402,7 @@ impl Emu {
             }
         };
 
-        // Look up symbol name from address (check both Mach-O and ELF maps)
-        let symbol = self
-            .macho64
-            .as_ref()
-            .and_then(|m| m.addr_to_symbol.get(&addr).cloned())
-            .or_else(|| {
-                self.elf64
-                    .as_ref()
-                    .and_then(|e| e.addr_to_symbol.get(&addr).cloned())
-            })
-            .unwrap_or_else(|| format!("unknown_0x{:x}", addr));
+        let symbol = self.resolve_unix_symbol(addr);
 
         log::info!(
             "{}** {} API call: {} (in {}) at 0x{:x} {}",
@@ -438,7 +441,7 @@ impl Emu {
                 return false;
             }
 
-            let library = name.split('.').next().unwrap_or(&name);
+            let library = policy::library_from_map(&name);
             policy::begin_call(self, library, "", addr, ApiRoute::Address);
             if !policy::consume_return(self) {
                 return true;
@@ -473,8 +476,11 @@ impl Emu {
         self.force_reload = true;
 
         if self.os.is_linux() {
-            if self.maps.get_mem_by_addr(addr).is_none() {
+            let Some(map) = self.maps.get_mem_by_addr(addr) else {
                 return false;
+            };
+            if map.get_name() == libc::HOOK_MAP {
+                return self.intercept_linux_libc(addr);
             }
             self.regs_mut().set_eip(addr);
             return true;
@@ -576,7 +582,7 @@ impl Emu {
             }
 
             let in_code_section = self.os.is_windows() && name.ends_with(".text");
-            let library = name.split('.').next().unwrap_or(name).to_string();
+            let library = policy::library_from_map(name).to_string();
             let addr = if in_code_section {
                 prologue::unwind_x86(self, addr).unwrap_or(addr)
             } else {
@@ -615,200 +621,139 @@ impl Emu {
     }
 }
 
-/// SSDT fast-path: intercept CPU-hot ntdll string-conversion functions
-/// and execute them in Rust instead of emulating ~190 instructions each.
-/// Returns `true` when the function was handled (RIP set to return address,
-/// registers filled with the result). The CALL instruction already pushed
-/// the return address before `set_rip` is invoked.
+/// The return address is still on the stack at this point.
 fn ssdt_fast_path(emu: &mut Emu, api_name: &str) -> bool {
-    match api_name {
-        "ntdll!RtlAnsiCharToUnicodeChar" => ssdt_rtl_ansi_char_to_unicode_char(emu),
-        "ntdll!RtlUnicodeToMultiByteN" => ssdt_rtl_unicode_to_multibyte_n(emu),
-        "ntdll!RtlMultiByteToUnicodeN" => ssdt_rtl_multibyte_to_unicode_n(emu),
-        "ntdll!RtlEqualUnicodeString" => ssdt_rtl_equal_unicode_string(emu),
-        _ => false,
+    let handler = match api_name {
+        "ntdll!RtlAnsiCharToUnicodeChar" => ssdt_ansi_char,
+        "ntdll!RtlUnicodeToMultiByteN" => ssdt_unicode_to_multibyte,
+        "ntdll!RtlMultiByteToUnicodeN" => ssdt_multibyte_to_unicode,
+        "ntdll!RtlEqualUnicodeString" => ssdt_equal_unicode,
+        _ => return false,
+    };
+    let sp = emu.regs().rsp;
+    if sp.checked_add(size_of::<u64>() as u64).is_none() || emu.maps.read_qword(sp).is_none() {
+        return false;
     }
-}
-
-/// `WCHAR RtlAnsiCharToUnicodeChar(PUCHAR *SourceCharacter)`
-/// RCX = pointer to pointer to source byte(s).
-/// Returns: Unicode char in AX/RAX. Advances *SourceCharacter.
-fn ssdt_rtl_ansi_char_to_unicode_char(emu: &mut Emu) -> bool {
-    let pp_src = emu.regs().rcx;
-    let p_src = match emu.maps.read_qword(pp_src) {
-        Some(v) => v,
-        None => return false,
+    let Some(value) = handler(emu) else {
+        return false;
     };
-    let b0 = match emu.maps.read_byte(p_src) {
-        Some(v) => v,
-        None => return false,
+    let Some(address) = emu.stack_pop64(false) else {
+        return false;
     };
-    let (wch, advance): (u16, u64) = if b0 < 0x80 {
-        (b0 as u16, 1)
-    } else if b0 & 0xE0 == 0xC0 {
-        let b1 = emu.maps.read_byte(p_src + 1).unwrap_or(0);
-        let cp = ((b0 as u32 & 0x1F) << 6) | (b1 as u32 & 0x3F);
-        (cp as u16, 2)
-    } else if b0 & 0xF0 == 0xE0 {
-        let b1 = emu.maps.read_byte(p_src + 1).unwrap_or(0);
-        let b2 = emu.maps.read_byte(p_src + 2).unwrap_or(0);
-        let cp = ((b0 as u32 & 0x0F) << 12) | ((b1 as u32 & 0x3F) << 6) | (b2 as u32 & 0x3F);
-        (cp as u16, 3)
-    } else if b0 & 0xF8 == 0xF0 {
-        let b1 = emu.maps.read_byte(p_src + 1).unwrap_or(0);
-        let b2 = emu.maps.read_byte(p_src + 2).unwrap_or(0);
-        let b3 = emu.maps.read_byte(p_src + 3).unwrap_or(0);
-        let cp = ((b0 as u32 & 0x07) << 18)
-            | ((b1 as u32 & 0x3F) << 12)
-            | ((b2 as u32 & 0x3F) << 6)
-            | (b3 as u32 & 0x3F);
-        if cp > 0xFFFF {
-            (0xFFFD, 4) // replacement char for surrogates
-        } else {
-            (cp as u16, 4)
-        }
-    } else {
-        (0xFFFD, 1) // invalid lead byte
-    };
-
-    emu.maps.write_qword(pp_src, p_src + advance);
-    emu.regs_mut().rax = wch as u64;
-    let ret = emu.stack_pop64(false).unwrap_or(0);
-    emu.regs_mut().rip = ret;
+    let regs = emu.regs_mut();
+    regs.rax = value;
+    regs.rip = address;
     true
 }
 
-/// `NTSTATUS RtlUnicodeToMultiByteN(PCHAR Dest, ULONG MaxBytes, PULONG ActualBytes,
-///                                    PCWCH Src, ULONG SrcBytes)`
-fn ssdt_rtl_unicode_to_multibyte_n(emu: &mut Emu) -> bool {
-    let dest = emu.regs().rcx;
-    let max_bytes = emu.regs().rdx as usize;
-    let actual_bytes_ptr = emu.regs().r8;
-    let src = emu.regs().r9;
-    let rsp = emu.regs().rsp;
-    let src_bytes = emu.maps.read_qword(rsp + 0x28).unwrap_or(0) as usize;
-
-    let wchar_count = src_bytes / 2;
-    let count = wchar_count.min(max_bytes);
-
-    for i in 0..count {
-        let wch = emu.maps.read_word(src + (i * 2) as u64).unwrap_or(0);
-        let byte = if wch < 0x100 { wch as u8 } else { b'?' };
-        emu.maps.write_byte(dest + i as u64, byte);
-    }
-
-    if actual_bytes_ptr != 0 {
-        emu.maps.write_dword(actual_bytes_ptr, count as u32);
-    }
-
-    emu.regs_mut().rax = 0;
-    let ret = emu.stack_pop64(false).unwrap_or(0);
-    emu.regs_mut().rip = ret;
-    true
-}
-
-fn utf8_decode_one(emu: &Emu, addr: u64) -> (u16, usize) {
-    let b0 = emu.maps.read_byte(addr).unwrap_or(0);
-    if b0 < 0x80 {
-        (b0 as u16, 1)
-    } else if b0 & 0xE0 == 0xC0 {
-        let b1 = emu.maps.read_byte(addr + 1).unwrap_or(0);
-        (((b0 as u16 & 0x1F) << 6) | (b1 as u16 & 0x3F), 2)
-    } else if b0 & 0xF0 == 0xE0 {
-        let b1 = emu.maps.read_byte(addr + 1).unwrap_or(0);
-        let b2 = emu.maps.read_byte(addr + 2).unwrap_or(0);
-        (
-            ((b0 as u16 & 0x0F) << 12) | ((b1 as u16 & 0x3F) << 6) | (b2 as u16 & 0x3F),
-            3,
-        )
-    } else if b0 & 0xF8 == 0xF0 {
-        (0xFFFD, 4)
-    } else {
-        (0xFFFD, 1)
-    }
-}
-
-/// `NTSTATUS RtlMultiByteToUnicodeN(PWCH Dest, ULONG MaxBytesDest, PULONG BytesWritten,
-///                                    PCCH Src, ULONG SrcBytes)`
-fn ssdt_rtl_multibyte_to_unicode_n(emu: &mut Emu) -> bool {
-    let dest = emu.regs().rcx;
-    let max_bytes = emu.regs().rdx as usize;
-    let bytes_written_ptr = emu.regs().r8;
-    let src = emu.regs().r9;
-    let rsp = emu.regs().rsp;
-    let src_bytes = emu.maps.read_qword(rsp + 0x28).unwrap_or(0) as usize;
-
-    let max_wchars = max_bytes / 2;
-    let mut si: usize = 0;
-    let mut di: usize = 0;
-
-    while si < src_bytes && di < max_wchars {
-        let (wch, advance) = utf8_decode_one(emu, src + si as u64);
-        emu.maps.write_word(dest + (di * 2) as u64, wch);
-        si += advance;
-        di += 1;
-    }
-
-    let written = (di * 2) as u32;
-    if bytes_written_ptr != 0 {
-        emu.maps.write_dword(bytes_written_ptr, written);
-    }
-
-    emu.regs_mut().rax = 0;
-    let ret = emu.stack_pop64(false).unwrap_or(0);
-    emu.regs_mut().rip = ret;
-    true
-}
-
-fn read_unicode_string(emu: &Emu, us_ptr: u64) -> String {
-    if us_ptr == 0 {
-        return String::new();
-    }
-    let len = emu.maps.read_word(us_ptr).unwrap_or(0) as usize;
-    let buf = emu.maps.read_qword(us_ptr + 8).unwrap_or(0);
-    if buf == 0 || len == 0 {
-        return String::new();
-    }
-    let wchar_count = len / 2;
-    let mut chars = Vec::with_capacity(wchar_count);
-    for i in 0..wchar_count {
-        let wch = emu.maps.read_word(buf + (i * 2) as u64).unwrap_or(0);
-        if wch == 0 {
-            break;
-        }
-        chars.push(wch);
-    }
-    String::from_utf16_lossy(&chars)
-}
-
-/// `BOOLEAN RtlEqualUnicodeString(PCUNICODE_STRING s1, PCUNICODE_STRING s2, BOOLEAN ci)`
-fn ssdt_rtl_equal_unicode_string(emu: &mut Emu) -> bool {
-    let s1_ptr = emu.regs().rcx;
-    let s2_ptr = emu.regs().rdx;
-    let case_insensitive = (emu.regs().r8 & 0xFF) != 0;
-
-    let s1 = read_unicode_string(emu, s1_ptr);
-    let s2 = read_unicode_string(emu, s2_ptr);
-
-    let equal = if case_insensitive {
-        s1.eq_ignore_ascii_case(&s2)
-    } else {
-        s1 == s2
+fn ssdt_ansi_char(emu: &mut Emu) -> Option<u64> {
+    let pointer = emu.regs().rcx;
+    let input = emu.maps.read_qword(pointer)?;
+    let size = match emu.maps.read_byte(input)? {
+        0..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
     };
+    let bytes = emu.maps.try_read_bytes(input, size)?;
+    let ch = str::from_utf8(&bytes).ok()?.chars().next()?;
+    let value = if ch.len_utf16() == 1 {
+        ch
+    } else {
+        char::REPLACEMENT_CHARACTER
+    };
+    let next = input.checked_add(size as u64)?;
+    emu.maps.write_qword(pointer, next).then_some(value as u64)
+}
 
+fn ssdt_source_length(emu: &Emu) -> Option<usize> {
+    // The fifth argument follows the return address and four register homes.
+    let slot = emu
+        .regs()
+        .rsp
+        .checked_add(size_of::<u64>() as u64 + X64_SHADOW_SPACE)?;
+    const MAX_INLINE_STRING: usize = u16::MAX as usize;
+    let size = emu.maps.read_dword(slot)? as usize;
+    (size <= MAX_INLINE_STRING).then_some(size)
+}
+
+fn ssdt_write_conversion(emu: &mut Emu, data: &[u8]) -> Option<u64> {
+    let written = emu.regs().r8;
+    if written != 0
+        && !emu
+            .maps
+            .can_access_range(written, size_of::<u32>(), Permission::WRITE)
+    {
+        return None;
+    }
+    if !data.is_empty() && !emu.maps.write_bytes(emu.regs().rcx, data) {
+        return None;
+    }
+    if written != 0 && !emu.maps.write_dword(written, data.len() as u32) {
+        return None;
+    }
+    Some(0)
+}
+
+fn ssdt_unicode_to_multibyte(emu: &mut Emu) -> Option<u64> {
+    let count = (ssdt_source_length(emu)? / 2).min(emu.regs().get_edx() as usize);
+    let bytes = emu.maps.try_read_bytes(emu.regs().r9, count * 2)?;
+    let data: Vec<u8> = bytes
+        .chunks_exact(2)
+        .map(|pair| if pair[1] == 0 { pair[0] } else { b'?' })
+        .collect();
+    ssdt_write_conversion(emu, &data)
+}
+
+fn ssdt_multibyte_to_unicode(emu: &mut Emu) -> Option<u64> {
+    let max_chars = emu.regs().get_edx() as usize / 2;
+    let bytes = emu
+        .maps
+        .try_read_bytes(emu.regs().r9, ssdt_source_length(emu)?)?;
+    let text = str::from_utf8(&bytes).ok()?;
+    let data: Vec<u8> = text
+        .encode_utf16()
+        .take(max_chars)
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    ssdt_write_conversion(emu, &data)
+}
+
+fn read_unicode_string(emu: &Emu, address: u64) -> Option<String> {
+    let length = emu.maps.read_word(address)? as usize;
+    if length == 0 {
+        return Some(String::new());
+    }
+    if !length.is_multiple_of(2) {
+        return None;
+    }
+    let buffer = emu
+        .maps
+        .read_qword(address.checked_add(size_of::<u64>() as u64)?)?;
+    let bytes = emu.maps.try_read_bytes(buffer, length)?;
+    let units = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+fn ssdt_equal_unicode(emu: &mut Emu) -> Option<u64> {
+    let left = read_unicode_string(emu, emu.regs().rcx)?;
+    let right = read_unicode_string(emu, emu.regs().rdx)?;
+    let ignore_case = emu.regs().r8 as u8 != 0;
+    let equal = if ignore_case {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    };
     if emu.cfg.verbose >= 1 {
         log_red!(
             emu,
-            "RtlEqualUnicodeString: '{}' vs '{}' ci={} => {}",
-            s1,
-            s2,
-            case_insensitive,
-            equal
+            "RtlEqualUnicodeString left={left:?} right={right:?} ignore_case={ignore_case} equal={equal}"
         );
     }
-
-    emu.regs_mut().rax = if equal { 1 } else { 0 };
-    let ret = emu.stack_pop64(false).unwrap_or(0);
-    emu.regs_mut().rip = ret;
-    true
+    Some(equal as u64)
 }

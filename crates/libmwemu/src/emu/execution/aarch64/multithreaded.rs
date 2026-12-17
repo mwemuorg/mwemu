@@ -43,6 +43,9 @@ impl Emu {
                 if !self.select_runnable_thread() {
                     return Err(MwemuError::new("all emulated threads blocked or suspended"));
                 }
+                if self.deliver_macos_alarm() {
+                    continue;
+                }
                 let pc = self.regs_aarch64().pc;
 
                 if self.maps.get_mem_by_addr(pc).is_none() {

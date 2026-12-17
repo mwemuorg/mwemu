@@ -9,7 +9,7 @@
 use crate::api::abi::unix::ArgumentError;
 use crate::api::abi::unix::UnixApi;
 use crate::api::dispatch_api;
-use crate::api::unix::api_try;
+use crate::api::unix::{api_try, memory};
 use crate::emu::Emu;
 use crate::kernel::heap::Region;
 use crate::kernel::{HandlerRegistry, kernel_handlers, return_one, return_zero};
@@ -148,7 +148,8 @@ fn misc_register(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let dev = api_try!(emu, call.arg(emu, 0));
     // struct miscdevice starts with { int minor; const char *name; }
-    let name_ptr = emu.maps.read_qword(dev + 8).unwrap_or(0);
+    const NAME_OFFSET: u64 = 8;
+    let name_ptr = api_try!(emu, memory::read_u64(emu, dev, NAME_OFFSET));
     let name = if name_ptr != 0 {
         emu.maps.read_string(name_ptr)
     } else {

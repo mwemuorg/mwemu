@@ -1,9 +1,8 @@
+use crate::emu32;
 use crate::tests::helpers;
 use crate::winapi::winapi32;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
-
-use crate::*;
 
 #[test]
 // test 32bits allocators

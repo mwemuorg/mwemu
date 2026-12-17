@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::common::process::query_current_process;
@@ -131,12 +132,15 @@ fn cursor(emu: &mut Emu, api: &str) {
     call.set_return(emu, ok.into());
     call.cleanup_args(emu, 1);
 }
+
 pub fn GetCursorPos(emu: &mut Emu) {
     cursor(emu, "GetCursorPos");
 }
+
 pub fn GetPhysicalCursorPos(emu: &mut Emu) {
     cursor(emu, "GetPhysicalCursorPos");
 }
+
 pub fn IsGUIThread(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let convert = api_try!(emu, call.arg_i32(emu, 0)) != 0;

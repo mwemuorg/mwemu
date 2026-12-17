@@ -4,18 +4,23 @@
 //! they decrypt a buffer with `rep movs`/`movdqu`/an API call and jump into it.
 //! Every store path that can land in executable memory is covered here.
 
+use std::iter::repeat_n;
+
 use iced_x86::{Decoder, DecoderOptions};
 use itertools::iproduct;
 
 use crate::arch::OperatingSystem;
+use crate::emu::Emu;
+use crate::emu64;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::maps::writes::WriteOrigin;
 use crate::tests::helpers::{call_winapi_export as call, prepare_winapi as prepare};
 use crate::windows::constants::process::PROCESS_QUERY_INFORMATION;
-use crate::*;
 
 fn run_code(code: &[u8]) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     emu.run(None).unwrap();
     emu
 }
@@ -43,7 +48,7 @@ fn store_to_next_instruction_is_executed() {
     ];
     // The block decoder stops 16 bytes before the end of the map; pad so the
     // three instructions above land in one cached block.
-    code.extend(std::iter::repeat_n(0x90u8, 0x400));
+    code.extend(repeat_n(0x90u8, 0x400));
     // Exercise the readable-only fetch path on a guest without Windows x64 DEP.
     for (os, permission) in [
         (OperatingSystem::Windows, Permission::READ_WRITE_EXECUTE),
@@ -51,7 +56,7 @@ fn store_to_next_instruction_is_executed() {
     ] {
         let mut emu = emu64();
         emu.set_os(os);
-        emu.load_code_bytes(&code);
+        emu.load_code_bytes(&code).unwrap();
         let pc = emu.pc();
         emu.maps
             .get_mem_by_addr_mut(pc)
@@ -136,7 +141,7 @@ fn host_write_from_hook_is_executed() {
     code.extend_from_slice(&stub(1));
 
     let mut emu = emu64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     let base = emu.pc();
     emu.set_hook_on_pre_instruction(move |emu, pc, _ins, _sz| {
         if pc == base + 5 {
@@ -150,9 +155,6 @@ fn host_write_from_hook_is_executed() {
 
 #[test]
 fn observing_a_write_through_an_alias_keeps_the_executable_view_coherent() {
-    use crate::maps::virtual_memory::PAGE_SIZE;
-    use crate::maps::writes::WriteOrigin;
-
     const EXEC: u64 = 0x4000_0000;
     const WRITER: u64 = 0x5000_0000;
     let mut emu = emu64();
@@ -210,7 +212,7 @@ fn instruction_cache_high_page_index_does_not_panic() {
     ];
     let mut emu = emu64();
     emu.cfg.code_base_addr = 0x0fff_f000;
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     emu.run(None).unwrap();
     assert_eq!(emu.regs().get_eax(), 1);
 }
@@ -230,7 +232,7 @@ fn unused_instruction_cache_can_be_probed_and_invalidated() {
     assert!(!cache.can_decode());
 
     // The first block that runs allocates it and is cached as usual.
-    emu.load_code_bytes(&[0x90, 0xf4]); // nop ; hlt
+    emu.load_code_bytes(&[0x90, 0xf4]).unwrap(); // nop ; hlt
     let base = emu.pc();
     let _ = emu.run(None);
     assert!(emu.instruction_cache().lookup_entry(base, 0));

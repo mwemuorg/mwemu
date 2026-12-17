@@ -16,9 +16,9 @@
 
 use std::collections::HashMap;
 
-use crate::elf::ElfError;
 use crate::elf::elf64::{Elf64, Elf64Rela, Elf64Sym};
 use crate::elf::loader::{ElfLoader, Perm};
+use crate::elf::{EM_AARCH64, ElfError};
 
 /// `e_type` of a relocatable object.
 pub const ET_REL: u16 = 1;
@@ -341,7 +341,7 @@ impl Elf64 {
                 let value = values[sym_idx];
                 let addend = rela.r_addend;
 
-                let applied = if machine == crate::elf::EM_AARCH64 {
+                let applied = if machine == EM_AARCH64 {
                     apply_aarch64(loader, rela.r_type(), place, value, addend)
                 } else {
                     apply_x86_64(loader, rela.r_type(), place, value, addend)

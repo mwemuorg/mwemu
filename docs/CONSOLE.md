@@ -73,8 +73,7 @@ name =>testmap
 base address =>0x5f000000
 ```
 
-If we have an address and we want to figure-out in which map pertain that address, use memory name `mn` command.
-For Loading files to the virtual memory system use `ml`
+If we have an address and we want to figure-out in which map pertain that address, use memory name `mn` command. For Loading files to the virtual memory system use `ml`
 
 ```
 =>ml
@@ -156,15 +155,9 @@ To dissasemble from specific addres use command `d`
 
 ## Live radare2 and external debugging
 
-Use `r2` to open the installed radare2 at the current program counter, or
-`r2 0x140001000` to start at another hexadecimal address. Mwemu connects radare2
-to its GDB remote server over an ephemeral localhost port. No memory dump is
-written to disk, and all mapped guest memory is available through the connection.
+Use `r2` to open the installed radare2 at the current program counter, or `r2 0x140001000` to start at another hexadecimal address. Mwemu connects radare2 to its GDB remote server over an ephemeral localhost port. No memory dump is written to disk, and all mapped guest memory is available through the connection.
 
-The live session loads flags and comments for the current stop, maps, recent
-resolved calls, and findings. Run `crashlog <new-directory>` at the mwemu prompt
-to save the annotations and matching JSON report. See [Crash reports and radare2
-annotations](CRASHLOG.md).
+The live session loads flags and comments for the current stop, maps, recent resolved calls, and findings. Run `crashlog <new-directory>` at the mwemu prompt to save the annotations and matching JSON report. See [Crash reports and radare2 annotations](CRASHLOG.md).
 
 Reads and writes operate on the live emulator. For example, inside radare2:
 
@@ -175,27 +168,17 @@ dr
 dr rax=0x1234
 ```
 
-Memory operations respect guest mapping permissions. Writes to unmapped or
-non-writable memory fail; each GDB write request is validated before changing
-any bytes in that request. Memory patches invalidate mwemu's instruction cache. Registers are read
-and written through the debugger protocol for x86, x86-64, and AArch64.
+Memory operations respect guest mapping permissions. Writes to unmapped or non-writable memory fail; each GDB write request is validated before changing any bytes in that request. Memory patches invalidate mwemu's instruction cache. Registers are read and written through the debugger protocol for x86, x86-64, and AArch64.
 
-Emulation stays paused while inspecting memory unless you explicitly step or
-continue from the debugger. Quit radare2 to return to mwemu's console, with your
-memory and register changes retained. Mwemu does not configure AI plugins or
-select a model.
+Emulation stays paused while inspecting memory unless you explicitly step or continue from the debugger. Quit radare2 to return to mwemu's console, with your memory and register changes retained. Mwemu does not configure AI plugins or select a model.
 
-To connect an existing debugger from another terminal, run `gdb` or `gdb 9001`
-in mwemu's console, then connect with:
+To connect an existing debugger from another terminal, run `gdb` or `gdb 9001` in mwemu's console, then connect with:
 
 ```sh
 radare2 -d gdb://127.0.0.1:9001
 ```
 
-GDB can use `target remote 127.0.0.1:9001`. The server accepts one session and
-returns to the console after the client detaches. It listens only on localhost.
-For a session that starts immediately after loading a binary, the CLI also
-supports `--gdb --gdb-port 9001`.
+GDB can use `target remote 127.0.0.1:9001`. The server accepts one session and returns to the console after the client detaches. It listens only on localhost. For a session that starts immediately after loading a binary, the CLI also supports `--gdb --gdb-port 9001`.
 
 ## SEH and VEH pointers 
 

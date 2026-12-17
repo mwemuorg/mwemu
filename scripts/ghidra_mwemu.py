@@ -1,18 +1,12 @@
-'''
-    View in ghidra the trace of emulation by changin color of emulated instructions, and save a call log with ghidra function names.
+"""Highlight instructions in Ghidra and write resolved calls to a .call file.
 
-    1. store mwemu trace with verbose
-    cargo run --release -- -6 -vv -f file.bin > log 2>&1
-
-    2. put this script here and launch it from hidra with the same binary opened.
-    /Users/jesus/ghidra/Ghidra/Features/Jython/ghidra_scripts
-'''
-
+Capture a plain-text trace with mwemu -n -vv -f file.bin > log 2>&1.
+Open the same image in Ghidra and run this Jython script from Script Manager.
+"""
 
 import os
 import re
 from java.awt import Color
-from ghidra.program.model.address import Address
 from ghidra.program.model.address import AddressSet
 
 def parse_emulation_log(file_path):
@@ -23,14 +17,13 @@ def parse_emulation_log(file_path):
     address_regex = re.compile(ADDRESS_PATTERN)
     call_regex = re.compile(CALL_PATTERN)
 
-    addresses = []
+    addresses = set()
     call_output_path = os.path.splitext(file_path)[0] + ".call"
 
     with open(call_output_path, "w") as call_file:
         with open(file_path, "r") as log_file:
-            lines = log_file.readlines()
             marker_found = False
-            for line in lines:
+            for line in log_file:
                 if EMULATION_MARKER in line:
                     marker_found = True
                     continue
@@ -39,7 +32,7 @@ def parse_emulation_log(file_path):
                     address_match = address_regex.search(line)
                     if address_match:
                         address = address_match.group(2)
-                        addresses.append(address)
+                        addresses.add(address)
 
                     call_match = call_regex.search(line)
                     if call_match:
@@ -72,7 +65,6 @@ def get_function_name(address_str):
 
 def highlight_addresses(addresses):
     current_program = getCurrentProgram()
-    listing = current_program.getListing()
 
     min_address = current_program.getMinAddress()
     max_address = current_program.getMaxAddress()

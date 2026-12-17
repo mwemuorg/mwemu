@@ -2,6 +2,7 @@
 //! the stack.
 
 use super::shellcode_helpers::{prepare, run};
+
 const LOOP_SUM: &[u8] = &[
     0x31, 0xc0, // xor eax, eax
     0xb9, 0x64, 0x00, 0x00, 0x00, // mov ecx, 0x64

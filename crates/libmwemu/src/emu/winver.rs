@@ -14,6 +14,8 @@
 //!
 //! The loader uses `maps/winver/<build>/<arch>/` as its maps folder.
 
+use std::time::Duration;
+
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::windows::constants::system::EXE_NAME;
@@ -399,7 +401,7 @@ fn http_get_once(url: &str) -> Result<Vec<u8>, Box<ureq::Error>> {
     let result = (|| -> Result<Vec<u8>, Box<ureq::Error>> {
         let resp = ureq::get(url)
             .set("User-Agent", USER_AGENT)
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(Duration::from_secs(60))
             .call()?;
         let mut bytes = Vec::new();
         resp.into_reader()

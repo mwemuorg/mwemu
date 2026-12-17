@@ -1,13 +1,12 @@
+use iced_x86::Instruction;
+
 use crate::arch::x86::{XCR0_ENABLED_MASK, XSAVE_AREA_BYTES, XSAVE_AVX_BYTES, XSAVE_AVX_OFFSET};
 use crate::color;
 use crate::emu::Emu;
-use iced_x86::Instruction;
+use crate::emu::decoded_instruction::DecodedInstruction;
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(
-        color!("Red"),
-        &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-    );
+    emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
 
     // guloader checks bit31 which is if its hipervisor with command
     // https://c9x.me/x86/html/file_module_x86_id_45.html

@@ -48,7 +48,7 @@ fn register(emu: &mut Emu) {
         return;
     }
     let failure = if pointer_size(emu) == 4 {
-        u64::from(u32::MAX)
+        u32::MAX as u64
     } else {
         u64::MAX
     };

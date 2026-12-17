@@ -1,26 +1,16 @@
 # rs-header
 [![Rust CI](https://github.com/mwemuorg/rs-header/actions/workflows/ci.yaml/badge.svg)](https://github.com/mwemuorg/rs-header/actions/workflows/ci.yaml)
 
-Generic executable-header parsers and loaders, extracted from
-[mwemu](https://github.com/mwemuorg/mwemu). Two front-ends share one design:
-parsing produces plain data structs, and binding into guest memory happens
-through a small backend trait — never a concrete emulator — so any project can
-map and relocate a binary into its own address space.
+Generic executable-header parsers and loaders, extracted from [mwemu](https://github.com/mwemuorg/mwemu). Two front-ends share one design: parsing produces plain data structs, and binding into guest memory happens through a small backend trait — never a concrete emulator — so any project can map and relocate a binary into its own address space.
 
-- **`pe`** — PE32/PE64 headers, sections, imports/exports, relocations and
-  resources. The loader is generic over [`pe::PeLoader`].
-- **`elf`** — ELF32/ELF64 headers, segments, dynamic symbols and relocations
-  (x86-64 + AArch64). The loader is generic over [`elf::ElfLoader`].
+- **`pe`** — PE32/PE64 headers, sections, imports/exports, relocations and resources. The loader is generic over [`pe::PeLoader`].
+- **`elf`** — ELF32/ELF64 headers, segments, dynamic symbols and relocations (x86-64 + AArch64). The loader is generic over [`elf::ElfLoader`].
 
-Philosophy: parsing **borrows** the file bytes and keeps only metadata (no
-second copy of the image in RAM); accessors that need the bytes take them as a
-`&[u8]` argument. The loaders are generic (`fn …<L: PeLoader>`) so calls are
-monomorphized and inlined — no `dyn`, no overhead.
+Philosophy: parsing **borrows** the file bytes and keeps only metadata (no second copy of the image in RAM); accessors that need the bytes take them as a `&[u8]` argument. The loaders are generic (`fn …<L: PeLoader>`) so calls are monomorphized and inlined — no `dyn`, no overhead.
 
 ## PE
 
-You provide a `PeLoader` (how to touch your memory and resolve imports); the
-crate decides *what* to map and patch.
+You provide a `PeLoader` (how to touch your memory and resolve imports); the crate decides *what* to map and patch.
 
 ```rust
 use rs_header::pe::PeLoader;
@@ -51,8 +41,7 @@ drop(raw);
 let name = pe.import_addr_to_name(some_call_target);
 ```
 
-A minimal in-memory backend (this is exactly the shape `libmwemu` implements
-over its `Maps`, and what the crate's own tests use):
+A minimal in-memory backend (this is exactly the shape `libmwemu` implements over its `Maps`, and what the crate's own tests use):
 
 ```rust
 use std::collections::HashMap;
@@ -101,13 +90,11 @@ impl PeLoader for Mem {
 }
 ```
 
-PE32 is identical via `rs_header::pe::pe32::PE32` (32-bit thunks/slots).
-Resources: `pe.get_resource(&raw, type_id, name_id, type_name, name)`.
+PE32 is identical via `rs_header::pe::pe32::PE32` (32-bit thunks/slots). Resources: `pe.get_resource(&raw, type_id, name_id, type_name, name)`.
 
 ## ELF
 
-ELF exposes a single `load` (segments/sections + symbol table) plus relocation
-entry points, generic over `ElfLoader`:
+ELF exposes a single `load` (segments/sections + symbol table) plus relocation entry points, generic over `ElfLoader`:
 
 ```rust
 use rs_header::elf::elf64::Elf64;
@@ -159,9 +146,7 @@ ELF32 is the same via `rs_header::elf::elf32::Elf32` (`elf.load(&mut backend)`).
 
 ## Format detection
 
-All detectors are **byte-based** and symmetric across PE and ELF: a
-`*_machine` function returns the architecture field, plus convenience
-predicates.
+All detectors are **byte-based** and symmetric across PE and ELF: a `*_machine` function returns the architecture field, plus convenience predicates.
 
 ```rust
 use rs_header::pe::{pe_machine_type, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
@@ -182,9 +167,7 @@ Elf64::is_elf64_x64(&raw);       // ELF64 + EM_X86_64
 if pe_machine_type(&raw) == Some(IMAGE_FILE_MACHINE_AMD64) { /* PE64 x86-64 */ }
 ```
 
-`libmwemu` implements `PeLoader for Emu` and `ElfLoader for Maps` and drives
-both exactly like the snippets above. See [`design/`](../design) for the
-extraction architecture.
+`libmwemu` implements `PeLoader for Emu` and `ElfLoader for Maps` and drives both exactly like the snippets above. See [`design/`](../design) for the extraction architecture.
 
 ## License
 

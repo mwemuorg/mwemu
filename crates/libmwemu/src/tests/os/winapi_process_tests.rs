@@ -1,17 +1,19 @@
-use crate::windows::peb::{peb32, peb64};
-use crate::windows::structures::{
-    RtlUserProcessParameters32, RtlUserProcessParameters64, UnicodeString64,
-};
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
 use itertools::iproduct;
 use rs_header::pe::pe32::PE32;
 
 use crate::api::windows::common::memory::{read_pointer, write_pointer};
-use crate::emu::{Emu, object_handle::ServiceObject};
+use crate::emu::Emu;
+use crate::emu::object_handle::ServiceObject;
+use crate::exception::types::ExceptionType;
+use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE};
 use crate::serialization::Serialization;
-use crate::syscall::windows::{ntapi::ntapi32, syscall64};
-use crate::tests::helpers::{self, roundtrip_snapshot};
+use crate::serialization::native::NativeSnapshotV5;
+use crate::syscall::windows::ntapi::ntapi32;
+use crate::syscall::windows::syscall64;
+use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
 use crate::threading::context::ThreadContext;
 use crate::winapi::common::strings;
 use crate::winapi::winapi64;
@@ -20,10 +22,15 @@ use crate::windows::constants::exceptions::{
     EXCEPTION_CONTINUE_EXECUTION32, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER,
 };
 use crate::windows::constants::process::*;
+use crate::windows::constants::security::*;
 use crate::windows::constants::syscalls::{
     WIN64_NTQUERYINFORMATIONPROCESS, WIN64_NTQUERYINFORMATIONTHREAD,
 };
 use crate::windows::constants::system::*;
+use crate::windows::peb::{peb32, peb64};
+use crate::windows::structures::{
+    RtlUserProcessParameters32, RtlUserProcessParameters64, Structure, UnicodeString64,
+};
 use crate::{emu_aarch64, emu64};
 
 const SYSTEM_BASIC_INFORMATION_SIZE: u64 = 64;
@@ -316,17 +323,12 @@ fn top_level_filter_shares_registration_and_returns_the_guest_disposition() {
 
 #[test]
 fn top_level_filter_recovers_the_active_threads_legacy_registration() {
-    use crate::serialization::native::NativeSnapshotV5;
-    use crate::threading::context::ArchThreadState;
-
     let (mut emu, first_filter) = helpers::prepare_winapi(false);
     let worker_filter = first_filter + 64;
     emu.set_uef(first_filter);
     emu.threads.push(ThreadContext::new(17, emu.cfg.arch));
     emu.current_thread_id = 1;
-    if let ArchThreadState::X86 { uef, .. } = &mut emu.current_thread_mut().arch {
-        *uef = worker_filter;
-    }
+    emu.current_thread_mut().windows.top_level_filter = worker_filter;
     let mut legacy = b"MWEMU\0\x05\0".to_vec();
     legacy.extend(bitcode::serialize(&NativeSnapshotV5::from(&emu)).unwrap());
     let mut restored = Serialization::deserialize(&legacy).expect("restore test snapshot");
@@ -336,16 +338,24 @@ fn top_level_filter_recovers_the_active_threads_legacy_registration() {
 }
 
 #[test]
-fn top_level_filter_uses_the_api_policy_on_unmodeled_architectures() {
-    for (library, name) in [
-        ("kernel32.dll", "UnhandledExceptionFilter"),
-        ("kernelbase.dll", "SetUnhandledExceptionFilter"),
-        ("ntdll.dll", "RtlSetUnhandledExceptionFilter"),
-    ] {
-        let mut emu = emu_aarch64();
-        helpers::invoke_winapi_export(&mut emu, library, name);
-        assert!(emu.api_stopped(), "{library}!{name}");
-    }
+fn arm64_registers_top_level_filters_but_leaves_dispatch_to_policy() {
+    let mut emu = emu_aarch64();
+    let first = 0x1_0000_1000;
+    let second = first + 64;
+    emu.regs_aarch64_mut().x[0] = first;
+    helpers::invoke_winapi_export(&mut emu, "ntdll.dll", "RtlSetUnhandledExceptionFilter");
+    assert!(!emu.api_stopped());
+    assert_eq!(emu.uef(), first);
+
+    let mut emu = roundtrip_snapshot(&emu);
+    emu.regs_aarch64_mut().x[0] = second;
+    helpers::invoke_winapi_export(&mut emu, "kernelbase.dll", "SetUnhandledExceptionFilter");
+    assert!(!emu.api_stopped());
+    assert_eq!(emu.regs_aarch64().x[0], first);
+    assert_eq!(emu.uef(), second);
+
+    helpers::invoke_winapi_export(&mut emu, "kernel32.dll", "UnhandledExceptionFilter");
+    assert!(emu.api_stopped());
 }
 
 #[test]
@@ -355,7 +365,8 @@ fn output_debug_string_a() {
 
     let msg_addr = 0x100000u64;
     emu.maps
-        .create_map("dbgmsg", msg_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("dbgmsg", msg_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(msg_addr, "Debug message");
 
     let ret = helpers::call_winapi64(
@@ -374,7 +385,8 @@ fn nt_query_system_information() {
     let buf_addr = 0x100000u64;
     let ret_len_addr = 0x100100u64;
     emu.maps
-        .create_map("qsi", buf_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("qsi", buf_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let status = helpers::call_winapi64(
         &mut emu,
@@ -1037,9 +1049,11 @@ fn environment_blocks_encoding_expansion_and_release_share_one_model() {
     for (is64, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let env_slot = if is64 {
-            peb64::init_arguments(&mut emu) + RtlUserProcessParameters64::ENVIRONMENT_OFFSET
+            peb64::init_arguments(&mut emu).unwrap()
+                + RtlUserProcessParameters64::ENVIRONMENT_OFFSET
         } else {
-            peb32::init_arguments(&mut emu) + RtlUserProcessParameters32::ENVIRONMENT_OFFSET
+            peb32::init_arguments(&mut emu).unwrap()
+                + RtlUserProcessParameters32::ENVIRONMENT_OFFSET
         };
         let read_environment = |emu: &Emu| {
             if is64 {
@@ -1234,7 +1248,6 @@ fn environment_queries_validate_complete_output_ranges() {
 
 #[test]
 fn access_mask_exports_expand_generic_bits_and_distinguish_all_from_any() {
-    use crate::windows::constants::security::*;
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, mask) = helpers::prepare_winapi(is64);
@@ -1291,7 +1304,6 @@ fn access_mask_exports_expand_generic_bits_and_distinguish_all_from_any() {
 #[test]
 fn acl_exports_report_used_space_and_return_an_entry_in_the_callers_buffer() {
     use crate::winapi::common::memory::read_pointer;
-    use crate::windows::constants::security::*;
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, base) = helpers::prepare_winapi(is64);
@@ -1377,7 +1389,6 @@ fn acl_exports_report_used_space_and_return_an_entry_in_the_callers_buffer() {
 
 #[test]
 fn shell_app_id_is_owned_by_the_process_and_returned_in_task_memory() {
-    use crate::maps::buffers::BufferKind;
     use crate::winapi::common::{buffers, memory::read_pointer};
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
@@ -1455,12 +1466,7 @@ fn process_and_thread_error_modes_survive_dll_and_thread_switches() {
             );
             assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
             assert_eq!(
-                call(
-                    &mut emu,
-                    other,
-                    "SetThreadErrorMode",
-                    &[0, u64::from(u32::MAX)]
-                ),
+                call(&mut emu, other, "SetThreadErrorMode", &[0, u32::MAX as u64]),
                 0
             );
             assert_eq!(
@@ -1616,8 +1622,6 @@ fn thread_information_uses_the_selected_thread_and_a_dword_return_length() {
 
 #[test]
 fn system_exports_preserve_signed_arithmetic_and_probe_whole_guest_ranges() {
-    use crate::maps::mem64::Permission;
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let page = data + 0x10000;
@@ -1734,10 +1738,6 @@ fn native_and_win32_heap_enumeration_share_counts_and_pointer_arrays() {
 
 #[test]
 fn kernel_priorities_and_luids_belong_to_the_emulated_machine() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::process::{
-        HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, NT_CURRENT_PROCESS, NT_CURRENT_THREAD,
-    };
     for is64 in [false, true] {
         let (mut emu, out) = prepare_winapi(is64);
         let dll = "kernel32.dll";
@@ -1792,9 +1792,6 @@ fn kernel_priorities_and_luids_belong_to_the_emulated_machine() {
 
 #[test]
 fn service_handles_reopen_installed_names_across_encodings() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::errors::{ERROR_INVALID_HANDLE, ERROR_SERVICE_DOES_NOT_EXIST};
-
     let dll = "advapi32.dll";
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
@@ -1828,8 +1825,6 @@ fn service_handles_reopen_installed_names_across_encodings() {
 
 #[test]
 fn system_queries_preserve_output_boundaries_and_report_the_guest_platform() {
-    use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE};
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
@@ -1919,8 +1914,6 @@ fn system_queries_preserve_output_boundaries_and_report_the_guest_platform() {
 
 #[test]
 fn event_log_queries_and_trace_handles_respect_output_widths() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::errors::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE};
     const CONTEXT: u64 = 0x0123_4567_89ab_cdef;
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
@@ -1976,7 +1969,7 @@ fn process_outputs_match_guest_layout_and_queries_preserve_guards() {
         helpers::call_winapi_export(&mut emu, library, "GetStartupInfoW", &[data]);
         assert_eq!(emu.maps.read_dword(data), Some(record_size as u32));
         assert_eq!(emu.maps.read_dword(data + record_size), Some(u32::MAX));
-        let handle = if wide { u64::MAX } else { u64::from(u32::MAX) };
+        let handle = if wide { u64::MAX } else { u32::MAX as u64 };
         emu.maps.fill_range(data, 0xff, 24);
         assert_eq!(
             helpers::call_winapi_export(
@@ -2004,9 +1997,7 @@ fn process_outputs_match_guest_layout_and_queries_preserve_guards() {
 
 #[test]
 fn deleting_an_ace_moves_the_next_entry_with_its_flags_and_mask() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     use crate::winapi::common::memory::read_pointer;
-    use crate::windows::constants::security::{ACCESS_DENIED_ACE_TYPE, ACL_REVISION};
     const INHERIT_TO_CHILD_OBJECTS: u64 = 1;
     const WRITE: u64 = 2;
     let library = "advapi32.dll";
@@ -2053,9 +2044,6 @@ fn deleting_an_ace_moves_the_next_entry_with_its_flags_and_mask() {
 
 #[test]
 fn adjust_token_privileges_checks_rights_and_sizes_an_empty_previous_state() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
-
     const DLL: &str = "advapi32.dll";
     const API: &str = "AdjustTokenPrivileges";
     const MARKER: u32 = 0xabab_abab;
@@ -2140,7 +2128,7 @@ fn duplicate_handle_produces_independent_process_handles() {
         let current = if wide {
             NT_CURRENT_PROCESS
         } else {
-            u64::from(u32::MAX)
+            u32::MAX as u64
         };
         let pid = helpers::call_winapi_export(&mut emu, library, "GetCurrentProcessId", &[]);
         let duplicate = |emu: &mut Emu, source| {
@@ -2186,7 +2174,6 @@ fn duplicate_handle_produces_independent_process_handles() {
 
 #[test]
 fn process_invalid_close_policy_raises_for_stale_handles() {
-    use crate::exception::types::ExceptionType;
     use helpers::call_winapi_export as call;
 
     for is64 in [false, true] {
@@ -2320,7 +2307,6 @@ fn process_invalid_close_policy_raises_for_stale_handles() {
 
 #[test]
 fn process_and_event_duplicates_keep_per_handle_attributes_across_restore() {
-    use crate::windows::constants::security::SYNCHRONIZE;
     use helpers::call_winapi_export as call;
 
     for is64 in [false, true] {
@@ -2503,7 +2489,7 @@ fn win64_process_parameter_strings_survive_loader_relocation() {
     let (mut emu, _) = helpers::prepare_winapi(true);
     emu.cfg.exe_name = "sample.exe".into();
     emu.cfg.arguments = "café 🐈".into();
-    let params = peb64::init_arguments(&mut emu);
+    let params = peb64::init_arguments(&mut emu).unwrap();
     let length = emu.maps.read_dword(params).unwrap() as u64;
     assert_eq!(emu.maps.read_dword(params + 4), Some(length as u32));
     let descriptors = [
@@ -2512,7 +2498,7 @@ fn win64_process_parameter_strings_survive_loader_relocation() {
         RtlUserProcessParameters64::COMMAND_LINE_OFFSET,
     ];
     for offset in descriptors {
-        let text = UnicodeString64::load(params + offset, &emu.maps);
+        let text = UnicodeString64::load(params + offset, &emu.maps).unwrap();
         assert!(text.buffer >= params + RtlUserProcessParameters64::size() as u64);
         assert!(text.buffer + text.maximum_length as u64 <= params + length);
         assert_eq!(
@@ -2523,6 +2509,7 @@ fn win64_process_parameter_strings_survive_loader_relocation() {
     let cmd = UnicodeString64::load(
         params + RtlUserProcessParameters64::COMMAND_LINE_OFFSET,
         &emu.maps,
-    );
+    )
+    .unwrap();
     assert!(emu.maps.read_wide_string(cmd.buffer).ends_with("café 🐈"));
 }

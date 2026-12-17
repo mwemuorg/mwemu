@@ -15,7 +15,7 @@ use crate::emu64;
 /// Load a single instruction, set up state, single-step, return the emu.
 fn run1(code: &[u8], setup: impl FnOnce(&mut Emu)) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     setup(&mut emu);
     emu.step();
     emu
@@ -25,10 +25,12 @@ fn cf(emu: &mut Emu) -> bool {
     emu.flags_mut().materialize_lazy();
     emu.flags().f_cf
 }
+
 fn of(emu: &mut Emu) -> bool {
     emu.flags_mut().materialize_lazy();
     emu.flags().f_of
 }
+
 fn zf(emu: &mut Emu) -> bool {
     emu.flags_mut().materialize_lazy();
     emu.flags().f_zf

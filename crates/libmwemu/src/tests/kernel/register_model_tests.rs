@@ -8,13 +8,14 @@
 //!   chip-ID / version detection can be steered without per-driver emulator
 //!   code (config, not code).
 
+use crate::emu::Emu;
 use crate::emu64;
 use crate::kernel::KernelOs;
 use crate::maps::mem64::Permission;
 
 const BUF: u64 = 0xffffd00000000000;
 
-fn boot() -> crate::emu::Emu {
+fn boot() -> Emu {
     let mut emu = emu64();
     emu.cfg.verbose = 0;
     emu.kernel_init(KernelOs::Linux);

@@ -2,7 +2,8 @@ mod dispatch;
 pub(crate) use dispatch::dispatch;
 pub mod exports;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::{crypto_state, memory, strings};
@@ -565,9 +566,11 @@ fn cipher(emu: &mut Emu, name: &str, decrypt: bool) {
     call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
     call.cleanup_args(emu, 10);
 }
+
 pub fn BCryptEncrypt(emu: &mut Emu) {
     cipher(emu, "BCryptEncrypt", false);
 }
+
 pub fn BCryptDecrypt(emu: &mut Emu) {
     cipher(emu, "BCryptDecrypt", true);
 }

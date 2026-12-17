@@ -1,5 +1,5 @@
+use crate::emu64;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
 #[allow(clippy::approx_constant)]
@@ -10,7 +10,7 @@ pub fn elf64lin_fpu() {
     let mut emu = emu64();
 
     let sample = sample!("elf64lin_fpu.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
     emu.fpu_mut().clear();
     emu.fpu_mut().trace = true;
     assert_eq!(emu.fpu_mut().peek_st_u80(7), 0);

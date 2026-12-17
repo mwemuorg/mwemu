@@ -143,6 +143,18 @@ pub fn read_mem(emu: &mut Emu, addr: u64, bytes: u64) -> Option<u64> {
     }
 }
 
+/// Read a lane after the caller has checked the complete instruction range.
+pub fn read_lane(emu: &Emu, addr: u64, bytes: u64) -> Option<u128> {
+    match bytes {
+        1 => emu.maps.read_byte(addr).map(u128::from),
+        2 => emu.maps.read_word(addr).map(u128::from),
+        4 => emu.maps.read_dword(addr).map(u128::from),
+        8 => emu.maps.read_qword(addr).map(u128::from),
+        16 => emu.maps.read_128bits_le(addr),
+        _ => None,
+    }
+}
+
 /// Write the low `bytes` (1, 2, 4 or 8) bytes of `val`.
 pub fn write_mem(emu: &mut Emu, addr: u64, bytes: u64, val: u64) -> bool {
     guard_mem(emu, addr, bytes as u32, true);

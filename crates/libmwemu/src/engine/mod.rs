@@ -1,7 +1,8 @@
 // Dispatcher for instruction execution
+use iced_x86::{Instruction, Mnemonic};
+
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
-use iced_x86::{Instruction, Mnemonic};
 
 pub mod aarch64;
 pub mod instructions;
@@ -793,8 +794,9 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         }
         Mnemonic::Ret => instructions::ret::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Xchg => instructions::xchg::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Aaa => instructions::aaa::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Aas => instructions::aas::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Aaa | Mnemonic::Aas | Mnemonic::Daa | Mnemonic::Das => {
+            instructions::decimal_adjust::execute(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::Aam => instructions::aam::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Aad => instructions::aad::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Les => instructions::les::execute(emu, ins, instruction_sz, rep_step),
@@ -1020,8 +1022,6 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         Mnemonic::Popf => instructions::popf::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Popfd => instructions::popfd::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Popfq => instructions::popfq::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Daa => instructions::daa::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Das => instructions::das::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Shld => instructions::shld::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Shrd => instructions::shrd::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Sysenter => instructions::sysenter::execute(emu, ins, instruction_sz, rep_step),
@@ -1188,10 +1188,9 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         Mnemonic::Wait => instructions::wait::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Mwait => instructions::mwait::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Swapgs => instructions::privileged::swapgs(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Sgdt => instructions::privileged::sgdt(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Sidt => instructions::privileged::sidt(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Lgdt => instructions::privileged::lgdt(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Lidt => instructions::privileged::lidt(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Sgdt | Mnemonic::Sidt | Mnemonic::Lgdt | Mnemonic::Lidt => {
+            instructions::privileged::descriptor_table(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::Sldt => instructions::privileged::sldt(emu, ins, instruction_sz, rep_step),
         Mnemonic::Ltr => instructions::privileged::ltr(emu, ins, instruction_sz, rep_step),
         Mnemonic::Str => instructions::privileged::str_inst(emu, ins, instruction_sz, rep_step),
@@ -1241,7 +1240,7 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
                 emu.pos,
                 ins.mnemonic()
             );
-            emu.exception(crate::exception::types::ExceptionType::IllegalInstruction);
+            emu.exception(ExceptionType::IllegalInstruction);
             false
         }
     }

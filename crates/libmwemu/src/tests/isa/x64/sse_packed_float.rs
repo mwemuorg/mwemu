@@ -5,14 +5,15 @@
 //! operation yields the x86 "real indefinite" QNaN (sign bit set), a NaN input
 //! propagates (quieted), and with two NaN inputs the first operand wins.
 
+use crate::arch::OperatingSystem;
+use crate::emu64;
 use crate::tests::helpers;
-use crate::*;
 
 fn op(opcode: &[u8], xmm0: u128, xmm1: u128) -> u128 {
     helpers::setup();
     let mut emu = emu64();
-    emu.os = crate::arch::OperatingSystem::Linux;
-    emu.load_code_bytes(opcode);
+    emu.os = OperatingSystem::Linux;
+    emu.load_code_bytes(opcode).unwrap();
     emu.regs_mut().set_xmm_by_name("xmm0", xmm0);
     emu.regs_mut().set_xmm_by_name("xmm1", xmm1);
     assert!(emu.step(), "instruction {:x?} should emulate", opcode);
@@ -116,8 +117,8 @@ fn invalid_operation_in_packed_lane_yields_indefinite() {
 fn vex_invalid_operation_yields_indefinite() {
     helpers::setup();
     let mut emu = emu64();
-    emu.os = crate::arch::OperatingSystem::Linux;
-    emu.load_code_bytes(VADDSS);
+    emu.os = OperatingSystem::Linux;
+    emu.load_code_bytes(VADDSS).unwrap();
     emu.regs_mut()
         .set_xmm_by_name("xmm1", f32::INFINITY.to_bits() as u128);
     emu.regs_mut()

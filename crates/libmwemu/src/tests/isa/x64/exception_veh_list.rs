@@ -1,10 +1,8 @@
-use crate::exception;
 use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
 use crate::windows::constants::exceptions::*;
-
-use crate::*;
+use crate::{emu64, exception};
 
 #[test]
 fn veh_multiple_handlers_first_param() {

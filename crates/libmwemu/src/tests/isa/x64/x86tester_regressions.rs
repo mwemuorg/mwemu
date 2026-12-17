@@ -4,11 +4,12 @@
 //! Each test assembles a tiny stub, runs it to `hlt`, and checks the exact value
 //! the silicon produces. They are self-contained (no external corpus).
 
-use crate::*;
+use crate::emu::Emu;
+use crate::emu64;
 
 fn run_code(code: &[u8]) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     emu.run(None).unwrap();
     emu
 }

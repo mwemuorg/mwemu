@@ -1,5 +1,9 @@
 use crate::{emu::Emu, fpu::FPU, threading::context::ArchThreadState};
 
+#[expect(
+    clippy::unreachable,
+    reason = "The x86 state accessors require an x86 thread"
+)]
 impl Emu {
     pub fn sync_fpu_ip(&mut self) {
         let rip = self.regs().rip;

@@ -6,6 +6,8 @@
 //! that points at the entry point, so ntdll runs its own init and then
 //! continues there.
 
+use std::sync::atomic::Ordering;
+
 use goblin::pe::header::PE_POINTER_OFFSET;
 
 use crate::context::context64::Context64;
@@ -13,8 +15,7 @@ use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
 use crate::winapi::winapi64;
-use crate::windows::peb::peb64::ensure_ntdll_loader_globals;
-
+use crate::windows::peb::peb64::{self, ensure_ntdll_loader_globals};
 use crate::windows::structures::{LdrDataTableEntry64, Peb64, PebLdrData64, UnicodeString64};
 
 // Mask used by the ntdll bootstrap context.
@@ -90,8 +91,7 @@ impl Emu {
             // still execute the EXE — the binary may never call the missing
             // APIs, and the emulator already has stubs for the most common ones.
             self.process_terminated = false;
-            self.is_running
-                .store(1, std::sync::atomic::Ordering::Relaxed);
+            self.is_running.store(1, Ordering::Relaxed);
             self.regs_mut().rip = entry_point;
         } else if self.regs().rip == entry_point {
             log::trace!(
@@ -115,7 +115,7 @@ impl Emu {
         // under emulation, leaving FullDllName/BaseDllName pointing at
         // uninitialized (later freed) heap. Patch it with a stable
         // mwemu-owned buffer so PEB-walking code reads the real name.
-        crate::windows::peb::peb64::fix_exe_module_name(self);
+        peb64::fix_exe_module_name(self);
 
         self.dump_ldr_chain();
         Ok(())
@@ -180,7 +180,7 @@ impl Emu {
                 .maps
                 .read_dword(base + PE_POINTER_OFFSET as u64)
                 .unwrap_or(0);
-            crate::windows::peb::peb64::dynamic_link_module(base, pe_off, &name, self);
+            peb64::dynamic_link_module(base, pe_off, &name, self);
             log::trace!("  repopulated LDR entry {} base=0x{:x}", name, base);
         }
     }

@@ -1,3 +1,5 @@
+use std::fs;
+
 use crate::maps::mem64::Permission;
 use crate::{maps::mem64::Mem64, tests::helpers};
 
@@ -54,7 +56,7 @@ pub fn mem64_test() {
     mem2.set_size(16);
     let dir = tempfile::tempdir().unwrap();
     let sample = dir.path().join("memory");
-    std::fs::write(&sample, b"abc").unwrap();
+    fs::write(&sample, b"abc").unwrap();
     assert!(mem2.load(sample.to_str().unwrap()));
     assert_eq!(
         format!("{:x}", mem2.md5()),

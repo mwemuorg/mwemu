@@ -1,8 +1,13 @@
-//! End-to-end fork()/pthread programs (sources next to the fixtures). Each
-//! fixture checks itself and exits 0 on success. They need the real dylibs
-//! extracted by `make dyld`.
+//! Guest programs that exercise fork, pthreads and synchronization through libSystem.
+
+use std::fs;
+
+use tempfile::NamedTempFile;
+
+use crate::emu::Emu;
+use crate::emu_aarch64;
+use crate::err::MwemuError;
 use crate::tests::helpers;
-use crate::*;
 
 const FORK: &[u8] = include_bytes!("../../fixtures/macho64_aarch64_fork.bin");
 const PTHREAD: &[u8] = include_bytes!("../../fixtures/macho64_aarch64_pthread.bin");
@@ -13,24 +18,14 @@ const CONDVAR: &[u8] = include_bytes!("../../fixtures/macho64_aarch64_condvar.bi
 const FORK_ATFORK: &[u8] = include_bytes!("../../fixtures/macho64_aarch64_fork_atfork.bin");
 const FORK_HELD_LOCK: &[u8] = include_bytes!("../../fixtures/macho64_aarch64_fork_held_lock.bin");
 
-fn real_dylibs_present() -> bool {
-    ["maps/macos/aarch64", "../../maps/macos/aarch64"]
-        .iter()
-        .any(|d| std::path::Path::new(d).join("libsystem_c.dylib").exists())
-}
-
-fn run_fixture(
-    name: &str,
-    bytes: &[u8],
-    memory_guard: bool,
-) -> (Emu, Result<u64, crate::err::MwemuError>) {
-    assert!(real_dylibs_present(), "missing macOS dylibs; run make dyld");
+fn run_fixture(name: &str, bytes: &[u8], memory_guard: bool) -> (Emu, Result<u64, MwemuError>) {
     helpers::setup();
-    let tmp = std::env::temp_dir().join(format!("mwemu_test_{}.bin", name));
-    std::fs::write(&tmp, bytes).unwrap();
+    let tmp = NamedTempFile::new().unwrap();
+    fs::write(tmp.path(), bytes).unwrap();
 
     let mut emu = emu_aarch64();
-    emu.load_code(tmp.to_str().unwrap());
+    emu.cfg.max_instructions = Some(1_000_000);
+    emu.load_code(tmp.path().to_str().unwrap()).expect(name);
     emu.set_memory_guard(memory_guard);
     let result = emu.run(None);
     (emu, result)

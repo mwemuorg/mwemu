@@ -1,9 +1,134 @@
+use std::mem::offset_of;
+
+use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 #[cfg(feature = "asset-tests")]
 use crate::tests::helpers;
 use crate::windows::peb::{peb32, peb64};
-use crate::windows::structures;
-use crate::*;
+use crate::windows::structures::{self, ImageExportDirectory, Structure};
+use crate::{emu32, emu64};
+
+#[test]
+fn export_lookup_does_not_substitute_ordinal_zero_for_a_missing_slot() {
+    const IMAGE: u64 = 0x1000_0000;
+    const DIRECTORY: u64 = IMAGE + 0x100;
+    const NAMES: u64 = IMAGE + 0x200;
+    const ORDINALS: u64 = IMAGE + 0x1000;
+    const FUNCTIONS: u64 = IMAGE + 0x300;
+    const NAME: u64 = IMAGE + 0x400;
+    const ENTRY: u64 = IMAGE + 0x500;
+    for is_64 in [false, true] {
+        let mut emu = if is_64 { emu64() } else { emu32() };
+        emu.maps
+            .create_map("peb", 0x2000_0000, 0x1000, Permission::READ_WRITE)
+            .unwrap();
+        emu.maps
+            .create_map("exports", IMAGE, ORDINALS - IMAGE, Permission::READ_WRITE)
+            .unwrap();
+        let rva = |va: u64| (va - IMAGE) as u32;
+        // IMAGE_EXPORT_DIRECTORY with one name, one function and a missing ordinal.
+        for (address, value) in [
+            (
+                DIRECTORY + ImageExportDirectory::NUMBER_OF_FUNCTIONS_OFFSET,
+                1,
+            ),
+            (DIRECTORY + ImageExportDirectory::NUMBER_OF_NAMES_OFFSET, 1),
+            (
+                DIRECTORY + ImageExportDirectory::ADDRESS_OF_FUNCTIONS_OFFSET,
+                rva(FUNCTIONS),
+            ),
+            (
+                DIRECTORY + ImageExportDirectory::ADDRESS_OF_NAMES_OFFSET,
+                rva(NAMES),
+            ),
+            (
+                DIRECTORY + ImageExportDirectory::ADDRESS_OF_ORDINALS_OFFSET,
+                rva(ORDINALS),
+            ),
+            (NAMES, rva(NAME)),
+            (FUNCTIONS, rva(ENTRY)),
+        ] {
+            assert!(emu.maps.write_dword(address, value));
+        }
+        emu.maps.write_string(NAME, "Export");
+        let lookup = |emu: &mut Emu| {
+            if is_64 {
+                let mut module = peb64::Flink::new(emu);
+                module.mod_base = IMAGE;
+                module.export_table = DIRECTORY;
+                module.func_name_tbl = NAMES;
+                module.num_of_funcs = 1;
+                module.get_function_ordinal(emu, 0)
+            } else {
+                let mut module = peb32::Flink::new(emu);
+                module.mod_base = IMAGE;
+                module.export_table = DIRECTORY;
+                module.func_name_tbl = NAMES;
+                module.num_of_funcs = 1;
+                module.get_function_ordinal(emu, 0)
+            }
+        };
+        assert_eq!(lookup(&mut emu).func_va, 0, "is_64={is_64}");
+        emu.maps
+            .create_map("ordinal", ORDINALS, 2, Permission::READ_WRITE)
+            .unwrap();
+        assert_eq!(lookup(&mut emu).func_va, ENTRY);
+        assert!(emu.maps.write_dword(FUNCTIONS, 0));
+        assert_eq!(lookup(&mut emu).func_va, 0);
+    }
+}
+
+#[test]
+fn process_parameters_reject_strings_that_cannot_fit_a_unicode_descriptor() {
+    for mut emu in [emu32(), emu64()] {
+        emu.cfg.arguments = "x".repeat(u16::MAX as usize / size_of::<u16>());
+        let result = if emu.cfg.arch.is_64bits() {
+            peb64::init_arguments(&mut emu)
+        } else {
+            peb32::init_arguments(&mut emu)
+        };
+        assert!(result.is_err(), "{:?}", emu.cfg.arch);
+    }
+}
+
+#[test]
+fn loader_walk_discards_the_last_module_when_the_next_record_is_incomplete() {
+    let mut emu = emu32();
+    let base = 0x10000;
+    let size = structures::LdrDataTableEntry::size() as u64;
+    let next = base + size;
+    emu.maps
+        .create_map("ldr", base, size + 1, Permission::READ_WRITE)
+        .unwrap();
+    let mut entry = structures::LdrDataTableEntry::new();
+    entry.in_load_order_links.flink = next as u32;
+    entry.dll_base = 0x400000;
+    entry.save(base, &mut emu.maps).unwrap();
+    let mut cursor = peb32::Flink::new(&mut emu);
+    cursor.set_ptr(base);
+    cursor.load(&mut emu);
+    assert_eq!(cursor.mod_base, entry.dll_base as u64);
+    cursor.next(&mut emu);
+    assert_eq!(cursor.get_ptr(), 0);
+    assert_eq!(cursor.mod_base, 0);
+    assert!(cursor.mod_name.is_empty());
+}
+
+#[test]
+fn fresh_teb_has_no_tls_values_or_active_heap_walk() {
+    // Independent offsets for the Windows 11 x64 TEB.
+    const FIRST_TLS_SLOT: u64 = 0x1480;
+    const HEAP_WALK_CONTEXT: u64 = 0x1858;
+
+    for init in [peb64::init_peb, peb64::init_peb_teb_empty] {
+        let mut emu = emu64();
+        init(&mut emu).unwrap();
+        let teb = emu.maps.get_mem("teb").get_base();
+        assert_eq!(emu.maps.read_qword(teb + FIRST_TLS_SLOT), Some(0));
+        assert_eq!(emu.maps.read_qword(teb + HEAP_WALK_CONTEXT), Some(0));
+    }
+}
 
 #[test]
 fn peb_round_trip_preserves_guest_layout_on_both_architectures() {
@@ -44,8 +169,9 @@ fn peb_round_trip_preserves_guest_layout_on_both_architectures() {
             emu.maps.write_dword(INPUT + TLS_BITS64, 1);
             emu.maps.write_dword(INPUT + SESSION64 - 4, 0x8000_0000);
             emu.maps.write_dword(INPUT + SESSION64, 7);
-            let peb = structures::Peb64::load(INPUT, &emu.maps);
-            peb.save(emu.maps.get_mem_mut("peb_output"));
+            let peb = structures::Peb64::load(INPUT, &emu.maps).unwrap();
+            peb.save(OUTPUT, emu.maps.get_mem_mut("peb_output"))
+                .unwrap();
             for (offset, value) in fields {
                 assert_eq!(emu.maps.read_qword(OUTPUT + offset), Some(value));
             }
@@ -60,8 +186,9 @@ fn peb_round_trip_preserves_guest_layout_on_both_architectures() {
         } else {
             emu.maps.write_dword(INPUT + POST_INIT32, 0x1234_5000);
             emu.maps.write_dword(INPUT + SESSION32, 7);
-            let peb = structures::Peb::load(INPUT, &emu.maps);
-            peb.save(emu.maps.get_mem_mut("peb_output"));
+            let peb = structures::Peb::load(INPUT, &emu.maps).unwrap();
+            peb.save(OUTPUT, emu.maps.get_mem_mut("peb_output"))
+                .unwrap();
             assert_eq!(emu.maps.read_dword(OUTPUT + POST_INIT32), Some(0x1234_5000));
             assert_eq!(emu.maps.read_dword(OUTPUT + SESSION32), Some(7));
             assert_eq!(emu.maps.read_dword(OUTPUT + 0x38), Some(0xcccc_cccc));
@@ -78,22 +205,24 @@ fn loader_entries_preserve_guest_image_and_dll_paths() {
         let mut emu = if is64 { emu64() } else { emu32() };
         emu.cfg.exe_name = executable.into();
         let (process, dll) = if is64 {
-            let ldr = peb64::init_ldr(&mut emu);
+            let ldr = peb64::init_ldr(&mut emu).unwrap();
             let entry = structures::PebLdrData64::load(ldr, &emu.maps)
+                .unwrap()
                 .in_load_order_module_list
                 .flink;
             (
                 entry,
-                peb64::create_ldr_entry(&mut emu, 0, 0, "ntdll.dll", 0, 0),
+                peb64::create_ldr_entry(&mut emu, 0, 0, "ntdll.dll", 0, 0).unwrap(),
             )
         } else {
-            let ldr = peb32::init_ldr(&mut emu);
+            let ldr = peb32::init_ldr(&mut emu).unwrap();
             let entry = structures::PebLdrData::load(ldr, &emu.maps)
+                .unwrap()
                 .in_load_order_module_list
                 .flink;
             (
                 u64::from(entry),
-                peb32::create_ldr_entry(&mut emu, 0, 0, "ntdll.dll", 0, 0),
+                peb32::create_ldr_entry(&mut emu, 0, 0, "ntdll.dll", 0, 0).unwrap(),
             )
         };
         for (entry, full, base) in [
@@ -101,11 +230,11 @@ fn loader_entries_preserve_guest_image_and_dll_paths() {
             (dll, dll_path, "ntdll.dll"),
         ] {
             let names = if is64 {
-                let entry = structures::LdrDataTableEntry64::load(entry, &emu.maps);
+                let entry = structures::LdrDataTableEntry64::load(entry, &emu.maps).unwrap();
                 [entry.full_dll_name, entry.base_dll_name]
                     .map(|s| (s.buffer, s.length, s.maximum_length))
             } else {
-                let entry = structures::LdrDataTableEntry::load(entry, &emu.maps);
+                let entry = structures::LdrDataTableEntry::load(entry, &emu.maps).unwrap();
                 [entry.full_dll_name, entry.base_dll_name]
                     .map(|s| (u64::from(s.buffer), s.length, s.maximum_length))
             };
@@ -131,7 +260,7 @@ pub fn peb_teb_ldr_structures_test() {
 
     let mut emu = emu32();
     emu.cfg.maps_folder = helpers::fixture_maps32();
-    emu.load_code(&sample!("exe32win_minecraft.bin"));
+    emu.load_code(&sample!("exe32win_minecraft.bin")).unwrap();
 
     let peb = emu.maps.get_mem("peb");
     let peb_addr = peb.get_base();
@@ -151,9 +280,9 @@ pub fn peb_teb_ldr_structures_test() {
     assert!(ldr_addr > 0x1000);
     assert!(emu.maps.is_allocated(ldr_addr));
 
-    let peb_struct = structures::Peb::load(peb_addr, &emu.maps);
-    let mut teb_struct = structures::TEB::load(teb_addr, &emu.maps);
-    let ldr_struct = structures::PebLdrData::load(ldr_addr, &emu.maps);
+    let peb_struct = structures::Peb::load(peb_addr, &emu.maps).unwrap();
+    let mut teb_struct = structures::TEB::load(teb_addr, &emu.maps).unwrap();
+    let ldr_struct = structures::PebLdrData::load(ldr_addr, &emu.maps).unwrap();
 
     assert_eq!(
         ldr_struct.in_load_order_module_list.flink,
@@ -168,7 +297,8 @@ pub fn peb_teb_ldr_structures_test() {
     let mut ldr_entry = structures::LdrDataTableEntry::load(
         ldr_struct.in_load_order_module_list.flink as u64,
         &emu.maps,
-    );
+    )
+    .unwrap();
     let main_base = emu.maps.get_mem("exe32win_minecraft.pe").get_base();
 
     assert_eq!(peb_struct.image_base_addr, main_base as u32);
@@ -187,12 +317,14 @@ pub fn peb_teb_ldr_structures_test() {
     teb_struct.activation_context_stack_pointer = 0xaabb_ccdd;
     teb_struct.user32_reserved[25] = 0x2525_2525;
     teb_struct.user_reserved[4] = 0x4545_4545;
-    teb_struct.save(emu.maps.get_mem_mut("teb"));
+    teb_struct
+        .save(teb_addr, emu.maps.get_mem_mut("teb"))
+        .unwrap();
     for offset in 0x1034..0x1038 {
         assert_eq!(emu.maps.read_byte(teb_addr + offset), Some(offset as u8));
     }
 
-    let teb_round_trip = structures::TEB::load(teb_addr, &emu.maps);
+    let teb_round_trip = structures::TEB::load(teb_addr, &emu.maps).unwrap();
     assert_eq!(teb_round_trip.process_id, 0x1122_3344);
     assert_eq!(teb_round_trip.thread_id, 0x5566_7788);
     assert_eq!(teb_round_trip.process_environment_block, peb_addr as u32);
@@ -201,7 +333,7 @@ pub fn peb_teb_ldr_structures_test() {
     assert_eq!(teb_round_trip.activation_context_stack_pointer, 0xaabb_ccdd);
     assert_eq!(teb_round_trip.user32_reserved[25], 0x2525_2525);
     assert_eq!(teb_round_trip.user_reserved[4], 0x4545_4545);
-    let teb_map_round_trip = structures::TEB::load_map(teb_addr, emu.maps.get_mem("teb"));
+    let teb_map_round_trip = structures::TEB::load_map(teb_addr, emu.maps.get_mem("teb")).unwrap();
     assert_eq!(teb_map_round_trip.process_id, 0x1122_3344);
     assert_eq!(teb_map_round_trip.user_reserved[4], 0x4545_4545);
     assert_eq!(
@@ -269,7 +401,8 @@ pub fn peb_teb_ldr_structures_test() {
         ldr_entry = structures::LdrDataTableEntry::load(
             ldr_entry.in_load_order_links.flink as u64,
             &emu.maps,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             ldr_entry.in_memory_order_links.flink,
@@ -310,7 +443,7 @@ pub fn peb_teb_ldr_structures_test() {
         if next == first_entry {
             break;
         }
-        ldr_entry = structures::LdrDataTableEntry::load(next, &emu.maps);
+        ldr_entry = structures::LdrDataTableEntry::load(next, &emu.maps).unwrap();
     }
     assert!(
         found_netapi,
@@ -336,7 +469,7 @@ pub fn peb_teb_ldr_structures_test() {
 
     let mut emu = emu64();
     emu.cfg.maps_folder = helpers::fixture_maps64();
-    emu.load_code(&sample!("exe64win_msgbox.bin"));
+    emu.load_code(&sample!("exe64win_msgbox.bin")).unwrap();
 
     let peb = emu.maps.get_mem("peb");
     let peb_addr = peb.get_base();
@@ -361,8 +494,8 @@ pub fn peb_teb_ldr_structures_test() {
     assert!(ldr_addr > 0x1000);
     assert!(emu.maps.is_allocated(ldr_addr));
 
-    let peb_struct = structures::Peb64::load(peb_addr, &emu.maps);
-    let mut teb_struct = structures::TEB64::load(teb_addr, &emu.maps);
+    let peb_struct = structures::Peb64::load(peb_addr, &emu.maps).unwrap();
+    let mut teb_struct = structures::TEB64::load(teb_addr, &emu.maps).unwrap();
 
     let main_base64 = emu.maps.get_mem("exe64win_msgbox.pe").get_base();
     assert_eq!(peb_struct.image_base_addr, main_base64);
@@ -385,9 +518,11 @@ pub fn peb_teb_ldr_structures_test() {
     teb_struct.user_reserved[0] = 0x3333_3333;
     teb_struct.user_reserved[4] = 0x4545_4545;
     teb_struct.wow32_reserved = 0x1122_3344_5566_7788;
-    teb_struct.save(emu.maps.get_mem_mut("teb"));
+    teb_struct
+        .save(teb_addr, emu.maps.get_mem_mut("teb"))
+        .unwrap();
 
-    let teb_round_trip = structures::TEB64::load(teb_addr, &emu.maps);
+    let teb_round_trip = structures::TEB64::load(teb_addr, &emu.maps).unwrap();
     assert_eq!(teb_round_trip.process_id, 0x1122_3344_5566_7788);
     assert_eq!(teb_round_trip.thread_id, 0x8877_6655_4433_2211);
     assert_eq!(teb_round_trip.current_locale, 0x1234);
@@ -401,7 +536,8 @@ pub fn peb_teb_ldr_structures_test() {
     assert_eq!(teb_round_trip.user32_reserved[25], 0x2525_2525);
     assert_eq!(teb_round_trip.user_reserved[0], 0x3333_3333);
     assert_eq!(teb_round_trip.user_reserved[4], 0x4545_4545);
-    let teb_map_round_trip = structures::TEB64::load_map(teb_addr, emu.maps.get_mem("teb"));
+    let teb_map_round_trip =
+        structures::TEB64::load_map(teb_addr, emu.maps.get_mem("teb")).unwrap();
     assert_eq!(teb_map_round_trip.process_id, 0x1122_3344_5566_7788);
     assert_eq!(teb_map_round_trip.user_reserved[4], 0x4545_4545);
     assert_eq!(
@@ -431,10 +567,10 @@ pub fn peb_teb_ldr_structures_test() {
     );
     //assert!(teb_struct.environment_pointer > 0);
 
-    let ldr_struct = structures::PebLdrData64::load(ldr_addr, &emu.maps);
+    let ldr_struct = structures::PebLdrData64::load(ldr_addr, &emu.maps).unwrap();
     let entry_addr = ldr_struct.in_load_order_module_list.flink;
     assert!(entry_addr >= 0x1000);
-    let mut ldr_entry = structures::LdrDataTableEntry64::load(entry_addr, &emu.maps);
+    let mut ldr_entry = structures::LdrDataTableEntry64::load(entry_addr, &emu.maps).unwrap();
 
     //let ntdll_addr = emu.maps.get_mem("ntdll.pe").get_base();
 
@@ -463,7 +599,8 @@ pub fn peb_teb_ldr_structures_test() {
 
     // follow to next flink (ntdll)
     ldr_entry =
-        structures::LdrDataTableEntry64::load(ldr_entry.in_load_order_links.flink, &emu.maps);
+        structures::LdrDataTableEntry64::load(ldr_entry.in_load_order_links.flink, &emu.maps)
+            .unwrap();
 
     assert_eq!(
         ldr_entry.in_memory_order_links.flink,
@@ -478,14 +615,16 @@ pub fn peb_teb_ldr_structures_test() {
     assert_eq!(module, "ntdll.dll");
 
     ldr_entry =
-        structures::LdrDataTableEntry64::load(ldr_entry.in_load_order_links.flink, &emu.maps);
+        structures::LdrDataTableEntry64::load(ldr_entry.in_load_order_links.flink, &emu.maps)
+            .unwrap();
     assert_eq!(
         emu.maps.read_wide_string(ldr_entry.base_dll_name.buffer),
         "kernel32.dll"
     );
 
     ldr_entry =
-        structures::LdrDataTableEntry64::load(ldr_entry.in_load_order_links.flink, &emu.maps);
+        structures::LdrDataTableEntry64::load(ldr_entry.in_load_order_links.flink, &emu.maps)
+            .unwrap();
     assert_eq!(
         emu.maps.read_wide_string(ldr_entry.base_dll_name.buffer),
         "kernelbase.dll"
@@ -514,4 +653,175 @@ pub fn peb_teb_ldr_structures_test() {
     assert!(ntdll_str_ptr > 0);
     let ntdll_str = emu.maps.read_wide_string(ntdll_str_ptr);
     assert_eq!(ntdll_str, "C:\\Windows\\System32\\kernelbase.dll");
+}
+
+fn check_structure<T: Structure>(emu: &mut Emu, source: u64, dest: u64) {
+    let source_map = emu.maps.get_mem("source");
+    let record = T::load(source, &emu.maps).unwrap();
+    let expected = format!("{record:?}");
+    let from_map = T::load_map(source, source_map).unwrap();
+    assert_eq!(format!("{from_map:?}"), expected);
+    assert_eq!(
+        format!("{:?}", T::load_partial(source, &emu.maps)),
+        expected
+    );
+
+    let last = source_map.get_bottom() - 1;
+    assert!(T::load_map(last, source_map).is_err());
+    assert!(T::load(last, &emu.maps).is_err());
+    assert!(T::load(u64::MAX, &emu.maps).is_err());
+    assert!(record.save(u64::MAX, &mut emu.maps).is_err());
+
+    record.save(dest, &mut emu.maps).unwrap();
+    assert_eq!(format!("{:?}", T::load(dest, &emu.maps).unwrap()), expected);
+    let output = emu.maps.get_mem_mut("output");
+    assert!(output.set_permission_range(dest, PAGE_SIZE, Permission::READ));
+    assert!(record.save(dest, output).is_err());
+    assert!(output.set_permission_range(dest, PAGE_SIZE, Permission::READ_WRITE));
+    output.write_byte(dest, 0);
+    record.save(dest, output).unwrap();
+    assert_eq!(
+        format!("{:?}", T::load_map(dest, output).unwrap()),
+        expected
+    );
+}
+
+#[test]
+fn windows_structures_share_the_same_layout_across_memory_backends() {
+    let mut emu = emu64();
+    let source = 0x10000;
+    let dest = source + 2 * PAGE_SIZE;
+    emu.maps
+        .create_map("source", source, PAGE_SIZE, Permission::READ_WRITE)
+        .unwrap();
+    emu.maps
+        .create_map("output", dest, PAGE_SIZE, Permission::READ_WRITE)
+        .unwrap();
+    let pattern: Vec<_> = (0..PAGE_SIZE).map(|i| (i + 1) as u8).collect();
+    assert!(emu.maps.write_bytes(source, &pattern));
+
+    // The records also exercise both NT_TIBs, the x86 UNICODE_STRING and the scope table.
+    check_structure::<structures::TEB>(&mut emu, source, dest);
+    check_structure::<structures::TEB64>(&mut emu, source, dest);
+    check_structure::<structures::Peb>(&mut emu, source, dest);
+    check_structure::<structures::Peb64>(&mut emu, source, dest);
+    check_structure::<structures::ListEntry>(&mut emu, source, dest);
+    check_structure::<structures::ListEntry64>(&mut emu, source, dest);
+    check_structure::<structures::PebLdrData>(&mut emu, source, dest);
+    check_structure::<structures::PebLdrData64>(&mut emu, source, dest);
+    check_structure::<structures::LdrDataTableEntry>(&mut emu, source, dest);
+    check_structure::<structures::LdrDataTableEntry64>(&mut emu, source, dest);
+    check_structure::<structures::RtlUserProcessParameters32>(&mut emu, source, dest);
+    check_structure::<structures::RtlUserProcessParameters64>(&mut emu, source, dest);
+    check_structure::<structures::UnicodeString64>(&mut emu, source, dest);
+    check_structure::<structures::ExceptionPointers<u32>>(&mut emu, source, dest);
+    check_structure::<structures::ExceptionPointers<u64>>(&mut emu, source, dest);
+    check_structure::<structures::MemoryBasicInformation32>(&mut emu, source, dest);
+    check_structure::<structures::MemoryBasicInformation64>(&mut emu, source, dest);
+    check_structure::<structures::SystemTime>(&mut emu, source, dest);
+    check_structure::<structures::SystemInfo<u32>>(&mut emu, source, dest);
+    check_structure::<structures::SystemInfo<u64>>(&mut emu, source, dest);
+    check_structure::<structures::Hostent<u32>>(&mut emu, source, dest);
+    check_structure::<structures::Hostent<u64>>(&mut emu, source, dest);
+    check_structure::<structures::FileStandardInformation>(&mut emu, source, dest);
+    check_structure::<structures::VS_VERSIONINFO>(&mut emu, source, dest);
+    check_structure::<structures::CpInfo>(&mut emu, source, dest);
+    check_structure::<ImageExportDirectory>(&mut emu, source, dest);
+    check_structure::<structures::CppEhRecord>(&mut emu, source, dest);
+    check_structure::<structures::Eh3ExceptionRegistration>(&mut emu, source, dest);
+}
+
+#[test]
+fn partial_reads_distinguish_zero_missing_and_later_fields() {
+    let mut emu = emu64();
+    let base = 0x10000;
+    let map = emu
+        .maps
+        .create_map("teb", base, PAGE_SIZE, Permission::READ_WRITE)
+        .unwrap();
+    let stack = base + structures::TEB64::NT_TIB_STACK_BASE_OFFSET;
+    let reserved = base + structures::TEB64::USER32_RESERVED_OFFSET;
+    map.write_qword(base + structures::TEB64::NT_TIB_STACK_LIMIT_OFFSET, 42);
+    map.write_dword(reserved + size_of::<u32>() as u64, 17);
+    assert!(map.set_permission_range(stack, 1, Permission::WRITE));
+    assert!(map.set_permission_range(reserved, 1, Permission::WRITE));
+
+    let error = structures::TEB64::load_map(base, map).unwrap_err();
+    assert!(error.message.contains("stack_base"));
+    assert!(error.message.contains(&format!("{stack:#x}")));
+    assert!(structures::TEB64::load(base, &emu.maps).is_err());
+    let partial = format!("{:?}", structures::TEB64::load_partial(base, &emu.maps));
+    assert!(partial.contains("exception_list: 0, stack_base: <unreadable>, stack_limit: 42"));
+    assert!(partial.contains("user32_reserved: [<unreadable>, 17,"));
+    let overflow = format!(
+        "{:?}",
+        structures::ListEntry::load_partial(u64::MAX, &emu.maps)
+    );
+    assert!(overflow.contains("flink: <unreadable>, blink: <unreadable>"));
+}
+
+#[test]
+fn structure_access_can_cross_adjacent_maps_and_preserves_padding() {
+    let mut emu = emu32();
+    let base = 0x10000;
+    let split = 2;
+    emu.maps
+        .create_map("start", base, split, Permission::READ_WRITE)
+        .unwrap();
+    emu.maps
+        .create_map("end", base + split, PAGE_SIZE, Permission::READ_WRITE)
+        .unwrap();
+    let info = structures::CpInfo::new();
+    let last = base + structures::CpInfo::size() as u64 - 1;
+    assert!(emu.maps.write_byte(last, 0xcc));
+    info.save(base, &mut emu.maps).unwrap();
+    let loaded = structures::CpInfo::load(base, &emu.maps).unwrap();
+    assert_eq!(loaded.max_char_size, info.max_char_size);
+    assert_eq!(loaded.default_char, info.default_char);
+    assert_eq!(emu.maps.read_byte(last), Some(0xcc));
+    assert!(structures::CpInfo::load_map(base, emu.maps.get_mem("start")).is_err());
+}
+
+#[test]
+fn list_save_checks_both_links_before_writing() {
+    let mut emu = emu32();
+    let base = 0x10000;
+    let width = size_of::<u32>() as u64;
+    let next = base + width;
+    emu.maps
+        .create_map("first", base, width, Permission::READ_WRITE)
+        .unwrap();
+    emu.maps
+        .create_map("second", next, width, Permission::READ)
+        .unwrap();
+    let entry = structures::ListEntry {
+        flink: 12,
+        blink: 34,
+    };
+    let error = entry.save(base, &mut emu.maps).unwrap_err();
+    assert!(error.message.contains("blink"));
+    assert_eq!(emu.maps.read_dword(base), Some(0));
+    assert_eq!(emu.maps.read_dword(next), Some(0));
+}
+
+#[test]
+fn version_header_rejects_an_unwritable_value_before_writing_the_key() {
+    let mut emu = emu32();
+    let base = 0x10000;
+    let version = structures::VS_VERSIONINFO::new();
+    let size = structures::VS_VERSIONINFO::size() as u64;
+    let split = offset_of!(structures::VS_VERSIONINFO, value) as u64;
+    emu.maps
+        .create_map("start", base, split, Permission::READ_WRITE)
+        .unwrap();
+    emu.maps
+        .create_map("end", base + split, size - split, Permission::READ)
+        .unwrap();
+    assert!(version.save(base, &mut emu.maps).is_err());
+    assert!(
+        emu.maps
+            .read_bytes(base, split as usize)
+            .iter()
+            .all(|byte| *byte == 0)
+    );
 }

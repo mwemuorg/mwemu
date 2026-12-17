@@ -2,7 +2,6 @@
 #![allow(non_snake_case)]
 #![allow(dead_code)]
 #![allow(unused_variables)]
-#![allow(unused_must_use)]
 #![allow(clippy::assertions_on_constants)]
 // NOTE: `neg_cmp_op_on_partial_ord` is kept deliberately — in the float
 // compare handlers (cmpss/cmpsd/cmpps/cmppd/avx) `!(a < b)` is NOT the same

@@ -1,10 +1,11 @@
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::{env, fs, io, thread};
+
 use minidump::format::MINIDUMP_STREAM_TYPE;
 use minidump::{Minidump, MinidumpModuleList, Module};
 use rs_header::pe::pe32::PE32;
 use rs_header::pe::pe64::PE64;
-use std::io::{self, ErrorKind};
-use std::path::PathBuf;
-use std::{env, fs, thread};
 use tempfile::TempDir;
 
 use crate::api::windows::policy::ApiMode;
@@ -27,7 +28,7 @@ fn write_tmp(name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 #[test]
-fn test_x86_64_native_serialization_roundtrip() {
+fn x86_64_native_serialization_roundtrip() {
     let handle = thread::Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
@@ -62,7 +63,7 @@ fn test_x86_64_native_serialization_roundtrip() {
 }
 
 #[test]
-fn test_emu_config_preserved() {
+fn emu_config_preserved() {
     let mut emu = emu64();
 
     emu.cfg.verbose = 3;
@@ -74,7 +75,7 @@ fn test_emu_config_preserved() {
 }
 
 #[test]
-fn test_emu_registers_basic() {
+fn emu_registers_basic() {
     let mut emu = emu64();
 
     // Set up some state
@@ -89,7 +90,7 @@ fn test_emu_registers_basic() {
 }
 
 #[test]
-fn test_emu_32bit_registers() {
+fn emu_32bit_registers() {
     let mut emu = emu32();
 
     emu.regs_mut().set_eax(0x12345678);
@@ -100,7 +101,7 @@ fn test_emu_32bit_registers() {
 }
 
 #[test]
-fn test_x64_minidump_roundtrip() {
+fn x64_minidump_roundtrip() {
     let temp_dir = TempDir::new().unwrap();
     let dump_path = temp_dir.path().join("sample64.dmp");
 
@@ -157,7 +158,7 @@ fn test_x64_minidump_roundtrip() {
 }
 
 #[test]
-fn test_x86_minidump_roundtrip() {
+fn x86_minidump_roundtrip() {
     let temp_dir = TempDir::new().unwrap();
     let dump_path = temp_dir.path().join("sample32.dmp");
 
@@ -201,7 +202,7 @@ fn test_x86_minidump_roundtrip() {
 }
 
 #[test]
-fn test_aarch64_minidump_roundtrip() {
+fn aarch64_minidump_roundtrip() {
     let temp_dir = TempDir::new().unwrap();
     let dump_path = temp_dir.path().join("sample_aarch64.dmp");
 
@@ -256,7 +257,7 @@ fn test_aarch64_minidump_roundtrip() {
 }
 
 #[test]
-fn test_aarch64_native_serialization_fixture_roundtrip() {
+fn aarch64_native_serialization_fixture_roundtrip() {
     let handle = thread::Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
@@ -268,7 +269,7 @@ fn test_aarch64_native_serialization_fixture_roundtrip() {
             );
 
             let mut emu = emu_aarch64();
-            emu.load_code(path.to_str().unwrap());
+            emu.load_code(path.to_str().unwrap()).unwrap();
 
             emu.step();
             emu.step();
@@ -287,7 +288,7 @@ fn test_aarch64_native_serialization_fixture_roundtrip() {
 }
 
 #[test]
-fn test_aarch64_minidump_fixture_roundtrip() {
+fn aarch64_minidump_fixture_roundtrip() {
     let handle = thread::Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
@@ -301,7 +302,7 @@ fn test_aarch64_minidump_fixture_roundtrip() {
             let dump_path = temp_dir.path().join("elf64_aarch64_add.dmp");
 
             let mut emu = emu_aarch64();
-            emu.load_code(sample_path.to_str().unwrap());
+            emu.load_code(sample_path.to_str().unwrap()).unwrap();
 
             emu.step();
             emu.step();
@@ -383,15 +384,16 @@ fn native_snapshot_resumes_the_random_stream() {
 
 #[test]
 fn unstable_snapshot_identifies_its_layout_and_restores_fls_callbacks() {
-    let mut emu = emu64();
-    let callback = 0x1_0000_1000;
-    emu.windows_fls_slots = vec![None, Some(0), None, Some(callback)];
-    *emu.fls_mut() = vec![0, 11, 0, 33];
-    let bytes = Serialization::serialize(&emu).expect("serialize test snapshot");
-    assert!(bytes.starts_with(b"MWEMU\0UNSTABLE\0"));
-    let restored = Serialization::deserialize(&bytes).expect("restore test snapshot");
-    assert_eq!(restored.windows_fls_slots, emu.windows_fls_slots);
-    assert_eq!(restored.fls(), emu.fls());
+    for mut emu in [emu64(), emu_aarch64()] {
+        let callback = 0x1_0000_1000;
+        emu.windows_fls_slots = vec![None, Some(0), None, Some(callback)];
+        *emu.fls_mut() = vec![0, 11, 0, 33];
+        let bytes = Serialization::serialize(&emu).expect("serialize test snapshot");
+        assert!(bytes.starts_with(b"MWEMU\0UNSTABLE\0"));
+        let restored = Serialization::deserialize(&bytes).expect("restore test snapshot");
+        assert_eq!(restored.windows_fls_slots, emu.windows_fls_slots);
+        assert_eq!(restored.fls(), emu.fls());
+    }
 }
 
 #[test]

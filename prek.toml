@@ -1,0 +1,44 @@
+#:schema https://www.schemastore.org/prek.json
+# pymwemu requires Python 3.10 or later. PyO3 0.26 supports CPython through 3.14.
+[default_language_version]
+python = ">=3.10, <3.15"
+
+# Run workspace checks once per commit. Keep Cargo invocations sequential.
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "rust-modules"
+name = "Check formatting and Rust modules across the workspace"
+language = "python"
+entry = "python scripts/check_rust_modules.py"
+files = '\.rs$|(^|/)(Cargo\.(toml|lock)|\.gitignore|\.?rustfmt\.toml)$|^(\.cargo/config|rust-toolchain|prek)\.toml$|^scripts/(check_rust_modules|windows_modules)\.py$'
+pass_filenames = false
+priority = 0
+
+[[repos.hooks]]
+id = "script-tests"
+name = "Test repository checks and the offline asset installer"
+language = "python"
+entry = "python -m unittest discover -s scripts -p test_*.py"
+files = '^scripts/.*\.py$|^(clippy|prek)\.toml$'
+pass_filenames = false
+priority = 0
+
+[[repos.hooks]]
+id = "clippy"
+name = "Run Clippy on all workspace targets"
+language = "python"
+entry = "cargo clippy-all -- -D warnings"
+files = '\.rs$|(^|/)Cargo\.(toml|lock)$|^(\.cargo/config|rust-toolchain|prek|clippy)\.toml$'
+pass_filenames = false
+priority = 1
+
+[[repos.hooks]]
+id = "panics"
+name = "Check production panic paths across the workspace"
+language = "python"
+entry = "python scripts/check_panics.py"
+files = '\.rs$|(^|/)Cargo\.(toml|lock)$|^(\.cargo/config|rust-toolchain|prek|clippy)\.toml$|^scripts/check_panics\.py$'
+pass_filenames = false
+priority = 2

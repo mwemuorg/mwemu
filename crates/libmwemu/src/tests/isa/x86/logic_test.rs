@@ -1,6 +1,6 @@
+use crate::emu64;
 use crate::engine::logic;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
 // logic tests

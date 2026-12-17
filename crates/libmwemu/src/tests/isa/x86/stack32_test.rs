@@ -1,10 +1,10 @@
+use crate::emu32;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 #[cfg(feature = "asset-tests")]
 use crate::tests::helpers;
 use crate::windows::constants::memory::PAGE_GUARD;
 use crate::windows::structures::TEB;
-use crate::*;
 
 #[cfg(feature = "asset-tests")]
 #[test]

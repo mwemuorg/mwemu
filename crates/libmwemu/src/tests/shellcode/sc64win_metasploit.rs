@@ -1,4 +1,5 @@
-use crate::{tests::helpers, *};
+use crate::emu64;
+use crate::tests::helpers;
 
 #[test]
 // this tests a windows 64bits shellcode, and pointing o sockaddr structure.
@@ -10,15 +11,15 @@ pub fn sc64win_metasploit() {
     emu.cfg.maps_folder = helpers::fixture_maps64();
 
     let sample = sample!("sc64win_metasploit.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
     //emu.set_verbose(3);
-    emu.run(Some(0x3c00c8));
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
     emu.step();
-    emu.run(Some(0x3c00c8));
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
     emu.step();
-    emu.run(Some(0x3c00c8));
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
     emu.step();
-    emu.run(Some(0x3c00c8));
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
     //emu.spawn_console();
 
     let stack = emu.regs().rsp;

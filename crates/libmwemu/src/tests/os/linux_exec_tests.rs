@@ -1,27 +1,28 @@
+use std::collections::BTreeMap;
+
+use byteorder::{LE, WriteBytesExt};
+use goblin::elf::dynamic::{DT_NULL, DT_REL, DT_RELENT, DT_RELSZ};
+use goblin::elf::header::{EM_386, ET_DYN, ET_EXEC};
+use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD};
+use goblin::elf::reloc::R_386_RELATIVE;
+
 use super::linux_syscall::*;
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::syscall::linux::constants::elf::*;
+use crate::syscall::linux::constants::errors::*;
+use crate::syscall::linux::constants::io::*;
 use crate::syscall::linux::constants::syscalls::*;
-use crate::syscall::linux::constants::{errors::*, io::*};
 
 #[test]
 fn i386_exec_starts_the_guest_interpreter_with_the_main_program_auxv() {
-    use goblin::elf::header::{ET_DYN, ET_EXEC};
     for kind in [ET_EXEC, ET_DYN] {
         check_i386_interpreter_handoff(kind);
     }
 }
 
 fn check_i386_interpreter_handoff(kind: u16) {
-    use crate::syscall::linux::constants::elf::*;
-    use byteorder::{LittleEndian as LE, WriteBytesExt};
-    use goblin::elf::dynamic::{DT_NULL, DT_REL, DT_RELENT, DT_RELSZ};
-    use goblin::elf::header::{EM_386, ET_DYN, ET_EXEC};
-    use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD};
-    use goblin::elf::reloc::R_386_RELATIVE;
-    use std::collections::BTreeMap;
-
     const MAIN_BASE: u32 = 0x0804_8000;
     const PIE_ALIGNMENT: u32 = 0x20000;
     const ENTRY_OFFSET: u32 = 0x100;

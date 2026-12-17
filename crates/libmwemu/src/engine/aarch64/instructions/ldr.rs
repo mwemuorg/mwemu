@@ -7,7 +7,7 @@ pub fn execute(emu: &mut Emu, ins: &Instruction) -> bool {
     // SIMD LDR: ldr q0, [addr] / ldr d0, [addr] / ldr s0, [addr]
     if let Operand::SIMDRegister(sz, rd) = ins.operands[0] {
         let (addr, wb) = resolve_mem_addr(emu, &ins.operands[1]);
-        let reg_bytes: usize = match sz {
+        let reg_bytes: u64 = match sz {
             SIMDSizeCode::Q => 16,
             SIMDSizeCode::D => 8,
             SIMDSizeCode::S => 4,
@@ -15,11 +15,10 @@ pub fn execute(emu: &mut Emu, ins: &Instruction) -> bool {
             SIMDSizeCode::B => 1,
         };
         guard_mem(emu, addr, reg_bytes as u32, false);
-        let mut raw = [0u8; 16];
-        for (i, byte) in raw.iter_mut().enumerate().take(reg_bytes) {
-            *byte = emu.maps.read_byte(addr + i as u64).unwrap_or(0);
-        }
-        emu.regs_aarch64_mut().v[rd as usize] = u128::from_le_bytes(raw);
+        let Some(value) = read_lane(emu, addr, reg_bytes) else {
+            return false;
+        };
+        emu.regs_aarch64_mut().v[rd as usize] = value;
         do_writeback(emu, wb);
         return true;
     }

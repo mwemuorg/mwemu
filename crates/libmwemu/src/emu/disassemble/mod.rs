@@ -1,14 +1,14 @@
+use iced_x86::{Decoder, DecoderOptions, Instruction};
+
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::engine::aarch64::decode_instruction;
-use iced_x86::{Decoder, DecoderOptions, Instruction};
-// about 10 mb should be on l3 cache
-// 8192 cache lines,
-// 64 instructions for each one,
-// 40 for the struct (I think we can make it smaller)
+use crate::maps::virtual_memory::{PAGE_SIZE, page_base};
+
+pub use crate::maps::virtual_memory::page_base as LPF_OF;
+
 const INSTRUCTION_ARRAY_SIZE: usize = 8192 * 64;
 
-// we want the cache size to be store in L1 cache or L2 cache which is lower than 40kb
 // One line of MAX_CACHE_PER_LINE entries per page slot (NUM_LINES is a power of 2).
 const NUM_LINES: usize = 2048;
 const MAX_CACHE_PER_LINE: usize = 32;
@@ -18,11 +18,6 @@ const CACHE_SIZE: usize = NUM_LINES * MAX_CACHE_PER_LINE;
 pub const INVALID_LPF_ADDR: u64 = u64::MAX;
 pub const INVALID_KEY: usize = usize::MAX;
 pub const INVALID_LEN: usize = usize::MAX;
-
-pub fn LPF_OF(addr: u64) -> u64 {
-    // Implementation of LPF_OF macro/function
-    addr & 0xfffffffffffff000
-}
 
 #[derive(Clone)]
 struct CachedInstruction {
@@ -118,7 +113,7 @@ impl<T: Copy + Default> InstructionCache<T> {
     /// in 0xffe1..0xffff).
     #[inline(always)]
     pub fn get_index_of(&self, lpf: u64, len: u64) -> usize {
-        ((lpf.wrapping_add(len) >> 12) as usize & (NUM_LINES - 1)) * MAX_CACHE_PER_LINE
+        ((lpf.wrapping_add(len) / PAGE_SIZE) as usize & (NUM_LINES - 1)) * MAX_CACHE_PER_LINE
     }
 
     /// Drop every lookup entry whose block may contain a byte of
@@ -131,9 +126,9 @@ impl<T: Copy + Default> InstructionCache<T> {
             return;
         }
         let end = addr.saturating_add(len); // exclusive
-        let first = crate::maps::tlb::LPF_OF(addr.saturating_sub(block_len.saturating_sub(1)));
-        let last = crate::maps::tlb::LPF_OF(end.saturating_sub(1).max(addr));
-        if (last - first) >> 12 >= NUM_LINES as u64 {
+        let first = page_base(addr.saturating_sub(block_len.saturating_sub(1)));
+        let last = page_base(end.saturating_sub(1).max(addr));
+        if (last - first) / PAGE_SIZE >= NUM_LINES as u64 {
             self.invalidate_all();
             return;
         }
@@ -144,7 +139,7 @@ impl<T: Copy + Default> InstructionCache<T> {
             if page >= last {
                 break;
             }
-            page += 0x1000;
+            page += PAGE_SIZE;
         }
     }
 
@@ -170,7 +165,7 @@ impl<T: Copy + Default> InstructionCache<T> {
         if self.cache_entries.is_empty() {
             return false;
         }
-        let lpf = crate::maps::tlb::LPF_OF(addr);
+        let lpf = page_base(addr);
         let idx = self.get_index_of(lpf, len);
 
         // do a linear probing for each cache line
@@ -231,7 +226,7 @@ impl<T: Copy + Default> InstructionCache<T> {
     /// Used by the aarch64 path which decodes one instruction at a time.
     pub fn insert_single(&mut self, addr: u64, instruction: T) {
         self.ensure_allocated();
-        let lpf = crate::maps::tlb::LPF_OF(addr);
+        let lpf = page_base(addr);
         let idx = self.get_index_of(lpf, 0);
 
         let slot = self.next_instruction_slot;
@@ -279,7 +274,7 @@ impl InstructionCache<DecodedInstruction> {
         rip_addr: u64,
     ) {
         self.ensure_allocated();
-        let lpf = crate::maps::tlb::LPF_OF(rip_addr);
+        let lpf = page_base(rip_addr);
         let idx = self.get_index_of(lpf, 0);
         let slot = self.next_instruction_slot;
         let mut count: usize = 0;
@@ -325,7 +320,7 @@ impl InstructionCache<DecodedInstruction> {
     /// slice and insert them as `DecodedInstruction::AArch64(_)`.
     pub fn insert_aarch64_from_block(&mut self, block: &[u8], pc_addr: u64) {
         self.ensure_allocated();
-        let lpf = crate::maps::tlb::LPF_OF(pc_addr);
+        let lpf = page_base(pc_addr);
         let idx = self.get_index_of(lpf, 0);
         let slot = self.next_instruction_slot;
         let mut count: usize = 0;
@@ -385,6 +380,10 @@ impl InstructionCache<DecodedInstruction> {
     /// local. Avoids the intermediate `DecodedInstruction` value the
     /// generic `decode_out` returns.
     #[inline(always)]
+    #[expect(
+        clippy::unreachable,
+        reason = "The instruction cache and decoder must use the same ISA"
+    )]
     pub fn decode_out_x86_into(&mut self, out: &mut iced_x86::Instruction) {
         let index = self.current_instruction_slot + self.current_decode_idx;
         match self.instructions[index] {
@@ -404,6 +403,10 @@ impl InstructionCache<DecodedInstruction> {
     /// the hot AArch64 execution loop, which owns a reusable
     /// `yaxpeax_arm::armv8::a64::Instruction` local.
     #[inline(always)]
+    #[expect(
+        clippy::unreachable,
+        reason = "The instruction cache and decoder must use the same ISA"
+    )]
     pub fn decode_out_aarch64_into(&mut self, out: &mut yaxpeax_arm::armv8::a64::Instruction) {
         let index = self.current_instruction_slot + self.current_decode_idx;
         match self.instructions[index] {

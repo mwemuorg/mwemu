@@ -74,11 +74,9 @@ pub enum ArchThreadState {
         fpu: FPU,
         seh: u64,
         veh: Vec<u64>,
-        uef: u64,
         eh_ctx: u64,
         tls32: Vec<u32>,
         tls64: Vec<u64>,
-        fls: Vec<u64>,
         fs: BTreeMap<u64, u64>,
         call_stack: Vec<(u64, u64)>,
         /// Lazily-allocated trace snapshot. `None` until first capture.
@@ -91,10 +89,18 @@ pub enum ArchThreadState {
     },
 }
 
+#[expect(
+    clippy::unreachable,
+    reason = "Trace accessors require a thread of the named ISA"
+)]
 impl ArchThreadState {
     /// Return a mutable reference to the lazily-allocated x86 trace
     /// snapshot. Always `Some` at runtime; panics on aarch64.
     #[inline]
+    #[allow(
+        clippy::expect_used,
+        reason = "Each thread constructor installs the trace snapshot for its ISA"
+    )]
     pub fn x86_trace_mut(&mut self) -> &mut X86TraceSnapshot {
         let ArchThreadState::X86 { x86_trace, .. } = self else {
             unreachable!("x86_trace_mut called on aarch64 thread");
@@ -107,6 +113,10 @@ impl ArchThreadState {
     /// Return an immutable reference to the x86 trace snapshot.
     /// Always `Some` at runtime; panics on aarch64.
     #[inline]
+    #[allow(
+        clippy::expect_used,
+        reason = "Each thread constructor installs the trace snapshot for its ISA"
+    )]
     pub fn x86_trace_ref(&self) -> &X86TraceSnapshot {
         let ArchThreadState::X86 { x86_trace, .. } = self else {
             unreachable!("x86_trace_ref called on aarch64 thread");
@@ -118,6 +128,10 @@ impl ArchThreadState {
 
     /// Return a mutable reference to the aarch64 trace snapshot.
     #[inline]
+    #[allow(
+        clippy::expect_used,
+        reason = "Each thread constructor installs the trace snapshot for its ISA"
+    )]
     pub fn aarch64_trace_mut(&mut self) -> &mut AArch64TraceSnapshot {
         let ArchThreadState::AArch64 { aarch64_trace, .. } = self else {
             unreachable!("aarch64_trace_mut called on x86 thread");
@@ -129,6 +143,10 @@ impl ArchThreadState {
 
     /// Return an immutable reference to the aarch64 trace snapshot.
     #[inline]
+    #[allow(
+        clippy::expect_used,
+        reason = "Each thread constructor installs the trace snapshot for its ISA"
+    )]
     pub fn aarch64_trace_ref(&self) -> &AArch64TraceSnapshot {
         let ArchThreadState::AArch64 { aarch64_trace, .. } = self else {
             unreachable!("aarch64_trace_ref called on x86 thread");
@@ -157,9 +175,12 @@ pub struct WindowsThreadState {
     pub(crate) apcs: VecDeque<UserApc>,
     pub(crate) deliver_apcs: bool,
     pub msvcrt: CrtThreadState,
+    pub(crate) fls: Vec<u64>,
     pub ucrt: CrtThreadState,
     pub suspend_count: u32,
     pub last_error: u32,
+    /// The primary thread holds the process-wide top-level exception filter.
+    pub(crate) top_level_filter: u64,
     pub teb: u64,
 }
 
@@ -208,11 +229,9 @@ impl ThreadContext {
                 fpu: FPU::new(),
                 seh: 0,
                 veh: Vec::new(),
-                uef: 0,
                 eh_ctx: 0,
                 tls32: Vec::new(),
                 tls64: Vec::new(),
-                fls: Vec::new(),
                 fs: BTreeMap::new(),
                 call_stack: Vec::with_capacity(10000),
                 x86_trace: Some(Box::new(X86TraceSnapshot::new())),
@@ -262,6 +281,10 @@ impl ThreadContext {
 }
 
 // Convenience accessors on ThreadContext for x86 fields
+#[expect(
+    clippy::unreachable,
+    reason = "Typed register access requires a thread of the named ISA"
+)]
 impl ThreadContext {
     #[inline]
     pub fn x86(&self) -> (&Regs64, &Flags, &Eflags, &FPU) {
@@ -289,7 +312,7 @@ impl ThreadContext {
     pub fn regs_x86_mut(&mut self) -> &mut Regs64 {
         match &mut self.arch {
             ArchThreadState::X86 { regs, .. } => regs,
-            _ => unreachable!("regs_x86_mut called on x86 thread"),
+            _ => unreachable!("regs_x86_mut called on aarch64 thread"),
         }
     }
 

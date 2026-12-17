@@ -10,10 +10,12 @@
 //! - `MWEMU_PERF_INSTRUCTION_BUDGET` — default `10_000_000`
 //! - `MWEMU_PERF_MIN_IPS` — minimum emulated instructions per second (wall clock); default `800_000.0`
 
-use crate::tests::helpers;
-use crate::*;
-
 use std::time::{Duration, Instant};
+
+#[cfg(not(debug_assertions))]
+use crate::emu32;
+use crate::emu64;
+use crate::tests::helpers;
 
 /// Default work units: large enough to average out noise, small enough for CI (~seconds on a fast box).
 const DEFAULT_INSTRUCTION_BUDGET: u64 = 10_000_000;

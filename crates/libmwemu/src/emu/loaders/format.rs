@@ -2,9 +2,34 @@
 
 use std::path::Path;
 
+use goblin::elf::dynamic::DF_1_PIE;
+use goblin::elf::header::ET_DYN;
+
+use crate::api::unix::HOOK_STRIDE;
 use crate::emu::{Emu, PeLoadOptions};
 use crate::err::MwemuError;
+use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::windows::constants::memory::CFG_DEFAULT_BASE;
+
+impl Emu {
+    /// Each imported function gets a distinct address, intercepted before decoding.
+    pub(super) fn map_unix_hooks<'a>(
+        &mut self,
+        map: &str,
+        symbols: impl Iterator<Item = &'a str> + Clone,
+    ) -> Result<impl Iterator<Item = (&'a str, u64)>, MwemuError> {
+        let size = (symbols.clone().count() as u64 * HOOK_STRIDE).next_multiple_of(PAGE_SIZE);
+        let base = self.maps.map_lib(map, size, Permission::READ_EXECUTE);
+        self.check_guest_memory_limit()?;
+        if base == 0 {
+            return Err(MwemuError::new(&format!("cannot map {map}")));
+        }
+        Ok(symbols
+            .enumerate()
+            .map(move |(index, name)| (name, base + index as u64 * HOOK_STRIDE)))
+    }
+}
 
 /// What a format loader is given: the bytes read from disk and the path they
 /// came from.
@@ -29,7 +54,6 @@ pub(crate) trait FormatLoader {
 /// A static PIE relocates its image in guest startup code. A shared library
 /// without an interpreter instead needs its loader to apply the relocations.
 pub(super) fn self_relocating_pie(elf: &goblin::elf::Elf<'_>) -> bool {
-    use goblin::elf::{dynamic::DF_1_PIE, header::ET_DYN};
     elf.header.e_type == ET_DYN
         && elf.entry != 0
         && elf.interpreter.is_none()
@@ -59,24 +83,13 @@ pub(crate) fn enter_kernel_init(emu: &mut Emu) {
     }
 }
 
-/// Point `cfg.maps_folder` at the system-DLL folder of `platform`/`arch`.
-///
-/// The CLI picks a folder before it knows what the input is, so an already
-/// chosen folder is kept — except for macOS, where `replace_windows` also
-/// swaps out a folder that still points at the Windows DLLs.
-pub(crate) fn set_maps_folder(emu: &mut Emu, platform: &str, arch: &str, replace_windows: bool) {
-    let current = emu.cfg.maps_folder.as_str();
-    let replace = if replace_windows {
-        current.is_empty() || current.contains("windows")
-    } else {
-        current.is_empty()
-    };
-    if !replace {
+pub(super) fn set_windows_maps_folder(emu: &mut Emu, arch: &str) {
+    if !emu.cfg.maps_folder.is_empty() {
         return;
     }
     for candidate in [
-        format!("maps/{platform}/{arch}"),
-        format!("../../maps/{platform}/{arch}"),
+        format!("maps/windows/{arch}"),
+        format!("../../maps/windows/{arch}"),
     ] {
         if Path::new(&candidate).exists() {
             emu.cfg.maps_folder = format!("{candidate}/");

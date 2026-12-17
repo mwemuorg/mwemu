@@ -1,4 +1,4 @@
-use std::convert::TryInto;
+use std::str::from_utf8;
 
 use gdbstub::target::ext::base::single_register_access::{
     SingleRegisterAccess, SingleRegisterAccessOps,
@@ -212,7 +212,7 @@ impl TargetDescriptionXmlOverride for MwemuTarget32<'_> {
         length: usize,
         buf: &mut [u8],
     ) -> TargetResult<usize, Self> {
-        let annex_str = std::str::from_utf8(annex).map_err(|_| TargetError::NonFatal)?;
+        let annex_str = from_utf8(annex).map_err(|_| TargetError::NonFatal)?;
         let xml = target_xml::x86::get_xml(annex_str).ok_or(TargetError::NonFatal)?;
         Ok(copy_range(xml.as_bytes(), offset, length, buf))
     }

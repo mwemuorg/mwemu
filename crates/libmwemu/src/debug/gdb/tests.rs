@@ -1,19 +1,23 @@
+use std::error::Error;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::thread;
 use std::time::Duration;
+
+use gdbstub::target::ext::base::singlethread::SingleThreadBase;
 
 use super::GdbServer;
 use super::target::MwemuTarget64;
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use gdbstub::target::ext::base::singlethread::SingleThreadBase;
+use crate::{emu_aarch64, emu32, emu64};
 
-fn emulator(arch: Arch) -> Result<Emu, Box<dyn std::error::Error>> {
+fn emulator(arch: Arch) -> Result<Emu, Box<dyn Error>> {
     let mut emu = match arch {
-        Arch::X86 => crate::emu32(),
-        Arch::X86_64 => crate::emu64(),
-        Arch::Aarch64 => crate::emu_aarch64(),
+        Arch::X86 => emu32(),
+        Arch::X86_64 => emu64(),
+        Arch::Aarch64 => emu_aarch64(),
     };
     for (name, address, size) in [
         ("first", 0x1000, 4),
@@ -84,12 +88,11 @@ fn request(stream: &mut TcpStream, payload: &str) -> io::Result<String> {
 }
 
 #[test]
-fn remote_memory_and_registers_are_live_on_all_architectures()
--> Result<(), Box<dyn std::error::Error>> {
+fn remote_memory_and_registers_are_live_on_all_architectures() -> Result<(), Box<dyn Error>> {
     for arch in [Arch::X86, Arch::X86_64, Arch::Aarch64] {
         let mut emu = emulator(arch)?;
         let (mut client, server) = connection_pair()?;
-        let peer = std::thread::spawn(move || -> io::Result<()> {
+        let peer = thread::spawn(move || -> io::Result<()> {
             assert_eq!(request(&mut client, "m1002,4")?, "03040506");
             assert_eq!(request(&mut client, "M1002,4:aabbccdd")?, "OK");
             assert_eq!(request(&mut client, "m1000,8")?, "0102aabbccdd0708");
@@ -130,8 +133,7 @@ fn remote_memory_and_registers_are_live_on_all_architectures()
 }
 
 #[test]
-fn remote_memory_rejects_overflow_and_preserves_permissions()
--> Result<(), Box<dyn std::error::Error>> {
+fn remote_memory_rejects_overflow_and_preserves_permissions() -> Result<(), Box<dyn Error>> {
     let mut emu = emulator(Arch::X86_64)?;
     let mut data = [0xaa; 4];
     assert!(
@@ -167,133 +169,30 @@ fn remote_memory_rejects_overflow_and_preserves_permissions()
     Ok(())
 }
 
-#[test]
-fn driver_text_section_fully_readable_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
-    let driver = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../drivers/windows/tlm/tlm.sys"
-    );
-    if !std::path::Path::new(driver).exists() {
-        eprintln!("skipping: {driver} not found");
-        return Ok(());
-    }
-    let mut emu = crate::emu64();
-    emu.load_sys_driver(driver)?;
-    let text = emu
-        .kernel
-        .as_ref()
-        .and_then(|k| k.module.sections.iter().find(|s| s.perm.execute))
-        .expect(".text section");
-    let addr = text.addr;
-    let size = text.size as usize;
-    assert!(size > 0, ".text has no bytes");
-
+#[cfg(feature = "host-tests")]
+pub fn read_memory(
+    emu: &mut Emu,
+    regions: &[(u64, usize)],
+) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
     let (mut client, server) = connection_pair()?;
-    let peer = std::thread::spawn(move || -> io::Result<(usize, usize)> {
-        let resp = request(&mut client, &format!("m{addr:x},{size:x}"))?;
-        let got = resp.len() / 2;
-        let _ = request(&mut client, "D");
-        Ok((got, size))
+    let regions = regions.to_vec();
+    let peer = thread::spawn(move || -> io::Result<_> {
+        let mut replies = Vec::new();
+        for (addr, size) in regions {
+            let response = request(&mut client, &format!("m{addr:x},{size:x}"))?;
+            replies.push(hex::decode(response).map_err(io::Error::other)?);
+        }
+        request(&mut client, "D")?;
+        Ok(replies)
     });
-    GdbServer::new(0, Arch::X86_64).serve_connection(&mut emu, server)?;
-    let (got, expected) = peer
+    GdbServer::new(0, emu.cfg.arch).serve_connection(emu, server)?;
+    Ok(peer
         .join()
-        .map_err(|_| io::Error::other("client panicked"))??;
-    assert_eq!(
-        got, expected,
-        ".text: read {got} bytes but expected {expected}"
-    );
-    eprintln!(
-        "driver .text @ 0x{addr:x}: {got}/{expected} bytes, {} symbols",
-        emu.kernel.as_ref().map_or(0, |k| k.module.symbols.len())
-    );
-    Ok(())
+        .map_err(|_| io::Error::other("client panicked"))??)
 }
 
 #[test]
-#[ignore = "requires the driver fixture"]
-fn driver_rdata_readable_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
-    let driver = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../drivers/windows/tlm/tlm.sys"
-    );
-    if !std::path::Path::new(driver).exists() {
-        return Ok(());
-    }
-    let mut emu = crate::emu64();
-    emu.load_sys_driver(driver)?;
-    let rdata = emu
-        .kernel
-        .as_ref()
-        .and_then(|k| k.module.sections.iter().find(|s| s.name == ".rdata"))
-        .expect(".rdata section");
-    let addr = rdata.addr;
-    let size = rdata.size as usize;
-    eprintln!(".rdata @ 0x{addr:x}, size {size}");
-
-    let (mut client, server) = connection_pair()?;
-    let peer = std::thread::spawn(move || -> io::Result<String> {
-        let resp = request(&mut client, &format!("m{addr:x},{size:x}"))?;
-        let _ = request(&mut client, "D");
-        Ok(resp)
-    });
-    GdbServer::new(0, Arch::X86_64).serve_connection(&mut emu, server)?;
-    let resp = peer
-        .join()
-        .map_err(|_| io::Error::other("client panicked"))??;
-    assert!(!resp.starts_with('E'), ".rdata read failed: {resp}");
-    let got = resp.len() / 2;
-    eprintln!(".rdata: read {got}/{size} bytes");
-    assert_eq!(got, size);
-    Ok(())
-}
-
-#[test]
-fn driver_stack_readable_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
-    let driver = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../drivers/windows/tlm/tlm.sys"
-    );
-    if !std::path::Path::new(driver).exists() {
-        eprintln!("skipping: {driver} not found");
-        return Ok(());
-    }
-    let mut emu = crate::emu64();
-    emu.load_sys_driver(driver)?;
-    let rsp = emu.regs().rsp;
-    eprintln!("rsp = 0x{rsp:x}");
-
-    let direct = emu.maps.try_read_bytes(rsp, 16);
-    eprintln!(
-        "direct read @ rsp: {:?}",
-        direct.map(|b| b
-            .iter()
-            .map(|x| format!("{x:02x}"))
-            .collect::<Vec<_>>()
-            .join(" "))
-    );
-
-    let (mut client, server) = connection_pair()?;
-    let peer = std::thread::spawn(move || -> io::Result<String> {
-        let resp = request(&mut client, &format!("m{rsp:x},10"))?;
-        let _ = request(&mut client, "D");
-        Ok(resp)
-    });
-    GdbServer::new(0, Arch::X86_64).serve_connection(&mut emu, server)?;
-    let resp = peer
-        .join()
-        .map_err(|_| io::Error::other("client panicked"))??;
-    eprintln!("gdb read @ rsp: {resp}");
-    assert!(!resp.starts_with('E'), "stack read failed: {resp}");
-    assert!(
-        !resp.chars().all(|c| c == 'f' || c == 'F'),
-        "stack reads all 0xFF — GDB not reading real stack data"
-    );
-    Ok(())
-}
-
-#[test]
-fn console_settings_survive_client_disconnects() -> Result<(), Box<dyn std::error::Error>> {
+fn console_settings_survive_client_disconnects() -> Result<(), Box<dyn Error>> {
     for enabled in [false, true] {
         let mut emu = emulator(Arch::X86_64)?;
         emu.cfg.console_enabled = enabled;

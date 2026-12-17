@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::controls::{DESKTOP_WINDOW, WS_VISIBLE};
@@ -130,6 +131,7 @@ fn show(emu: &mut Emu, api: &str, close: bool) {
     }
     call.cleanup_args(emu, if close { 1 } else { 2 });
 }
+
 pub fn GetClientRect(emu: &mut Emu) {
     rectangle(emu, "GetClientRect", true);
 }

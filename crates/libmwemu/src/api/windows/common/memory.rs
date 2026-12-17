@@ -1,18 +1,19 @@
 //! Shared Windows memory semantics. ABI adaptation is kept at the boundary.
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::{self, WinApi};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{
     ALLOCATION_GRANULARITY, MemoryError, MemoryKind, PAGE_SIZE, align_up, page_range,
 };
 use crate::winapi::common::process::require_memory_access;
-use crate::winapi::common::virtual_protect;
-use crate::winapi::common::{nt_api, sections, trace};
+use crate::winapi::common::{nt_api, sections, trace, virtual_protect};
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
+use crate::windows::structures::{MemoryBasicInformation32, MemoryBasicInformation64, Structure};
 
 const PAGE_MASK: u32 = 0xff;
 const PAGE_MODIFIERS: u32 = 0x4000_0700;
@@ -441,7 +442,11 @@ pub(crate) fn nt_free(emu: &mut Emu, call: WindowsAbi) {
 }
 
 pub(crate) fn query_size(emu: &Emu) -> u64 {
-    if pointer_size(emu) == 8 { 48 } else { 28 }
+    if emu.cfg.arch.is_64bits() {
+        size_of::<MemoryBasicInformation64>() as u64
+    } else {
+        size_of::<MemoryBasicInformation32>() as u64
+    }
 }
 
 pub(crate) fn query(emu: &mut Emu, address: u64, output: u64, length: u64) -> Result<u64, u64> {
@@ -472,32 +477,34 @@ pub(crate) fn query(emu: &mut Emu, address: u64, output: u64, length: u64) -> Re
             MemoryKind::Image => MEM_IMAGE,
         }
     };
-    let mut bytes = vec![0u8; size as usize];
-    if pointer_size(emu) == 8 {
-        bytes[0..8].copy_from_slice(&info.base.to_le_bytes());
-        bytes[8..16].copy_from_slice(&info.allocation_base.to_le_bytes());
-        bytes[16..20].copy_from_slice(&info.allocation_protection.to_le_bytes());
-        bytes[24..32].copy_from_slice(&info.size.to_le_bytes());
-        bytes[32..36].copy_from_slice(&state.to_le_bytes());
-        bytes[36..40].copy_from_slice(&protection.to_le_bytes());
-        bytes[40..44].copy_from_slice(&kind.to_le_bytes());
-    } else {
-        for (offset, value) in [
-            info.base as u32,
-            info.allocation_base as u32,
-            info.allocation_protection,
-            info.size as u32,
+    let saved = if emu.cfg.arch.is_64bits() {
+        MemoryBasicInformation64 {
+            base_address: info.base,
+            allocation_base: info.allocation_base,
+            allocation_protect: info.allocation_protection,
+            partition_id: 0,
+            reserved: 0,
+            region_size: info.size,
             state,
-            protection,
-            kind,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            bytes[offset * 4..offset * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            protect: protection,
+            typ: kind,
+            reserved_tail: 0,
         }
-    }
-    emu.maps.write_bytes(output, &bytes);
+        .save(output, &mut emu.maps)
+    } else {
+        let narrow = |value| u32::try_from(value).map_err(|_| STATUS_INVALID_PARAMETER);
+        MemoryBasicInformation32 {
+            base_address: narrow(info.base)?,
+            allocation_base: narrow(info.allocation_base)?,
+            allocation_protect: info.allocation_protection,
+            region_size: narrow(info.size)?,
+            state,
+            protect: protection,
+            typ: kind,
+        }
+        .save(output, &mut emu.maps)
+    };
+    saved.map_err(|_| STATUS_ACCESS_VIOLATION)?;
     Ok(size)
 }
 
@@ -546,7 +553,7 @@ pub(crate) fn nt_query(emu: &mut Emu, call: WindowsAbi) {
     let returned = api_try!(emu, call.arg(emu, 5));
     let result = (|| {
         require_memory_access(emu, process, PROCESS_QUERY_INFORMATION)?;
-        if information_class != 0 {
+        if information_class != MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION {
             return Err(STATUS_NOT_IMPLEMENTED);
         }
         if returned != 0 && !writable_pointer(emu, returned) {

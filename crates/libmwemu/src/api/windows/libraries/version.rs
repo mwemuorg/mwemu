@@ -1,5 +1,9 @@
 //! Version queries for guest files and loaded images. Returned views belong to the caller's version block.
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+
+use std::io;
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
@@ -7,8 +11,9 @@ use crate::winapi::common::{file_names, files, memory, modules, resources, strin
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
-use crate::windows::constants::files::RT_VERSION;
-use crate::windows::constants::files::{FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use crate::windows::constants::files::{
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, RT_VERSION,
+};
 use crate::windows::constants::security::GENERIC_READ;
 use crate::windows::structures::{VS_FIXEDFILEINFO, VS_VERSIONINFO};
 
@@ -160,9 +165,9 @@ fn version_bytes(emu: &Emu, path: &str) -> Result<Vec<u8>, u64> {
         )
         .map_err(|error| {
             error
-                .downcast_ref::<std::io::Error>()
+                .downcast_ref::<io::Error>()
                 .map_or(ERROR_FILE_NOT_FOUND, |error| {
-                    if error.kind() == std::io::ErrorKind::NotADirectory {
+                    if error.kind() == io::ErrorKind::NotADirectory {
                         ERROR_FILE_NOT_FOUND
                     } else {
                         files::io_error(error, ERROR_READ_FAULT)

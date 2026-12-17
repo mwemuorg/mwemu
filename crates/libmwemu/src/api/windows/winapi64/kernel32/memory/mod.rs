@@ -4,9 +4,6 @@ pub use crate::winapi::libraries::kernel32::entry_points::kernel32::{
 
 use crate::api::dispatch_api;
 use crate::emu::Emu;
-use crate::winapi::libraries::kernel32::memory::{
-    IsBadCodePtr, IsBadHugeReadPtr, IsBadHugeWritePtr, IsBadWritePtr,
-};
 pub use crate::winapi::libraries::unsupported::kernel32::VirtualLock;
 use crate::winapi::winapi64::kernel32;
 

@@ -1,6 +1,8 @@
+use crate::{emu32, emu64};
+
 #[test]
-fn test_tls32_read_write() {
-    let mut emu = crate::emu32();
+fn tls32_read_write() {
+    let mut emu = emu32();
 
     // Add some values to TLS32
     emu.tls32_mut().push(0x12345678);
@@ -14,8 +16,8 @@ fn test_tls32_read_write() {
 }
 
 #[test]
-fn test_tls64_read_write() {
-    let mut emu = crate::emu64();
+fn tls64_read_write() {
+    let mut emu = emu64();
 
     // Add some values to TLS64
     emu.tls64_mut().push(0x123456789ABCDEF0);
@@ -32,8 +34,8 @@ fn test_tls64_read_write() {
 }
 
 #[test]
-fn test_fls_read_write() {
-    let mut emu = crate::emu64();
+fn fls_read_write() {
+    let mut emu = emu64();
 
     // Add some values to FLS
     emu.fls_mut().push(0x11111111);
@@ -49,32 +51,32 @@ fn test_fls_read_write() {
 }
 
 #[test]
-fn test_tls32_initially_empty() {
-    let emu = crate::emu32();
+fn tls32_initially_empty() {
+    let emu = emu32();
 
     let tls = emu.tls32();
     assert_eq!(tls.len(), 0, "TLS32 should be empty initially");
 }
 
 #[test]
-fn test_tls64_initially_empty() {
-    let emu = crate::emu64();
+fn tls64_initially_empty() {
+    let emu = emu64();
 
     let tls = emu.tls64();
     assert_eq!(tls.len(), 0, "TLS64 should be empty initially");
 }
 
 #[test]
-fn test_fls_initially_empty() {
-    let emu = crate::emu64();
+fn fls_initially_empty() {
+    let emu = emu64();
 
     let fls = emu.fls();
     assert_eq!(fls.len(), 0, "FLS should be empty initially");
 }
 
 #[test]
-fn test_tls32_modification() {
-    let mut emu = crate::emu32();
+fn tls32_modification() {
+    let mut emu = emu32();
 
     // Add initial values
     emu.tls32_mut().push(0x100);
@@ -90,8 +92,8 @@ fn test_tls32_modification() {
 }
 
 #[test]
-fn test_tls64_modification() {
-    let mut emu = crate::emu64();
+fn tls64_modification() {
+    let mut emu = emu64();
 
     // Add initial values
     emu.tls64_mut().push(0x1000);
@@ -107,8 +109,8 @@ fn test_tls64_modification() {
 }
 
 #[test]
-fn test_fls_modification() {
-    let mut emu = crate::emu64();
+fn fls_modification() {
+    let mut emu = emu64();
 
     // Add initial values
     emu.fls_mut().push(0xAAA);
@@ -124,8 +126,8 @@ fn test_fls_modification() {
 }
 
 #[test]
-fn test_tls32_clear() {
-    let mut emu = crate::emu32();
+fn tls32_clear() {
+    let mut emu = emu32();
 
     // Add values
     emu.tls32_mut().push(0x100);
@@ -138,8 +140,8 @@ fn test_tls32_clear() {
 }
 
 #[test]
-fn test_tls64_clear() {
-    let mut emu = crate::emu64();
+fn tls64_clear() {
+    let mut emu = emu64();
 
     // Add values
     emu.tls64_mut().push(0x1000);
@@ -152,8 +154,8 @@ fn test_tls64_clear() {
 }
 
 #[test]
-fn test_fls_clear() {
-    let mut emu = crate::emu64();
+fn fls_clear() {
+    let mut emu = emu64();
 
     // Add values
     emu.fls_mut().push(0xAAA);

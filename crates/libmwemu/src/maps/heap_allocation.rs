@@ -1,10 +1,12 @@
-use crate::utils::helpers::{likely, unlikely};
-use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::cmp;
 use std::collections::HashMap;
 use std::ffi::c_char;
 use std::rc::{Rc, Weak};
+
+use serde::{Deserialize, Serialize};
+
+use crate::utils::helpers::{likely, unlikely};
 
 type PRFrag = Option<Rc<RefCell<Fragment>>>;
 type PWFrag = Option<Weak<RefCell<Fragment>>>;
@@ -128,7 +130,7 @@ impl O1Heap {
     }
 
     pub const MIN_ARENA_SIZE: usize = {
-        let instance_size = std::mem::size_of::<O1Heap>();
+        let instance_size = size_of::<O1Heap>();
         let padded = (instance_size + O1HEAP_ALIGNMENT - 1) & !(O1HEAP_ALIGNMENT - 1);
         padded + FRAGMENT_SIZE_MIN
     };
@@ -850,14 +852,14 @@ impl O1Heap {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::O1Heap;
 
     fn new_heap() -> O1Heap {
         O1Heap::new(0x1000, 0x10000).expect("O1Heap::new")
     }
 
     #[test]
-    fn test_reallocate_in_place_grow_forward() {
+    fn reallocate_in_place_grow_forward() {
         let mut h = new_heap();
         let a = h.allocate(0x100).expect("alloc");
         let r = h.reallocate(a, 0x400).expect("realloc");
@@ -869,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reallocate_shrink_splits_leftover() {
+    fn reallocate_shrink_splits_leftover() {
         let mut h = new_heap();
         let a = h.allocate(0x400).expect("alloc");
         let r = h.reallocate(a, 0x100).expect("realloc");
@@ -881,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reallocate_grow_returns_result() {
+    fn reallocate_grow_returns_result() {
         let mut h = new_heap();
         let a = h.allocate(0x100).expect("alloc A");
         let b = h.allocate(0x100).expect("alloc B");
@@ -896,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reallocate_fallback_moves() {
+    fn reallocate_fallback_moves() {
         let mut h = new_heap();
         let a = h.allocate(0x100).expect("alloc A");
         let b = h.allocate(0x100).expect("alloc B");
@@ -910,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reallocate_oom() {
+    fn reallocate_oom() {
         let mut h = new_heap();
         let a = h.allocate(0x100).expect("alloc");
         let r = h.reallocate(a, 0x20000);
@@ -920,7 +922,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reallocate_zero_frees() {
+    fn reallocate_zero_frees() {
         let mut h = new_heap();
         let a = h.allocate(0x100).expect("alloc");
         let r = h.reallocate(a, 0);
@@ -930,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reallocate_invalid_address() {
+    fn reallocate_invalid_address() {
         let mut h = new_heap();
         assert!(h.reallocate(0xff8, 0x100).is_none());
         assert!(h.reallocate(0x1040, 0x100).is_none());
@@ -940,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn test_round_up_overflow_returns_oom() {
+    fn round_up_overflow_returns_oom() {
         let mut h = new_heap();
         let r = h.allocate(usize::MAX - 1);
         assert!(r.is_none());
@@ -948,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reallocate_huge_amount_is_oom() {
+    fn reallocate_huge_amount_is_oom() {
         let mut h = new_heap();
         let a = h.allocate(0x100).expect("alloc");
         let r = h.reallocate(a, usize::MAX - 1);
@@ -975,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_keeps_live_allocation_sizes() {
+    fn clone_keeps_live_allocation_sizes() {
         let (h, live) = fragmented_heap();
         let c = h.clone();
         for addr in &live {
@@ -985,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_frees_pre_snapshot_pointer() {
+    fn clone_frees_pre_snapshot_pointer() {
         let (h, live) = fragmented_heap();
         let mut c = h.clone();
         let before = c.diagnostics.allocated;
@@ -995,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_never_allocates_over_live_blocks() {
+    fn clone_never_allocates_over_live_blocks() {
         let (h, live) = fragmented_heap();
         let mut c = h.clone();
         let sizes: Vec<usize> = live
@@ -1015,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_is_independent_of_source() {
+    fn clone_is_independent_of_source() {
         let (mut h, live) = fragmented_heap();
         let c = h.clone();
         h.free(live[1]);
@@ -1024,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_preserves_free_space() {
+    fn clone_preserves_free_space() {
         let (mut h, _) = fragmented_heap();
         let mut c = h.clone();
         let fill = |x: &mut O1Heap| std::iter::from_fn(|| x.allocate(256)).count();

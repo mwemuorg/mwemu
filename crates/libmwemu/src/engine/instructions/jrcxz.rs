@@ -1,13 +1,12 @@
+use iced_x86::Instruction;
+
 use crate::color;
 use crate::emu::Emu;
-use iced_x86::Instruction;
+use crate::emu::decoded_instruction::DecodedInstruction;
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
     if emu.regs_mut().rcx == 0 {
-        emu.show_instruction_taken(
-            color!("Orange"),
-            &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-        );
+        emu.show_instruction_taken(color!("Orange"), &DecodedInstruction::X86(*ins));
         let addr = match emu.get_jump_value(ins, 0) {
             Some(v) => v,
             None => return false,
@@ -19,10 +18,7 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_ste
             return emu.set_eip(addr, true);
         }
     } else {
-        emu.show_instruction_not_taken(
-            color!("Orange"),
-            &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-        );
+        emu.show_instruction_not_taken(color!("Orange"), &DecodedInstruction::X86(*ins));
     }
     true
 }

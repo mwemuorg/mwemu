@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use super::Emu;
+use crate::winapi::winapi64::kernel32::resolve_api_name_in_module;
 
 // API-shim entry-point cache. Resolved lazily when execution first enters
 // the loader-DLL VA range; thereafter every per-instruction lookup is a
@@ -34,7 +35,7 @@ impl Emu {
             if !need_kb && !need_mba {
                 return t;
             }
-            let resolve = crate::winapi::winapi64::kernel32::resolve_api_name_in_module;
+            let resolve = resolve_api_name_in_module;
             let new = ShimTable {
                 lla: if need_kb {
                     resolve(self, "kernelbase.dll", "LoadLibraryA")
@@ -60,7 +61,7 @@ impl Emu {
             SHIM_TABLE.with(|c| c.set(Some(new)));
             return new;
         }
-        let resolve = crate::winapi::winapi64::kernel32::resolve_api_name_in_module;
+        let resolve = resolve_api_name_in_module;
         let t = ShimTable {
             lla: resolve(self, "kernelbase.dll", "LoadLibraryA"),
             lpa: resolve(self, "kernelbase.dll", "GetProcAddress"),

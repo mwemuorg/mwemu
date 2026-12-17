@@ -28,10 +28,7 @@ sudo xcode-select --switch /Library/Developer/CommandLineTools
 
 ## Build from source
 
-Building needs Python >= 3.10 (the `pyo3-stub-gen` dependency references a
-3.10+ exception type). macOS ships 3.9 as `python3`, so a bare
-`cargo build -p pymwemu` stops with a message naming the interpreter it found.
-Either point pyo3 at a newer one:
+Building needs Python >= 3.10 (the `pyo3-stub-gen` dependency references a 3.10+ exception type). macOS ships 3.9 as `python3`, so a bare `cargo build -p pymwemu` stops with a message naming the interpreter it found. Either point pyo3 at a newer one:
 
 ```bash
 brew install python
@@ -45,8 +42,7 @@ make -C crates/pymwemu setup-env   # venv + maturin develop --release
 ```
 
 ## Download maps
-download maps from releases or better from git:
-https://github.com/mwemuorg/mwemu
+download maps from releases or better from git: https://github.com/mwemuorg/mwemu
 
 
 
@@ -54,9 +50,7 @@ https://github.com/mwemuorg/mwemu
 
 ### Quick start with `--winver`
 
-You don't need a local maps folder: `load_maps_from_winver()` fetches the genuine
-Windows system DLLs straight from Microsoft's symbol server and caches them under
-`maps/winver/`. Just pick a version and go:
+You don't need a local maps folder: `load_maps_from_winver()` fetches the genuine Windows system DLLs straight from Microsoft's symbol server and caches them under `maps/winver/`. Just pick a version and go:
 
 ```python
 import pymwemu
@@ -67,9 +61,7 @@ emu.load_binary("sample.exe")          # PE/shellcode; sets up PEB/TEB/LDR autom
 emu.run()                              # emulate (run(addr) to stop at an address)
 ```
 
-`version` accepts a name such as `"win11"` or a build number such as `"26100.7920"`.
-Use `emu.load_maps_from_winver("win11", offline=True)` to read cached DLLs only.
-This applies at startup and when the guest requests another library.
+`version` accepts a name such as `"win11"` or a build number such as `"26100.7920"`. Use `emu.load_maps_from_winver("win11", offline=True)` to read cached DLLs only. This applies at startup and when the guest requests another library.
 
 
 ### Fully emulation of a shellcode

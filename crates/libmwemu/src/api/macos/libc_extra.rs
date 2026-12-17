@@ -1,14 +1,16 @@
 //! Additional libSystem (libc/pthread) stubs for macOS binaries. Nothing here
 //! modifies the host: mutating filesystem calls only pretend to succeed.
+
 use std::time::Duration;
 
 use crate::api::abi::unix::UnixApi;
-use crate::api::dispatch_api;
 use crate::api::macos::libsystem::allocate_memory;
 use crate::api::strconv::{integer, parse_c_float};
-use crate::api::unix::{api_try, errno_address, memory};
+use crate::api::unix::{MemoryAccess, MemoryError, api_try, memory, set_libc_result};
+use crate::api::{HandlerRegistry, api_handlers};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::sandbox::translate_unix;
 
 const RAND_STATE_MAP: &str = "macos_rand_state";
 const FAKE_CWD: &str = "/";
@@ -24,46 +26,40 @@ const CLOCK_UPTIME_RAW_APPROX: u32 = 9;
 const EFAULT: u32 = 14;
 const EINVAL: u32 = 22;
 
-/// Dispatch `symbol` if it is implemented here. Returns false otherwise.
-pub fn gateway(symbol: &str, emu: &mut Emu) -> bool {
-    let name = symbol.strip_prefix('_').unwrap_or(symbol);
-    dispatch_api!(name, {
-        "atoi" | "atol" | "atoll" | "strtol" | "strtoll" | "strtoimax" | "strtoul" | "strtoull" | "strtoumax" | "strtoq" | "strtouq" => integer(emu, name),
-        "strtod" | "atof" => api_strtod(emu, name == "strtod"),
-        "strndup" => api_strndup(emu),
-        "toupper" => change_case(emu, true),
-        "tolower" => change_case(emu, false),
-        "abs" => api_abs(emu, true),
-        "labs" | "llabs" => api_abs(emu, false),
-        "getcwd" => api_getcwd(emu),
-        "access" => api_access(emu),
-        "unlink" | "rmdir" | "mkdir" | "chmod" | "chdir" | "rename" => api_pretend_ok(emu, name),
-        "sleep" | "usleep" | "nanosleep" => api_sleep(emu, name),
-        "gettimeofday" => api_gettimeofday(emu),
-        "clock_gettime" => api_clock_gettime(emu),
-        "srand" | "srandom" => api_srand(emu),
-        "rand" | "random" => api_rand(emu, 0x7fff_ffff),
-        "arc4random" => api_rand(emu, u32::MAX as u64),
-        "arc4random_uniform" => api_arc4random_uniform(emu),
-        "arc4random_buf" => api_arc4random_buf(emu),
-        "fopen" | "fdopen" | "popen" => api_fopen(emu, name),
-        "fclose" | "pclose" => api_return(emu, name, 0),
-        "fgets" => api_return(emu, name, 0),
-        "feof" => api_return(emu, name, 1),
-        "fileno" => api_return(emu, name, 1),
-        "dup" => api_dup(emu, false),
-        "dup2" => api_dup(emu, true),
-        "pipe" => api_return(emu, name, -1i64 as u64),
-        "perror" => api_perror(emu),
-        "gethostname" => api_gethostname(emu),
-        "uname" => api_uname(emu),
-        "sigaction" | "sigprocmask" | "sigemptyset" | "sigaddset" => api_return(emu, name, 0),
-        "pthread_once" => api_pthread_once(emu),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
-}
+pub(super) const HANDLERS: HandlerRegistry = api_handlers!(|emu, _name| {
+    "atoi" | "atol" | "atoll" | "strtol" | "strtoll" | "strtoimax" | "strtoul" | "strtoull" | "strtoumax" | "strtoq" | "strtouq" => integer(emu, _name),
+    "strtod" | "atof" => api_strtod(emu, _name == "strtod"),
+    "strndup" => api_strndup(emu),
+    "toupper" => change_case(emu, true),
+    "tolower" => change_case(emu, false),
+    "abs" => api_abs(emu, true),
+    "labs" | "llabs" => api_abs(emu, false),
+    "getcwd" => api_getcwd(emu),
+    "access" => api_access(emu),
+    "unlink" | "rmdir" | "mkdir" | "chmod" | "chdir" | "rename" => api_pretend_ok(emu, _name),
+    "alarm" => api_alarm(emu),
+    "sleep" | "usleep" | "nanosleep" => api_sleep(emu, _name),
+    "gettimeofday" => api_gettimeofday(emu),
+    "clock_gettime" => api_clock_gettime(emu),
+    "srand" | "srandom" => api_srand(emu),
+    "rand" | "random" => api_rand(emu, 0x7fff_ffff),
+    "arc4random" => api_rand(emu, u32::MAX as u64),
+    "arc4random_uniform" => api_arc4random_uniform(emu),
+    "arc4random_buf" => api_arc4random_buf(emu),
+    "fopen" | "fdopen" | "popen" => api_fopen(emu, _name),
+    "fclose" | "pclose" => api_return(emu, _name, 0),
+    "fgets" => api_return(emu, _name, 0),
+    "feof" => api_return(emu, _name, 1),
+    "fileno" => api_return(emu, _name, 1),
+    "dup" => api_dup(emu, false),
+    "dup2" => api_dup(emu, true),
+    "pipe" => api_return(emu, _name, -1i64 as u64),
+    "perror" => api_perror(emu),
+    "gethostname" => api_gethostname(emu),
+    "uname" => api_uname(emu),
+    "sigaction" | "sigprocmask" | "sigemptyset" | "sigaddset" => api_return(emu, _name, 0),
+    "pthread_once" => api_pthread_once(emu),
+});
 
 pub(super) fn trace(emu: &Emu, call: &str) {
     log::info!(
@@ -182,9 +178,23 @@ fn api_getcwd(emu: &mut Emu) {
 fn api_access(emu: &mut Emu) {
     let call = UnixApi;
     let path = emu.maps.read_string(api_try!(emu, call.arg(emu, 0)));
-    let exists = std::path::Path::new(&path).exists();
+    let exists = translate_unix(&emu.cfg.rootfs, &path).is_ok_and(|host| host.exists());
     trace(emu, &format!("access(\"{}\") -> {}", path, exists));
     call.set_return(emu, if exists { 0 } else { -1i64 as u64 });
+}
+
+fn api_alarm(emu: &mut Emu) {
+    let call = UnixApi;
+    let seconds = api_try!(emu, call.arg_u32(emu, 0));
+    let now = emu.guest_elapsed();
+    let remaining = emu.processes.alarm_deadline.map_or(0, |deadline| {
+        let left = deadline.saturating_sub(now);
+        left.as_secs() + (left.subsec_nanos() != 0) as u64
+    });
+    emu.processes.alarm_deadline =
+        (seconds != 0).then(|| now + Duration::from_secs(seconds as u64));
+    trace(emu, &format!("alarm(seconds={seconds}) -> {remaining}"));
+    call.set_return(emu, remaining);
 }
 
 fn api_sleep(emu: &mut Emu, name: &str) {
@@ -215,11 +225,7 @@ fn api_sleep(emu: &mut Emu, name: &str) {
 }
 
 fn time_error(emu: &mut Emu, error: u32) {
-    if let Some(address) = errno_address(emu) {
-        emu.maps.write_dword(address, error);
-    }
-    let call = UnixApi;
-    call.set_return(emu, u64::MAX);
+    set_libc_result(emu, Err(error));
 }
 
 /// struct timeval on Darwin: { long tv_sec; int tv_usec; }
@@ -260,51 +266,46 @@ fn api_clock_gettime(emu: &mut Emu) {
 
 /// PRNG state lives in a tiny emulated map so it survives between calls
 /// and is serialized with the rest of the emulator memory.
-fn rand_state_addr(emu: &mut Emu) -> u64 {
-    if let Some(m) = emu.maps.get_map_by_name(RAND_STATE_MAP) {
-        return m.get_base();
+fn rand_state_addr(emu: &mut Emu) -> Result<u64, MemoryError> {
+    if let Some(map) = emu.maps.get_map_by_name(RAND_STATE_MAP) {
+        return Ok(map.get_base());
     }
-    let base = match emu.maps.alloc(8) {
-        Some(a) => a,
-        None => {
-            log::error!("macOS rand: out of memory");
-            return 0;
-        }
+    let size = size_of::<u64>() as u64;
+    let failure = |address| MemoryError {
+        address,
+        size,
+        access: MemoryAccess::Write,
     };
-    if emu
-        .maps
-        .create_map(RAND_STATE_MAP, base, 8, Permission::READ_WRITE)
-        .is_err()
-    {
-        log::error!("macOS rand: cannot create map");
-        return 0;
-    }
-    emu.maps.write_qword(base, 1);
-    base
+    let base = emu.maps.alloc(size).ok_or_else(|| failure(0))?;
+    emu.maps
+        .create_map(RAND_STATE_MAP, base, size, Permission::READ_WRITE)
+        .map_err(|_| failure(base))?;
+    memory::write(emu, base, &1u64.to_le_bytes())?;
+    Ok(base)
 }
 
-/// Deterministic 64-bit LCG (Knuth MMIX constants), so runs are reproducible.
-fn next_rand(emu: &mut Emu) -> u64 {
-    let addr = rand_state_addr(emu);
-    let state = emu.maps.read_qword(addr).unwrap_or(1);
+/// Deterministic 64-bit LCG using the Knuth MMIX constants.
+fn next_rand(emu: &mut Emu) -> Result<u64, MemoryError> {
+    let addr = rand_state_addr(emu)?;
+    let state = memory::read_u64(emu, addr, 0)?;
     let next = state
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
-    emu.maps.write_qword(addr, next);
-    next >> 32
+    memory::write(emu, addr, &next.to_le_bytes())?;
+    Ok(next >> 32)
 }
 
 fn api_srand(emu: &mut Emu) {
     let call = UnixApi;
-    let seed = api_try!(emu, call.arg(emu, 0));
-    let addr = rand_state_addr(emu);
-    emu.maps.write_qword(addr, seed);
-    trace(emu, &format!("srand({})", seed));
+    let seed = api_try!(emu, call.arg_u32(emu, 0)) as u64;
+    let addr = api_try!(emu, rand_state_addr(emu));
+    api_try!(emu, memory::write(emu, addr, &seed.to_le_bytes()));
+    trace(emu, &format!("srand({seed})"));
 }
 
 fn api_rand(emu: &mut Emu, max: u64) {
     let call = UnixApi;
-    let r = next_rand(emu) & max;
+    let r = api_try!(emu, next_rand(emu)) & max;
     call.set_return(emu, r);
 }
 
@@ -314,7 +315,7 @@ fn api_arc4random_uniform(emu: &mut Emu) {
     let r = if bound == 0 {
         0
     } else {
-        next_rand(emu) % bound
+        api_try!(emu, next_rand(emu)) % bound
     };
     call.set_return(emu, r);
 }
@@ -323,8 +324,9 @@ fn api_arc4random_buf(emu: &mut Emu) {
     let call = UnixApi;
     let buf = api_try!(emu, call.arg(emu, 0));
     let n = api_try!(emu, call.arg(emu, 1));
+    api_try!(emu, memory::range(emu, buf, n, MemoryAccess::Write));
     for i in 0..n {
-        let b = next_rand(emu) as u8;
+        let b = api_try!(emu, next_rand(emu)) as u8;
         emu.maps.write_byte(buf + i, b);
     }
 }
@@ -405,12 +407,15 @@ fn api_pthread_once(emu: &mut Emu) {
     let call = UnixApi;
     let once = api_try!(emu, call.arg(emu, 0));
     let init = api_try!(emu, call.arg(emu, 1));
-    let done_flag = once + 8;
-    if emu.maps.read_qword(done_flag).unwrap_or(0) != 0 {
+    const DONE: u64 = size_of::<u64>() as u64;
+    if api_try!(emu, memory::read_u64(emu, once, DONE)) != 0 {
         call.set_return(emu, 0);
         return;
     }
-    emu.maps.write_qword(done_flag, 1);
+    api_try!(
+        emu,
+        memory::write_field(emu, once, DONE, &1u64.to_le_bytes())
+    );
     trace(
         emu,
         &format!("pthread_once(0x{:x}) -> calling 0x{:x}", once, init),

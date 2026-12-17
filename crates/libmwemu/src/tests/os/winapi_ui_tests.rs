@@ -1,17 +1,16 @@
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers::{self, roundtrip_snapshot};
+use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::libraries::gdi32;
 use crate::winapi::window_table::Window;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::controls::*;
-use crate::windows::constants::errors::{
-    E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_GUI_PROCESS, RPC_E_CALL_COMPLETE, STATUS_INVALID_HANDLE,
-};
-use crate::windows::constants::process::{NT_CURRENT_PROCESS, WAIT_FAILED};
+use crate::windows::constants::errors::*;
+use crate::windows::constants::process::{NT_CURRENT_PROCESS, WAIT_FAILED, WAIT_TIMEOUT};
+use crate::windows::constants::shell::*;
 use crate::windows::constants::system::*;
-use crate::*;
+use crate::{ApiMode, emu, emu32, emu64};
 
 // ─── GDI32 64-bit ───
 
@@ -62,9 +61,6 @@ fn gdi32_64_delete_dc() {
 
 #[test]
 fn bitblt_rejects_an_unknown_destination_and_reports_unmodeled_pixels() {
-    use crate::ApiMode;
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::errors::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_HANDLE};
     for is64 in [false, true] {
         let (mut emu, _) = prepare_winapi(is64);
         let mut args = [0, 0, 0, 800, 600, 0, 0, 0, SRCCOPY.into()];
@@ -131,7 +127,6 @@ fn gdi32_64_create_brush_pen() {
 
 #[test]
 fn dc_position_and_modes_round_trip_through_save_restore() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let lib = "gdi32.dll";
@@ -161,8 +156,8 @@ fn drawing_with_an_invalid_dc_returns_the_export_specific_error() {
         for (api, args, result) in [
             ("TextOutA", vec![0, 0, 0, data, 1], 0),
             ("TextOutW", vec![0, 0, 0, data, 1], 0),
-            ("GetPixel", vec![0, 0, 0], u64::from(u32::MAX)),
-            ("SetPixel", vec![0, 0, 0, 0], u64::from(u32::MAX)),
+            ("GetPixel", vec![0, 0, 0], u32::MAX as u64),
+            ("SetPixel", vec![0, 0, 0, 0], u32::MAX as u64),
         ] {
             assert_eq!(
                 helpers::call_winapi_export(&mut emu, "gdi32.dll", api, &args),
@@ -371,7 +366,8 @@ fn message_box_w_64() {
     let text_addr = 0x100000u64;
     let caption_addr = 0x100100u64;
     emu.maps
-        .create_map("msgbox_io", 0x100000, 0x1000, Permission::READ_WRITE);
+        .create_map("msgbox_io", 0x100000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     // Write L"Alert" as caption
     let caption: [u8; 12] = [b'A', 0, b'l', 0, b'e', 0, b'r', 0, b't', 0, 0, 0];
@@ -399,7 +395,8 @@ fn find_window_a_64() {
 
     let class_addr = 0x100000u64;
     emu.maps
-        .create_map("fw_io", 0x100000, 0x1000, Permission::READ_WRITE);
+        .create_map("fw_io", 0x100000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(class_addr, "Notepad");
 
     let ret = helpers::call_winapi64(&mut emu, winapi64::user32::FindWindowA, &[class_addr, 0]);
@@ -689,13 +686,13 @@ fn shared_libraries_dispatch_named_imports_and_mapped_exports() {
 
 #[test]
 fn rectangle_geometry_uses_signed_coordinates_and_caller_buffers() {
-    use helpers::call_winapi_export;
     for is64 in [false, true] {
         let (mut emu, first) = helpers::prepare_winapi(is64);
         let second = first + 32;
         let output = second + 32;
-        let mut call =
-            |name: &str, args: &[u64]| call_winapi_export(&mut emu, "user32.dll", name, args);
+        let mut call = |name: &str, args: &[u64]| {
+            helpers::call_winapi_export(&mut emu, "user32.dll", name, args)
+        };
         assert_eq!(
             call("SetRect", &[first, (-6_i32) as u64, (-4_i32) as u64, 4, 6]),
             1
@@ -747,9 +744,6 @@ fn rectangle_geometry_uses_signed_coordinates_and_caller_buffers() {
 
 #[test]
 fn title_queries_use_the_window_and_respect_guest_capacity() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::errors::ERROR_INVALID_WINDOW_HANDLE;
-
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let hwnd = create_test_window(&mut emu, "Initial");
@@ -778,7 +772,6 @@ fn title_queries_use_the_window_and_respect_guest_capacity() {
 
 #[test]
 fn shell_item_ids_traverse_and_clone_guest_records() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let lib = "shell32.dll";
@@ -827,8 +820,6 @@ fn create_test_window(emu: &mut Emu, title: &str) -> u64 {
 
 #[test]
 fn oem_and_window_handles_keep_guest_data_isolated() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::controls::WS_CHILD;
     let lib = "user32.dll";
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
@@ -869,7 +860,6 @@ fn oem_and_window_handles_keep_guest_data_isolated() {
 
 #[test]
 fn unsupported_shell_launch_does_not_report_a_started_process() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     use crate::winapi::policy::ApiMode;
     for is64 in [false, true] {
         let (mut emu, path) = prepare_winapi(is64);
@@ -887,9 +877,6 @@ fn unsupported_shell_launch_does_not_report_a_started_process() {
 
 #[test]
 fn shell_folder_queries_share_paths_and_respect_the_output_contract() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::read_pointer;
-    use crate::windows::constants::{errors::*, shell::*};
     for is64 in [false, true] {
         let (mut emu, id) = prepare_winapi(is64);
         let (output, pointer) = (id + 32, id + 512);
@@ -927,8 +914,6 @@ fn shell_folder_queries_share_paths_and_respect_the_output_contract() {
 
 #[test]
 fn shell_argument_array_uses_guest_pointers_and_local_free() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::{pointer_size, read_pointer};
     for is64 in [false, true] {
         let (mut emu, line) = prepare_winapi(is64);
         let count = line + 512;
@@ -954,7 +939,6 @@ fn shell_argument_array_uses_guest_pointers_and_local_free() {
 
 #[test]
 fn display_enumeration_calls_back_with_the_primary_monitor_and_clip() {
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
     use crate::winapi::policy::ApiMode;
 
     const CALLBACK: u64 = 0x2800_0000;
@@ -975,7 +959,8 @@ fn display_enumeration_calls_back_with_the_primary_monitor_and_clip() {
         emu.maps.write_bytes(CALLBACK, ret);
         emu.set_pc(CALLBACK + 0x80);
         let point_args: &[u64] = if is64 { &[0, 0] } else { &[0, 0, 0] };
-        let monitor = call_winapi_export(&mut emu, "user32.dll", "MonitorFromPoint", point_args);
+        let monitor =
+            helpers::call_winapi_export(&mut emu, "user32.dll", "MonitorFromPoint", point_args);
         assert_ne!(monitor, 0);
 
         for (clip, expected, more) in [
@@ -1016,7 +1001,7 @@ fn display_enumeration_calls_back_with_the_primary_monitor_and_clip() {
                 }
                 true
             });
-            let result = call_winapi_export(
+            let result = helpers::call_winapi_export(
                 &mut emu,
                 "user32.dll",
                 "EnumDisplayMonitors",
@@ -1034,11 +1019,11 @@ fn display_enumeration_calls_back_with_the_primary_monitor_and_clip() {
 
 #[test]
 fn gdi_objects_keep_their_type_selection_guest_layout_and_display_profile() {
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
-        let call =
-            |emu: &mut emu::Emu, api, args: &[u64]| call_winapi_export(emu, "gdi32.dll", api, args);
+        let call = |emu: &mut emu::Emu, api, args: &[u64]| {
+            helpers::call_winapi_export(emu, "gdi32.dll", api, args)
+        };
         let dc = call(&mut emu, "CreateCompatibleDC", &[0]);
         for (index, value) in [(2, 1), (8, 1920), (10, 1080), (12, 32), (14, 1), (88, 96)] {
             assert_eq!(call(&mut emu, "GetDeviceCaps", &[dc, index]), value);
@@ -1079,10 +1064,26 @@ fn gdi_objects_keep_their_type_selection_guest_layout_and_display_profile() {
 }
 
 #[test]
+fn message_waits_poll_an_empty_queue_and_preserve_the_caller_stack() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let mask = QS_TIMER as u64;
+        for (api, args) in [
+            ("MsgWaitForMultipleObjects", [0, 0, 0, 0, mask]),
+            ("MsgWaitForMultipleObjectsEx", [0, 0, 0, mask, 0]),
+        ] {
+            assert_eq!(
+                call(&mut emu, "user32.dll", api, &args),
+                WAIT_TIMEOUT,
+                "{api}"
+            );
+        }
+    }
+}
+
+#[test]
 fn queued_messages_use_the_guest_msg_layout_and_only_quit_returns_zero() {
     use crate::winapi::policy::{ApiDisposition, ApiMode};
-    use crate::windows::constants::errors::ERROR_CALL_NOT_IMPLEMENTED;
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let dll = "user32.dll";
@@ -1094,7 +1095,7 @@ fn queued_messages_use_the_guest_msg_layout_and_only_quit_returns_zero() {
             emu.set_api_mode(mode);
             assert_eq!(
                 call(&mut emu, dll, "GetMessageW", &[data, 0, 0, 0]),
-                u64::from(u32::MAX)
+                u32::MAX as u64
             );
             let outcome = emu
                 .api_policy
@@ -1102,7 +1103,7 @@ fn queued_messages_use_the_guest_msg_layout_and_only_quit_returns_zero() {
                 .as_ref()
                 .expect("policy outcome");
             assert_eq!(outcome.disposition, ApiDisposition::SimulatedFailure);
-            assert_eq!(outcome.result, Some(u64::from(u32::MAX)));
+            assert_eq!(outcome.result, Some(u32::MAX as u64));
             assert_eq!(outcome.last_error, Some(ERROR_CALL_NOT_IMPLEMENTED));
             assert_eq!(emu.maps.read_byte(data), Some(0xa5));
         }
@@ -1157,7 +1158,6 @@ fn queued_messages_use_the_guest_msg_layout_and_only_quit_returns_zero() {
 
 #[test]
 fn shared_window_geometry_resources_and_station_lifetimes() {
-    use helpers::call_winapi_export as call;
     const UOI_NAME: u64 = 2;
     const IDC_ARROW: u64 = 32512;
     const SWP_NOZORDER: u64 = 4;
@@ -1227,20 +1227,17 @@ fn shared_window_geometry_resources_and_station_lifetimes() {
 
 #[test]
 fn shell_runtime_exports_follow_their_hresult_and_output_contracts() {
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
-    use crate::winapi::common::memory::{read_pointer, write_pointer};
-    use crate::windows::constants::errors::{HRESULT_E_INVALID_ARG, REGDB_E_CLASSNOTREG, S_FALSE};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         emu.set_last_error(ERROR_ACCESS_DENIED);
         assert_eq!(
-            call_winapi_export(&mut emu, "shell32.dll", "DllCanUnloadNow", &[]),
+            helpers::call_winapi_export(&mut emu, "shell32.dll", "DllCanUnloadNow", &[]),
             S_FALSE
         );
         for (class_id, status) in [(0, HRESULT_E_INVALID_ARG), (data + 32, REGDB_E_CLASSNOTREG)] {
             write_pointer(&mut emu, data, u32::MAX.into());
             assert_eq!(
-                call_winapi_export(
+                helpers::call_winapi_export(
                     &mut emu,
                     "shell32.dll",
                     "DllGetActivationFactory",
@@ -1256,8 +1253,6 @@ fn shell_runtime_exports_follow_their_hresult_and_output_contracts() {
 
 #[test]
 fn user_timers_deliver_coalesced_messages_and_dispatch_live_guest_callbacks() {
-    use helpers::{call_winapi_export as call, prepare_winapi};
-
     const DLL: &str = "user32.dll";
     const CALLBACK: u64 = 0x2800_0000;
     let timer = u64::from(WM_TIMER);
@@ -1360,8 +1355,6 @@ fn user_timers_deliver_coalesced_messages_and_dispatch_live_guest_callbacks() {
 
 #[test]
 fn timer_replacement_resets_the_deadline_and_leaves_materialized_messages_in_the_queue() {
-    use crate::windows::constants::errors::ERROR_INVALID_WINDOW_HANDLE;
-    use helpers::{call_winapi_export as call, prepare_winapi};
     const DLL: &str = "user32.dll";
     let timer = u64::from(WM_TIMER);
     for is64 in [false, true] {

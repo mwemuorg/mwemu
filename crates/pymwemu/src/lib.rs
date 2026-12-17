@@ -4,13 +4,6 @@ use std::io::{self, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use env_logger::Env;
-use pyo3::class::basic::CompareOp;
-use pyo3::exceptions::{PyException, PyIOError, PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
-use pyo3_stub_gen::define_stub_info_gatherer;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
-
 use libmwemu::arch::{Arch, OperatingSystem};
 use libmwemu::console::Console;
 use libmwemu::emu::Emu as InnerEmu;
@@ -18,6 +11,12 @@ use libmwemu::kernel::windows::irp::IrpResult;
 use libmwemu::maps::mem64::Permission;
 use libmwemu::serialization::Serialization;
 use libmwemu::{ApiMode, emu_aarch64, emu32, emu64};
+use pyo3::class::basic::CompareOp;
+use pyo3::exceptions::{PyException, PyIOError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use pyo3_stub_gen::define_stub_info_gatherer;
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
 #[gen_stub_pyclass]
 #[pyclass(name = "Permission", module = "pymwemu._pymwemu")]
@@ -1344,10 +1343,9 @@ impl Emu {
                 let name = self.emu.api_addr_to_name(addr);
                 let new_pc = self.emu.pc() + self.emu.last_instruction_size as u64;
                 self.emu.set_pc(new_pc);
-                return Ok((addr, name));
+                Ok((addr, name))
             }
-
-            _ => Err(PyException::new_err(
+            None => Err(PyException::new_err(
                 "breakpoint on apicall fail because there isn't any address return",
             )),
         }
@@ -2003,7 +2001,7 @@ define_stub_info_gatherer!(stub_gen);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{deserialize, load_from_file};
 
     // A corrupt/hostile blob must surface as a catchable Python error instead of
     // aborting the process (the previous behaviour, via libmwemu's `.unwrap()`s).

@@ -1,4 +1,4 @@
-use crate::maps::Maps;
+use super::layout;
 
 #[derive(Debug, Default)]
 pub struct ListEntry64 {
@@ -13,20 +13,11 @@ impl ListEntry64 {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
-    pub fn load(addr: u64, maps: &Maps) -> ListEntry64 {
-        ListEntry64 {
-            flink: maps.read_qword(addr).unwrap_or(0),
-            blink: maps.read_qword(addr + Self::BLINK_OFFSET).unwrap_or(0),
-        }
-    }
-
-    pub fn save(&self, addr: u64, maps: &mut Maps) {
-        maps.write_qword(addr, self.flink);
-        maps.write_qword(addr + Self::BLINK_OFFSET, self.blink);
-    }
-
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
+layout::fields! {
+    ListEntry64 {
+        flink: 0,
+        blink: Self::BLINK_OFFSET,
     }
 }

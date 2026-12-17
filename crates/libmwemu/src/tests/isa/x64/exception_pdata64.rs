@@ -1,10 +1,12 @@
-use crate::exception;
+use crate::api::windows::winapi64;
+use crate::context::context64::Context64;
 use crate::exception::types::{ExceptionRecord, ExceptionType};
+use crate::exception::unwind64::capture_context;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
+use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
 use crate::windows::constants::exceptions::*;
-
-use crate::*;
+use crate::{emu, emu64, exception};
 
 pub(super) fn build_minimal_pe64(emu: &mut emu::Emu, pe_base: u64, handler_rva: u32) -> u64 {
     let pe_size: u64 = 0x10000;
@@ -527,9 +529,6 @@ mod first_pass {
 
 #[test]
 fn rtl_raise_exception_exposes_the_callers_context_to_the_vectored_handler() {
-    use crate::context::context64::Context64;
-    use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
-
     const IMAGE: u64 = 0x4100_0000;
     const HANDLER: u64 = IMAGE + 0x5000;
     const RECORD: u64 = IMAGE + 0x6000;
@@ -575,9 +574,6 @@ fn rtl_raise_exception_exposes_the_callers_context_to_the_vectored_handler() {
 
 #[test]
 fn unhandled_software_exceptions_terminate_the_guest_at_both_exports() {
-    use crate::api::windows::winapi64;
-    use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
-
     const IMAGE: u64 = 0x4100_0000;
     const RECORD: u64 = IMAGE + 0x6000;
     const CALLER: u64 = IMAGE + 0x8000;
@@ -607,9 +603,6 @@ fn unhandled_software_exceptions_terminate_the_guest_at_both_exports() {
 
 #[test]
 fn c_language_handler_calls_the_filter_and_only_unwinds_an_accepted_scope() {
-    use crate::context::context64::Context64;
-    use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
-    use crate::windows::constants::exceptions::{EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWINDING};
     const IMAGE: u64 = 0x4100_0000;
     const AT: u64 = IMAGE + 0x2500;
     const CATCH: u32 = 0x2600;
@@ -698,8 +691,6 @@ fn c_language_handler_calls_the_filter_and_only_unwinds_an_accepted_scope() {
             true
         });
         if matches!(case, CatchSuppliedContext) {
-            use crate::api::windows::winapi64;
-            use crate::exception::unwind64::capture_context;
             let record = IMAGE + 0x8000;
             let context = IMAGE + 0x8100;
             capture_context(&mut emu, context, AT).unwrap();

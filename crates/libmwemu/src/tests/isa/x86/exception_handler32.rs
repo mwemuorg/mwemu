@@ -1,5 +1,5 @@
+use crate::emu32;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
 // context objects for exception recovering
@@ -8,5 +8,6 @@ pub fn exception_handler32() {
 
     let mut emu = emu32();
     emu.cfg.maps_folder = helpers::fixture_maps32();
-    emu.load_code(&sample!("exe32win_exception_handler.bin"));
+    emu.load_code(&sample!("exe32win_exception_handler.bin"))
+        .unwrap();
 }

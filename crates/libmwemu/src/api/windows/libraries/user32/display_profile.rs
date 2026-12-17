@@ -1,3 +1,5 @@
+use std::array;
+
 use super::rectangles::Rect;
 use super::window_state::{SCREEN_HEIGHT, SCREEN_WIDTH, WORK_HEIGHT};
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
@@ -131,7 +133,7 @@ fn adjust(emu: &mut Emu, api: &str, extended: bool) {
         .filter(|_| rect != 0)
         .is_some_and(|raw| {
             let (words, _) = raw.as_chunks::<4>();
-            let [left, y, right, bottom] = std::array::from_fn(|i| i32::from_le_bytes(words[i]));
+            let [left, y, right, bottom] = array::from_fn(|i| i32::from_le_bytes(words[i]));
             let result = [
                 left.wrapping_sub(border),
                 y.wrapping_sub(top),

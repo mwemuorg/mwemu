@@ -2,14 +2,17 @@
 //! CPU running under Rosetta (`scripts/rosetta-difftest/`). Each test is a
 //! self-contained stub with the value the silicon produces.
 
+use std::time::Duration;
+
+use crate::emu::Emu;
+use crate::emu64;
 use crate::maps::mem64::Permission;
-use crate::*;
 
 const BUF: u64 = 0x3000_0000;
 
 fn run_code(code: &[u8]) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     emu.run(None).unwrap();
     emu
 }
@@ -17,7 +20,7 @@ fn run_code(code: &[u8]) -> Emu {
 /// Code plus a read-write data buffer at `BUF`, not started yet.
 fn emu_with_buffer(code: &[u8], data: &[u8]) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     emu.maps
         .create_map("buf", BUF, 0x1000, Permission::READ_WRITE)
         .unwrap();
@@ -90,7 +93,7 @@ fn div_quotient_overflow_raises_de() {
         0xf4, // hlt
     ];
     let mut emu = emu64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     let _ = emu.run(None);
     assert_eq!(emu.regs().rax, 0, "RAX must not be written on #DE");
     assert_eq!(emu.regs().rdx, 1, "RDX must not be written on #DE");
@@ -110,7 +113,7 @@ fn div32_quotient_overflow_raises_de() {
         0xf4, // hlt
     ];
     let mut emu = emu64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     let _ = emu.run(None);
     assert_eq!(emu.regs().get_edx(), 1);
     assert_eq!(
@@ -266,7 +269,7 @@ fn rep_terminates_when_the_decoded_block_ends_on_it() {
         b'a', 0, b'c', b'd', b'e', b'f', b'g', b'h', // data: NUL at index 1
     ];
     let mut emu = emu64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     let base = emu.regs().rip;
     emu.run(None).unwrap();
     assert_eq!(emu.regs().rcx, 6, "stop after the second element");
@@ -276,8 +279,6 @@ fn rep_terminates_when_the_decoded_block_ends_on_it() {
 
 #[test]
 fn stepped_and_bulk_rep_charge_only_completed_iterations_on_early_match() {
-    use std::time::Duration;
-
     let code = [0xf2, 0xae, 0xf4]; // repne scasb; hlt
     for step in [true, false] {
         let mut emu = emu_with_buffer(&code, b"ab\0defgh");

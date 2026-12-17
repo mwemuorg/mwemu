@@ -1,13 +1,15 @@
+use itertools::iproduct;
+
 use super::linux_syscall::{Operation, syscall};
 use crate::api::{linux, macos};
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::threading::context::ThreadContext;
 use crate::threading::scheduler::ThreadScheduler;
 use crate::{emu_aarch64, emu32, emu64};
-use itertools::iproduct;
 
 fn errno_pointer(emu: &mut Emu) -> u64 {
     if emu.os == OperatingSystem::MacOS {
@@ -269,7 +271,6 @@ fn integer_conversions_preserve_range_end_pointer_and_thread_errno() {
 
 #[test]
 fn libc_page_queries_and_unknown_names_use_the_guest_profile() {
-    use crate::maps::virtual_memory::PAGE_SIZE;
     helpers::setup();
     for (os, arm) in iproduct!(
         [OperatingSystem::Linux, OperatingSystem::MacOS],
@@ -292,5 +293,21 @@ fn libc_page_queries_and_unknown_names_use_the_guest_profile() {
             assert_eq!(unix_export(&mut emu, "sysconf"), value);
             assert_eq!(emu.maps.read_dword(errno), Some(error));
         }
+    }
+}
+
+#[test]
+fn errno_allocation_failure_stops_the_call_instead_of_returning_null() {
+    helpers::setup();
+    for os in [OperatingSystem::Linux, OperatingSystem::MacOS] {
+        let mut emu = emu64();
+        emu.os = os;
+        let used = emu.maps.backing_bytes_used();
+        emu.maps.set_guest_memory_limit(Some(used + 1)).unwrap();
+        emu.regs_mut().rax = 42;
+        let result = errno_pointer(&mut emu);
+        assert!(emu.unix_api.stopped(), "{os:?}");
+        assert_eq!(result, 42);
+        assert_eq!(emu.maps.backing_bytes_used(), used);
     }
 }

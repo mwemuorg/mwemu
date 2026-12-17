@@ -8,9 +8,7 @@ pub(crate) fn unimplemented(addr: impl Into<u64>, api: &str, emu: &mut Emu) -> S
     let library = emu
         .maps
         .get_addr_name(addr)
-        .unwrap_or("unknown")
-        .split('.')
-        .next()
+        .map(policy::library_from_map)
         .unwrap_or("unknown")
         .to_string();
     policy::unsupported(emu, &library, api, addr);

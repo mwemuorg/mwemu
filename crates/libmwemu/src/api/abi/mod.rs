@@ -1,4 +1,6 @@
 //! Shared frame access and scalar result storage; platform adapters own conventions.
+
+use std::error::Error;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,7 @@ const BYTE_BYTES: usize = size_of::<u8>();
 const WORD_BYTES: usize = size_of::<u16>();
 const DWORD_BYTES: usize = size_of::<u32>();
 const QWORD_BYTES: usize = size_of::<u64>();
-const ARM64_REGISTER_ARGS: usize = 8;
+pub(crate) const ARM64_REGISTER_ARGS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArgumentFault {
@@ -45,7 +47,7 @@ impl<A: fmt::Debug> fmt::Display for ArgumentError<A> {
     }
 }
 
-impl<A: fmt::Debug> std::error::Error for ArgumentError<A> {}
+impl<A: fmt::Debug> Error for ArgumentError<A> {}
 
 /// Attach adapter context to checked memory reads without choosing a platform policy.
 pub(crate) struct CallFrame<'a, A> {
@@ -122,6 +124,31 @@ impl<'a, A: Copy> CallFrame<'a, A> {
                 .ok_or_else(|| self.error(index, size, Some(address), ArgumentFault::Unreadable))?;
         }
         Ok(u64::from_le_bytes(bytes))
+    }
+}
+
+/// Pop the return address on x86 or read the link register on AArch64.
+pub(crate) fn take_return_address(emu: &mut Emu) -> bool {
+    let return_address = if emu.cfg.arch.is_aarch64() {
+        Some((emu.regs_aarch64().x[30], emu.sp()))
+    } else if emu.cfg.arch.is_64bits() {
+        emu.maps
+            .read_qword(emu.sp())
+            .zip(emu.sp().checked_add(size_of::<u64>() as u64))
+    } else {
+        emu.maps.read_dword(emu.sp()).map(u64::from).zip(
+            emu.sp()
+                .checked_add(size_of::<u32>() as u64)
+                .filter(|sp| *sp <= u32::MAX as u64),
+        )
+    };
+    if let Some((address, sp)) = return_address {
+        emu.gateway_return = address;
+        emu.set_sp(sp);
+        emu.set_pc(address);
+        true
+    } else {
+        false
     }
 }
 

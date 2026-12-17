@@ -3,11 +3,12 @@
 //! (reaching `hlt` via `run().unwrap()` proves it is not the unimplemented
 //! fallback) and reports success by setting CF=1.
 
-use crate::*;
+use crate::emu::Emu;
+use crate::emu64;
 
 fn run_code(code: &[u8]) -> Emu {
     let mut emu = emu64();
-    emu.load_code_bytes(code);
+    emu.load_code_bytes(code).unwrap();
     emu.run(None).unwrap();
     emu
 }
@@ -66,7 +67,7 @@ fn rdrand_is_reproducible_with_a_seed() {
         } else {
             emu.set_seed(seed);
         }
-        emu.load_code_bytes(&code);
+        emu.load_code_bytes(&code).unwrap();
         emu.run(None).unwrap();
         (emu.regs().rax, emu.regs().rbx, emu.regs().rcx)
     };

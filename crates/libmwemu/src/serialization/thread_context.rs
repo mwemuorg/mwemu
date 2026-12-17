@@ -7,7 +7,7 @@ use crate::regs_aarch64::RegsAarch64;
 use crate::regs64::Regs64;
 use crate::serialization::fpu::SerializableFPU;
 use crate::threading::context::{
-    AArch64TraceSnapshot, ArchThreadState, ThreadContext, X86TraceSnapshot,
+    AArch64TraceSnapshot, ArchThreadState, ThreadContext, WindowsThreadState, X86TraceSnapshot,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -61,11 +61,9 @@ impl From<&ThreadContext> for SerializableThreadContext {
                 fpu,
                 seh,
                 veh,
-                uef,
                 eh_ctx,
                 tls32,
                 tls64,
-                fls,
                 fs,
                 call_stack,
                 x86_trace,
@@ -97,11 +95,11 @@ impl From<&ThreadContext> for SerializableThreadContext {
                         fpu: fpu.clone().into(),
                         seh: *seh,
                         veh: veh.clone(),
-                        uef: *uef,
+                        uef: thread.windows.top_level_filter,
                         eh_ctx: *eh_ctx,
                         tls32: tls32.clone(),
                         tls64: tls64.clone(),
-                        fls: fls.clone(),
+                        fls: thread.windows.fls.clone(),
                         fs: fs.clone(),
                         call_stack: call_stack.clone(),
                     },
@@ -135,6 +133,7 @@ impl From<&ThreadContext> for SerializableThreadContext {
 
 impl From<SerializableThreadContext> for ThreadContext {
     fn from(serialized: SerializableThreadContext) -> Self {
+        let mut windows = WindowsThreadState::default();
         ThreadContext {
             id: serialized.id,
             suspended: serialized.suspended,
@@ -144,7 +143,6 @@ impl From<SerializableThreadContext> for ThreadContext {
             signal_stack: Default::default(),
             linux: Default::default(),
             linux_tls32: Default::default(),
-            windows: Default::default(),
             error_mode: 0,
             windows_start_address: None,
             handle: serialized.handle,
@@ -165,34 +163,36 @@ impl From<SerializableThreadContext> for ThreadContext {
                     fpu,
                     seh,
                     veh,
-                    uef,
                     eh_ctx,
                     tls32,
                     tls64,
                     fls,
                     fs,
                     call_stack,
-                } => ArchThreadState::X86 {
-                    regs,
-                    flags,
-                    eflags,
-                    fpu: fpu.into(),
-                    seh,
-                    veh,
                     uef,
-                    eh_ctx,
-                    tls32,
-                    tls64,
-                    fls,
-                    fs,
-                    call_stack,
-                    x86_trace: Some(Box::new(X86TraceSnapshot {
-                        pre_regs: pre_op_regs,
-                        post_regs: post_op_regs,
-                        pre_flags: pre_op_flags,
-                        post_flags: post_op_flags,
-                    })),
-                },
+                } => {
+                    windows.top_level_filter = uef;
+                    windows.fls = fls;
+                    ArchThreadState::X86 {
+                        regs,
+                        flags,
+                        eflags,
+                        fpu: fpu.into(),
+                        seh,
+                        veh,
+                        eh_ctx,
+                        tls32,
+                        tls64,
+                        fs,
+                        call_stack,
+                        x86_trace: Some(Box::new(X86TraceSnapshot {
+                            pre_regs: pre_op_regs,
+                            post_regs: post_op_regs,
+                            pre_flags: pre_op_flags,
+                            post_flags: post_op_flags,
+                        })),
+                    }
+                }
                 SerializableThreadArch::AArch64 {
                     regs,
                     pre_op_regs,
@@ -205,6 +205,7 @@ impl From<SerializableThreadContext> for ThreadContext {
                     })),
                 },
             },
+            windows,
         }
     }
 }

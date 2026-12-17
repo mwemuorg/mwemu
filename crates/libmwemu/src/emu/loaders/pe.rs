@@ -172,7 +172,7 @@ impl Emu {
         force_base: u32,
     ) -> Result<PeLoadInfo, MwemuError> {
         let mapped = self.map_pe32_image(filename, main_image, force_base)?;
-        Ok(self.bind_pe32_image(filename, main_image, mapped))
+        self.bind_pe32_image(filename, main_image, mapped)
     }
 
     pub(super) fn map_pe32_image(
@@ -299,7 +299,7 @@ impl Emu {
         filename: &str,
         main_image: bool,
         mapped: MappedPe32,
-    ) -> PeLoadInfo {
+    ) -> Result<PeLoadInfo, MwemuError> {
         self.bind_pe32(filename, main_image, mapped, false)
     }
 
@@ -309,7 +309,7 @@ impl Emu {
         main_image: bool,
         mapped: MappedPe32,
         guest_dependency: bool,
-    ) -> PeLoadInfo {
+    ) -> Result<PeLoadInfo, MwemuError> {
         let MappedPe32 {
             base,
             image: mut pe32,
@@ -355,7 +355,7 @@ impl Emu {
                 &map_name,
                 0,
                 INITIAL_LDR_PREVIOUS_LINK,
-            );
+            )?;
             let exe_name = self.cfg.exe_name.clone();
             peb32::update_ldr_entry_base(&exe_name, base as u64, self);
             self.initialize_pe32_tls(&pe32, &raw, base);
@@ -364,7 +364,7 @@ impl Emu {
             self.pe32 = Some(pe32);
             self.pe32_raw = Some(raw);
         }
-        info
+        Ok(info)
     }
 
     /// Map and relocate a PE64 DLL without binding its imports.
@@ -492,7 +492,7 @@ impl Emu {
                     &map_name,
                     0,
                     INITIAL_LDR_PREVIOUS_LINK as _,
-                );
+                )?;
                 let exe_name = self.cfg.exe_name.clone();
                 peb64::update_ldr_entry_base(&exe_name, base, self);
             }
@@ -504,7 +504,7 @@ impl Emu {
     }
 
     pub(super) fn map_guest_pe(&mut self, name: &str, raw: Vec<u8>) -> Result<u64, PeLoadError> {
-        if self.cfg.is_x64() {
+        if self.cfg.arch.is_64bits() {
             let MappedPe64 {
                 base,
                 mut image,
@@ -515,7 +515,7 @@ impl Emu {
             Ok(base)
         } else {
             let mapped = self.map_pe32_bytes(name, raw, ImageRole::GuestDll, 0)?;
-            Ok(self.bind_pe32(name, false, mapped, true).base)
+            Ok(self.bind_pe32(name, false, mapped, true)?.base)
         }
     }
 

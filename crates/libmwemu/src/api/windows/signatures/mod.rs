@@ -1,5 +1,6 @@
 //! Reviewed SDK prototypes for diagnostics and unsupported calls.
 //! An x86 stack word is four bytes. A by-value argument can take several words.
+
 use super::common::trace::Parameter;
 use super::policy::ReturnType;
 

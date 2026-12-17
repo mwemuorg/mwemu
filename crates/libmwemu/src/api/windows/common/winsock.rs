@@ -12,7 +12,7 @@ use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
-use crate::windows::structures::Hostent;
+use crate::windows::structures::{Hostent, Structure};
 
 const WINSOCK_VERSION_2_2: u16 = 0x0202;
 const AI_PASSIVE: u32 = 1;
@@ -433,35 +433,49 @@ pub fn __WSAFDIsSet(emu: &mut Emu) {
     }
 }
 
-fn store_ipv4_host(emu: &mut Emu, name: &str, ip: Ipv4Addr) -> Option<u64> {
+fn store_ipv4_host(emu: &mut Emu, name: &str, ip: Ipv4Addr) -> Result<u64, u64> {
+    if emu.cfg.arch.is_64bits() {
+        store_host::<u64>(emu, name, ip)
+    } else {
+        store_host::<u32>(emu, name, ip)
+    }
+}
+
+fn store_host<Pointer: TryFrom<u64>>(emu: &mut Emu, name: &str, ip: Ipv4Addr) -> Result<u64, u64>
+where
+    Hostent<Pointer>: Structure,
+{
     const DNS_NAME_CAPACITY: u64 = 256;
     if name.len() as u64 >= DNS_NAME_CAPACITY {
-        return None;
+        return Err(WSAENOBUFS);
     }
-    let width = pointer_size(emu);
-    let address_list_field = if width == 8 { 24 } else { 12 };
-    let table = address_list_field + width;
+    let width = size_of::<Pointer>() as u64;
+    let table = Hostent::<Pointer>::SIZE;
     let octets = table + 3 * width;
-    let name_at = octets + 4;
+    let name_at = octets + size_of::<Ipv4Addr>() as u64;
+    let size = name_at + DNS_NAME_CAPACITY;
     let key = format!("winsock_hostent_{}", emu.current_thread().id);
     let base = if let Some(map) = emu.maps.get_map_by_name(&key) {
         map.get_base()
     } else {
-        let size = name_at + DNS_NAME_CAPACITY;
-        let base = emu.maps.alloc(size)?;
+        let base = emu.maps.alloc(size).ok_or(WSAENOBUFS)?;
         emu.maps
             .create_map(&key, base, size, Permission::READ_WRITE)
-            .ok()?;
+            .map_err(|_| WSAENOBUFS)?;
         base
     };
-    Hostent {
-        hname: base + name_at,
-        alias_list: base + table + 2 * width,
+    let required = name_at + name.len() as u64 + 1;
+    if !emu.maps.validate_write_range(base, required) {
+        return Err(WSAENOBUFS);
+    }
+    let host = Hostent {
+        hname: Pointer::try_from(base + name_at).map_err(|_| WSAENOBUFS)?,
+        alias_list: Pointer::try_from(base + table + 2 * width).map_err(|_| WSAENOBUFS)?,
         addr_type: AF_INET as u16,
         length: size_of::<Ipv4Addr>() as u16,
-        addr_list: base + table,
-    }
-    .save(base, &mut emu.maps);
+        addr_list: Pointer::try_from(base + table).map_err(|_| WSAENOBUFS)?,
+    };
+    host.save(base, &mut emu.maps).map_err(|_| WSAENOBUFS)?;
     if write_pointer(emu, base + table, base + octets)
         && write_pointer(emu, base + table + width, 0)
         && write_pointer(emu, base + table + 2 * width, 0)
@@ -469,9 +483,9 @@ fn store_ipv4_host(emu: &mut Emu, name: &str, ip: Ipv4Addr) -> Option<u64> {
         && emu.maps.write_bytes(base + name_at, name.as_bytes())
         && emu.maps.write_byte(base + name_at + name.len() as u64, 0)
     {
-        Some(base)
+        Ok(base)
     } else {
-        None
+        Err(WSAENOBUFS)
     }
 }
 
@@ -506,7 +520,7 @@ pub fn gethostbyname(emu: &mut Emu) {
         } else {
             name
         };
-        store_ipv4_host(emu, &name, address).ok_or(WSAENOBUFS)
+        store_ipv4_host(emu, &name, address)
     })();
     log_red!(
         emu,
@@ -535,7 +549,7 @@ pub fn gethostbyaddr(emu: &mut Emu) {
         if !ip.is_loopback() {
             return Err(WSAHOST_NOT_FOUND);
         }
-        store_ipv4_host(emu, "localhost", ip).ok_or(WSAENOBUFS)
+        store_ipv4_host(emu, "localhost", ip)
     })();
     log_red!(
         emu,

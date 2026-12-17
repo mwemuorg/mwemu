@@ -13,7 +13,7 @@ fn add_updates_register() {
         0x48, 0xc7, 0xc3, 0x07, 0x00, 0x00, 0x00, // mov rbx, 7
         0x48, 0x01, 0xd8, // add rax, rbx
     ];
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     for _ in 0..3 {
         emu.step();
     }
@@ -28,7 +28,7 @@ fn xor_self_sets_zero_flag() {
         0x48, 0xc7, 0xc0, 0x99, 0x00, 0x00, 0x00, // mov rax, 0x99
         0x31, 0xc0, // xor eax, eax
     ];
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     emu.step();
     emu.step();
     assert_eq!(emu.regs().rax, 0);
@@ -41,7 +41,7 @@ fn xor_self_sets_zero_flag() {
 fn garbage_code_does_not_panic() {
     let mut emu = emu64();
     let junk = [0xff, 0xff, 0xff, 0xff, 0x00, 0xcc, 0xf1, 0x0f, 0x0b];
-    emu.load_code_bytes(&junk);
+    emu.load_code_bytes(&junk).unwrap();
     for _ in 0..8 {
         // may return false (stop) or execute; must not panic
         if !emu.step() {
@@ -60,7 +60,7 @@ fn divide_by_zero_does_not_panic() {
         0x48, 0xc7, 0xc3, 0x00, 0x00, 0x00, 0x00, // mov rbx, 0
         0x48, 0xf7, 0xf3, // div rbx
     ];
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     for _ in 0..4 {
         if !emu.step() {
             break;

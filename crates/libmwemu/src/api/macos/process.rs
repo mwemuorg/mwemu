@@ -1,30 +1,24 @@
 //! Process APIs: fork family, wait family and pid identity. The process model
 //! itself (snapshot/restore, zombies) lives in `threading::process`.
+
 use super::libc_extra::trace;
 use crate::api::abi::unix::UnixApi;
-use crate::api::dispatch_api;
-use crate::api::unix::{self, api_try};
+use crate::api::unix::api_try;
+use crate::api::{HandlerRegistry, api_handlers, unix};
 use crate::emu::Emu;
 use crate::threading::process::AtFork;
 
 const RUSAGE_SIZE: u64 = 144;
 
-/// Dispatch `symbol` if it is implemented here. Returns false otherwise.
-pub fn gateway(symbol: &str, emu: &mut Emu) -> bool {
-    let name = symbol.strip_prefix('_').unwrap_or(symbol);
-    dispatch_api!(name, {
-        "fork" | "vfork" => api_fork(emu, name),
-        "waitpid" => api_waitpid(emu),
-        "wait" => api_wait(emu),
-        "wait4" => api_wait4(emu),
-        "getpid" => unix::getpid(emu),
-        "getppid" => unix::getppid(emu),
-        "pthread_atfork" => api_pthread_atfork(emu),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
-}
+pub(super) const HANDLERS: HandlerRegistry = api_handlers!(|emu, _name| {
+    "fork" | "vfork" => api_fork(emu, _name),
+    "waitpid" => api_waitpid(emu),
+    "wait" => api_wait(emu),
+    "wait4" => api_wait4(emu),
+    "getpid" => unix::getpid(emu),
+    "getppid" => unix::getppid(emu),
+    "pthread_atfork" => api_pthread_atfork(emu),
+});
 
 fn api_fork(emu: &mut Emu, name: &str) {
     let call = UnixApi;

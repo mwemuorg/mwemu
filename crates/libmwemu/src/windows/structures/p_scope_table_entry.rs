@@ -1,4 +1,4 @@
-use crate::maps::Maps;
+use super::layout;
 
 /*
 typedef struct _SCOPETABLE_ENTRY {
@@ -16,19 +16,18 @@ pub struct PScopeTableEntry {
 }
 
 impl PScopeTableEntry {
-    pub fn load(addr: u64, maps: &Maps) -> PScopeTableEntry {
-        PScopeTableEntry {
-            enclosing_level: maps.read_dword(addr).unwrap_or(0),
-            filter_func: maps.read_dword(addr + 4).unwrap_or(0),
-            handler_func: maps.read_dword(addr + 8).unwrap_or(0),
-        }
-    }
+    const FILTER_FUNC_OFFSET: u64 = 4;
+    const HANDLER_FUNC_OFFSET: u64 = 8;
 
-    pub fn size() -> u64 {
+    pub const fn size() -> u64 {
         12
     }
+}
 
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
+layout::fields! {
+    PScopeTableEntry {
+        enclosing_level: 0,
+        filter_func: Self::FILTER_FUNC_OFFSET,
+        handler_func: Self::HANDLER_FUNC_OFFSET,
     }
 }

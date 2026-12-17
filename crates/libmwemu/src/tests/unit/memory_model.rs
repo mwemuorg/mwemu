@@ -1,19 +1,24 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::winapi::{winapi32, winapi64};
-use crate::windows::constants::errors::*;
-use crate::windows::constants::memory::*;
-use crate::windows::constants::process::*;
+use std::{env, fs};
 
+use itertools::iproduct;
+use serde_json::{from_value, to_value};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{MemoryError, PAGE_SIZE, PageState};
 use crate::serialization::Serialization;
-use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
+use crate::tests::helpers::{
+    self, call_winapi_export, call_winapi32, call_winapi64, prepare_winapi, roundtrip_snapshot,
+};
 use crate::winapi::common::memory;
+use crate::winapi::{winapi32, winapi64};
+use crate::windows::constants::errors::*;
+use crate::windows::constants::memory::*;
+use crate::windows::constants::process::*;
+use crate::windows::structures::{MemoryBasicInformation32, MemoryBasicInformation64, Structure};
 use crate::{emu32, emu64};
-use itertools::iproduct;
-use serde_json::{from_value, to_value};
-use std::{env, fs};
 
 const BASE: u64 = 0x3000_0000;
 const OUTPUT: u64 = BASE + 0x10000;
@@ -236,6 +241,22 @@ fn query_reports_page_state_in_the_guest_layout() {
                 Some(protection)
             );
             assert_eq!(emu.maps.read_byte(OUTPUT + length), Some(0xcc));
+
+            let (region_size, actual_state, protect, typ) = if is64 {
+                let info = MemoryBasicInformation64::load(OUTPUT, &emu.maps).unwrap();
+                assert_eq!(
+                    (info.partition_id, info.reserved, info.reserved_tail),
+                    (0, 0, 0)
+                );
+                (info.region_size, info.state, info.protect, info.typ)
+            } else {
+                let info = MemoryBasicInformation32::load(OUTPUT, &emu.maps).unwrap();
+                (info.region_size as u64, info.state, info.protect, info.typ)
+            };
+            assert_eq!(
+                (region_size, actual_state, protect, typ),
+                (PAGE_SIZE, state, protection, MEM_PRIVATE)
+            );
         }
     }
 }
@@ -522,7 +543,8 @@ fn nt_free_virtual_memory_64() {
 
     let base_ptr = 0x200000u64;
     emu.maps
-        .create_map("ntfree_io", base_ptr, 0x1000, Permission::READ_WRITE);
+        .create_map("ntfree_io", base_ptr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_qword(base_ptr, base);
     emu.maps.write_qword(base_ptr + 8, 0);
 
@@ -564,7 +586,8 @@ fn nt_free_virtual_memory() {
 
     let base_ptr_addr = 0x100000u64;
     emu.maps
-        .create_map("freevm", base_ptr_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("freevm", base_ptr_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_qword(base_ptr_addr, base);
     emu.maps.write_qword(base_ptr_addr + 8, 0);
 
@@ -587,21 +610,16 @@ fn nt_free_virtual_memory() {
 
 #[test]
 fn memory_calls_honor_process_handle_lifetime_and_granted_access() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::errors::{
-        ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, STATUS_ACCESS_DENIED,
-    };
-    use crate::windows::constants::process::{PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
-        let pid = call(&mut emu, "kernel32.dll", "GetCurrentProcessId", &[]);
-        let op = call(
+        let pid = call_winapi_export(&mut emu, "kernel32.dll", "GetCurrentProcessId", &[]);
+        let op = call_winapi_export(
             &mut emu,
             "kernel32.dll",
             "OpenProcess",
             &[PROCESS_VM_OPERATION as u64, 0, pid],
         );
-        let query = call(
+        let query = call_winapi_export(
             &mut emu,
             "kernel32.dll",
             "OpenProcess",
@@ -609,7 +627,7 @@ fn memory_calls_honor_process_handle_lifetime_and_granted_access() {
         );
         let flags = (MEM_RESERVE | MEM_COMMIT) as u64;
         assert_eq!(
-            call(
+            call_winapi_export(
                 &mut emu,
                 "kernel32.dll",
                 "VirtualAllocEx",
@@ -618,7 +636,7 @@ fn memory_calls_honor_process_handle_lifetime_and_granted_access() {
             0
         );
         assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
-        let address = call(
+        let address = call_winapi_export(
             &mut emu,
             "kernelbase.dll",
             "VirtualAllocEx",
@@ -626,7 +644,7 @@ fn memory_calls_honor_process_handle_lifetime_and_granted_access() {
         );
         assert_ne!(address, 0);
         assert_ne!(
-            call(
+            call_winapi_export(
                 &mut emu,
                 "kernel32.dll",
                 "VirtualQueryEx",
@@ -635,7 +653,7 @@ fn memory_calls_honor_process_handle_lifetime_and_granted_access() {
             0
         );
         assert_eq!(
-            call(
+            call_winapi_export(
                 &mut emu,
                 "ntdll.dll",
                 "NtReadVirtualMemory",
@@ -644,7 +662,7 @@ fn memory_calls_honor_process_handle_lifetime_and_granted_access() {
             STATUS_ACCESS_DENIED
         );
         assert_eq!(
-            call(
+            call_winapi_export(
                 &mut emu,
                 "kernel32.dll",
                 "VirtualFreeEx",
@@ -652,9 +670,12 @@ fn memory_calls_honor_process_handle_lifetime_and_granted_access() {
             ),
             1
         );
-        assert_eq!(call(&mut emu, "kernel32.dll", "CloseHandle", &[op]), 1);
         assert_eq!(
-            call(
+            call_winapi_export(&mut emu, "kernel32.dll", "CloseHandle", &[op]),
+            1
+        );
+        assert_eq!(
+            call_winapi_export(
                 &mut emu,
                 "kernelbase.dll",
                 "VirtualAllocEx",

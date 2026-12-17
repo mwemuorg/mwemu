@@ -1,14 +1,13 @@
+use iced_x86::Instruction;
+
 use crate::color;
 use crate::emu::Emu;
-use iced_x86::Instruction;
+use crate::emu::decoded_instruction::DecodedInstruction;
 
 // Always report success to avoid guest entropy-retry loops.
 // Uses the emulator RNG, reproducible through Emu::set_seed.
 pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(
-        color!("Red"),
-        &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-    );
+    emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
 
     let sz = emu.get_operand_sz(ins, 0);
     let rnd = emu.random_u64();

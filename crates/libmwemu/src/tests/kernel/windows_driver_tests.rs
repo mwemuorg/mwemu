@@ -7,6 +7,8 @@
 mod lifecycle;
 
 use std::fs;
+#[cfg(feature = "host-tests")]
+use std::path::Path;
 
 use goblin::pe::header::{SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
 use goblin::pe::optional_header::{SIZEOF_STANDARD_FIELDS_64, SIZEOF_WINDOWS_FIELDS_64};
@@ -33,7 +35,6 @@ use crate::kernel::windows::{
     write_unicode_header,
 };
 use crate::maps::mem64::Permission;
-
 use crate::tests::helpers::{self, LOADER64, roundtrip_snapshot};
 
 const TLM_MAGIC: u32 = 0x544c4d30;
@@ -61,18 +62,24 @@ fn write_req(id: u32, data: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Load the driver and run DriverEntry.
-fn boot_driver() -> Emu {
+#[cfg(feature = "host-tests")]
+fn load_driver() -> Emu {
     helpers::setup();
     let path = helpers::test_data_path("windows_uaf_driver.sys");
     assert!(
-        std::path::Path::new(&path).is_file(),
+        Path::new(&path).is_file(),
         "missing {path}; run make windows-driver"
     );
     let mut emu = emu64();
     emu.cfg.verbose = 1;
     emu.load_kernel_module(&path)
         .expect("the driver should link against the emulated kernel");
+    emu
+}
+
+#[cfg(feature = "host-tests")]
+fn boot_driver() -> Emu {
+    let mut emu = load_driver();
     let ret = emu
         .run_module_init()
         .expect("DriverEntry should run to completion");

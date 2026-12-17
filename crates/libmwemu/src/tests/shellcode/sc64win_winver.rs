@@ -1,3 +1,4 @@
+use crate::emu::winver::seed_loader_exe;
 #[cfg(feature = "asset-tests")]
 use crate::emu64;
 use crate::tests::helpers;
@@ -31,14 +32,14 @@ pub fn sc64win_winver() {
 
     // End-to-end: the same metasploit shellcode the static-maps test uses must
     // load and run to the same point under winver maps.
-    emu.load_code(&sample);
-    emu.run(Some(0x3c00c8));
+    emu.load_code(&sample).unwrap();
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
     emu.step();
-    emu.run(Some(0x3c00c8));
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
     emu.step();
-    emu.run(Some(0x3c00c8));
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
     emu.step();
-    emu.run(Some(0x3c00c8));
+    assert_eq!(emu.run(Some(0x3c00c8)).unwrap(), 0x3c00c8);
 
     let stack = emu.regs().rsp;
     let sockaddr_ptr = emu.maps.read_qword(stack + 8).unwrap();
@@ -49,8 +50,6 @@ pub fn sc64win_winver() {
 
 #[test]
 fn empty_winver_cache_gets_the_bundled_loader_offline() {
-    use crate::emu::winver::seed_loader_exe;
-
     for (is_x64, expected) in [(false, helpers::LOADER32), (true, helpers::LOADER64)] {
         let cache = tempfile::tempdir().unwrap();
         seed_loader_exe(cache.path(), is_x64);

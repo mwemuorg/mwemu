@@ -1,7 +1,11 @@
 //! Hand-crafted shellcode tests: memory operands, the stack, atomics, string
 //! instructions and small algorithms over a data buffer.
 
-use super::shellcode_helpers::{BUF, data, run_with_data};
+use super::shellcode_helpers::{BUF, data, prepare, run_with_data};
+use crate::arch::OperatingSystem;
+use crate::maps::mem64::Permission;
+use crate::{emu32, emu64};
+
 const ADDRESSING_MODES: &[u8] = &[
     0x48, 0x89, 0xf3, // mov rbx, rsi
     0x48, 0xc7, 0x06, 0x11, 0x00, 0x00, 0x00, // mov qword ptr [rsi], 0x11
@@ -358,4 +362,82 @@ fn bubble_sort_in_memory() {
         .flat_map(|v| v.to_le_bytes())
         .collect();
     assert_eq!(data(&e, 0, 32), sorted);
+}
+
+#[test]
+fn descriptor_tables_require_complete_memory_operands() {
+    for (mnemonic, operand) in [
+        ("sgdt", 0x00),
+        ("sidt", 0x08),
+        ("lgdt", 0x10),
+        ("lidt", 0x18),
+    ] {
+        let mut emu = prepare(&[0x0f, 0x01, operand], |emu| {
+            emu.maps
+                .create_map("limit_only", BUF, 2, Permission::READ_WRITE)
+                .unwrap();
+            assert!(emu.maps.write_word(BUF, 77));
+            let regs = emu.regs_mut();
+            regs.rax = BUF;
+            regs.gdt_base = 111;
+            regs.gdt_limit = 222;
+            regs.idt_base = 333;
+            regs.idt_limit = 444;
+        });
+        emu.step();
+        assert_eq!(emu.maps.read_word(BUF), Some(77), "{mnemonic}");
+        let regs = emu.regs();
+        assert_eq!((regs.gdt_base, regs.gdt_limit), (111, 222), "{mnemonic}");
+        assert_eq!((regs.idt_base, regs.idt_limit), (333, 444), "{mnemonic}");
+    }
+}
+
+#[test]
+fn descriptor_tables_use_guest_operand_widths() {
+    for (x64, prefix, expected_base) in [
+        (true, false, 0x1122_3344_5566_7788),
+        (false, false, 0x5566_7788),
+        (false, true, 0x0066_7788),
+    ] {
+        let mut emu = if x64 { emu64() } else { emu32() };
+        // lgdt [eax/rax], then sgdt [eax/rax]
+        let code = [0x66, 0x0f, 0x01, 0x10, 0x0f, 0x01, 0x00];
+        let program = if prefix { &code[..] } else { &code[1..] };
+        emu.load_code_bytes(program).unwrap();
+        emu.maps
+            .create_map("descriptor", BUF, 16, Permission::READ_WRITE)
+            .unwrap();
+        emu.regs_mut().rax = BUF;
+        assert!(emu.maps.write_word(BUF, 77));
+        assert!(emu.maps.write_qword(BUF + 2, 0x1122_3344_5566_7788));
+        assert!(emu.step());
+        assert_eq!(
+            (emu.regs().gdt_limit, emu.regs().gdt_base),
+            (77, expected_base)
+        );
+        assert!(emu.maps.write_qword(BUF + 2, u64::MAX));
+        assert!(emu.step());
+        let stored = if x64 {
+            expected_base
+        } else {
+            0xffff_ffff_0000_0000 | expected_base
+        };
+        assert_eq!(emu.maps.read_qword(BUF + 2), Some(stored));
+    }
+}
+
+#[test]
+fn linux_tls_uses_the_encoded_access_width() {
+    // mov eax, fs:[rdx] at the end of the TLS block
+    let mut emu = prepare(&[0x64, 0x8b, 0x02], |emu| {
+        emu.os = OperatingSystem::Linux;
+        emu.maps
+            .create_map("tls", BUF, 12, Permission::READ_WRITE)
+            .unwrap();
+        emu.regs_mut().fs = BUF;
+        emu.regs_mut().rdx = 8;
+        assert!(emu.maps.write_dword(BUF + 8, 77));
+    });
+    assert!(emu.step());
+    assert_eq!(emu.regs().rax, 77);
 }

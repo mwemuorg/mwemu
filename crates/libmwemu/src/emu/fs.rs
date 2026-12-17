@@ -2,6 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::{emu::Emu, threading::context::ArchThreadState};
 
+#[expect(
+    clippy::unreachable,
+    reason = "The x86 state accessors require an x86 thread"
+)]
 impl Emu {
     pub fn fs(&self) -> &BTreeMap<u64, u64> {
         match &self.threads[self.current_thread_id].arch {

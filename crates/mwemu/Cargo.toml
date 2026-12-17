@@ -9,6 +9,9 @@ description.workspace = true
 documentation = "https://docs.rs/libmwemu"
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 clap.workspace = true
 log.workspace = true

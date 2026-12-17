@@ -1,15 +1,19 @@
-use crate::api::windows::common::{crypto_state::CryptoStore, ntdll as ntdll_common};
+use crate::api::windows::common::crypto_state::CryptoStore;
+use crate::api::windows::common::ntdll as ntdll_common;
 use crate::emu::Emu;
 use crate::emu64;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
-use crate::winapi::common::{
-    memory::{pointer_size, read_pointer, write_pointer},
-    strings,
-};
+use crate::winapi::common::heap::heap_allocation_size;
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::common::{memory, strings};
+use crate::winapi::policy::ApiMode;
 use crate::winapi::winapi64;
 use crate::windows::constants::crypto::*;
-use crate::windows::constants::errors::ERROR_NO_MORE_ITEMS;
+use crate::windows::constants::errors::{
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, NTE_BAD_HASH, NTE_BAD_KEY, NTE_BAD_KEY_STATE,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+};
 use crate::windows::constants::memory::*;
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -921,7 +925,8 @@ fn crypt_lifecycle_64() {
     let prov_addr = 0x100000u64;
     let buf_addr = 0x100100u64;
     emu.maps
-        .create_map("crypt_io", 0x100000, 0x1000, Permission::READ_WRITE);
+        .create_map("crypt_io", 0x100000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let ret = helpers::call_winapi64(
         &mut emu,
@@ -967,7 +972,8 @@ fn crypt_hash_64() {
     let hash_addr = 0x100010u64;
     let data_addr = 0x100100u64;
     emu.maps
-        .create_map("hash_io", 0x100000, 0x1000, Permission::READ_WRITE);
+        .create_map("hash_io", 0x100000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let ret = helpers::call_winapi64(
         &mut emu,
@@ -1026,7 +1032,8 @@ fn crypt_acquire_release_context() {
 
     let out_addr = 0x100000u64;
     emu.maps
-        .create_map("crypt", out_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("crypt", out_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let ret = helpers::call_winapi64(
         &mut emu,
@@ -1077,7 +1084,8 @@ fn crypt_gen_key() {
 
     let key_out = 0x100000u64;
     emu.maps
-        .create_map("genkey", key_out, 0x1000, Permission::READ_WRITE);
+        .create_map("genkey", key_out, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     // CryptGenKey(hProv, ALG_ID, flags, phKey)
     // phKey is r9 (4th arg)
@@ -1140,9 +1148,6 @@ fn invalid_csp_handles_preserve_outputs_on_both_guest_widths() {
 
 #[test]
 fn random_providers_validate_handle_width_and_fill_only_the_guest_buffer() {
-    use crate::windows::constants::errors::{
-        STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-    };
     let mut sequences = Vec::new();
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
@@ -1241,8 +1246,6 @@ fn random_providers_validate_handle_width_and_fill_only_the_guest_buffer() {
 
 #[test]
 fn crypt_memory_realloc_preserves_bytes_and_free_releases_the_allocation() {
-    use crate::winapi::common::heap::heap_allocation_size;
-
     let dll = "crypt32.dll";
     for is64 in [false, true] {
         let (mut emu, _) = prepare_winapi(is64);
@@ -1269,8 +1272,6 @@ fn crypt_memory_realloc_preserves_bytes_and_free_releases_the_allocation() {
 
 #[test]
 fn unsupported_digest_calls_preserve_context_and_have_no_return_value() {
-    use crate::winapi::policy::ApiMode;
-
     for is64 in [false, true] {
         let (mut emu, context) = prepare_winapi(is64);
         for mode in [ApiMode::SimulateFail, ApiMode::SimulateSuccess] {
@@ -1294,11 +1295,6 @@ fn unsupported_digest_calls_preserve_context_and_have_no_return_value() {
 
 #[test]
 fn bcrypt_hashes_validate_outputs_and_preserve_state_for_retry() {
-    use crate::winapi::common::memory;
-    use crate::windows::constants::crypto::BCRYPT_MD5_ALG_HANDLE;
-    use crate::windows::constants::errors::{
-        STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-    };
     let call = |emu: &mut _, api: &str, args: &[u64]| {
         helpers::call_winapi_export(emu, "bcrypt.dll", api, args)
     };
@@ -1361,8 +1357,6 @@ fn bcrypt_hashes_validate_outputs_and_preserve_state_for_retry() {
 
 #[test]
 fn cng_derivation_and_cipher_use_guest_buffers_and_x86_slots() {
-    use crate::winapi::common::memory;
-    use crate::windows::constants::errors::STATUS_SUCCESS;
     let call = |emu: &mut _, api: &str, args: &[u64]| {
         helpers::call_winapi_export(emu, "bcrypt.dll", api, args)
     };
@@ -1591,8 +1585,6 @@ fn csp_rc4_continues_nonfinal_calls_and_resets_after_final() {
 
 #[test]
 fn csp_operations_reject_cng_hashes_and_keys() {
-    use crate::windows::constants::errors::{NTE_BAD_HASH, NTE_BAD_KEY, STATUS_SUCCESS};
-
     for is64 in [false, true] {
         let (mut emu, buffer) = prepare_winapi(is64);
         let handle_out = buffer + 32;
@@ -1664,7 +1656,6 @@ fn csp_operations_reject_cng_hashes_and_keys() {
 
 #[test]
 fn historical_crypt32_hash_aliases_share_provider_state_with_advapi32() {
-    use crate::winapi::common::memory;
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         assert_eq!(
@@ -1729,10 +1720,6 @@ fn historical_crypt32_hash_aliases_share_provider_state_with_advapi32() {
 
 #[test]
 fn csp_plaintext_blob_and_duplicated_key_preserve_material_on_both_guests() {
-    use crate::windows::constants::crypto::{
-        CALG_RC4, CRYPT_EXPORTABLE, CRYPT_VERIFYCONTEXT, PLAINTEXTKEYBLOB, PROV_RSA_FULL,
-    };
-    use crate::windows::constants::errors::{ERROR_MORE_DATA, NTE_BAD_KEY_STATE};
     let dll = "advapi32.dll";
     for is64 in [false, true] {
         let (mut emu, base) = prepare_winapi(is64);
@@ -1836,9 +1823,6 @@ fn csp_plaintext_blob_and_duplicated_key_preserve_material_on_both_guests() {
 
 #[test]
 fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
-    use crate::winapi::common::memory;
-    use crate::windows::constants::errors::{STATUS_INVALID_HANDLE, STATUS_SUCCESS};
-
     let dll = "bcrypt.dll";
     let prefix = [0x5a; 79];
     for (algorithm, size) in [
@@ -1893,8 +1877,6 @@ fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
 
 #[test]
 fn certificate_stores_and_csp_providers_belong_to_the_restored_guest() {
-    use crate::winapi::common::memory;
-
     let (mut original, buffer) = prepare_winapi(false);
     let (mut other, _) = prepare_winapi(false);
     let store = call(

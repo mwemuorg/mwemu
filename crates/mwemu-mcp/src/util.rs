@@ -100,7 +100,7 @@ pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
             .unwrap_or(tok);
         joined.push_str(tok);
     }
-    if joined.len() % 2 != 0 {
+    if !joined.len().is_multiple_of(2) {
         return Err(format!("hex string has an odd number of nibbles: '{s}'"));
     }
     let mut out = Vec::with_capacity(joined.len() / 2);

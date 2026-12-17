@@ -413,7 +413,7 @@ fn check_activation_context<Ptr>(emu: &Emu, address: u64) -> Result<(), ActCtxEr
     }
     if flags & MODULE_RESOURCE != MODULE_RESOURCE
         || flags & !LOOKUP_FLAGS != 0
-        || resource > u64::from(u16::MAX)
+        || resource > u16::MAX as u64
     {
         return Ok(());
     }
@@ -615,7 +615,7 @@ pub(crate) fn load_string(emu: &mut Emu, library: &str, api: &str) {
     const STRINGS_PER_BLOCK: u32 = 16;
     let call = WinApi(Stdcall);
     let module = api_try!(emu, call.arg(emu, 0));
-    let id = api_try!(emu, call.arg_u32(emu, 1)) & u32::from(u16::MAX);
+    let id = api_try!(emu, call.arg_u32(emu, 1)) & u16::MAX as u32;
     let buffer = api_try!(emu, call.arg(emu, 2));
     let capacity = api_try!(emu, call.arg_i32(emu, 3));
     let wide = api.ends_with('W');

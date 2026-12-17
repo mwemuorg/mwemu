@@ -11,6 +11,43 @@ pub mod strconv;
 pub mod unix;
 pub mod windows;
 
+pub type Handler = fn(&mut Emu, &str);
+
+pub struct HandlerRegistry {
+    pub names: &'static [&'static str],
+    pub(crate) resolve: fn(&str) -> Option<Handler>,
+}
+
+impl HandlerRegistry {
+    pub fn find(&self, name: &str) -> Option<Handler> {
+        (self.resolve)(name)
+    }
+}
+
+// Keep exact names and guarded partial models in the same declaration as lookup.
+macro_rules! api_handlers {
+    (|$emu:ident, $symbol:ident| { $($($name:literal)|+ => $body:expr,)* }) => {
+        $crate::api::api_handlers! {
+            $($($name)|+ => |$emu, $symbol| $body,)*
+        }
+    };
+    (
+        $($($name:literal)|+ => $handler:expr,)*
+        $(guarded { $($predicate:path => $guarded:path,)* })?
+    ) => {
+        $crate::api::HandlerRegistry {
+            names: &[$($($name,)+)*],
+            resolve: |name| match name {
+                $($($name)|+ => Some($handler),)*
+                $($(name if $predicate(name) => Some($guarded),)*)?
+                _ => None,
+            },
+        }
+    };
+}
+
+pub(crate) use api_handlers;
+
 // The caller owns completion and fallback; matching never changes API policy.
 macro_rules! dispatch_api {
     (

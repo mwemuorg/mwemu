@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::winapi::common::memory::{pointer_size, read_array, write_pointer};
@@ -140,6 +141,7 @@ enum ReturnType {
     Win32,
     NtStatus,
 }
+
 fn return_result(emu: &mut Emu, words: usize, result: AclResult<()>, kind: ReturnType) {
     let call = WinApi(Stdcall);
     let status = match result {
@@ -170,6 +172,7 @@ fn return_result(emu: &mut Emu, words: usize, result: AclResult<()>, kind: Retur
     call.set_return(emu, value);
     call.cleanup_args(emu, words);
 }
+
 fn create_api(emu: &mut Emu, api: &str, kind: ReturnType) {
     let call = WinApi(Stdcall);
     let base = api_try!(emu, call.arg(emu, 0));
@@ -182,6 +185,7 @@ fn create_api(emu: &mut Emu, api: &str, kind: ReturnType) {
     let result = create(emu, base, length, revision);
     return_result(emu, 3, result, kind);
 }
+
 fn query_api(emu: &mut Emu, api: &str, kind: ReturnType) {
     let call = WinApi(Stdcall);
     let base = api_try!(emu, call.arg(emu, 0));
@@ -192,6 +196,7 @@ fn query_api(emu: &mut Emu, api: &str, kind: ReturnType) {
     let result = query(emu, base, out, length, class);
     return_result(emu, 4, result, kind);
 }
+
 fn ace_api(emu: &mut Emu, api: &str, kind: ReturnType) {
     let call = WinApi(Stdcall);
     let base = api_try!(emu, call.arg(emu, 0));
@@ -201,18 +206,23 @@ fn ace_api(emu: &mut Emu, api: &str, kind: ReturnType) {
     let result = get_ace(emu, base, index, out);
     return_result(emu, 3, result, kind);
 }
+
 pub fn InitializeAcl(emu: &mut Emu) {
     create_api(emu, "InitializeAcl", ReturnType::Win32);
 }
+
 pub fn RtlCreateAcl(emu: &mut Emu) {
     create_api(emu, "RtlCreateAcl", ReturnType::NtStatus);
 }
+
 pub fn GetAclInformation(emu: &mut Emu) {
     query_api(emu, "GetAclInformation", ReturnType::Win32);
 }
+
 pub fn RtlQueryInformationAcl(emu: &mut Emu) {
     query_api(emu, "RtlQueryInformationAcl", ReturnType::NtStatus);
 }
+
 pub fn FindFirstFreeAce(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let [acl_ptr, ace_ptr] = api_try!(emu, call.args(emu));
@@ -240,6 +250,7 @@ pub fn FindFirstFreeAce(emu: &mut Emu) {
 pub fn GetAce(emu: &mut Emu) {
     ace_api(emu, "GetAce", ReturnType::Win32);
 }
+
 pub fn RtlGetAce(emu: &mut Emu) {
     ace_api(emu, "RtlGetAce", ReturnType::NtStatus);
 }
@@ -304,9 +315,11 @@ pub(crate) fn add_access_ace(emu: &mut Emu, api: &str) {
 pub fn AddAccessAllowedAceEx(emu: &mut Emu) {
     add_access_ace(emu, "AddAccessAllowedAceEx");
 }
+
 pub fn AddAccessDeniedAceEx(emu: &mut Emu) {
     add_access_ace(emu, "AddAccessDeniedAceEx");
 }
+
 pub fn IsValidAcl(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let base = api_try!(emu, call.arg(emu, 0));
@@ -315,6 +328,7 @@ pub fn IsValidAcl(emu: &mut Emu) {
     call.set_return(emu, u64::from(valid));
     call.cleanup_args(emu, 1);
 }
+
 pub fn DeleteAce(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let base = api_try!(emu, call.arg(emu, 0));

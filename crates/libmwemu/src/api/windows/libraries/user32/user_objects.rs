@@ -1,6 +1,11 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use std::mem::replace;
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
-use crate::winapi::common::{memory::read_array, resources::numeric_payload, strings};
+use crate::winapi::common::memory::read_array;
+use crate::winapi::common::resources::numeric_payload;
+use crate::winapi::common::strings;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 
@@ -146,9 +151,7 @@ fn image(emu: &mut Emu, api: &str, image_type: Option<u32>) {
         emu,
         "user32!{api} instance={module:#x} resource={name:#x} image_type={kind} width={width} height={height} flags={flags:#x}"
     );
-    if kind == IMAGE_BITMAP
-        || flags & !(LR_SHARED | LR_DEFAULTSIZE) != 0
-        || name > u64::from(u16::MAX)
+    if kind == IMAGE_BITMAP || flags & !(LR_SHARED | LR_DEFAULTSIZE) != 0 || name > u16::MAX as u64
     {
         policy::unsupported(emu, "user32", api, emu.pc());
         return;
@@ -213,6 +216,7 @@ fn new_menu(emu: &mut Emu, api: &str) {
     log_red!(emu, "user32!{api} menu={id:#x}");
     call.set_return(emu, id);
 }
+
 pub fn GetUserObjectInformationA(emu: &mut Emu) {
     system_object(emu, "GetUserObjectInformationA", false);
 }
@@ -319,7 +323,7 @@ pub fn SetCursor(emu: &mut Emu) {
             .get(&cursor)
             .is_some_and(|(k, _)| k.starts_with("cursor:"));
     let previous = if valid {
-        std::mem::replace(&mut emu.guest_windows.user.cursor, cursor)
+        replace(&mut emu.guest_windows.user.cursor, cursor)
     } else {
         emu.set_last_error(ERROR_INVALID_HANDLE);
         0

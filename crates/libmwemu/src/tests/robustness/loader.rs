@@ -1,5 +1,7 @@
 //! Emu loader robustness: missing/garbage files and the format classifier.
 
+use std::env;
+
 use crate::emu::Emu;
 use crate::tests::helpers::{LOADER32, LOADER64};
 use crate::windows::structures::TEB;
@@ -9,11 +11,8 @@ use std::fs;
 use std::io::Write;
 
 fn write_temp(name: &str, bytes: &[u8]) -> String {
-    let path = std::env::temp_dir().join(name);
-    std::fs::File::create(&path)
-        .unwrap()
-        .write_all(bytes)
-        .unwrap();
+    let path = env::temp_dir().join(name);
+    fs::File::create(&path).unwrap().write_all(bytes).unwrap();
     path.to_string_lossy().into_owned()
 }
 
@@ -38,10 +37,12 @@ fn build_minimal_pe(machine: u16) -> Vec<u8> {
 }
 
 #[test]
-fn load_missing_file_does_not_panic() {
+fn missing_file_returns_a_load_error() {
     let mut emu = emu64();
-    // The read fix logs and returns instead of panicking on a bad -f path.
-    emu.load_code("/nonexistent/path/definitely/not/here.bin");
+    assert!(
+        emu.load_code("/nonexistent/path/definitely/not/here.bin")
+            .is_err()
+    );
 }
 
 #[test]

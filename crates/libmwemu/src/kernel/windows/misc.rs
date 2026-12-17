@@ -10,26 +10,33 @@
 //! `\Device\PhysicalMemory` sections are the exception: opening and mapping
 //! one is a BYOVD primitive and is logged as such.
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::structs::*;
+use super::{
+    RegisteredCallback, alloc_user_buffer, memory_try, new_handle, try_read_unicode_string,
+    view_size, write_out_dword, write_out_qword, write_unicode_header,
+};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
 use crate::api::windows::policy::api_try;
-use crate::kernel::{HandlerRegistry, kernel_handlers, return_one, return_zero};
+use crate::emu::Emu;
+use crate::kernel::heap::Region;
+use crate::kernel::{DeferredCall, HandlerRegistry, kernel_handlers, return_one, return_zero};
+use crate::maps::virtual_memory::{PAGE_SIZE, align_up};
+use crate::windows::constants::errors::*;
 use crate::windows::time::guest_file_time;
 
-use super::structs::*;
-use super::*;
-use crate::kernel::DeferredCall;
-use crate::kernel::heap::Region;
-
-fn object_name_of(emu: &Emu, object_attributes: u64) -> String {
-    if object_attributes == 0 {
-        return String::new();
+fn object_name_of(emu: &Emu, attributes: u64) -> Option<String> {
+    if attributes == 0 {
+        return Some(String::new());
     }
-    let us = emu
+    let descriptor = emu
         .maps
-        .read_qword(object_attributes + OBJATTR_OBJECT_NAME)
-        .unwrap_or(0);
-    read_unicode_string(emu, us)
+        .read_qword(attributes.checked_add(OBJATTR_OBJECT_NAME)?)?;
+    if descriptor == 0 {
+        return Some(String::new());
+    }
+    try_read_unicode_string(emu, descriptor)
 }
 
 fn system_process(emu: &Emu) -> u64 {
@@ -712,7 +719,7 @@ fn ObOpenObjectByPointer(emu: &mut Emu, _symbol: &str) {
 
 fn ObOpenObjectByName(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    let name = object_name_of(emu, api_try!(emu, call.arg(emu, 0)));
+    let name = memory_try!(emu, object_name_of(emu, api_try!(emu, call.arg(emu, 0))));
     let out = api_try!(emu, call.arg(emu, 6));
     log::info!("ObOpenObjectByName: '{}'", name);
     let h = new_handle(emu, format!("object {}", name));
@@ -722,7 +729,10 @@ fn ObOpenObjectByName(emu: &mut Emu, _symbol: &str) {
 
 fn ObReferenceObjectByName(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    let name = read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)));
+    let name = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 0)))
+    );
     let out = api_try!(emu, call.arg(emu, 7));
     let obj = emu
         .kernel
@@ -862,7 +872,7 @@ fn SeConvertStringSecurityDescriptorToSecurityDescriptor(emu: &mut Emu, symbol: 
 fn registry_key_stub(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
-    let name = object_name_of(emu, api_try!(emu, call.arg(emu, 2)));
+    let name = memory_try!(emu, object_name_of(emu, api_try!(emu, call.arg(emu, 2))));
     let disposition = if symbol.starts_with("ZwCreateKey") {
         Some(api_try!(emu, call.arg(emu, 6)))
     } else {
@@ -881,7 +891,10 @@ fn registry_query_stub(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let ret = api_try!(emu, call.arg(emu, 5));
     if symbol == "ZwQueryValueKey" {
-        let name = read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)));
+        let name = memory_try!(
+            emu,
+            try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)))
+        );
         log::info!("ZwQueryValueKey: '{}' -> not found", name);
     }
     write_out_dword(emu, ret, 0);
@@ -897,7 +910,10 @@ fn registry_query_stub(emu: &mut Emu, symbol: &str) {
 
 fn ZwSetValueKey(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
-    let name = read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)));
+    let name = memory_try!(
+        emu,
+        try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)))
+    );
     log::info!("ZwSetValueKey: '{}'", name);
     call.set_return(emu, STATUS_SUCCESS);
 }
@@ -928,7 +944,10 @@ fn object_open_stub(emu: &mut Emu, symbol: &str) {
     let name = if attr_idx == 99 {
         String::new()
     } else {
-        object_name_of(emu, api_try!(emu, call.arg(emu, attr_idx)))
+        memory_try!(
+            emu,
+            object_name_of(emu, api_try!(emu, call.arg(emu, attr_idx)))
+        )
     };
     log::info!("{}: '{}'", symbol, name);
     emu.kernel_log_line(format!("{}({})", symbol, name));
@@ -944,7 +963,7 @@ fn object_open_stub(emu: &mut Emu, symbol: &str) {
 fn ZwOpenSection(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
-    let name = object_name_of(emu, api_try!(emu, call.arg(emu, 2)));
+    let name = memory_try!(emu, object_name_of(emu, api_try!(emu, call.arg(emu, 2))));
     log::info!("{}: '{}'", symbol, name);
     if name.to_ascii_lowercase().contains("physicalmemory") {
         emu.kernel_privop("physical_memory_section", 0, 0, 0);
@@ -961,11 +980,16 @@ fn ZwMapViewOfSection(emu: &mut Emu, symbol: &str) {
     let offset_ptr = api_try!(emu, call.arg(emu, 5));
     let size_ptr = api_try!(emu, call.arg(emu, 6));
     let offset = if offset_ptr != 0 {
-        emu.maps.read_qword(offset_ptr).unwrap_or(0)
+        let Some(offset) = emu.maps.read_qword(offset_ptr) else {
+            return call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        };
+        offset
     } else {
         0
     };
-    let size = emu.maps.read_qword(size_ptr).unwrap_or(0x1000).max(0x1000);
+    let Some(size) = view_size(emu, base_ptr, size_ptr) else {
+        return call.set_return(emu, STATUS_ACCESS_VIOLATION);
+    };
     let what = emu
         .kernel
         .as_ref()
@@ -998,12 +1022,12 @@ fn ZwAllocateVirtualMemory(emu: &mut Emu, symbol: &str) {
     } else {
         api_try!(emu, call.arg(emu, 2))
     };
-    let size = emu
-        .maps
-        .read_qword(size_ptr)
-        .unwrap_or(0x1000)
-        .max(0x1000)
-        .next_multiple_of(0x1000);
+    let Some(size) = view_size(emu, base_ptr, size_ptr) else {
+        return call.set_return(emu, STATUS_ACCESS_VIOLATION);
+    };
+    let Some(size) = align_up(size, PAGE_SIZE) else {
+        return call.set_return(emu, STATUS_NO_MEMORY);
+    };
     let va = alloc_user_buffer(emu, size, "zwalloc");
     write_out_qword(emu, base_ptr, va);
     emu.maps.write_qword(size_ptr, size);
@@ -1107,7 +1131,7 @@ fn registry_callback_stub(emu: &mut Emu, symbol: &str) {
 fn ExCreateCallback(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
-    let name = object_name_of(emu, api_try!(emu, call.arg(emu, 1)));
+    let name = memory_try!(emu, object_name_of(emu, api_try!(emu, call.arg(emu, 1))));
     let obj = emu.kernel_alloc(Region::Slab, 0x40, "CALLBACK_OBJECT", symbol, true);
     log::info!("ExCreateCallback: '{}' -> 0x{:x}", name, obj);
     write_out_qword(emu, out, obj);
@@ -1128,7 +1152,7 @@ fn executive_stub(emu: &mut Emu, symbol: &str) {
     if symbol == "ExSystemTimeToLocalTime" || symbol == "ExLocalTimeToSystemTime" {
         let src = api_try!(emu, call.arg(emu, 0));
         let dst = api_try!(emu, call.arg(emu, 1));
-        let t = emu.maps.read_qword(src).unwrap_or(0);
+        let t = memory_try!(emu, emu.maps.read_qword(src));
         write_out_qword(emu, dst, t);
     }
     call.set_return(emu, 0);
@@ -1180,7 +1204,7 @@ fn FltCreateCommunicationPort(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     // (Filter, *ServerPort, ObjAttr, Cookie, Connect, Disconnect, Message, MaxConnections)
     let out = api_try!(emu, call.arg(emu, 1));
-    let name = object_name_of(emu, api_try!(emu, call.arg(emu, 2)));
+    let name = memory_try!(emu, object_name_of(emu, api_try!(emu, call.arg(emu, 2))));
     let connect = api_try!(emu, call.arg(emu, 4));
     let message = api_try!(emu, call.arg(emu, 6));
     register_callback(emu, "FltCreateCommunicationPort.Connect", connect, 0);
@@ -1272,20 +1296,17 @@ fn FltGetRoutineAddress(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, addr);
 }
 
+const WDF_MAX_FUNCTIONS: u32 = 1024;
+const WDF_GLOBALS_SIZE: u64 = 0x200;
+
 fn WdfVersionBind(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let bind = api_try!(emu, call.arg(emu, 2));
     let globals_out = api_try!(emu, call.arg(emu, 3));
-    let count = emu
-        .maps
-        .read_dword(bind + WDF_BIND_INFO_FUNC_COUNT)
-        .unwrap_or(0);
-    let table = emu
-        .maps
-        .read_qword(bind + WDF_BIND_INFO_FUNC_TABLE)
-        .unwrap_or(0);
-    let major = emu.maps.read_dword(bind + 0x10).unwrap_or(0);
-    let minor = emu.maps.read_dword(bind + 0x14).unwrap_or(0);
+    let count = memory_try!(emu, read_dword, bind, WDF_BIND_INFO_FUNC_COUNT);
+    let table = memory_try!(emu, read_qword, bind, WDF_BIND_INFO_FUNC_TABLE);
+    let major = memory_try!(emu, read_dword, bind, WDF_BIND_INFO_MAJOR);
+    let minor = memory_try!(emu, read_dword, bind, WDF_BIND_INFO_MINOR);
     log::info!(
         "WdfVersionBind: KMDF {}.{} with {} functions (table 0x{:x})",
         major,
@@ -1297,15 +1318,34 @@ fn WdfVersionBind(emu: &mut Emu, _symbol: &str) {
         "WdfVersionBind KMDF {}.{} ({} functions)",
         major, minor, count
     ));
-    if table != 0 {
-        for i in 0..count.min(1024) {
-            let stub = emu
-                .kernel_stub_for(&format!("WdfFunctions[{}]", i))
-                .unwrap_or(0);
-            emu.maps.write_qword(table + i as u64 * 8, stub);
-        }
+    if count > WDF_MAX_FUNCTIONS {
+        call.set_return(emu, STATUS_INVALID_PARAMETER);
+        return;
     }
-    let globals = emu.kernel_data_for("win.wdf_globals", 0x200).unwrap_or(0);
+    let pointer_size = size_of::<u64>() as u64;
+    let length = count as u64 * pointer_size;
+    if (count != 0 && !emu.maps.validate_write_range(table, length))
+        || (globals_out != 0 && !emu.maps.validate_write_range(globals_out, pointer_size))
+    {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return;
+    }
+    let Some(globals) = emu.kernel_data_for("win.wdf_globals", WDF_GLOBALS_SIZE) else {
+        call.set_return(emu, STATUS_NO_MEMORY);
+        return;
+    };
+    let mut entries = Vec::with_capacity(length as usize);
+    for index in 0..count {
+        let Some(stub) = emu.kernel_stub_for(&format!("WdfFunctions[{index}]")) else {
+            call.set_return(emu, STATUS_NO_MEMORY);
+            return;
+        };
+        entries.extend_from_slice(&stub.to_le_bytes());
+    }
+    if count != 0 && !emu.maps.write_bytes(table, &entries) {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return;
+    }
     write_out_qword(emu, globals_out, globals);
     call.set_return(emu, STATUS_SUCCESS);
 }

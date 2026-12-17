@@ -1,9 +1,9 @@
+use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::windows::constants::memory::{PAGE_GUARD, PAGE_READWRITE};
 use crate::windows::constants::nls::*;
-use crate::windows::structures::TEB;
-use crate::{emu::Emu, windows::structures::MemoryOperation};
+use crate::windows::structures::{MemoryOperation, TEB};
 
 impl Emu {
     /// This is not used on the emulation.
@@ -489,12 +489,10 @@ impl Emu {
         // adjacent map for the page. We give it a stable name so subsequent
         // faults extend with separate maps rather than fail to allocate.
         let name = format!("stack_grow_{:x}", page_base);
-        match self.maps.create_map(
-            &name,
-            page_base,
-            GROW_PAGE_SIZE,
-            crate::maps::mem64::Permission::READ_WRITE,
-        ) {
+        match self
+            .maps
+            .create_map(&name, page_base, GROW_PAGE_SIZE, Permission::READ_WRITE)
+        {
             Ok(_) => {
                 log::trace!(
                     "stack auto-grow: mapped {} at 0x{:x} (rsp=0x{:x}, fault=0x{:x})",

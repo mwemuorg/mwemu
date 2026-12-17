@@ -139,7 +139,7 @@ impl Context64 {
     }
 
     pub fn size() -> usize {
-        std::mem::size_of::<Self>()
+        size_of::<Self>()
     }
 
     pub fn new(regs: &Regs64) -> Context64 {

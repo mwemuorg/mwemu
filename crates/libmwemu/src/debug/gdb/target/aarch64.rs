@@ -1,5 +1,3 @@
-use std::convert::TryInto;
-
 use gdbstub::target::ext::base::single_register_access::{
     SingleRegisterAccess, SingleRegisterAccessOps,
 };

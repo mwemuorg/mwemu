@@ -1,5 +1,6 @@
 //! Read-only NT file operations provided by guest code. Only an export that redirects
 //! into guest executable memory is eligible. Ordinary ntdll stubs use the usual file provider.
+
 use std::mem::offset_of;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};

@@ -116,48 +116,6 @@ impl Emu {
         }
     }
 
-    pub fn uef(&self) -> u64 {
-        match &self.threads[0].arch {
-            ArchThreadState::X86 { uef, .. } => *uef,
-            _ => unreachable!("uef() called on aarch64 emu"),
-        }
-    }
-
-    pub fn set_uef(&mut self, value: u64) {
-        match &mut self.threads[0].arch {
-            ArchThreadState::X86 { uef, .. } => *uef = value,
-            _ => unreachable!("set_uef() called on aarch64 emu"),
-        }
-    }
-
-    pub fn eh_ctx(&self) -> u64 {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { eh_ctx, .. } => *eh_ctx,
-            _ => unreachable!("eh_ctx() called on aarch64 emu"),
-        }
-    }
-
-    pub fn set_eh_ctx(&mut self, value: u64) {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { eh_ctx, .. } => *eh_ctx = value,
-            _ => unreachable!("set_eh_ctx() called on aarch64 emu"),
-        }
-    }
-
-    pub fn seh(&self) -> u64 {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { seh, .. } => *seh,
-            _ => unreachable!("seh() called on aarch64 emu"),
-        }
-    }
-
-    pub fn set_seh(&mut self, value: u64) {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { seh, .. } => *seh = value,
-            _ => unreachable!("set_seh() called on aarch64 emu"),
-        }
-    }
-
     /// Resolve a guest PC to its half-open range in a static or registered function table.
     pub fn resolve_function_range(&self, addr: u64) -> Option<(u64, u64)> {
         let (base, entry) = self.runtime_function_entry(addr)?;
@@ -452,6 +410,48 @@ impl Emu {
         if !self.process_terminated {
             self.regs_mut().rip = entry;
             self.force_reload = true;
+        }
+    }
+
+    pub fn uef(&self) -> u64 {
+        self.threads[0].windows.top_level_filter
+    }
+
+    pub fn set_uef(&mut self, value: u64) {
+        self.threads[0].windows.top_level_filter = value;
+    }
+}
+
+#[expect(
+    clippy::unreachable,
+    reason = "These fields only exist in the x86 thread state"
+)]
+impl Emu {
+    pub fn eh_ctx(&self) -> u64 {
+        match &self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { eh_ctx, .. } => *eh_ctx,
+            _ => unreachable!("eh_ctx() called on aarch64 emu"),
+        }
+    }
+
+    pub fn set_eh_ctx(&mut self, value: u64) {
+        match &mut self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { eh_ctx, .. } => *eh_ctx = value,
+            _ => unreachable!("set_eh_ctx() called on aarch64 emu"),
+        }
+    }
+
+    pub fn seh(&self) -> u64 {
+        match &self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { seh, .. } => *seh,
+            _ => unreachable!("seh() called on aarch64 emu"),
+        }
+    }
+
+    pub fn set_seh(&mut self, value: u64) {
+        match &mut self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { seh, .. } => *seh = value,
+            _ => unreachable!("set_seh() called on aarch64 emu"),
         }
     }
 }

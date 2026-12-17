@@ -7,8 +7,7 @@ use crate::winapi::common::process;
 use crate::winapi::common::sections;
 use crate::winapi::common::threads;
 use crate::winapi::common::{crt, memory_ops};
-use crate::winapi::policy;
-use crate::winapi::policy::api_try;
+use crate::winapi::policy::{self, api_try};
 
 pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
     let call = WinApi(Stdcall);

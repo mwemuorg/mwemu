@@ -123,14 +123,7 @@ pub const fn handlers() -> HandlerRegistry {
         // Vendor register access over a control transfer. For USB drivers the
         // chip's registers ARE these messages (not a mapped MMIO window), so a
         // read must return coherent data or device-detection reads 0 and bails.
-        // usb_control_msg(dev, pipe, request, requesttype, value, index, data,
-        //                 size, timeout): register addr = value (arg4).
-        "usb_control_msg" => usb_control_msg,
-        // usb_control_msg_recv/_send(dev, ep, request, requesttype, value,
-        //   index, buf, len, timeout, memflags): recv = read, send = write.
-        // Return 0 on success (their convention), not the byte count.
-        "usb_control_msg_recv" => usb_control_msg_recv,
-        "usb_control_msg_send" => usb_control_msg_send,
+        "usb_control_msg" | "usb_control_msg_recv" | "usb_control_msg_send" => usb_control_transfer,
         "usb_deregister"
         | "usb_submit_urb"
         | "usb_kill_urb"
@@ -291,33 +284,28 @@ fn usb_register_driver(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn usb_control_msg(emu: &mut Emu, _symbol: &str) {
+const USB_DIR_IN: u8 = 0x80;
+
+fn usb_control_transfer(emu: &mut Emu, symbol: &str) {
     let call = UnixApi;
-    let requesttype = api_try!(emu, call.arg(emu, 3));
-    let addr = api_try!(emu, call.arg(emu, 4));
+    let dir_in = match symbol {
+        "usb_control_msg_recv" => true,
+        "usb_control_msg_send" => false,
+        _ => api_try!(emu, call.arg_u8(emu, 3)) & USB_DIR_IN != 0,
+    };
+    let addr = api_try!(emu, call.arg_u16(emu, 4)) as u64;
     let data = api_try!(emu, call.arg(emu, 6));
-    let size = api_try!(emu, call.arg(emu, 7));
-    let dir_in = requesttype & 0x80 != 0; // USB_DIR_IN
-    let n = emu.kernel_usb_register_xfer(addr, data, size, dir_in);
-    call.set_return(emu, n); // bytes transferred (>= 0 = success)
-}
-
-fn usb_control_msg_recv(emu: &mut Emu, _symbol: &str) {
-    let call = UnixApi;
-    let addr = api_try!(emu, call.arg(emu, 4));
-    let buf = api_try!(emu, call.arg(emu, 6));
-    let len = api_try!(emu, call.arg(emu, 7));
-    emu.kernel_usb_register_xfer(addr, buf, len, true);
-    call.set_return(emu, 0);
-}
-
-fn usb_control_msg_send(emu: &mut Emu, _symbol: &str) {
-    let call = UnixApi;
-    let addr = api_try!(emu, call.arg(emu, 4));
-    let buf = api_try!(emu, call.arg(emu, 6));
-    let len = api_try!(emu, call.arg(emu, 7));
-    emu.kernel_usb_register_xfer(addr, buf, len, false);
-    call.set_return(emu, 0);
+    let size = api_try!(emu, call.arg_u16(emu, 7)) as u64;
+    let count = api_try!(
+        emu,
+        emu.try_kernel_usb_register_xfer(addr, data, size, dir_in)
+    );
+    let result = if symbol == "usb_control_msg" {
+        count
+    } else {
+        0
+    };
+    call.set_return(emu, result);
 }
 
 fn is_netif_api(symbol: &str) -> bool {

@@ -178,9 +178,11 @@ Executed in   32,82 secs    fish           external
    usr time   36,86 secs  307,00 micros   36,86 secs
    sys time   17,98 secs  194,00 micros   17,98 secs
 
-``` 
-## currently in M4
+```
 
+## Apple M4
+
+```text
 cargo test --release
 
 ________________________________________________________
@@ -194,6 +196,4 @@ ________________________________________________________
 Executed in   39.29 secs    fish           external
    usr time  181.62 secs    0.27 millis  181.62 secs
    sys time    1.27 secs    1.56 millis    1.27 secs
-
-
-
+```

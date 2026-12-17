@@ -3,59 +3,27 @@
 //! `call32`, Microsoft x64 `call64`, and System V `linux_call64` are the
 //! three typed entry points used by the loader and the C/Python bindings.
 
-use std::{mem, sync::atomic::Ordering};
-
+use crate::api::abi::unix::{SYSTEM_V_REGISTER_ARGS, SYSTEM_V_STACK_ALIGNMENT};
 use crate::api::abi::windows::{X64_REGISTER_ARGS, X64_STACK_ALIGNMENT};
 use crate::emu::Emu;
 use crate::err::MwemuError;
 
-/// Maximum nesting depth for emulator-driven x86/call32/call64/linux_call64
-/// invocations. Normal emulated `call` instructions do not increment this
-/// counter — only explicit host-side calls (loader bootstrap, TLS callbacks,
-/// etc.) do. A depth beyond this most likely indicates a bug in the
-/// emulator infrastructure.
-const MAX_CALL_DEPTH: u32 = 32;
 const X64_STACK_SLOT_SIZE: u64 = size_of::<u64>() as u64;
 
 impl Emu {
-    /// Emulate a host-initiated call until `ret_addr` is reached.
-    /// A successful run that stops elsewhere is an incomplete call, not a return.
-    /// The caller may sit inside an instruction that already flagged a PC
-    /// change (API gateways run from `set_rip_with_check`, which sets
-    /// `force_reload` first). The nested run must not inherit those flags, or
-    /// it skips the PC advance and executes the callee's first instruction twice.
-    fn run_host_call(&mut self, ret_addr: u64) -> Result<(), MwemuError> {
-        if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(MwemuError::new("call depth limit reached"));
-        }
-        let force_reload = mem::take(&mut self.force_reload);
-        let force_break = mem::take(&mut self.force_break);
-        let previous_return = self.host_call_return.replace(ret_addr);
-        self.call_depth += 1;
-        let result = self.run(Some(ret_addr));
-        self.call_depth -= 1;
-        self.force_reload = force_reload;
-        self.force_break = force_break;
-        self.host_call_return = previous_return;
-
-        let pc = result?;
-        self.check_execution_stop()?;
-        if self.process_terminated
-            || self.is_running.load(Ordering::Relaxed) == 0
-            || pc != ret_addr
-            || self.pc() != ret_addr
-        {
-            return Err(MwemuError::new(&format!(
-                "host call stopped at 0x{pc:x} before completing return to 0x{ret_addr:x}"
-            )));
-        }
+    /// Align the stack before CALL, so the callee sees the return address below the arguments.
+    fn align_system_v_stack<T>(&mut self, spilled: &[T]) -> Result<(), MwemuError> {
+        let sp = self.sp();
+        let args = sp
+            .checked_sub(size_of_val(spilled) as u64)
+            .ok_or_else(|| MwemuError::new("invalid System V stack"))?;
+        self.set_sp(sp - args % SYSTEM_V_STACK_ALIGNMENT);
         Ok(())
     }
 
-    /// Call a 32bits function at addr, passing argument in an array of u64 but will cast to u32.
-    /// The calling convention is stack, like winapi32.
+    /// Call a 32-bit function with stack arguments.
     pub fn call32(&mut self, addr: u64, args: &[u32]) -> Result<u32, MwemuError> {
-        self.check_execution_stop()?;
+        self.check_host_call()?;
         if addr == self.regs().get_eip() {
             if addr == 0 {
                 return Err(MwemuError::new(
@@ -66,11 +34,18 @@ impl Emu {
             }
         }
         let orig_stack = self.regs().get_esp();
-        for arg in args.iter().rev() {
-            self.stack_push32(*arg);
+        if self.os.is_linux() {
+            self.align_system_v_stack(args)?;
+        }
+        for &arg in args.iter().rev() {
+            if !self.stack_push32(arg) {
+                return Err(MwemuError::new("cannot push x86 argument"));
+            }
         }
         let ret_addr = self.regs().get_eip();
-        self.stack_push32(ret_addr as u32);
+        if !self.stack_push32(ret_addr as u32) {
+            return Err(MwemuError::new("cannot push x86 return address"));
+        }
         self.regs_mut().set_eip(addr);
         self.run_host_call(ret_addr)?;
         self.regs_mut().set_esp(orig_stack);
@@ -83,7 +58,7 @@ impl Emu {
     /// the guest state at the failure point. Floating-point/aggregate arguments
     /// need a typed ABI adapter and are not marshalled by this interface.
     pub fn call64(&mut self, addr: u64, args: &[u64]) -> Result<u64, MwemuError> {
-        self.check_execution_stop()?;
+        self.check_host_call()?;
         let ret_addr = if addr == self.regs().rip {
             if addr == 0 {
                 return Err(MwemuError::new(
@@ -151,9 +126,9 @@ impl Emu {
         Ok(())
     }
 
-    /// Call a 64bits function at addr, passing arguments in an array of u64.
-    /// The calling convention is registers RDI, RSI, RDX, RCX, R8, R9 and then stack. Like linux64.
+    /// Call a System V AMD64 function with integer or pointer arguments.
     pub fn linux_call64(&mut self, addr: u64, args: &[u64]) -> Result<u64, MwemuError> {
+        self.check_host_call()?;
         if addr == self.regs().rip {
             if addr == 0 {
                 return Err(MwemuError::new(
@@ -164,54 +139,34 @@ impl Emu {
             }
         }
 
-        let n = args.len();
-        if n >= 1 {
-            self.regs_mut().rdi = args[0];
-        }
-        if n >= 2 {
-            self.regs_mut().rsi = args[1];
-        }
-        if n >= 3 {
-            self.regs_mut().rdx = args[2];
-        }
-        if n >= 4 {
-            self.regs_mut().rcx = args[3];
-        }
-        if n >= 5 {
-            self.regs_mut().r8 = args[4];
-        }
-        if n >= 6 {
-            self.regs_mut().r9 = args[5];
+        let regs = self.regs_mut();
+        let registers = [
+            &mut regs.rdi,
+            &mut regs.rsi,
+            &mut regs.rdx,
+            &mut regs.rcx,
+            &mut regs.r8,
+            &mut regs.r9,
+        ];
+        for (reg, &value) in registers.into_iter().zip(args) {
+            *reg = value;
         }
 
-        // stack pointer backup, for restoring when function returns.
-        let orig_stack = self.regs().rsp;
-
-        // padding
-        let extra_args = if n > 6 { (n - 6) * 8 } else { 0 };
-        let total = extra_args + 8;
-        let padding = (16 - (self.regs().rsp as usize + total) % 16) % 16;
-        self.regs_mut().rsp -= padding as u64;
-
-        // stack parameters
-        if n > 6 {
-            for arg in args.iter().skip(6).rev() {
-                self.stack_push64(*arg);
+        let orig_stack = self.sp();
+        let spilled = &args[args.len().min(SYSTEM_V_REGISTER_ARGS)..];
+        let ret_addr = self.pc();
+        self.align_system_v_stack(spilled)?;
+        for &arg in spilled.iter().rev() {
+            if !self.stack_push64(arg) {
+                return Err(MwemuError::new("cannot push System V argument"));
             }
         }
-
-        // return address
-        let ret_addr = self.regs().rip;
-        self.stack_push64(ret_addr);
-
-        // trigger function
-        self.regs_mut().rip = addr;
-
-        // emulate the function until return address is reached
+        if !self.stack_push64(ret_addr) {
+            return Err(MwemuError::new("cannot push System V return address"));
+        }
+        self.set_pc(addr);
         self.run_host_call(ret_addr)?;
-
-        // recover stack and  return rax
-        self.regs_mut().rsp = orig_stack;
+        self.set_sp(orig_stack);
         Ok(self.regs().rax)
     }
 }

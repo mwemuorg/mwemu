@@ -488,6 +488,10 @@ def colorize(s, c):
 
 
 def iter_files(root, exts):
+    if root.is_file():
+        if root.suffix in exts:
+            yield root
+        return
     for dp, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
         for f in files:
@@ -535,6 +539,9 @@ def main():
         for name, (desc, _, _) in CHECKS.items():
             print(f"  {name:<14} {desc}")
         return 0
+
+    if not Path(args.path).exists():
+        ap.error(f"missing input: {args.path}")
 
     enabled = list(CHECKS.keys())
     if args.checks:

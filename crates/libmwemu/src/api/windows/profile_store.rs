@@ -1,4 +1,5 @@
 //! INI files visible to one emulated process.
+
 use serde::{Deserialize, Serialize};
 
 pub const WIN_INI: &str = "win.ini";

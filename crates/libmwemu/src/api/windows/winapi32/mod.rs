@@ -78,7 +78,7 @@ pub fn gateway(addr: u32, name: &str, emu: &mut emu::Emu) {
     if emu.api_policy.stopped() {
         return;
     }
-    let library = name.split('.').next().unwrap_or(name);
+    let library = policy::library_from_map(name);
     policy::enter_gateway(emu, library, "", addr as u64, ApiRoute::Gateway);
     emu.regs_mut().sanitize32();
     dispatch_api!(name, {
@@ -108,7 +108,7 @@ pub fn gateway(addr: u32, name: &str, emu: &mut emu::Emu) {
         "gdi32.text" => gdi32::gateway(addr, emu),
         "gdi32.rdata" => gdi32::gateway(addr, emu),
         "libgcc_s_dw2-1.text" => libgcc::gateway(addr, emu),
-        section if crt::is_universal_library(library) && (section.ends_with(".text") || section.ends_with(".rdata")) => wincrt::gateway(addr, emu),
+        section if crt::is_universal_section(library, section) => wincrt::gateway(addr, emu),
         "not_loaded" => unloaded_import(addr, emu),
     },
         handled(result) => result,

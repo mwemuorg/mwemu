@@ -1,19 +1,26 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::str::from_utf8;
+
+use byteorder::{LE, ReadBytesExt};
+use goblin::mach::constants::cputype::{CPU_TYPE_ARM64, CPU_TYPE_X86_64};
+use goblin::mach::fat::FAT_CIGAM;
+use goblin::mach::header::{MH_DYLIB, MH_KEXT_BUNDLE, MH_MAGIC_64};
+use goblin::mach::symbols::{N_EXT, N_SECT, N_TYPE};
+use goblin::mach::{Mach, MachO};
+
+use crate::arch::Arch;
+use goblin::mach::load_command::CommandVariant;
+
 use crate::err::MwemuError;
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
-use goblin::mach::load_command::CommandVariant;
-use std::fs;
-use std::io::Read;
-
-const MH_MAGIC_64: u32 = 0xFEEDFACF;
-const FAT_MAGIC_64: u32 = 0xBEBAFECA; // = CAFEBABE
-const CPU_TYPE_ARM64: u32 = 0x0100000C;
-const CPU_TYPE_X86_64: u32 = 0x01000007;
-/// `mach_header_64.filetype` for a kernel extension.
-const MH_KEXT_BUNDLE: u32 = 0x0b;
 
 // Chained fixup pointer format constants
 const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
+const DYLD_CHAINED_IMPORT: u32 = 1;
+const DYLD_CHAINED_PTR_START_NONE: u16 = u16::MAX;
 
 #[derive(Debug)]
 pub struct Macho64Segment {
@@ -28,8 +35,9 @@ pub struct Macho64Segment {
 pub struct Macho64 {
     pub bin: Vec<u8>,
     pub entry: u64,
+    pub old_style_entry: bool,
     pub segments: Vec<Macho64Segment>,
-    pub addr_to_symbol: std::collections::HashMap<u64, String>,
+    pub addr_to_symbol: HashMap<u64, String>,
     /// Byte offset of the active Mach-O slice inside `bin`. `0` for plain
     /// Mach-O containers; non-zero when `bin` is a FAT (CAFEBABE) container
     /// and we picked an arch slice further into the file. Load-command
@@ -63,9 +71,75 @@ pub struct ChainedImport {
     pub weak: bool,
 }
 
+struct ChainedFixups<'a> {
+    starts: &'a [u8],
+    imports: Vec<ChainedImport>,
+}
+
+impl<'a> ChainedFixups<'a> {
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        let mut header = data;
+        let _version = header.read_u32::<LE>().ok()?;
+        let starts = header.read_u32::<LE>().ok()? as usize;
+        let imports = header.read_u32::<LE>().ok()? as usize;
+        let symbols = header.read_u32::<LE>().ok()? as usize;
+        let count = header.read_u32::<LE>().ok()?;
+        let format = header.read_u32::<LE>().ok()?;
+        let mut table = data.get(imports..)?;
+        let names = data.get(symbols..)?;
+        let mut entries = Vec::new();
+        if count != 0 && format != DYLD_CHAINED_IMPORT {
+            log::warn!("macho64: unsupported chained import format {format}");
+        } else {
+            for _ in 0..count {
+                let raw = table.read_u32::<LE>().ok()?;
+                // DYLD_CHAINED_IMPORT packs an 8-bit ordinal, a weak bit and a 23-bit name offset.
+                let name = names.get((raw >> 9) as usize..)?;
+                let end = name.iter().position(|&b| b == 0)?;
+                entries.push(ChainedImport {
+                    name: from_utf8(&name[..end]).ok()?.to_owned(),
+                    lib_ordinal: raw as i8,
+                    weak: raw & (1 << 8) != 0,
+                });
+            }
+        }
+        let starts = data.get(starts..)?;
+        let mut offsets = starts;
+        let segments = offsets.read_u32::<LE>().ok()? as usize;
+        offsets.get(..segments.checked_mul(size_of::<u32>())?)?;
+        Some(Self {
+            starts,
+            imports: entries,
+        })
+    }
+}
+
+struct ChainPages<'a> {
+    page_size: usize,
+    pointer_format: u16,
+    offsets: &'a [u8],
+}
+
+impl<'a> ChainPages<'a> {
+    fn parse(mut segment: &'a [u8]) -> Option<Self> {
+        let _size = segment.read_u32::<LE>().ok()?;
+        let page_size = segment.read_u16::<LE>().ok()? as usize;
+        let pointer_format = segment.read_u16::<LE>().ok()?;
+        let _segment_offset = segment.read_u64::<LE>().ok()?;
+        let _max_valid_pointer = segment.read_u32::<LE>().ok()?;
+        let count = segment.read_u16::<LE>().ok()? as usize;
+        let offsets = segment.get(..count * size_of::<u16>())?;
+        Some(Self {
+            page_size,
+            pointer_format,
+            offsets,
+        })
+    }
+}
+
 impl Macho64 {
     fn read_magic_and_cputype(filename: &str) -> Option<(u32, u32)> {
-        let mut f = match std::fs::File::open(filename) {
+        let mut f = match fs::File::open(filename) {
             Ok(f) => f,
             Err(_) => return None,
         };
@@ -85,7 +159,7 @@ impl Macho64 {
                 return true;
             }
 
-            if magic == FAT_MAGIC_64 {
+            if magic == FAT_CIGAM {
                 return true;
             }
         }
@@ -98,7 +172,7 @@ impl Macho64 {
     /// detectors to route it to the kernel-mode loader. Only plain (non-FAT)
     /// images are classified here — that is what the kext toolchain emits.
     pub fn is_macho64_kext(filename: &str) -> bool {
-        let mut f = match std::fs::File::open(filename) {
+        let mut f = match fs::File::open(filename) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -122,45 +196,52 @@ impl Macho64 {
     /// Parse a 64-bit Mach-O binary using goblin.
     /// Supports plain Mach-O and FAT/universal binaries.
     pub fn parse(filename: &str) -> Result<Macho64, MwemuError> {
-        use goblin::mach::Mach;
+        Self::parse_image(filename, None)
+    }
 
+    pub(crate) fn parse_dylib(filename: &str, arch: Arch) -> Result<Self, MwemuError> {
+        let cpu = match arch {
+            Arch::Aarch64 => CPU_TYPE_ARM64,
+            Arch::X86_64 => CPU_TYPE_X86_64,
+            Arch::X86 => return Err(MwemuError::new("unsupported Mach-O architecture")),
+        };
+        Self::parse_image(filename, Some(cpu))
+    }
+
+    fn parse_image(filename: &str, dylib_cpu: Option<u32>) -> Result<Self, MwemuError> {
         let bin = fs::read(filename)
             .map_err(|e| MwemuError::new(&format!("cannot read macho binary: {}", e)))?;
 
         let macho = Mach::parse(&bin)
             .map_err(|e| MwemuError::new(&format!("cannot parse macho binary: {}", e)))?;
 
-        let mut slice_offset: u64 = 0;
-        let macho = match macho {
-            Mach::Binary(m) => m,
-
+        let (macho, slice_offset) = match macho {
+            Mach::Binary(m) => (m, 0),
             Mach::Fat(fat) => {
-                let mut selected = None;
-
-                for arch in fat.iter_arches() {
-                    let arch = arch
-                        .map_err(|e| MwemuError::new(&format!("cannot parse fat arch: {}", e)))?;
-
-                    if arch.cputype == goblin::mach::constants::cputype::CPU_TYPE_ARM64 {
-                        slice_offset = arch.offset as u64;
-                        selected = Some(
-                            goblin::mach::MachO::parse(&bin, arch.offset as usize).map_err(
-                                |e| MwemuError::new(&format!("cannot parse arm64 slice: {}", e)),
-                            )?,
-                        );
-                        break;
-                    }
-                }
-
-                selected.ok_or_else(|| MwemuError::new("no ARM64 slice found in FAT Mach-O"))?
+                let cpu = dylib_cpu.unwrap_or(CPU_TYPE_ARM64);
+                let arch = fat
+                    .iter_arches()
+                    .find_map(|entry| entry.ok().filter(|a| a.cputype == cpu))
+                    .ok_or_else(|| MwemuError::new("missing guest architecture in FAT Mach-O"))?;
+                let slice = MachO::parse(arch.slice(&bin), 0)
+                    .map_err(|e| MwemuError::new(&format!("cannot parse Mach-O slice: {e}")))?;
+                (slice, arch.offset as u64)
             }
         };
+        if let Some(cpu) = dylib_cpu
+            && (macho.header.cputype != cpu || macho.header.filetype != MH_DYLIB)
+        {
+            return Err(MwemuError::new(&format!(
+                "not a matching Mach-O dylib: {filename}"
+            )));
+        }
 
         if !macho.is_64 {
             return Err(MwemuError::new("not a 64-bit Mach-O"));
         }
 
         let entry = macho.entry;
+        let old_style_entry = macho.old_style_entry;
 
         let mut segments = Vec::new();
 
@@ -174,23 +255,10 @@ impl Macho64 {
                 continue;
             }
 
-            // Extract segment bytes ourselves instead of using `segment.data`.
-            // For FAT (CAFEBABE) containers goblin's `segment.data` is sliced
-            // from offset 0 of the *whole* bin rather than the active slice,
-            // so for the arm64 slice of /bin/ls we'd otherwise see __TEXT
-            // start with `ca fe ba be …` (the FAT magic) and __LINKEDIT
-            // start with the second slice's MH_MAGIC_64 — neither what we
-            // want. `fileoff`/`filesize` are relative to the slice, so add
-            // `slice_offset` to land in the right bytes for both plain and
-            // FAT containers.
-            let slice_start = slice_offset as usize + segment.fileoff as usize;
-            let slice_len = segment.filesize as usize;
-            let slice_end = slice_start.saturating_add(slice_len);
-            let data = if slice_len == 0 || slice_end > bin.len() {
-                Vec::new()
-            } else {
-                bin[slice_start..slice_end].to_vec()
-            };
+            if segment.filesize > segment.vmsize && dylib_cpu.is_some() {
+                return Err(MwemuError::new("dylib segment exceeds its virtual size"));
+            }
+            let data = segment.data.to_vec();
 
             segments.push(Macho64Segment {
                 name,
@@ -204,57 +272,26 @@ impl Macho64 {
         Ok(Macho64 {
             bin,
             entry,
+            old_style_entry,
             segments,
-            addr_to_symbol: std::collections::HashMap::new(),
+            addr_to_symbol: HashMap::new(),
             slice_offset,
         })
     }
 
-    /// Parse a 64-bit Mach-O binary using goblin.
     pub fn parse_prev(filename: &str) -> Result<Macho64, MwemuError> {
-        let bin = fs::read(filename)
-            .map_err(|e| MwemuError::new(&format!("cannot read macho binary: {}", e)))?;
-
-        let macho = goblin::mach::MachO::parse(&bin, 0)
-            .map_err(|e| MwemuError::new(&format!("cannot parse macho binary: {}", e)))?;
-
-        if !macho.is_64 {
-            return Err(MwemuError::new("not a 64-bit Mach-O"));
-        }
-
-        let entry = macho.entry;
-
-        let mut segments = Vec::new();
-        for segment in &macho.segments {
-            let name = segment
-                .name()
-                .map_err(|e| MwemuError::new(&format!("cannot read segment name: {}", e)))?
-                .to_string();
-
-            // __PAGEZERO is a guard page with no file data — skip it
-            if name == "__PAGEZERO" {
-                continue;
-            }
-
-            segments.push(Macho64Segment {
-                name,
-                vmaddr: segment.vmaddr,
-                vmsize: segment.vmsize,
-                data: segment.data.to_vec(),
-                initprot: segment.initprot,
-            });
-        }
-
-        Ok(Macho64 {
-            bin,
-            entry,
-            segments,
-            addr_to_symbol: std::collections::HashMap::new(),
-            slice_offset: 0,
-        })
+        Self::parse(filename)
     }
 
-    /// Load parsed segments into emulator memory maps.
+    pub(crate) fn preferred_base(&self) -> Result<u64, MwemuError> {
+        self.segments
+            .iter()
+            .filter(|segment| segment.vmsize != 0)
+            .map(|segment| segment.vmaddr)
+            .min()
+            .ok_or_else(|| MwemuError::new("Mach-O has no mapped segments"))
+    }
+
     pub fn load(&self, maps: &mut Maps) {
         for seg in &self.segments {
             if seg.vmsize == 0 {
@@ -291,53 +328,21 @@ impl Macho64 {
         macho
             .libs
             .iter()
-            .filter(|l| **l != "self")
+            .skip(1) // Ordinal zero is the image itself, including LC_ID_DYLIB.
             .map(|l| l.to_string())
             .collect()
     }
 
-    /// Re-parse `self.bin` returning the inner 64-bit slice. Handles both
-    /// `Mach::Binary` (regular Mach-O) and `Mach::Fat` (CAFEBABE) — for FAT
-    /// containers we pick the `arm64` slice (matches the slice we kept at
-    /// load time in `parse_prev` / `parse`). Use this from all helpers that
-    /// need a `goblin::mach::MachO` view of the same bytes; calling
-    /// `MachO::parse(&bin, 0)` directly panics with `BadMagic(0xCAFEBABE)`
-    /// when `bin` is a FAT container.
-    fn reparse(&self) -> Result<goblin::mach::MachO<'_>, MwemuError> {
-        use goblin::mach::Mach;
-
-        match Mach::parse(&self.bin)
-            .map_err(|e| MwemuError::new(&format!("cannot parse mach: {}", e)))?
-        {
-            Mach::Binary(m) => Ok(m),
-            Mach::Fat(fat) => {
-                for arch in fat.iter_arches() {
-                    let arch = arch
-                        .map_err(|e| MwemuError::new(&format!("cannot parse fat arch: {}", e)))?;
-                    if arch.cputype == goblin::mach::constants::cputype::CPU_TYPE_ARM64 {
-                        return goblin::mach::MachO::parse(&self.bin, arch.offset as usize)
-                            .map_err(|e| {
-                                MwemuError::new(&format!("cannot parse arm64 slice: {}", e))
-                            });
-                    }
-                }
-                Err(MwemuError::new("no ARM64 slice found in FAT Mach-O"))
-            }
-        }
+    fn reparse(&self) -> Result<MachO<'_>, MwemuError> {
+        let slice = self
+            .bin
+            .get(self.slice_offset as usize..)
+            .ok_or_else(|| MwemuError::new("invalid Mach-O slice offset"))?;
+        MachO::parse(slice, 0).map_err(|e| MwemuError::new(&format!("cannot parse Mach-O: {e}")))
     }
 
-    /// Get the list of dependent dylib paths from load commands.
     pub fn get_libs_prev(&self) -> Vec<String> {
-        let Ok(macho) = self.reparse() else {
-            log::warn!("macho64: cannot re-parse for libs (prev)");
-            return vec![];
-        };
-        macho
-            .libs
-            .iter()
-            .filter(|l| **l != "self")
-            .map(|l| l.to_string())
-            .collect()
+        self.get_libs()
     }
 
     /// Get exported symbols with their offsets (relative to binary load address).
@@ -352,7 +357,7 @@ impl Macho64 {
             return vec![];
         };
         let mut result: Vec<(String, u64)> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
 
         // 1. Export trie (preferred — contains only public exports).
         if let Ok(exports) = macho.exports() {
@@ -368,21 +373,17 @@ impl Macho64 {
         //    address space.  Convert to a 0-based offset by subtracting the
         //    base vmaddr of the __TEXT segment (the lowest mapped segment).
         if let Some(ref symbols) = macho.symbols {
-            let text_base: u64 = macho
-                .segments
-                .iter()
-                .filter_map(|seg| {
-                    let vmaddr = seg.vmaddr;
-                    if seg.vmsize > 0 { Some(vmaddr) } else { None }
-                })
-                .min()
-                .unwrap_or(0);
+            let Ok(text_base) = self.preferred_base() else {
+                return result;
+            };
 
             for (name, nlist) in symbols.iter().flatten() {
-                let is_external = nlist.n_type & 0x01 != 0;
-                let is_defined = (nlist.n_type & 0x0e) == 0x0e;
+                let is_external = nlist.n_type & N_EXT != 0;
+                let is_defined = (nlist.n_type & N_TYPE) == N_SECT;
                 if is_external && is_defined && nlist.n_value != 0 {
-                    let offset = nlist.n_value.wrapping_sub(text_base);
+                    let Some(offset) = nlist.n_value.checked_sub(text_base) else {
+                        continue;
+                    };
                     let name = name.to_string();
                     if seen.insert(name.clone()) {
                         result.push((name, offset));
@@ -413,145 +414,59 @@ impl Macho64 {
                 // (CAFEBABE) containers the slice lives at `slice_offset`
                 // inside `bin`; without this adjustment we'd index into the
                 // FAT header bytes (or far past the end of `bin`).
-                let base = self.slice_offset as usize + cmd.dataoff as usize;
-                let end = base.saturating_add(cmd.datasize as usize);
-                if end > self.bin.len() {
-                    log::warn!(
-                        "macho64: chained fixups data range [{:#x}..{:#x}] exceeds bin len {:#x}",
-                        base,
-                        end,
-                        self.bin.len()
-                    );
+                let Some(data) = self
+                    .slice_offset
+                    .checked_add(cmd.dataoff as u64)
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .and_then(|offset| self.bin.get(offset..))
+                    .and_then(|tail| tail.get(..cmd.datasize as usize))
+                    .and_then(ChainedFixups::parse)
+                else {
+                    log::warn!("macho64: incomplete chained fixups");
                     continue;
-                }
-                let data = &self.bin[base..end];
-                if data.len() < 24 {
-                    log::warn!(
-                        "macho64: chained fixups header too short ({} < 24)",
-                        data.len()
-                    );
+                };
+                imports.extend(data.imports);
+                let mut offsets = data.starts;
+                let Ok(count) = offsets.read_u32::<LE>() else {
                     continue;
-                }
-
-                // dyld_chained_fixups_header
-                let starts_offset =
-                    u32::from_le_bytes(data[4..8].try_into().unwrap_or_default()) as usize;
-                let imports_offset =
-                    u32::from_le_bytes(data[8..12].try_into().unwrap_or_default()) as usize;
-                let symbols_offset =
-                    u32::from_le_bytes(data[12..16].try_into().unwrap_or_default()) as usize;
-                let imports_count = u32::from_le_bytes(data[16..20].try_into().unwrap_or_default());
-                let imports_format =
-                    u32::from_le_bytes(data[20..24].try_into().unwrap_or_default());
-
-                // Parse import table
-                for i in 0..imports_count {
-                    let imp = match imports_format {
-                        1 => {
-                            // DYLD_CHAINED_IMPORT: lib_ordinal:8, weak_import:1, name_offset:23
-                            let off = imports_offset + (i as usize * 4);
-                            if off + 4 > data.len() {
-                                log::warn!("macho64: import entry out of bounds at offset {}", off);
-                                break;
-                            }
-                            let raw = u32::from_le_bytes(
-                                data[off..off + 4].try_into().unwrap_or_default(),
-                            );
-                            let lib_ordinal = (raw & 0xFF) as i8;
-                            let weak = (raw >> 8) & 1 != 0;
-                            let name_offset = (raw >> 9) as usize;
-                            let name_start = symbols_offset + name_offset;
-                            let name_end =
-                                data[name_start..].iter().position(|b| *b == 0).unwrap_or(0)
-                                    + name_start;
-                            let name = std::str::from_utf8(&data[name_start..name_end])
-                                .unwrap_or("")
-                                .to_string();
-                            ChainedImport {
-                                name,
-                                lib_ordinal,
-                                weak,
-                            }
-                        }
-                        _ => {
-                            log::warn!(
-                                "macho64: unsupported chained import format {}",
-                                imports_format
-                            );
-                            break;
-                        }
+                };
+                for segment in macho.segments.iter().take(count as usize) {
+                    let Ok(offset) = offsets.read_u32::<LE>() else {
+                        break;
                     };
-                    imports.push(imp);
-                }
-
-                // Parse starts_in_image to walk chains and find BIND entries
-                let seg_count = u32::from_le_bytes(
-                    data[starts_offset..starts_offset + 4]
-                        .try_into()
-                        .unwrap_or_default(),
-                ) as usize;
-
-                for seg_idx in 0..seg_count {
-                    let seg_info_off = u32::from_le_bytes(
-                        data[starts_offset + 4 + seg_idx * 4..starts_offset + 8 + seg_idx * 4]
-                            .try_into()
-                            .unwrap_or_default(),
-                    );
-                    if seg_info_off == 0 {
+                    if offset == 0 {
                         continue;
                     }
-                    let si = starts_offset + seg_info_off as usize;
-                    if si + 22 > data.len() {
-                        log::warn!(
-                            "macho64: segment info header out of bounds at offset {}",
-                            si
-                        );
-                        break;
-                    }
-
-                    let page_size =
-                        u16::from_le_bytes(data[si + 4..si + 6].try_into().unwrap_or_default())
-                            as usize;
-                    let pointer_format =
-                        u16::from_le_bytes(data[si + 6..si + 8].try_into().unwrap_or_default());
-                    let page_count =
-                        u16::from_le_bytes(data[si + 20..si + 22].try_into().unwrap_or_default())
-                            as usize;
-
-                    // Get segment vmaddr and fileoff from goblin's segment list
-                    let (seg_vmaddr, seg_fileoff) = macho
-                        .segments
-                        .get(seg_idx)
-                        .map(|s| (s.vmaddr, s.fileoff as usize))
-                        .unwrap_or((0, 0));
-
-                    for p in 0..page_count {
-                        let ps_off = si + 22 + p * 2;
-                        if ps_off + 2 > data.len() {
-                            log::warn!("macho64: page_start out of bounds at page {}", p);
-                            break;
-                        }
-                        let page_start = u16::from_le_bytes(
-                            data[ps_off..ps_off + 2].try_into().unwrap_or_default(),
-                        );
-                        if page_start == 0xFFFF {
+                    let Some(pages) = data
+                        .starts
+                        .get(offset as usize..)
+                        .and_then(ChainPages::parse)
+                    else {
+                        log::warn!("macho64: incomplete chained segment at offset {offset}");
+                        continue;
+                    };
+                    let Some(file_base) = self.slice_offset.checked_add(segment.fileoff) else {
+                        continue;
+                    };
+                    for (page, bytes) in pages.offsets.chunks_exact(size_of::<u16>()).enumerate() {
+                        let start = u16::from_le_bytes([bytes[0], bytes[1]]);
+                        if start == DYLD_CHAINED_PTR_START_NONE {
                             continue;
                         }
-
-                        // `seg_fileoff` is relative to the Mach-O slice; for
-                        // FAT (CAFEBABE) containers we need to index into the
-                        // outer `self.bin` so add `slice_offset`.
-                        let chain_file_base = self.slice_offset as usize
-                            + seg_fileoff
-                            + p * page_size
-                            + page_start as usize;
-                        let chain_vm_base =
-                            seg_vmaddr + (p as u64 * page_size as u64) + page_start as u64;
-
+                        let delta = page as u64 * pages.page_size as u64 + start as u64;
+                        let Some(file) = file_base
+                            .checked_add(delta)
+                            .and_then(|n| usize::try_from(n).ok())
+                        else {
+                            break;
+                        };
+                        let Some(address) = segment.vmaddr.checked_add(delta) else {
+                            break;
+                        };
                         self.walk_chain(
-                            pointer_format,
-                            chain_file_base,
-                            chain_vm_base,
+                            pages.pointer_format,
+                            file,
+                            address,
                             &mut binds,
                             &mut rebases,
                         );
@@ -572,14 +487,8 @@ impl Macho64 {
         binds: &mut Vec<ChainedBind>,
         rebases: &mut Vec<ChainedRebase>,
     ) {
-        loop {
-            if file_off + 8 > self.bin.len() {
-                break;
-            }
-            let Ok(bytes) = self.bin[file_off..file_off + 8].try_into() else {
-                break;
-            };
-            let raw = u64::from_le_bytes(bytes);
+        while let Some(bytes) = self.bin.get(file_off..).and_then(|b| b.first_chunk::<8>()) {
+            let raw = u64::from_le_bytes(*bytes);
 
             let (bind, next, ordinal, stride) = match pointer_format {
                 // DYLD_CHAINED_PTR_ARM64E (1) / ARM64E_KERNEL (7) /
@@ -626,8 +535,15 @@ impl Macho64 {
             if next == 0 {
                 break;
             }
-            file_off += next * stride;
-            vmaddr += (next * stride) as u64;
+            let delta = next * stride;
+            let Some(file) = file_off.checked_add(delta) else {
+                break;
+            };
+            let Some(address) = vmaddr.checked_add(delta as u64) else {
+                break;
+            };
+            file_off = file;
+            vmaddr = address;
         }
     }
 }
@@ -670,7 +586,33 @@ pub(crate) fn prot_to_permission(prot: u32) -> Permission {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChainedRebase, decode_rebase};
+    use super::{ChainPages, ChainedFixups, ChainedRebase, DYLD_CHAINED_IMPORT, decode_rebase};
+
+    #[test]
+    fn chained_fixups_require_complete_tables_and_terminated_names() {
+        let mut bytes = Vec::new();
+        // Header, one segment offset, one import, then its symbol name.
+        for value in [0u32, 28, 36, 40, 1, DYLD_CHAINED_IMPORT, 0, 1, 0, 3] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(b"_main\0");
+        let table = ChainedFixups::parse(&bytes).unwrap();
+        assert_eq!(table.imports[0].name, "_main");
+        assert_eq!(table.imports[0].lib_ordinal, 3);
+        for end in 0..bytes.len() {
+            assert!(ChainedFixups::parse(&bytes[..end]).is_none(), "end={end}");
+        }
+        let mut segment = Vec::new();
+        segment.extend(24u32.to_le_bytes());
+        segment.extend(4096u16.to_le_bytes());
+        segment.extend(2u16.to_le_bytes());
+        segment.extend(0u64.to_le_bytes());
+        segment.extend(0u32.to_le_bytes());
+        segment.extend(1u16.to_le_bytes());
+        assert!(ChainPages::parse(&segment).is_none());
+        segment.extend(0u16.to_le_bytes());
+        assert_eq!(ChainPages::parse(&segment).unwrap().page_size, 4096);
+    }
 
     const NEXT: u64 = 5 << 51;
 

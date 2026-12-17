@@ -1,10 +1,11 @@
-use byteorder::{LittleEndian, ReadBytesExt};
+use std::cmp;
 use std::collections::HashMap;
-use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+use byteorder::{LE, ReadBytesExt};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -146,11 +147,11 @@ impl Offsets {
     ) -> Result<Self, HiveError> {
         reader.seek(SeekFrom::Start(offset))?;
 
-        let block_size = reader.read_i32::<LittleEndian>()?;
+        let block_size = reader.read_i32::<LE>()?;
         let block_type = [reader.read_u8()?, reader.read_u8()?];
-        let count = reader.read_i16::<LittleEndian>()?;
-        let first = reader.read_i32::<LittleEndian>()?;
-        let hash = reader.read_i32::<LittleEndian>()?;
+        let count = reader.read_i16::<LE>()?;
+        let first = reader.read_i32::<LE>()?;
+        let hash = reader.read_i32::<LE>()?;
 
         Ok(Self {
             block_size,
@@ -169,32 +170,32 @@ impl KeyBlock {
     ) -> Result<Self, HiveError> {
         reader.seek(SeekFrom::Start(offset))?;
 
-        let block_size = reader.read_i32::<LittleEndian>()?;
+        let block_size = reader.read_i32::<LE>()?;
         let block_type = [reader.read_u8()?, reader.read_u8()?];
 
         // Skip dummy data (18 bytes)
         let mut dummy = [0u8; 18];
         reader.read_exact(&mut dummy)?;
 
-        let subkey_count = reader.read_i32::<LittleEndian>()?;
+        let subkey_count = reader.read_i32::<LE>()?;
 
         // Skip dummy data (4 bytes)
         let mut dummy = [0u8; 4];
         reader.read_exact(&mut dummy)?;
-        let subkeys_offset = reader.read_i32::<LittleEndian>()?;
+        let subkeys_offset = reader.read_i32::<LE>()?;
 
         // Skip dummy data (4 bytes)
         let mut dummy = [0u8; 4];
         reader.read_exact(&mut dummy)?;
 
-        let value_count = reader.read_i32::<LittleEndian>()?;
-        let offsets_offset = reader.read_i32::<LittleEndian>()?;
+        let value_count = reader.read_i32::<LE>()?;
+        let offsets_offset = reader.read_i32::<LE>()?;
 
         // Skip dummy data (28 bytes)
         let mut dummy = [0u8; 28];
         reader.read_exact(&mut dummy)?;
 
-        let name_len = reader.read_i16::<LittleEndian>()?;
+        let name_len = reader.read_i16::<LE>()?;
 
         // Skip dummy data (2 bytes)
         let mut dummy = [0u8; 2];
@@ -229,12 +230,12 @@ impl ValueBlock {
     fn read_from_reader<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Self, HiveError> {
         reader.seek(SeekFrom::Start(offset))?;
 
-        let block_size = reader.read_i32::<LittleEndian>()?;
+        let block_size = reader.read_i32::<LE>()?;
         let block_type = [reader.read_u8()?, reader.read_u8()?];
-        let name_len = reader.read_i16::<LittleEndian>()?;
-        let size = reader.read_i32::<LittleEndian>()?;
-        let data_offset = reader.read_i32::<LittleEndian>()?;
-        let value_type = (reader.read_i32::<LittleEndian>()? as u32)
+        let name_len = reader.read_i16::<LE>()?;
+        let size = reader.read_i32::<LE>()?;
+        let data_offset = reader.read_i32::<LE>()?;
+        let value_type = (reader.read_i32::<LE>()? as u32)
             .try_into()
             .map_err(|_| HiveError::InvalidValueType)?;
 
@@ -290,7 +291,7 @@ impl<'a, R: Read + Seek> HiveKey<'a, R> {
             // Read the offset from the offsets table
             let offset_entry_offset = offsets_offset + 16 + (i as u64 * 8); // 16 = size of Offsets struct before 'first'
             self.reader.seek(SeekFrom::Start(offset_entry_offset))?;
-            let subkey_offset = self.reader.read_i32::<LittleEndian>()? as u64;
+            let subkey_offset = self.reader.read_i32::<LE>()? as u64;
 
             if subkey_offset == 0 {
                 continue;
@@ -319,7 +320,7 @@ impl<'a, R: Read + Seek> HiveKey<'a, R> {
         for i in 0..self.key_block.value_count {
             let offset_entry_offset = offsets_base + (i as u64 * 4);
             self.reader.seek(SeekFrom::Start(offset_entry_offset))?;
-            let value_offset = self.reader.read_i32::<LittleEndian>()? as u64;
+            let value_offset = self.reader.read_i32::<LE>()? as u64;
 
             if value_offset == 0 {
                 continue;
@@ -348,7 +349,7 @@ impl<'a, R: Read + Seek> HiveKey<'a, R> {
         for i in 0..self.key_block.value_count {
             let offset_entry_offset = offsets_base + (i as u64 * 4);
             self.reader.seek(SeekFrom::Start(offset_entry_offset))?;
-            let value_offset = self.reader.read_i32::<LittleEndian>()? as u64;
+            let value_offset = self.reader.read_i32::<LE>()? as u64;
 
             if value_offset == 0 {
                 continue;
@@ -384,7 +385,7 @@ impl<'a, R: Read + Seek> HiveKey<'a, R> {
         for i in 0..self.key_block.value_count {
             let offset_entry_offset = offsets_base + (i as u64 * 4);
             self.reader.seek(SeekFrom::Start(offset_entry_offset))?;
-            let value_offset = self.reader.read_i32::<LittleEndian>()? as u64;
+            let value_offset = self.reader.read_i32::<LE>()? as u64;
 
             if value_offset == 0 {
                 continue;
@@ -416,7 +417,7 @@ impl<'a, R: Read + Seek> HiveKey<'a, R> {
             let mut buffer = vec![0u8; data_size as usize];
             // The inline data is stored in the data_offset field itself
             let inline_data = value.data_offset.to_le_bytes();
-            let copy_len = std::cmp::min(inline_data.len(), buffer.len());
+            let copy_len = cmp::min(inline_data.len(), buffer.len());
             buffer[..copy_len].copy_from_slice(&inline_data[..copy_len]);
             return Ok(RegistryValue::Binary(buffer));
         }
@@ -441,7 +442,7 @@ impl<'a, R: Read + Seek> HiveKey<'a, R> {
             }
             RegType::DWord => {
                 // REG_DWORD
-                let dword = self.reader.read_u32::<LittleEndian>()?;
+                let dword = self.reader.read_u32::<LE>()?;
                 Ok(RegistryValue::Dword(dword))
             }
             RegType::MultiSz => {
@@ -528,7 +529,7 @@ impl<R: Read + Seek> HiveParser<R> {
         for i in 0..key.subkey_count {
             let offset_entry_offset = offsets_offset + 16 + (i as u64 * 8);
             self.reader.seek(SeekFrom::Start(offset_entry_offset))?;
-            let subkey_offset = self.reader.read_i32::<LittleEndian>()? as u64;
+            let subkey_offset = self.reader.read_i32::<LE>()? as u64;
 
             if subkey_offset == 0 {
                 continue;
@@ -648,11 +649,11 @@ impl TryFrom<RegistryValue> for Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::convert::TryInto;
+    use super::{HiveError, KeyBlock, Offsets, RegistryValue, ValueBlock};
     use std::io::Cursor;
+
     #[test]
-    fn test_key_block_get_name() {
+    fn key_block_get_name() {
         let mut name_buffer = [0u8; 255];
         let test_name = "TestKeyName";
         let name_bytes = test_name.as_bytes();
@@ -675,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn test_key_block_get_name_overflow() {
+    fn key_block_get_name_overflow() {
         let name_buffer = [0u8; 255];
 
         let key_block = KeyBlock {
@@ -698,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn test_registry_value_conversions() {
+    fn registry_value_conversions() {
         // Test String conversion
         let string_val = RegistryValue::String("test".to_string());
         let converted_string: String = string_val.try_into().unwrap();
@@ -727,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn test_value_block_get_name() {
+    fn value_block_get_name() {
         let mut name_buffer = [0u8; 255];
         let test_name = "TestValueName";
         let name_bytes = test_name.as_bytes();
@@ -749,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hive_error_display() {
+    fn hive_error_display() {
         let io_error = std::io::Error::new(std::io::ErrorKind::NotFound, "test");
         let hive_error: HiveError = io_error.into();
         assert!(hive_error.to_string().contains("IO error"));
@@ -846,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn test_offsets_read() {
+    fn offsets_read() {
         let mut data = Vec::new();
         data.extend_from_slice(&4096i32.to_le_bytes()); // block_size
         data.extend_from_slice(b"lf"); // block_type
@@ -867,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn test_key_block_read() {
+    fn key_block_read() {
         let mut data = Vec::new();
         data.extend_from_slice(&4096i32.to_le_bytes()); // block_size
         data.extend_from_slice(b"nk"); // block_type
@@ -900,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn test_value_block_read() {
+    fn value_block_read() {
         let mut data = Vec::new();
         data.extend_from_slice(&512i32.to_le_bytes()); // block_size
         data.extend_from_slice(b"vk"); // block_type

@@ -1,12 +1,20 @@
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::Path;
+
 use crate::emu;
+use crate::err::MwemuError;
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::winapi::common::modules::main_module_path;
 use crate::winapi::environment_store;
-use crate::windows::peb::command_line;
+use crate::windows::constants::memory::PROCESS_HEAP_BASE64;
 use crate::windows::peb::peb64::ldr::create_ldr_entry;
+use crate::windows::peb::{command_line, unicode_capacity};
 use crate::windows::structures::{
-    LdrDataTableEntry64, Peb64, PebLdrData64, RtlUserProcessParameters64, TEB64, UnicodeString64,
+    LdrDataTableEntry64, Peb64, PebLdrData64, RtlUserProcessParameters64, Structure, TEB64,
+    UnicodeString64, heap64,
 };
 
 /// `PEB+0x90` (`system_dependent_07`): ntdll reads this as a pointer in loader / API-set helpers.
@@ -30,7 +38,7 @@ pub fn ensure_peb_system_dependent_07(emu: &mut emu::Emu) {
     }
 
     const SD07_NAME: &str = "peb_system_dependent_07";
-    const SD07_SZ: u64 = 0x1000;
+    const SD07_SZ: u64 = PAGE_SIZE;
     let sd07 = if let Some(m) = emu.maps.get_map_by_name(SD07_NAME) {
         m.get_base()
     } else {
@@ -42,36 +50,6 @@ pub fn ensure_peb_system_dependent_07(emu: &mut emu::Emu) {
         .write_qword(peb_base + Peb64::SYSTEM_DEPENDENT_07_OFFSET, sd07);
 }
 
-/// `TEB+0x1480` (FlsData) and `TEB+0x1858` (heap Flags pointer) are read by
-/// ntdll internal routines during heap init and FLS callbacks. Without valid
-/// pointers ntdll dereferences NULL in syscall mode.
-fn ensure_teb_fls_and_heap_fields(emu: &mut emu::Emu) {
-    if !emu.cfg.arch.is_64bits() {
-        return;
-    }
-    let teb_base = match emu.maps.get_map_by_name("teb") {
-        Some(m) => m.get_base(),
-        None => return,
-    };
-
-    // FlsData (+0x1480): allocate a small zeroed region so ntdll FLS reads
-    // see a valid pointer instead of NULL.
-    if emu.maps.read_qword(teb_base + 0x1480).unwrap_or(0) == 0 {
-        let fls = emu.maps.map("teb_fls_data", 0x100, Permission::READ_WRITE);
-        emu.maps.memset(fls, 0, 0x100);
-        emu.maps.write_qword(teb_base + 0x1480, fls);
-    }
-
-    // +0x1858: ntdll writes &_HEAP.Flags here during heap init. Point it at
-    // the process heap's Flags field so reads return a sane value.
-    if emu.maps.read_qword(teb_base + 0x1858).unwrap_or(0) == 0
-        && let Some(heap) = emu.maps.get_map_by_name("process_heap")
-    {
-        let heap_base = heap.get_base();
-        emu.maps.write_qword(teb_base + 0x1858, heap_base + 0x14);
-    }
-}
-
 /// `TEB+0x2C8` points at the thread activation-context stack.
 fn ensure_teb_activation_context_stack(emu: &mut emu::Emu) {
     if !emu.cfg.arch.is_64bits() {
@@ -81,23 +59,27 @@ fn ensure_teb_activation_context_stack(emu: &mut emu::Emu) {
         Some(m) => m.get_base(),
         None => return,
     };
-    let cur = emu.maps.read_qword(teb_base + 0x2c8).unwrap_or(0);
-    if cur != 0 && emu.maps.is_mapped(cur) {
+    let stack_pointer = teb_base + TEB64::ACTIVATION_CONTEXT_STACK_POINTER_OFFSET;
+    let Some(current) = emu.maps.read_qword(stack_pointer) else {
+        return;
+    };
+    if current != 0 && emu.maps.is_mapped(current) {
         return;
     }
 
     const ACTCTX_NAME: &str = "teb_activation_context_stack";
-    const ACTCTX_SZ: u64 = 0x1000;
+    const FRAME_LIST_CACHE: u64 = size_of::<u64>() as u64;
     let actctx = if let Some(m) = emu.maps.get_map_by_name(ACTCTX_NAME) {
         m.get_base()
     } else {
-        let base = emu.maps.map(ACTCTX_NAME, ACTCTX_SZ, Permission::READ_WRITE);
-        emu.maps.memset(base, 0, ACTCTX_SZ as usize);
-        emu.maps.write_qword(base + 0x08, base + 0x08);
-        emu.maps.write_qword(base + 0x10, base + 0x08);
+        let base = emu.maps.map(ACTCTX_NAME, PAGE_SIZE, Permission::READ_WRITE);
+        emu.maps.memset(base, 0, PAGE_SIZE as usize);
+        let head = base + FRAME_LIST_CACHE;
+        emu.maps.write_qword(head, head);
+        emu.maps.write_qword(head + size_of::<u64>() as u64, head);
         base
     };
-    emu.maps.write_qword(teb_base + 0x2c8, actctx);
+    emu.maps.write_qword(stack_pointer, actctx);
 }
 
 /// Compressed Win11 (24H2) `API_SET_NAMESPACE` blob, sourced from sogen's
@@ -139,7 +121,6 @@ fn ensure_peb_system_dependent_06(emu: &mut emu::Emu) {
     } else {
         // Decompress the zlib-compressed schema from the embedded blob.
         use flate2::read::ZlibDecoder;
-        use std::io::Read;
         let mut decoder = ZlibDecoder::new(APISET_W11_ZLIB);
         let mut decompressed = Vec::with_capacity(0x20000);
         if decoder.read_to_end(&mut decompressed).is_err() {
@@ -185,7 +166,7 @@ pub fn ensure_peb_nls_tables(emu: &mut emu::Emu) {
 
     // Fallback size if the file is missing — ntdll then sees a zero buffer
     // (same as before this fix), but at least it's mapped so reads don't crash.
-    const FALLBACK_SZ: u64 = 0x1000;
+    const FALLBACK_SZ: u64 = PAGE_SIZE;
     // (PEB slot, map name, NLS filename)
     let slots: &[(&str, u64, &str)] = &[
         (
@@ -214,7 +195,7 @@ pub fn ensure_peb_nls_tables(emu: &mut emu::Emu) {
             m.get_base()
         } else {
             let path = emu.cfg.get_maps_folder(nls_filename);
-            match std::fs::read(&path) {
+            match fs::read(&path) {
                 Ok(bytes) => {
                     let sz = ((bytes.len() + 0xFFF) & !0xFFF) as u64;
                     let b = emu.maps.map(name, sz, Permission::READ_WRITE);
@@ -328,24 +309,17 @@ fn ensure_peb_readonly_shared_memory(emu: &mut emu::Emu, peb_base: u64) {
     }
 }
 
-pub fn init_ldr(emu: &mut emu::Emu) -> u64 {
+pub fn init_ldr(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     let ldr_sz = PebLdrData64::size() + 100;
-    let ldr_addr = match emu.maps.lib64_alloc(ldr_sz as u64) {
-        Some(a) => a,
-        None => {
-            log::error!("cannot alloc the LDR");
-            return 0;
-        }
-    };
-    if let Err(e) = emu
+    let ldr_addr = emu
         .maps
+        .lib64_alloc(ldr_sz as u64)
+        .ok_or_else(|| MwemuError::new("cannot alloc the LDR"))?;
+    emu.maps
         .create_map("ldr", ldr_addr, ldr_sz as u64, Permission::READ_WRITE)
-    {
-        log::error!("cannot create ldr map: {}", e);
-        return 0;
-    }
+        .map_err(|error| MwemuError::new(&error))?;
     let image_path = main_module_path(emu);
-    let module_entry = create_ldr_entry(emu, 0, 0, &image_path, 0, 0);
+    let module_entry = create_ldr_entry(emu, 0, 0, &image_path, 0, 0)?;
     let mut ldr = PebLdrData64::new();
     ldr.initializated = 1;
     ldr.in_load_order_module_list.flink = module_entry;
@@ -360,9 +334,9 @@ pub fn init_ldr(emu: &mut emu::Emu) -> u64 {
         module_entry + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
     ldr.entry_in_progress.flink = module_entry;
     ldr.entry_in_progress.blink = module_entry;
-    ldr.save(ldr_addr, &mut emu.maps);
+    ldr.save(ldr_addr, &mut emu.maps)?;
 
-    ldr_addr
+    Ok(ldr_addr)
 }
 
 /// Peek the PE Characteristics field of `filename` to tell whether it is a DLL
@@ -370,11 +344,10 @@ pub fn init_ldr(emu: &mut emu::Emu) -> u64 {
 /// (`IMAGE_FILE_DLL = 0x2000`), `Some(false)` for an EXE, or `None` if the
 /// file cannot be parsed.
 pub fn pe_is_dll(filename: &str) -> Option<bool> {
-    use std::io::Read;
     if filename.is_empty() {
         return None;
     }
-    let mut f = std::fs::File::open(filename).ok()?;
+    let mut f = fs::File::open(filename).ok()?;
     let mut hdr = [0u8; 0x140];
     let _ = f.read(&mut hdr).ok()?;
     if hdr[0] != b'M' || hdr[1] != b'Z' {
@@ -385,8 +358,7 @@ pub fn pe_is_dll(filename: &str) -> Option<bool> {
     let char_off = e_lfanew + 4 + 18;
     if char_off + 2 > hdr.len() {
         // Header straddles past the slurped chunk — fetch the bytes directly.
-        use std::io::Seek;
-        let mut f = std::fs::File::open(filename).ok()?;
+        let mut f = fs::File::open(filename).ok()?;
         f.seek(std::io::SeekFrom::Start(char_off as u64)).ok()?;
         let mut buf = [0u8; 2];
         f.read_exact(&mut buf).ok()?;
@@ -402,7 +374,7 @@ pub fn pe_is_dll(filename: &str) -> Option<bool> {
 /// generic "loader.exe" placeholder. Idempotent; safe to call before
 /// PEB init. Leaves the default in place for DLLs and shellcode.
 pub fn refresh_exe_name_from_filename(emu: &mut emu::Emu) {
-    let basename: String = std::path::Path::new(&emu.cfg.filename)
+    let basename: String = Path::new(&emu.cfg.filename)
         .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
@@ -426,7 +398,7 @@ pub(crate) fn current_parameters(maps: &Maps) -> Option<u64> {
         .map(|map| map.get_base())
 }
 
-pub fn init_arguments(emu: &mut emu::Emu) -> u64 {
+pub fn init_arguments(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     let image_path = main_module_path(emu);
     let command = command_line(&image_path, &emu.cfg.arguments);
     let mut params_struct = RtlUserProcessParameters64::new();
@@ -438,11 +410,7 @@ pub fn init_arguments(emu: &mut emu::Emu) -> u64 {
         (&mut params_struct.command_line, command.as_str()),
     ];
     for (descriptor, text) in &mut strings {
-        let units = text.encode_utf16().count();
-        let Ok(capacity) = u16::try_from((units + 1) * size_of::<u16>()) else {
-            log::error!("process parameter exceeds UNICODE_STRING capacity");
-            return 0;
-        };
+        let capacity = unicode_capacity(text)?;
         **descriptor = UnicodeString64 {
             length: capacity - size_of::<u16>() as u16,
             maximum_length: capacity,
@@ -455,8 +423,9 @@ pub fn init_arguments(emu: &mut emu::Emu) -> u64 {
         .maps
         .alloc_rw_pages("RtlUserProcessParameters64", block_size)
     else {
-        log::error!("cannot allocate the x64 process parameters");
-        return 0;
+        return Err(MwemuError::new(
+            "cannot allocate the x64 process parameters",
+        ));
     };
     let addr = block.get_base();
     for (descriptor, text) in strings {
@@ -465,175 +434,88 @@ pub fn init_arguments(emu: &mut emu::Emu) -> u64 {
     }
     params_struct.length = block_size as u32;
     params_struct.maximum_length = block_size as u32;
-    params_struct.save(addr, &mut emu.maps);
-    if let Err(error) = environment_store::initialize(emu) {
-        log::error!("cannot initialize the process environment: {error}");
-        return 0;
-    }
-    addr
+    params_struct.save(addr, &mut emu.maps)?;
+    environment_store::initialize(emu).map_err(|error| {
+        MwemuError::new(&format!(
+            "cannot initialize the process environment: {error}"
+        ))
+    })?;
+    Ok(addr)
 }
 
-pub fn init_peb(emu: &mut emu::Emu) {
-    let ldr = init_ldr(emu);
-    let params_addr = init_arguments(emu);
+fn init_process_blocks(emu: &mut emu::Emu, bootstrap_heap: bool) -> Result<(), MwemuError> {
+    let ldr = init_ldr(emu)?;
+    let params_addr = init_arguments(emu)?;
 
-    let peb_addr = match emu.maps.lib64_alloc(Peb64::size() as u64) {
-        Some(a) => a,
-        None => {
-            log::error!("cannot alloc the PEB64");
-            return;
-        }
+    let peb_addr = emu
+        .maps
+        .lib64_alloc(Peb64::size() as u64)
+        .ok_or_else(|| MwemuError::new("cannot alloc the PEB64"))?;
+    emu.maps
+        .create_map(
+            "peb",
+            peb_addr,
+            Peb64::size() as u64,
+            Permission::READ_WRITE,
+        )
+        .map_err(|error| MwemuError::new(&error))?;
+    let process_heap = if bootstrap_heap {
+        init_process_heap(emu)?
+    } else {
+        PROCESS_HEAP_BASE64
     };
-    let peb_map = match emu.maps.create_map(
-        "peb",
-        peb_addr,
-        Peb64::size() as u64,
-        Permission::READ_WRITE,
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            log::error!("cannot create peb map: {}", e);
-            return;
-        }
-    };
-    let peb = Peb64::new(0, ldr, params_addr);
-    peb.save(peb_map);
+    let peb = Peb64::new(0, ldr, params_addr, process_heap);
+    peb.save(peb_addr, &mut emu.maps)?;
 
-    let teb_addr = match emu.maps.lib64_alloc(TEB64::map_size() as u64) {
-        Some(a) => a,
-        None => {
-            log::error!("cannot alloc the TEB64");
-            return;
-        }
-    };
-    if let Err(e) = emu.maps.create_map(
-        "teb",
-        teb_addr,
-        TEB64::map_size() as u64,
-        Permission::READ_WRITE,
-    ) {
-        log::error!("cannot create teb map: {}", e);
-        return;
-    }
+    let teb_addr = emu
+        .maps
+        .lib64_alloc(TEB64::map_size() as u64)
+        .ok_or_else(|| MwemuError::new("cannot alloc the TEB64"))?;
+    emu.maps
+        .create_map(
+            "teb",
+            teb_addr,
+            TEB64::map_size() as u64,
+            Permission::READ_WRITE,
+        )
+        .map_err(|error| MwemuError::new(&error))?;
     emu.maps.memset(teb_addr, 0, TEB64::map_size());
     let mut teb = TEB64::new(peb_addr);
     teb.thread_id = emu.current_thread().id;
-    teb.save(emu.maps.get_mem_mut("teb"));
+    teb.save(teb_addr, &mut emu.maps)?;
 
     ensure_teb_activation_context_stack(emu);
-    ensure_teb_fls_and_heap_fields(emu);
+    Ok(())
+}
+
+pub fn init_peb(emu: &mut emu::Emu) -> Result<(), MwemuError> {
+    init_process_blocks(emu, false)?;
     ensure_peb_system_dependent_07(emu);
+    Ok(())
 }
 
 /// Allocate and initialize a minimal Windows `_HEAP` (x64) structure.
-fn init_process_heap(emu: &mut emu::Emu) -> u64 {
-    let heap_sz: u64 = 0x1000;
-    let h = match emu.maps.lib64_alloc(heap_sz) {
-        Some(a) => a,
-        None => {
-            log::error!("cannot alloc fake ProcessHeap");
-            return 0;
-        }
-    };
-    if let Err(e) = emu
+fn init_process_heap(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
+    let heap_sz = PAGE_SIZE;
+    let h = emu
+        .maps
+        .lib64_alloc(heap_sz)
+        .ok_or_else(|| MwemuError::new("cannot alloc fake ProcessHeap"))?;
+    let heap = emu
         .maps
         .create_map("process_heap", h, heap_sz, Permission::READ_WRITE)
-    {
-        log::error!("cannot create process_heap map: {}", e);
-        return 0;
-    }
-    emu.maps.memset(h, 0, heap_sz as usize);
-
-    let self_list = |maps: &mut Maps, addr: u64| {
-        maps.write_qword(addr, addr);
-        maps.write_qword(addr + 8, addr);
-    };
-
-    emu.maps.write_dword(h + 0x010, 0xFEED_FEED);
-    self_list(&mut emu.maps, h + 0x018);
-    emu.maps.write_qword(h + 0x028, h);
-    emu.maps.write_qword(h + 0x030, h);
-    emu.maps.write_dword(h + 0x038, (heap_sz >> 12) as u32);
-    emu.maps.write_qword(h + 0x040, h + 0x200);
-    emu.maps.write_qword(h + 0x048, h + heap_sz);
-    self_list(&mut emu.maps, h + 0x060);
-
-    emu.maps.write_dword(h + 0x070, 0x0000_0002);
-    emu.maps.write_dword(h + 0x098, 0xEEFF_EEFF);
-    emu.maps.write_qword(h + 0x0C8, 0x7FFF_EFFF_FFFF);
-
-    self_list(&mut emu.maps, h + 0x0E8);
-    self_list(&mut emu.maps, h + 0x108);
-    self_list(&mut emu.maps, h + 0x118);
-    self_list(&mut emu.maps, h + 0x148);
-
-    let ucr_stub = h + 0x300;
-    self_list(&mut emu.maps, ucr_stub);
-    emu.maps.write_qword(h + 0x138, ucr_stub);
-
-    emu.maps.write_word(h + 0x1B0, 0);
-
-    let lock_addr = h + 0x400;
-    emu.maps.write_dword(lock_addr + 0x08, 0xFFFF_FFFF);
-    emu.maps.write_qword(h + 0x158, lock_addr);
-    emu.maps.write_qword(h + 0x160, lock_addr);
-
-    h
+        .map_err(|error| MwemuError::new(&error))?;
+    heap64::initialize_bootstrap(heap)?;
+    Ok(h)
 }
 
 /// Minimal PEB/TEB for `--init` / `ssdt_use_ldr_initialize_thunk`.
-pub fn init_peb_teb_empty(emu: &mut emu::Emu) {
-    let ldr_addr = init_ldr(emu);
-    let params_addr = init_arguments(emu);
-
-    let peb_addr = match emu.maps.lib64_alloc(Peb64::size() as u64) {
-        Some(a) => a,
-        None => {
-            log::error!("cannot alloc the PEB64 (empty)");
-            return;
-        }
-    };
-    if let Err(e) = emu.maps.create_map(
-        "peb",
-        peb_addr,
-        Peb64::size() as u64,
-        Permission::READ_WRITE,
-    ) {
-        log::error!("cannot create peb map (empty): {}", e);
-        return;
-    }
-    let heap_addr = init_process_heap(emu);
-    let peb = Peb64::new(0, ldr_addr, params_addr);
-    peb.save(emu.maps.get_mem_mut("peb"));
-    emu.maps
-        .write_qword(peb_addr + Peb64::PROCESS_HEAP_OFFSET, heap_addr);
-
-    let teb_addr = match emu.maps.lib64_alloc(TEB64::map_size() as u64) {
-        Some(a) => a,
-        None => {
-            log::error!("cannot alloc the TEB64 (empty)");
-            return;
-        }
-    };
-    if let Err(e) = emu.maps.create_map(
-        "teb",
-        teb_addr,
-        TEB64::map_size() as u64,
-        Permission::READ_WRITE,
-    ) {
-        log::error!("cannot create teb map (empty): {}", e);
-        return;
-    }
-    emu.maps.memset(teb_addr, 0, TEB64::map_size());
-    let mut teb = TEB64::new(peb_addr);
-    teb.thread_id = emu.current_thread().id;
-    teb.save(emu.maps.get_mem_mut("teb"));
-
-    ensure_teb_activation_context_stack(emu);
-    ensure_teb_fls_and_heap_fields(emu);
+pub fn init_peb_teb_empty(emu: &mut emu::Emu) -> Result<(), MwemuError> {
+    init_process_blocks(emu, true)?;
     ensure_peb_system_dependent_06(emu);
     ensure_peb_system_dependent_07(emu);
     ensure_peb_nls_tables(emu);
+    Ok(())
 }
 
 pub fn update_peb_image_base(emu: &mut emu::Emu, base: u64) {

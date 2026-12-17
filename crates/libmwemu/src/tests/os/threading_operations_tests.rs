@@ -1,20 +1,26 @@
-use std::{thread, time::Duration};
+use std::thread;
+use std::time::Duration;
 
+use iced_x86::{Code, Encoder, Instruction, MemoryOperand, Register};
 use itertools::iproduct;
 
 use crate::api::windows::common::memory::{read_pointer, write_pointer};
-use crate::context::{context32::Context32, context64::Context64};
+use crate::context::context32::Context32;
+use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::serialization::Serialization;
-use crate::tests::helpers::{self, roundtrip_snapshot};
+use crate::serialization::native::NativeSnapshotV5;
+use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
 use crate::threading::scheduler::ThreadScheduler;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
 use crate::windows::constants::process::*;
+use crate::windows::constants::security::SYNCHRONIZE;
+use crate::windows::constants::system::{TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_NO_WAKE};
 use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
 use crate::windows::structures::{TEB, TEB64};
-use crate::{emu32, emu64};
+use crate::{emu_aarch64, emu32, emu64};
 
 #[test]
 fn threading_disabled_by_default() {
@@ -315,6 +321,27 @@ fn windows_thread_creation_failure_does_not_publish_a_thread() {
 }
 
 #[test]
+fn windows_thread_creation_rejects_an_incomplete_parent_teb() {
+    for is_64 in [false, true] {
+        let (mut emu, output) = prepare_winapi(is_64);
+        let invalid =
+            emu.maps.get_mem_by_addr(output).unwrap().get_bottom() - size_of::<u32>() as u64;
+        emu.current_thread_mut().windows.teb = invalid;
+        assert!(emu.maps.write_dword(output, u32::MAX));
+        let handle = call(
+            &mut emu,
+            "kernel32.dll",
+            "CreateThread",
+            &[0, 0, 0x600000, 0, 0, output],
+        );
+        assert_eq!(handle, 0, "is_64={is_64}");
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        assert_eq!(emu.threads.len(), 1);
+        assert_eq!(emu.maps.read_dword(output), Some(u32::MAX));
+    }
+}
+
+#[test]
 fn windows_thread_context_targets_the_handle_and_selected_registers() {
     for (is_64, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
         let mut emu = if is_64 { emu64() } else { emu32() };
@@ -584,9 +611,6 @@ fn windows_thread_identity_and_suspend_counts_share_handles_and_survive_snapshot
 
 #[test]
 fn windows_thread_error_state_follows_teb_memory_and_survives_snapshots() {
-    use crate::serialization::native::NativeSnapshotV5;
-    use iced_x86::{Code, Encoder, Instruction, MemoryOperand, Register};
-
     const CODE_BASE: u64 = 0x600000;
     const PRIMARY_TEB: u64 = 0x700000;
     const GUEST_ERROR: u32 = 0x1234;
@@ -906,8 +930,6 @@ fn alertable_waits_run_queued_apcs_and_timer_callbacks_on_the_owner() {
 
 #[test]
 fn waits_observe_event_reset_mode_and_consume_semaphore_counts() {
-    use crate::tests::helpers::call_winapi_export as call;
-    use crate::windows::constants::process::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let width = if is64 { 8 } else { 4 };
@@ -1008,8 +1030,6 @@ fn waits_observe_event_reset_mode_and_consume_semaphore_counts() {
 
 #[test]
 fn mutex_recursion_and_relative_timer_waits_use_guest_state() {
-    use crate::tests::helpers::call_winapi_export as call;
-    use crate::windows::constants::process::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let mutex = call(&mut emu, "kernel32.dll", "CreateMutexW", &[0, 1, 0]);
@@ -1224,7 +1244,7 @@ fn process_tls_and_vectored_handles_survive_thread_switch_and_snapshot() {
                 &mut emu,
                 "kernel32.dll",
                 "TlsSetValue",
-                &[u64::from(u32::MAX), 1]
+                &[u32::MAX as u64, 1]
             ),
             0
         );
@@ -1431,6 +1451,39 @@ fn fls_free_calls_on_the_freeing_thread_and_drains_values_set_by_callbacks() {
 }
 
 #[test]
+fn arm64_fls_free_passes_the_value_and_restores_the_link_register() {
+    const CALLBACK: u64 = 0x1_0000_0000;
+    const CALLER: u64 = CALLBACK + 0x100;
+    const VALUE: u64 = CALLBACK + 0x200;
+    const LINK_REGISTER: usize = 30;
+
+    let mut emu = emu_aarch64();
+    emu.cfg.max_instructions = Some(32);
+    emu.maps
+        .create_map("callback", CALLBACK, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
+    // str x0, [x0] followed by ret
+    emu.maps.write_dword(CALLBACK, 0xf900_0000);
+    emu.maps.write_dword(CALLBACK + 4, 0xd65f_03c0);
+    emu.set_pc(CALLER);
+    emu.regs_aarch64_mut().x[LINK_REGISTER] = CALLER + 4;
+    emu.regs_aarch64_mut().x[0] = CALLBACK;
+    helpers::invoke_winapi_export(&mut emu, "kernel32.dll", "FlsAlloc");
+    let index = emu.regs_aarch64().x[0];
+    assert_ne!(index, FLS_OUT_OF_INDEXES as u64);
+    emu.regs_aarch64_mut().x[1] = VALUE;
+    helpers::invoke_winapi_export(&mut emu, "kernel32.dll", "FlsSetValue");
+    assert_eq!(emu.regs_aarch64().x[0], 1);
+
+    emu.regs_aarch64_mut().x[0] = index;
+    helpers::invoke_winapi_export(&mut emu, "kernel32.dll", "FlsFree");
+    assert!(!emu.api_stopped());
+    assert_eq!(emu.maps.read_qword(VALUE), Some(VALUE));
+    assert_eq!(emu.regs_aarch64().x[LINK_REGISTER], CALLER + 4);
+    assert_eq!(emu.regs_aarch64().x[0], 1);
+}
+
+#[test]
 fn fls_callback_failure_preserves_the_guest_fault_and_never_returns_success() {
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -1523,7 +1576,6 @@ fn fls_exit_callbacks_follow_thread_and_process_termination_contracts() {
 
 #[test]
 fn fiber_slots_reuse_indices_and_value2_preserves_last_error() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, _) = prepare_winapi(is64);
         let kernel = "kernel32.dll";
@@ -1577,7 +1629,7 @@ fn interlocked_exchange_and_add_return_the_previous_long() {
         emu.maps.write_qword(address, u64::MAX);
         assert_eq!(
             helpers::call_winapi_export(&mut emu, library, "InterlockedExchangeAdd", &[address, 2]),
-            u64::from(u32::MAX)
+            u32::MAX as u64
         );
         assert_eq!(
             helpers::call_winapi_export(
@@ -1607,13 +1659,6 @@ fn interlocked_exchange_and_add_return_the_previous_long() {
 
 #[test]
 fn timer2_arms_only_a_modifiable_extended_timer_and_obeys_its_deadline() {
-    use crate::windows::constants::errors::{
-        ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
-        STATUS_INVALID_PARAMETER_3, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
-    };
-    use crate::windows::constants::process::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use crate::windows::constants::security::SYNCHRONIZE;
-    use crate::windows::constants::system::{TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_NO_WAKE};
     use helpers::call_winapi_export as call;
 
     for is64 in [false, true] {

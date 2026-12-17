@@ -11,7 +11,7 @@
 //! MinGW and message-box binaries from the release bundle.
 
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu32, emu64};
 
 /// mingw's x64 PE declares two TLS callbacks. Loading must detect + rebase them,
 /// and driving execution past CRT init (which calls api-set CRT imports through
@@ -25,7 +25,7 @@ fn mingw64_executes_tls_callbacks() {
     emu.cfg.maps_folder = helpers::fixture_maps64();
 
     let sample = sample!("exe64win_mingw.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
 
     // Detected + rebased into mapped, executable addresses.
     assert_eq!(
@@ -59,7 +59,7 @@ fn mingw64_implicit_tls_is_initialized() {
     emu.cfg.maps_folder = helpers::fixture_maps64();
 
     let sample = sample!("exe64win_mingw.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
 
     // _tls_index must be 0 (written by the loader)
     let tls_index = emu.maps.read_dword(emu.base + 0x707c);
@@ -92,7 +92,7 @@ fn mingw32_implicit_tls_is_initialized() {
     emu.cfg.maps_folder = helpers::fixture_maps32();
 
     let sample = sample!("exe32win_mingw.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
 
     // _tls_index must be 0
     let tls_index = emu.maps.read_dword(emu.base + 0x5038);
@@ -128,7 +128,7 @@ fn msgbox_has_no_tls_callbacks() {
     emu.cfg.maps_folder = helpers::fixture_maps64();
 
     let sample = sample!("exe64win_msgbox.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
 
     assert!(
         emu.tls_callbacks.is_empty(),

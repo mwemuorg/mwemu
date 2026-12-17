@@ -1,3 +1,5 @@
+use std::iter::repeat_n;
+
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::winapi::common::automation::{self, Decimal, Number};
@@ -126,7 +128,7 @@ fn format_fixed(value: Decimal) -> String {
             text.push_str(fraction);
         } else {
             text.push_str("0.");
-            text.extend(std::iter::repeat_n('0', scale - digits.len()));
+            text.extend(repeat_n('0', scale - digits.len()));
             text.push_str(&digits);
         }
         text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());

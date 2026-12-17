@@ -1,5 +1,9 @@
 use crate::{emu::Emu, threading::context::ArchThreadState};
 
+#[expect(
+    clippy::unreachable,
+    reason = "The x86 state accessors require an x86 thread"
+)]
 impl Emu {
     /// Return the current call stack as `(call_site, target)` pairs.
     pub fn call_stack(&self) -> &Vec<(u64, u64)> {

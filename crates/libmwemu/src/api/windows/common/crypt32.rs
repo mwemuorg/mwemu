@@ -1,13 +1,17 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use std::fmt::Write;
+use std::str::from_utf8;
+
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::common::strings;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
-use std::fmt::Write;
 
 fn hex_decode(input: &[u8]) -> Option<Vec<u8>> {
     let filtered: Vec<u8> = input
@@ -108,7 +112,7 @@ fn decoded_base64(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn pem(text: &[u8]) -> Option<(usize, Vec<u8>)> {
-    let text = std::str::from_utf8(text).ok()?;
+    let text = from_utf8(text).ok()?;
     let begin = text.find("-----BEGIN ")?;
     let rest = &text[begin + "-----BEGIN ".len()..];
     let (label, rest) = rest.split_once("-----")?;
@@ -247,6 +251,7 @@ fn string_to_binary(emu: &mut Emu, name: &str, wide: bool) {
 pub fn CryptStringToBinaryA(emu: &mut Emu) {
     string_to_binary(emu, "CryptStringToBinaryA", false);
 }
+
 pub fn CryptStringToBinaryW(emu: &mut Emu) {
     string_to_binary(emu, "CryptStringToBinaryW", true);
 }
@@ -358,6 +363,7 @@ fn binary_to_string(emu: &mut Emu, name: &str, wide: bool) {
 pub fn CryptBinaryToStringA(emu: &mut Emu) {
     binary_to_string(emu, "CryptBinaryToStringA", false);
 }
+
 pub fn CryptBinaryToStringW(emu: &mut Emu) {
     binary_to_string(emu, "CryptBinaryToStringW", true);
 }

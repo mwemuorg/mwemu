@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Cdecl;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::winapi::common::memory::read_array;
@@ -129,6 +130,7 @@ fn find_character(emu: &mut Emu, last: bool) {
 fn wcschr(emu: &mut Emu) {
     find_character(emu, false);
 }
+
 fn wcsrchr(emu: &mut Emu) {
     find_character(emu, true);
 }

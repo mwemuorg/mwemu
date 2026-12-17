@@ -1,6 +1,15 @@
+use std::fs;
+use std::path::Path;
+
+use byteorder::{ByteOrder, LE};
+use goblin::pe::PE;
+use goblin::pe::header::COFF_MACHINE_X86_64;
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use rs_header::pe::pe64::PE64;
+
 use super::{alpc, registry};
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
-use crate::api::windows::common::memory as memory_api;
+use crate::api::windows::common::{memory as memory_api, ntdll};
 use crate::emu::Emu;
 use crate::emu::loaders::image_regions;
 use crate::emu::object_handle::SectionHandle;
@@ -11,219 +20,9 @@ use crate::winapi::common::process::require_memory_access;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
-use crate::windows::constants::process::PROCESS_VM_OPERATION;
+use crate::windows::constants::process::{PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION};
 use crate::windows::constants::syscalls::*;
-use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
-use goblin::pe::{PE, header::COFF_MACHINE_X86_64};
-use rs_header::pe::pe64::PE64;
-use std::fs;
-use std::path::Path;
-
-use crate::windows::structures::{MemoryBasicInformation64, UnicodeString64};
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-
-/// Read SizeOfImage from a PE file's optional header.
-fn pe_size_of_image(raw: &[u8]) -> Option<u64> {
-    if raw.len() < 0x40 {
-        return None;
-    }
-    let pe_off = u32::from_le_bytes(raw[0x3c..0x40].try_into().ok()?) as usize;
-    let magic_off = pe_off + 0x18;
-    if raw.len() < magic_off + 2 {
-        return None;
-    }
-    let magic = u16::from_le_bytes(raw[magic_off..magic_off + 2].try_into().ok()?);
-    let soi_off = match magic {
-        MAGIC_64 => pe_off + 0x50, // PE32+
-        MAGIC_32 => pe_off + 0x50, // PE32
-        _ => return None,
-    };
-    if raw.len() < soi_off + 4 {
-        return None;
-    }
-    Some(u32::from_le_bytes(raw[soi_off..soi_off + 4].try_into().ok()?) as u64)
-}
-
-/// Map a PE file as a section_view: allocate a region of SizeOfImage bytes,
-/// copy headers and each section at its VirtualAddress offset. Returns the
-/// base address of the new view, or None on failure.
-fn map_pe_as_section_view(
-    emu: &mut Emu,
-    dll_name: &str,
-    raw: &[u8],
-    requested_base: u64,
-) -> Option<u64> {
-    let size_of_image = pe_size_of_image(raw)?;
-    let aligned = (size_of_image + 0xfff) & !0xfff;
-
-    let base = if requested_base >= 0x10000 && !emu.maps.is_mapped(requested_base) {
-        let name = format!("section_view_{:x}", requested_base);
-        match emu
-            .maps
-            .create_map(&name, requested_base, aligned, Permission::READ_WRITE)
-        {
-            Ok(_) => requested_base,
-            Err(_) => {
-                let b = emu.maps.lib64_alloc(aligned)?;
-                let name2 = format!("section_view_{:x}", b);
-                emu.maps
-                    .create_map(&name2, b, aligned, Permission::READ_WRITE)
-                    .ok()?;
-                b
-            }
-        }
-    } else {
-        let b = emu.maps.lib64_alloc(aligned)?;
-        let name = format!("section_view_{:x}", b);
-        emu.maps
-            .create_map(&name, b, aligned, Permission::READ_WRITE)
-            .ok()?;
-        b
-    };
-
-    // Copy PE headers.
-    let pe_off = u32::from_le_bytes(raw.get(0x3c..0x40)?.try_into().ok()?) as usize;
-    let magic_off = pe_off + 0x18;
-    let magic = u16::from_le_bytes(raw.get(magic_off..magic_off + 2)?.try_into().ok()?);
-    let (opt_hdr_size, section_table_off) = match magic {
-        MAGIC_64 => (0xf0usize, pe_off + 0x18 + 0xf0), // PE32+ optional header = 240 bytes
-        MAGIC_32 => (0xe0usize, pe_off + 0x18 + 0xe0), // PE32
-        _ => return None,
-    };
-    let _ = opt_hdr_size;
-    let size_of_headers_off = match magic {
-        MAGIC_64 => pe_off + 0x54,
-        MAGIC_32 => pe_off + 0x54,
-        _ => return None,
-    };
-    let size_of_headers = u32::from_le_bytes(
-        raw.get(size_of_headers_off..size_of_headers_off + 4)?
-            .try_into()
-            .ok()?,
-    ) as usize;
-
-    let hdr_len = size_of_headers.min(raw.len());
-    for (i, &byte) in raw[..hdr_len].iter().enumerate() {
-        emu.maps.write_byte(base + i as u64, byte);
-    }
-
-    // Copy sections at their virtual addresses.
-    let num_sections_off = pe_off + 0x06;
-    let num_sections = u16::from_le_bytes(
-        raw.get(num_sections_off..num_sections_off + 2)?
-            .try_into()
-            .ok()?,
-    ) as usize;
-    for i in 0..num_sections {
-        let entry = section_table_off + i * 40;
-        if entry + 40 > raw.len() {
-            break;
-        }
-        let virt_addr = u32::from_le_bytes(raw[entry + 12..entry + 16].try_into().ok()?) as u64;
-        let raw_size = u32::from_le_bytes(raw[entry + 16..entry + 20].try_into().ok()?) as usize;
-        let raw_ptr = u32::from_le_bytes(raw[entry + 20..entry + 24].try_into().ok()?) as usize;
-        let copy_len = raw_size.min(raw.len().saturating_sub(raw_ptr));
-        if copy_len > 0 && raw_ptr < raw.len() {
-            for (j, &byte) in raw[raw_ptr..raw_ptr + copy_len].iter().enumerate() {
-                emu.maps.write_byte(base + virt_addr + j as u64, byte);
-            }
-        }
-    }
-
-    Some(base)
-}
-
-fn apply_pe_relocations(emu: &mut Emu, base: u64, raw: &[u8]) {
-    let pe_off = match raw.get(0x3c..0x40) {
-        Some(b) => u32::from_le_bytes(b.try_into().unwrap_or([0; 4])) as usize,
-        None => return,
-    };
-    let magic_off = pe_off + 0x18;
-    let magic = raw
-        .get(magic_off..magic_off + 2)
-        .map(|b| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])))
-        .unwrap_or(0);
-    if magic != MAGIC_64 {
-        return;
-    }
-
-    let image_base = raw
-        .get(pe_off + 0x30..pe_off + 0x38)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
-        .unwrap_or(0);
-    let delta = base.wrapping_sub(image_base);
-    if delta == 0 {
-        return;
-    }
-
-    let reloc_rva = raw
-        .get(pe_off + 0xb0..pe_off + 0xb4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])) as usize)
-        .unwrap_or(0);
-    let reloc_size = raw
-        .get(pe_off + 0xb4..pe_off + 0xb8)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])) as usize)
-        .unwrap_or(0);
-    if reloc_rva == 0 || reloc_size == 0 {
-        return;
-    }
-
-    let mut offset = 0usize;
-    while offset + 8 <= reloc_size {
-        let block_rva = emu
-            .maps
-            .read_dword(base + reloc_rva as u64 + offset as u64)
-            .unwrap_or(0) as u64;
-        let block_size = emu
-            .maps
-            .read_dword(base + reloc_rva as u64 + offset as u64 + 4)
-            .unwrap_or(0) as usize;
-        if block_size < 8 {
-            break;
-        }
-        let num_entries = (block_size - 8) / 2;
-        for i in 0..num_entries {
-            let entry_off = offset + 8 + i * 2;
-            let entry = emu
-                .maps
-                .read_word(base + reloc_rva as u64 + entry_off as u64)
-                .unwrap_or(0);
-            let reloc_type = (entry >> 12) & 0xF;
-            let reloc_offset = (entry & 0xFFF) as u64;
-            let addr = base + block_rva + reloc_offset;
-            match reloc_type {
-                3 => {
-                    let val = emu.maps.read_dword(addr).unwrap_or(0) as u64;
-                    emu.maps.write_dword(addr, val.wrapping_add(delta) as u32);
-                }
-                10 => {
-                    let val = emu.maps.read_qword(addr).unwrap_or(0);
-                    emu.maps.write_qword(addr, val.wrapping_add(delta));
-                }
-                0 => {}
-                _ => {}
-            }
-        }
-        offset += block_size;
-    }
-
-    emu.maps.write_qword(base + pe_off as u64 + 0x30, base);
-}
-
-fn permission_to_nt_page_protection(perm: Permission) -> u32 {
-    let r = perm.contains(Permission::READ);
-    let w = perm.contains(Permission::WRITE);
-    let x = perm.contains(Permission::EXECUTE);
-    match (r, w, x) {
-        (false, false, false) => PAGE_NOACCESS,
-        (true, false, false) => PAGE_READONLY,
-        (true, true, false) => PAGE_READWRITE,
-        (false, false, true) => PAGE_EXECUTE,
-        (true, false, true) => PAGE_EXECUTE_READ,
-        (true, true, true) => PAGE_EXECUTE_READWRITE,
-        _ => PAGE_NOACCESS,
-    }
-}
+use crate::windows::structures::{Structure, UnicodeString64};
 
 /// Runs immediately before `mov rax, qword ptr [rsi]` inside **ntdll** while `RSI` points at
 /// emulated heap backing (`ALLOC64_*`).  ntdll `memset`s after `NtAllocateVirtualMemory*` and
@@ -296,289 +95,289 @@ pub fn ntdll_heap_list_walk_fixup(emu: &mut Emu, ins: &Instruction, rip: u64) {
     let _ = emu.maps.write_qword(rsi + 8, rsi);
 }
 
-/// `NtQueryVirtualMemory` — x64 register/stack layout matches the ntdll syscall stub
-/// (RCX..R9 + 5th/6th on stack at `rsp+0x28` / `rsp+0x30`).
 pub fn nt_query_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
-    if emu.regs().r8 == 0 {
+    let class = api_try!(emu, call.arg(emu, 2));
+    if class == MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION {
         memory_api::dispatch_nt("NtQueryVirtualMemory", emu, call);
         return;
     }
 
-    let process_handle = emu.regs().rcx;
-    let base_address = emu.regs().rdx;
-    let memory_information_class = emu.regs().r8;
-    let memory_information = emu.regs().r9;
-    let memory_information_length = api_try!(emu, call.arg(emu, 4));
-    let return_length_ptr = api_try!(emu, call.arg(emu, 5));
-
+    let process = api_try!(emu, call.arg(emu, 0));
+    let address = api_try!(emu, call.arg(emu, 1));
+    let output = api_try!(emu, call.arg(emu, 3));
+    let length = api_try!(emu, call.arg(emu, 4));
+    let returned = api_try!(emu, call.arg(emu, 5));
     log_orange!(
         emu,
-        "syscall 0x{:x}: NtQueryVirtualMemory process=0x{:x}, base=0x{:x}, class=0x{:x}, out=0x{:x}, len=0x{:x}, ret_len_ptr=0x{:x}",
-        WIN64_NTQUERYVIRTUALMEMORY,
-        process_handle,
-        base_address,
-        memory_information_class,
-        memory_information,
-        memory_information_length,
-        return_length_ptr
+        "NtQueryVirtualMemory process={process:#x} address={address:#x} class={class:#x} output={output:#x} length={length:#x} return_length={returned:#x}"
     );
 
-    if memory_information == 0 || !emu.maps.is_mapped(memory_information) {
-        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-        return;
+    if let Err(status) = require_memory_access(emu, process, PROCESS_QUERY_INFORMATION) {
+        return call.set_return(emu, status);
+    }
+    if returned != 0 && !memory_api::writable_pointer(emu, returned) {
+        return call.set_return(emu, STATUS_ACCESS_VIOLATION);
     }
 
-    // MemoryImageInformation (class 6) and MemoryImageExtensionInformation
-    // (class 0xe, newer): both return a 0x18-byte image descriptor
-    // {ImageBase: u64, SizeOfImage: u64, ImageFlags: u32}. Win11's
-    // LdrInitializeThunk queries class 0xe for ntdll's own image; returning the
-    // image base/size (flags zeroed = no special extensions) keeps init going,
-    // whereas the generic fallback below would answer STATUS_INVALID_PARAMETER
-    // and ntdll aborts the process with a hard error.
-    if memory_information_class == MEMORY_INFORMATION_CLASS_MEMORY_IMAGE_INFORMATION
-        || memory_information_class == MEMORY_INFORMATION_CLASS_MEMORY_IMAGE_EXTENSION_INFORMATION
-    {
-        const MEMORY_IMAGE_INFO_SIZE: u64 = 0x18;
-        if memory_information_length < MEMORY_IMAGE_INFO_SIZE {
-            emu.regs_mut().rax = STATUS_INFO_LENGTH_MISMATCH;
-            return;
+    let result = match class {
+        MEMORY_INFORMATION_CLASS_MEMORY_PRIVILEGED_BASIC_INFORMATION => {
+            memory_api::query(emu, address, output, length)
         }
-
-        match emu.maps.find_pe_image_info(base_address) {
-            Some((image_base, size_of_image)) => {
-                emu.maps.write_qword(memory_information, image_base);
-                emu.maps.write_qword(memory_information + 8, size_of_image);
-                emu.maps.write_dword(memory_information + 16, 0);
-                if return_length_ptr != 0 {
-                    emu.maps
-                        .write_qword(return_length_ptr, MEMORY_IMAGE_INFO_SIZE);
-                }
-                emu.regs_mut().rax = STATUS_SUCCESS;
-            }
-            None => {
-                emu.regs_mut().rax = STATUS_INVALID_ADDRESS;
-            }
+        MEMORY_INFORMATION_CLASS_MEMORY_REGION_INFORMATION
+        | MEMORY_INFORMATION_CLASS_MEMORY_REGION_INFORMATION_EX => {
+            let extended = class == MEMORY_INFORMATION_CLASS_MEMORY_REGION_INFORMATION_EX;
+            query_region(emu, address, output, length, extended)
         }
-        return;
-    }
-
-    if memory_information_class == MEMORY_INFORMATION_CLASS_MEMORY_MAPPED_FILENAME_INFORMATION {
-        let base = emu
-            .maps
-            .allocation_at(base_address)
-            .map(|allocation| allocation.base)
-            .or_else(|| {
-                emu.maps
-                    .get_mem_by_addr(base_address)
-                    .map(|region| region.get_base())
-            });
-        let filename = base
-            .and_then(|base| emu.section_view_dll.get(&base))
-            .cloned()
-            .or_else(|| {
-                let (image_base, _) = emu.maps.find_pe_image_info(base_address)?;
-                let stem = emu.maps.get_addr_name(image_base)?.strip_suffix(".pe")?;
-                Some(format!("{stem}.dll"))
-            });
-        let Some(filename) = filename else {
-            return call.set_return(emu, STATUS_NOT_MAPPED_VIEW);
-        };
-        let path = format!(r"\Device\HarddiskVolume2\Windows\System32\{filename}");
-        let mut bytes: Vec<u8> = path
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let needed = UnicodeString64::size() + bytes.len() as u64;
-        if return_length_ptr != 0 && !emu.maps.write_qword(return_length_ptr, needed) {
-            return call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        MEMORY_INFORMATION_CLASS_MEMORY_WORKING_SET_EX_INFORMATION => {
+            query_working_set(emu, output, length)
         }
-        if memory_information_length < UnicodeString64::size() {
-            return call.set_return(emu, STATUS_INFO_LENGTH_MISMATCH);
+        MEMORY_INFORMATION_CLASS_MEMORY_IMAGE_INFORMATION
+        | MEMORY_INFORMATION_CLASS_MEMORY_IMAGE_EXTENSION_INFORMATION => {
+            query_image(emu, address, output, length)
         }
-        let capacity = memory_information_length.min(needed) - UnicodeString64::size();
-        let maximum_length = (capacity & !1) as u16;
-        if maximum_length < 2 {
-            return call.set_return(emu, STATUS_BUFFER_OVERFLOW);
+        MEMORY_INFORMATION_CLASS_MEMORY_MAPPED_FILENAME_INFORMATION => {
+            // Even a truncated name reports the length of the full path.
+            let status = query_mapped_filename(emu, address, output, length, returned);
+            return call.set_return(emu, status);
         }
-        bytes.truncate(maximum_length as usize);
-        let length = maximum_length - 2;
-        bytes[length as usize..].fill(0);
-        if !emu.maps.validate_write_range(
-            memory_information,
-            UnicodeString64::size() + maximum_length as u64,
-        ) {
-            return call.set_return(emu, STATUS_ACCESS_VIOLATION);
-        }
-        let buffer = memory_information + UnicodeString64::size();
-        UnicodeString64 {
-            length,
-            maximum_length,
-            padding: 0,
-            buffer,
-        }
-        .save(memory_information, &mut emu.maps);
-        emu.maps.write_bytes(buffer, &bytes);
-        return call.set_return(
-            emu,
-            if memory_information_length < needed {
-                STATUS_BUFFER_OVERFLOW
-            } else {
-                STATUS_SUCCESS
-            },
-        );
-    }
-
-    const MEMORY_REGION_INFORMATION: u64 = 4;
-    if memory_information_class == MEMORY_REGION_INFORMATION {
-        if memory_information_length < 0x50 {
-            emu.regs_mut().rax = STATUS_INFO_LENGTH_MISMATCH;
-            return;
-        }
-        let page_base = base_address & !0xFFF;
-        let (alloc_base, alloc_prot, region_type, region_size, commit_size) =
-            if emu.maps.is_mapped(base_address) {
-                let name = emu
-                    .maps
-                    .get_addr_name(base_address)
-                    .unwrap_or("")
-                    .to_string();
-                let is_image = name.ends_with(".pe") || name.ends_with(".text");
-                let rtype: u32 = if is_image { 4 } else { 1 };
-                (page_base, 0x02u32, rtype, 0x1000u64, 0x1000u64)
-            } else {
-                (0u64, 0u32, 1u32, 0x10000u64, 0u64)
-            };
-        emu.maps.write_qword(memory_information, alloc_base);
-        emu.maps.write_dword(memory_information + 8, alloc_prot);
-        emu.maps.write_dword(memory_information + 0x0C, region_type);
-        emu.maps.write_qword(memory_information + 0x10, region_size);
-        emu.maps.write_qword(memory_information + 0x18, commit_size);
-        emu.maps.write_qword(memory_information + 0x20, 0);
-        emu.maps.write_qword(memory_information + 0x28, 0);
-        if return_length_ptr != 0 && emu.maps.is_mapped(return_length_ptr) {
-            emu.maps.write_qword(return_length_ptr, 0x50);
-        }
-        emu.regs_mut().rax = STATUS_SUCCESS;
-        return;
-    }
-
-    if memory_information_class != MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION
-        && memory_information_class != MEMORY_INFORMATION_CLASS_MEMORY_PRIVILEGED_BASIC_INFORMATION
-    {
-        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-        return;
-    }
-
-    if memory_information_length < MemoryBasicInformation64::SIZE {
-        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-        return;
-    }
-
-    let mem_info = if !emu.maps.is_mapped(base_address) {
-        // Real Windows returns MEM_FREE for unallocated pages, not an error.
-        // ntdll's heap-walk loop uses this to discover free virtual address ranges;
-        // returning STATUS_INVALID_PARAMETER causes it to exit the loop early and
-        // skip heap initialization entirely.
-        let page_base = base_address & !0xFFF;
-        let region_size = emu
-            .maps
-            .next_mapped_addr(page_base)
-            .map(|next| next.saturating_sub(page_base))
-            .unwrap_or(0x1000);
-        MemoryBasicInformation64 {
-            base_address: page_base,
-            allocation_base: 0,
-            allocation_protect: 0,
-            partition_id: 0,
-            reserved: 0,
-            region_size,
-            state: MEM_FREE,
-            protect: PAGE_NOACCESS,
-            typ: 0,
-        }
-    } else {
-        let mem = match emu.maps.get_mem_by_addr(base_address) {
-            Some(m) => m,
-            None => {
-                emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                return;
-            }
-        };
-        let base = base_address & !0xfff;
-        let (_, region_size, permission) = match mem
-            .permission_runs(base, mem.get_bottom() - base)
-            .into_iter()
-            .next()
-        {
-            Some(run) => run,
-            None => {
-                emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                return;
-            }
-        };
-        let protect = permission_to_nt_page_protection(permission);
-        MemoryBasicInformation64 {
-            base_address: base,
-            allocation_base: mem.get_base(),
-            allocation_protect: protect,
-            partition_id: 0,
-            reserved: 0,
-            region_size,
-            state: MEM_COMMIT,
-            protect,
-            typ: MEM_PRIVATE,
-        }
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     };
-
-    mem_info.save(memory_information, &mut emu.maps);
-
-    if return_length_ptr != 0
-        && !emu
-            .maps
-            .write_qword(return_length_ptr, MemoryBasicInformation64::SIZE)
-    {
-        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-        return;
-    }
-
-    emu.regs_mut().rax = STATUS_SUCCESS;
+    let status = match result {
+        Err(status) => status,
+        Ok(size) if returned != 0 && !emu.maps.write_qword(returned, size) => {
+            STATUS_ACCESS_VIOLATION
+        }
+        Ok(_) => STATUS_SUCCESS,
+    };
+    call.set_return(emu, status);
 }
 
-/// `NtAllocateVirtualMemory` — x64: RCX..R9 + 5th/6th at `[rsp+0x28]` / `[rsp+0x30]`.
+fn write_query(emu: &mut Emu, output: u64, bytes: &[u8]) -> Result<u64, u64> {
+    let size = bytes.len() as u64;
+    if !emu.maps.validate_write_range(output, size) || !emu.maps.write_bytes(output, bytes) {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    Ok(size)
+}
+
+fn query_region(
+    emu: &mut Emu,
+    address: u64,
+    output: u64,
+    length: u64,
+    extended: bool,
+) -> Result<u64, u64> {
+    const ALLOCATION_PROTECT: usize = 0x08;
+    const REGION_TYPE: usize = 0x0c;
+    const REGION_SIZE: usize = 0x10;
+    const COMMIT_SIZE: usize = 0x18;
+    const REGION_BYTES: usize = 0x20;
+    const EXTENDED_BYTES: usize = 0x30;
+
+    let size = if extended {
+        EXTENDED_BYTES
+    } else {
+        REGION_BYTES
+    };
+    if length < size as u64 {
+        return Err(STATUS_INFO_LENGTH_MISMATCH);
+    }
+
+    let info = emu.maps.query_memory(address);
+    let Some(state) = info.state else {
+        return Err(STATUS_INVALID_ADDRESS);
+    };
+    let (region_size, committed) = if let Some(allocation) = emu.maps.allocation_at(address) {
+        let committed = allocation
+            .runs(allocation.base, allocation.size)
+            .into_iter()
+            .filter(|(_, _, state)| state.committed)
+            .map(|(_, size, _)| size)
+            .sum();
+        (allocation.size, committed)
+    } else {
+        let size = emu
+            .maps
+            .find_pe_image_info(address)
+            .map(|(_, size)| size)
+            .or_else(|| {
+                emu.maps
+                    .get_mem_by_addr(address)
+                    .map(|mem| mem.size() as u64)
+            })
+            .ok_or(STATUS_INVALID_ADDRESS)?;
+        (size, if state.committed { size } else { 0 })
+    };
+    let region_type = match info.kind {
+        MemoryKind::Private => MEMORY_REGION_PRIVATE,
+        MemoryKind::Mapped => MEMORY_REGION_MAPPED_DATA_FILE,
+        MemoryKind::Image => MEMORY_REGION_MAPPED_IMAGE,
+    };
+    // The guest has a single memory partition and no NUMA preference.
+    let mut bytes = [0; EXTENDED_BYTES];
+    LE::write_u64(&mut bytes, info.allocation_base);
+    LE::write_u32(&mut bytes[ALLOCATION_PROTECT..], info.allocation_protection);
+    LE::write_u32(&mut bytes[REGION_TYPE..], region_type);
+    LE::write_u64(&mut bytes[REGION_SIZE..], region_size);
+    LE::write_u64(&mut bytes[COMMIT_SIZE..], committed);
+    write_query(emu, output, &bytes[..size])
+}
+
+fn query_working_set(emu: &mut Emu, output: u64, length: u64) -> Result<u64, u64> {
+    const POINTER_SIZE: u64 = size_of::<u64>() as u64;
+    const ENTRY_SIZE: u64 = 2 * POINTER_SIZE;
+    const VALID: u64 = 1;
+    const PROTECTION_SHIFT: u32 = 4;
+    const PROTECTION_MASK: u32 = 0x7ff;
+    const SHARED: u64 = 1 << 15;
+
+    if length == 0 || !length.is_multiple_of(ENTRY_SIZE) {
+        return Err(STATUS_INFO_LENGTH_MISMATCH);
+    }
+    if output == 0
+        || !usize::try_from(length).is_ok_and(|size| {
+            emu.maps
+                .can_access_range(output, size, Permission::READ_WRITE)
+        })
+    {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+
+    // The emulator has no page eviction. Committed guest pages count as resident.
+    for index in 0..length / ENTRY_SIZE {
+        let entry = output + index * ENTRY_SIZE;
+        let address = emu.maps.read_qword(entry).ok_or(STATUS_ACCESS_VIOLATION)?;
+        let info = emu.maps.query_memory(address);
+        let mut attributes = 0;
+        if let Some(page) = info.state.filter(|page| page.committed) {
+            attributes = VALID | (((page.protection & PROTECTION_MASK) as u64) << PROTECTION_SHIFT);
+            if info.kind != MemoryKind::Private {
+                attributes |= SHARED;
+            }
+        }
+        if !emu.maps.write_qword(entry + POINTER_SIZE, attributes) {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+    }
+    Ok(length)
+}
+
+// Win11 loader startup also asks for the extension class. Model the image
+// descriptor with no extension flags until the guest requests finer detail.
+fn query_image(emu: &mut Emu, address: u64, output: u64, length: u64) -> Result<u64, u64> {
+    const IMAGE_SIZE: usize = 0x08;
+    const IMAGE_BYTES: usize = 0x18;
+    if length < IMAGE_BYTES as u64 {
+        return Err(STATUS_INFO_LENGTH_MISMATCH);
+    }
+    let (base, size) = emu
+        .maps
+        .find_pe_image_info(address)
+        .ok_or(STATUS_INVALID_ADDRESS)?;
+    let mut bytes = [0; IMAGE_BYTES];
+    LE::write_u64(&mut bytes, base);
+    LE::write_u64(&mut bytes[IMAGE_SIZE..], size);
+    write_query(emu, output, &bytes)
+}
+
+fn query_mapped_filename(
+    emu: &mut Emu,
+    address: u64,
+    output: u64,
+    length: u64,
+    returned: u64,
+) -> u64 {
+    let base = emu
+        .maps
+        .allocation_at(address)
+        .map(|allocation| allocation.base)
+        .or_else(|| {
+            emu.maps
+                .get_mem_by_addr(address)
+                .map(|region| region.get_base())
+        });
+    let filename = base
+        .and_then(|base| emu.section_view_dll.get(&base))
+        .cloned()
+        .or_else(|| {
+            let (image_base, _) = emu.maps.find_pe_image_info(address)?;
+            let stem = emu.maps.get_addr_name(image_base)?.strip_suffix(".pe")?;
+            Some(format!("{stem}.dll"))
+        });
+    let Some(filename) = filename else {
+        return STATUS_NOT_MAPPED_VIEW;
+    };
+    let path = format!(r"\Device\HarddiskVolume2\Windows\System32\{filename}");
+    const TERMINATOR: u16 = size_of::<u16>() as u16;
+    let mut bytes: Vec<u8> = path
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let needed = UnicodeString64::size() + bytes.len() as u64;
+    if returned != 0 && !emu.maps.write_qword(returned, needed) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if length < UnicodeString64::size() {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    let capacity = length.min(needed) - UnicodeString64::size();
+    let maximum_length = u16::try_from(capacity).unwrap_or(u16::MAX) & !1;
+    if maximum_length < TERMINATOR {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    bytes.truncate(maximum_length as usize);
+    let name_length = maximum_length - TERMINATOR;
+    bytes[name_length as usize..].fill(0);
+    if !emu
+        .maps
+        .validate_write_range(output, UnicodeString64::size() + maximum_length as u64)
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let buffer = output + UnicodeString64::size();
+    let name = UnicodeString64 {
+        length: name_length,
+        maximum_length,
+        padding: 0,
+        buffer,
+    };
+    if name.save(output, &mut emu.maps).is_err() || !emu.maps.write_bytes(buffer, &bytes) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if length < needed {
+        STATUS_BUFFER_OVERFLOW
+    } else {
+        STATUS_SUCCESS
+    }
+}
+
 pub fn nt_allocate_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
     memory_api::dispatch_nt("NtAllocateVirtualMemory", emu, call);
 }
 
-/// `NtAllocateVirtualMemoryEx` — extended version with MEM_EXTENDED_PARAMETER support.
-/// Parameters: RCX ProcessHandle, RDX *BaseAddress, R8 *RegionSize, R9 AllocationType,
-/// [RSP+28h] Protect, [RSP+30h] ExtendedParameters, [RSP+38h] ExtendedParameterCount.
 pub fn nt_allocate_virtual_memory_ex(emu: &mut Emu) {
     let call = WinSyscall;
     memory_api::dispatch_nt("NtAllocateVirtualMemoryEx", emu, call);
 }
 
-/// `NtFreeVirtualMemory` — x64: RCX, RDX, R8, R9 (all in registers).
 pub fn nt_free_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
     memory_api::dispatch_nt("NtFreeVirtualMemory", emu, call);
 }
 
-/// `NtProtectVirtualMemory` — x64: RCX..R9 + 5th (`OldProtect`) at `[rsp+0x28]`.
 pub fn nt_protect_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
     memory_api::dispatch_nt("NtProtectVirtualMemory", emu, call);
 }
 
-/// `NtReadVirtualMemory` — x64: 5th arg (`NumberOfBytesRead`) at `[rsp+0x28]`.
 pub fn nt_read_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
     memory_api::dispatch_nt("NtReadVirtualMemory", emu, call);
 }
 
-/// `NtWriteVirtualMemory` — x64: 5th arg (`NumberOfBytesWritten`) at `[rsp+0x28]`.
 pub fn nt_write_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
     memory_api::dispatch_nt("NtWriteVirtualMemory", emu, call);
@@ -772,9 +571,6 @@ fn map_stub_dll(emu: &mut Emu, dll: &str, requested_base: u64) -> Result<(u64, u
 }
 
 fn map_file_section(emu: &mut Emu, dll: &str, requested_base: u64) -> Result<(u64, u64), u64> {
-    const DOS_LFANEW_OFFSET: u64 = 0x3c;
-    const NT_SIZE_OF_IMAGE_OFFSET: u64 = 0x50;
-
     let stem = dll.strip_suffix(".dll").unwrap_or(dll);
     let Some(source) = emu
         .maps
@@ -823,21 +619,9 @@ fn map_file_section(emu: &mut Emu, dll: &str, requested_base: u64) -> Result<(u6
         emu.section_view_dll.insert(base, dll.to_string());
         return Ok((base, size));
     };
-    let header = source
-        .checked_add(DOS_LFANEW_OFFSET)
-        .ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
-    let pe_offset = emu
-        .maps
-        .read_dword(header)
-        .ok_or(STATUS_INVALID_IMAGE_FORMAT)? as u64;
-    let size_address = source
-        .checked_add(pe_offset)
-        .and_then(|base| base.checked_add(NT_SIZE_OF_IMAGE_OFFSET))
-        .ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
     let image_size = emu
         .maps
-        .read_dword(size_address)
-        .filter(|&size| size != 0)
+        .pe_image_size(source)
         .ok_or(STATUS_INVALID_IMAGE_FORMAT)? as u64;
     let size = align_up(image_size, PAGE_SIZE)
         .filter(|&size| size <= emu.maps.max_alloc_size)
@@ -1111,37 +895,23 @@ fn extract_known_dll_name(path: &str) -> Option<String> {
     Some(rest.to_lowercase())
 }
 
-fn read_unicode_string(emu: &Emu, addr: u64) -> String {
-    if addr == 0 || !emu.maps.is_mapped(addr) {
-        return String::new();
-    }
-    // UNICODE_STRING { USHORT Length; USHORT MaximumLength; PWSTR Buffer; }.
-    // `Length` is the size in BYTES of the string and is authoritative — the
-    // buffer is NOT required to be null-terminated. Reading to a NUL (the old
-    // behaviour) overran non-terminated strings into adjacent heap fill bytes
-    // (0xABAB guard / 0xFEEE freed), appending garbage that broke name matches.
-    let len = emu.maps.read_word(addr).unwrap_or(0);
-    let buf = emu.maps.read_qword(addr + 8).unwrap_or(0);
-    if buf == 0 || !emu.maps.is_mapped(buf) {
-        return String::new();
-    }
-    emu.maps.read_wide_string_n(buf, (len / 2) as usize)
-}
-
-pub fn read_object_attributes_name(emu: &Emu, addr: u64) -> String {
-    if addr == 0 || !emu.maps.is_mapped(addr) {
-        return String::new();
-    }
-    // OBJECT_ATTRIBUTES64: Length(4)+pad(4)+RootDirectory(8)+ObjectName*(8)
-    let object_name_ptr = emu.maps.read_qword(addr + 0x10).unwrap_or(0);
-    read_unicode_string(emu, object_name_ptr)
-}
-
-pub(crate) fn read_object_attributes_root_directory(emu: &Emu, addr: u64) -> u64 {
-    if addr == 0 || !emu.maps.is_mapped(addr) {
-        return 0;
-    }
-    emu.maps.read_qword(addr + 0x08).unwrap_or(0)
+pub(super) fn file_attributes(emu: &Emu, address: u64) -> Result<(u64, String), u64> {
+    const ROOT_DIRECTORY: u64 = 8;
+    const OBJECT_NAME: u64 = 16;
+    let field = |offset| {
+        address
+            .checked_add(offset)
+            .and_then(|field| emu.maps.read_qword(field))
+            .ok_or(STATUS_ACCESS_VIOLATION)
+    };
+    let root = field(ROOT_DIRECTORY)?;
+    let descriptor = field(OBJECT_NAME)?;
+    let name = if descriptor == 0 {
+        String::new()
+    } else {
+        ntdll::read_unicode_string(emu, descriptor)?
+    };
+    Ok((root, name))
 }
 
 pub fn nt_create_section(emu: &mut Emu) {

@@ -1,15 +1,16 @@
 use std::fs;
 
+use goblin::pe::header::PE_POINTER_OFFSET;
+use tempfile::tempdir;
+
 use crate::debug::script::Script;
 use crate::emu64;
 use crate::maps::mem64::Permission;
-use tempfile::tempdir;
-
-// Tests for maps operations
-// Note: Direct alloc operations require complex initialization
+use crate::maps::tlb::TLB;
+use crate::maps::virtual_memory::{PAGE_SIZE, align_up};
 
 #[test]
-fn test_filename_to_mapname() {
+fn filename_to_mapname() {
     let emu = emu64();
 
     let mapname = emu.filename_to_mapname("test.exe");
@@ -17,7 +18,7 @@ fn test_filename_to_mapname() {
 }
 
 #[test]
-fn test_filename_to_mapname_with_path() {
+fn filename_to_mapname_with_path() {
     let emu = emu64();
 
     let mapname = emu.filename_to_mapname("/path/to/binary.exe");
@@ -25,7 +26,7 @@ fn test_filename_to_mapname_with_path() {
 }
 
 #[test]
-fn test_get_base_addr_initially_none() {
+fn get_base_addr_initially_none() {
     let emu = emu64();
 
     // Base address might be None initially
@@ -34,7 +35,7 @@ fn test_get_base_addr_initially_none() {
 }
 
 #[test]
-fn test_maps_structure_exists() {
+fn maps_structure_exists() {
     let emu = emu64();
 
     // Verify maps structure exists
@@ -209,4 +210,36 @@ fn debugger_file_load_preserves_map_extent_and_checks_permissions() {
         b"\xff\xffabc\xff\xff\xff"
     );
     assert_eq!(maps.get_map_by_name("buffer").unwrap().size(), 8);
+}
+
+#[test]
+fn tlb_index_wraps_at_the_end_of_the_address_space() {
+    let tlb = TLB::new();
+    let last_page = u64::MAX - (PAGE_SIZE - 1);
+    assert_eq!(
+        tlb.get_index_of(last_page, PAGE_SIZE),
+        tlb.get_index_of(0, 0)
+    );
+    assert_ne!(tlb.get_index_of(last_page, 0), tlb.get_index_of(0, 0));
+}
+
+#[test]
+fn allocation_alignment_rejects_invalid_granularity_and_overflow() {
+    assert_eq!(align_up(1, 0), None);
+    assert_eq!(align_up(1, 3), None);
+    assert_eq!(align_up(u64::MAX, PAGE_SIZE), None);
+    assert_eq!(align_up(PAGE_SIZE, PAGE_SIZE), Some(PAGE_SIZE));
+    assert_eq!(align_up(PAGE_SIZE + 1, PAGE_SIZE), Some(2 * PAGE_SIZE));
+}
+
+#[test]
+fn image_lookup_skips_an_out_of_range_header_pointer() {
+    let mut emu = emu64();
+    let base = u64::MAX - 2 * PAGE_SIZE + 1;
+    let header = emu
+        .maps
+        .create_map("truncated.pe", base, PAGE_SIZE, Permission::READ_WRITE)
+        .unwrap();
+    header.write_dword(base + PE_POINTER_OFFSET as u64, u32::MAX);
+    assert_eq!(emu.maps.find_pe_image_info(base), None);
 }

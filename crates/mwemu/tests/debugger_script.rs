@@ -133,3 +133,24 @@ fn restored_guest_writes_to_the_requested_csv() -> io::Result<()> {
     assert_eq!(fs::read_to_string(old_trace)?, "previous run");
     Ok(())
 }
+
+#[test]
+fn invalid_options_report_a_cli_error_without_panicking() -> io::Result<()> {
+    for args in [
+        &["--rax", "bad-value"][..],
+        &["--seed", "0x"],
+        &["-V", "12-x"],
+        &["--stack_address", "not-hex"],
+        &["-g", "--gdb-port", "70000"],
+        &["--arch", "x86", "--ssdt"],
+        &["--arch", "x86", "--libc"],
+        &["--arch", "arm64", "--rax", "2"],
+    ] {
+        let output = cli().args(args).output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!error.contains("panicked"), "{args:?}: {error}");
+        assert!(error.contains("error"), "{args:?}: {error}");
+    }
+    Ok(())
+}

@@ -1,3 +1,6 @@
+use std::env;
+use std::fs;
+
 use crate::arch::OperatingSystem;
 use crate::maps::mem64::Permission;
 use crate::syscall::linux::constants::errors::{EBADF, ECHILD};
@@ -6,7 +9,7 @@ use crate::syscall::linux::constants::syscalls::*;
 use crate::syscall::linux::constants::system::SIGCHLD;
 use crate::syscall::linux::syscall_aarch64;
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu, emu_aarch64};
 
 /// Full ELF64 AArch64 binary for:
 ///   mov x0, #1
@@ -21,11 +24,11 @@ const ELF64_AARCH64_ADD: &[u8] = include_bytes!("../../fixtures/elf64_aarch64_ad
 fn elf64_aarch64_load_and_execute() {
     helpers::setup();
 
-    let tmp = std::env::temp_dir().join("mwemu_test_elf64_aarch64_add.bin");
-    std::fs::write(&tmp, ELF64_AARCH64_ADD).unwrap();
+    let tmp = env::temp_dir().join("mwemu_test_elf64_aarch64_add.bin");
+    fs::write(&tmp, ELF64_AARCH64_ADD).unwrap();
 
     let mut emu = emu_aarch64();
-    emu.load_code(tmp.to_str().unwrap());
+    emu.load_code(tmp.to_str().unwrap()).unwrap();
 
     assert!(emu.cfg.arch.is_aarch64());
 

@@ -1,4 +1,5 @@
-use std::{fs::File, io};
+use std::fs::{File, Metadata};
+use std::io;
 
 use super::{
     BYTES_PER_SECTOR, SECTORS_PER_CLUSTER, attribute_bits, attribute_data, file, file_names,
@@ -11,7 +12,7 @@ use crate::winapi::common::memory::{pointer_size, write_pointer};
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
-use crate::windows::structures::FileStandardInformation;
+use crate::windows::structures::{FileStandardInformation, Structure};
 
 const BY_HANDLE_INFORMATION_SIZE: usize = 13 * size_of::<u32>();
 const ATTRIBUTE_TAG_SIZE: usize = 2 * size_of::<u32>();
@@ -23,7 +24,7 @@ struct FileIdentity {
 }
 
 #[cfg(windows)]
-fn identity(file: &File, _: &std::fs::Metadata) -> io::Result<FileIdentity> {
+fn identity(file: &File, _: &Metadata) -> io::Result<FileIdentity> {
     let info = winapi_util::file::information(file)?;
     Ok(FileIdentity {
         volume: info.volume_serial_number() as u32,
@@ -33,7 +34,7 @@ fn identity(file: &File, _: &std::fs::Metadata) -> io::Result<FileIdentity> {
 }
 
 #[cfg(unix)]
-fn identity(_: &File, metadata: &std::fs::Metadata) -> io::Result<FileIdentity> {
+fn identity(_: &File, metadata: &Metadata) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     Ok(FileIdentity {
         volume: metadata.dev() as u32,
@@ -43,7 +44,7 @@ fn identity(_: &File, metadata: &std::fs::Metadata) -> io::Result<FileIdentity> 
 }
 
 #[cfg(not(any(windows, unix)))]
-fn identity(_: &File, _: &std::fs::Metadata) -> io::Result<FileIdentity> {
+fn identity(_: &File, _: &Metadata) -> io::Result<FileIdentity> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -65,6 +66,7 @@ fn standard_information(guest: &FileHandle) -> io::Result<FileStandardInformatio
         number_of_links: links,
         delete_pending: u8::from(links == 0),
         directory: u8::from(guest.is_dir()),
+        reserved: [0; 2],
     })
 }
 
@@ -88,17 +90,19 @@ pub(crate) fn native_query_file(emu: &mut Emu) {
     } else if io == 0
         || !emu.maps.validate_write_range(io, width * 2)
         || output == 0
-        || !emu.maps.validate_write_range(output, u64::from(size))
+        || !emu.maps.validate_write_range(output, size as u64)
     {
         STATUS_ACCESS_VIOLATION
     } else if let Ok(guest) = file(emu, handle) {
         match standard_information(guest) {
-            Ok(info) => {
-                emu.maps.write_bytes(output, &info.to_bytes());
-                write_pointer(emu, io, STATUS_SUCCESS);
-                write_pointer(emu, io + width, u64::from(size));
+            Ok(info)
+                if info.save(output, &mut emu.maps).is_ok()
+                    && write_pointer(emu, io, STATUS_SUCCESS)
+                    && write_pointer(emu, io + width, size as u64) =>
+            {
                 STATUS_SUCCESS
             }
+            Ok(_) => STATUS_ACCESS_VIOLATION,
             Err(_) => STATUS_UNSUCCESSFUL,
         }
     } else {

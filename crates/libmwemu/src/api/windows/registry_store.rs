@@ -11,6 +11,7 @@
     configuration manager. String values are stored as UTF-16, as on Windows.
 */
 
+use std::iter;
 use std::sync::LazyLock;
 
 use crate::winapi::common::security::{process_user_sid, sid_string};
@@ -141,7 +142,7 @@ pub fn sz(s: &str) -> Value {
         kind: REG_SZ,
         data: s
             .encode_utf16()
-            .chain(std::iter::once(0))
+            .chain(iter::once(0))
             .flat_map(|c| c.to_le_bytes())
             .collect(),
     }

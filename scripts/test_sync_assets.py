@@ -105,12 +105,62 @@ class SyncAssetsTests(unittest.TestCase):
         (self.fixtures / "private.dll").write_bytes(self.pe("x86_64", "child.dll"))
         maps = self.root / "maps/windows"
         with patch.dict(os.environ, SystemRoot=str(windows)), patch.object(sync, "urlopen", side_effect=AssertionError):
-            self.assertEqual(sync.windows_maps(self.root, "host", True, self.fixtures), ([], 11))
+            self.assertEqual(sync.windows_maps(self.root, dict.fromkeys(sync.X86_ARCHES, "host"), True, self.fixtures), ([], 11))
             self.assertEqual((maps / "x86_64/child.dll").read_bytes(), self.pe("x86_64"))
             self.assertFalse((maps / "x86/child.dll").exists())
             self.assertFalse((maps / "x86_64/private.dll").exists())
             (native / "parent.dll").unlink()
-            self.assertEqual(sync.windows_maps(self.root, "auto", True, self.fixtures), ([], 11))
+            self.assertEqual(sync.windows_maps(self.root, dict.fromkeys(sync.X86_ARCHES, "auto"), True, self.fixtures), ([], 11))
+
+    def test_full_suite_selects_arm64_symbols_without_changing_map_only_requests(self):
+        with patch.object(sync.os, "name", "nt"), patch.object(sync.platform, "machine", return_value="AMD64"):
+            host_maps = {"x86": "host", "x86_64": "host"}
+            self.assertEqual(sync.map_sources(None, None, False), host_maps)
+            self.assertEqual(sync.map_sources("host", None, True), host_maps)
+            self.assertEqual(sync.map_sources(None, None, True), {**host_maps, "aarch64": "symbol-server"})
+            with self.assertRaisesRegex(ValueError, "ARM64 maps"):
+                sync.map_sources("host", "arm64", False)
+        self.assertEqual(sync.map_sources(None, "arm64", False), {"aarch64": "symbol-server"})
+        self.assertEqual(sync.map_sources("symbol-server", "x86", True), {"x86": "symbol-server"})
+
+    def test_arm64_symbols_use_a_separate_index_and_follow_only_arm64_imports(self):
+        maps = self.root / "maps"
+        cache = maps / "winver/.index"
+        cache.mkdir(parents=True)
+        other_index = cache / "ntdll.dll.json"
+        other_index.write_text("{}", encoding="utf-8")
+        self.fixtures.mkdir()
+        (self.fixtures / "guest.exe").write_bytes(self.pe("aarch64", "parent.dll"))
+        (self.fixtures / "other.exe").write_bytes(self.pe("x86_64", "other.dll"))
+        images = {name: self.pe("aarch64", marker=name.encode())
+                  for name in ("ntdll.dll", "kernelbase.dll", "kernel32.dll", "child.dll")}
+        images["parent.dll"] = self.pe("aarch64", "CHILD.dll")
+        self.assertEqual(sync.MACHINES["aarch64"], 0xAA64)
+
+        def fetch(url, timeout):
+            if url.endswith(".json.gz"):
+                self.assertTrue(url.startswith("https://m417z.com/winbindex-data-arm64/by_filename_compressed/"))
+                name = url.split("/")[-1][:-len(".json.gz")]
+                digest = hashlib.sha256(images[name]).hexdigest()
+                target = {"machineType": 0xAA64, "timestamp": 16, "virtualSize": 4096,
+                          "version": "10.0.26100.10"}
+                index = {digest: {"fileInfo": target},
+                         "f" * 64: {"fileInfo": dict(target, machineType=0x14C, version="10.0.26100.11")}}
+                return io.BytesIO(gzip.compress(json.dumps(index).encode()))
+            name = url.split("/")[-1]
+            self.assertEqual(url, f"{sync.SYMBOL_URL}/{name}/000000101000/{name}")
+            return io.BytesIO(images[name])
+
+        with patch.object(sync, "urlopen", side_effect=fetch):
+            sources = sync.map_sources("symbol-server", "arm64", False)
+            result = sync.windows_maps(self.root, sources, False, self.fixtures)
+        self.assertEqual(result, ([], len(images)))
+        self.assertEqual(other_index.read_text(encoding="utf-8"), "{}")
+        self.assertEqual({p.name for p in (maps / "windows").iterdir()}, {"aarch64"})
+        for name, data in images.items():
+            self.assertEqual((maps / "windows/aarch64" / name).read_bytes(), data)
+        with patch.object(sync, "urlopen", side_effect=AssertionError("unexpected network access")):
+            self.assertEqual(sync.windows_maps(self.root, sources, True, self.fixtures), result)
 
     def test_symbol_selection_cache_and_integrity(self):
         ordinary = self.pe("x86")

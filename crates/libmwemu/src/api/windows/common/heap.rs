@@ -1,13 +1,15 @@
 //! Allocation ownership, zeroing and transactional reallocation for Windows heaps.
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::emu::object_handle::HeapHandle;
 use crate::exception::types::ExceptionType;
 use crate::kernel::heap::Region;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{PAGE_SIZE, align_up, protection_for};
-use crate::winapi::common::memory::{self, pointer_size, write_pointer};
-use crate::winapi::common::trace;
+use crate::winapi::common::memory::{pointer_size, write_pointer};
+use crate::winapi::common::{memory, trace};
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
@@ -221,11 +223,10 @@ pub(crate) fn reallocate(
         return None;
     }
     if flags & HEAP_ZERO_MEMORY != 0 && size > old_size {
-        // The destination was validated before copying; zero only the newly requested tail.
-        assert!(
-            emu.maps
-                .fill_range(result.new_addr + old_size as u64, 0, size - old_size)
-        );
+        let tail = result.new_addr.checked_add(old_size as u64)?;
+        if !emu.maps.fill_range(tail, 0, size - old_size) {
+            return None;
+        }
     }
     *emu.heap_arena_mut(arena)? = candidate;
     Some(result.new_addr)
@@ -381,7 +382,7 @@ pub(crate) fn local_alloc_api(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let flags = api_try!(emu, call.arg(emu, 0));
     let size = api_try!(emu, call.arg(emu, 1));
-    let flags = if flags & 0x40 != 0 {
+    let flags = if flags & GMEM_ZEROINIT as u64 != 0 {
         HEAP_ZERO_MEMORY
     } else {
         0
@@ -408,7 +409,7 @@ pub(crate) fn local_realloc_api(emu: &mut Emu) {
     let address = api_try!(emu, call.arg(emu, 0));
     let size = api_try!(emu, call.arg(emu, 1));
     let flags = api_try!(emu, call.arg(emu, 2));
-    let flags = if flags & 0x40 != 0 {
+    let flags = if flags & GMEM_ZEROINIT as u64 != 0 {
         HEAP_ZERO_MEMORY
     } else {
         0

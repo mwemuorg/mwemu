@@ -1,3 +1,5 @@
+use std::iter::repeat_n;
+
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::winapi::common::{heap, memory};
@@ -41,13 +43,13 @@ fn split(line: &[u16]) -> Vec<Vec<u16>> {
                 slashes += 1;
             }
             if tail.next_if_eq(&QUOTE).is_none() {
-                word.extend(std::iter::repeat_n(SLASH, slashes));
+                word.extend(repeat_n(SLASH, slashes));
                 if let Some(ch) = tail.next_if(|ch| quoted || !blank(ch)) {
                     word.push(ch);
                 }
                 continue;
             }
-            word.extend(std::iter::repeat_n(SLASH, slashes / 2));
+            word.extend(repeat_n(SLASH, slashes / 2));
             if slashes % 2 == 1 {
                 word.push(QUOTE);
                 continue;
@@ -56,7 +58,7 @@ fn split(line: &[u16]) -> Vec<Vec<u16>> {
             while tail.next_if_eq(&QUOTE).is_some() {
                 quotes += 1;
             }
-            word.extend(std::iter::repeat_n(QUOTE, quotes / 3));
+            word.extend(repeat_n(QUOTE, quotes / 3));
             quoted = quotes % 3 == 1;
         }
         result.push(word);

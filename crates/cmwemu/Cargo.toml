@@ -8,6 +8,9 @@ rust-version = "1.95"
 description = "C ABI bindings for libmwemu (x86/x64/arm64 emulator)."
 repository = "https://github.com/mwemuorg/mwemu/tree/main/crates/cmwemu"
 
+[lints]
+workspace = true
+
 [lib]
 name = "cmwemu"
 crate-type = ["cdylib", "staticlib", "rlib"]

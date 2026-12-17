@@ -1,5 +1,6 @@
+use crate::emu64;
 use crate::maps::mem64::Permission;
-use crate::{tests::helpers, *};
+use crate::tests::helpers;
 
 #[test]
 // test memory map operations and edge cases

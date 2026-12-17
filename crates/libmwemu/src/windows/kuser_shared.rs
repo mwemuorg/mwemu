@@ -1,5 +1,7 @@
 use std::mem::offset_of;
 
+use bitfield::bitfield;
+
 use crate::emu;
 use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
@@ -10,7 +12,6 @@ use crate::windows::constants::system::*;
 use crate::windows::constants::time::{FILETIME_TICKS_PER_SECOND, SYSTEM_TIME_INCREMENT};
 use crate::windows::structures::PROCESSORS;
 use crate::windows::time::{guest_file_time, performance_count};
-use bitfield::bitfield;
 
 pub(crate) const PROCESSOR_FEATURES: &[u32] = &[
     PF_COMPARE_EXCHANGE_DOUBLE,
@@ -283,6 +284,7 @@ pub struct KuserSharedData {
 }
 
 const SHARED_DATA_MAP: &str = "KuserSharedData";
+#[allow(clippy::disallowed_macros, reason = "Compile-time layout check")]
 const _: () = assert!(size_of::<KuserSharedData>() <= PAGE_SIZE as usize);
 
 pub(crate) fn update_shared_time(emu: &mut emu::Emu) {
@@ -422,7 +424,11 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::USER_KUSER_SHARED_ADDR;
+    use super::{KuserSharedData, SHARED_DATA_MAP, init_kuser_shared_data};
+    use crate::emu64;
+    use crate::maps::{mem64::Permission, virtual_memory::PAGE_SIZE};
+    use crate::windows::constants::system::WINDOWS_DIRECTORY;
     use std::mem::offset_of;
     use std::time::Duration;
 
@@ -430,7 +436,7 @@ mod tests {
 
     #[test]
     fn clock_refresh_respects_the_guest_view_and_invalidates_executable_bytes() {
-        let mut emu = crate::emu64();
+        let mut emu = emu64();
         let base = init_kuser_shared_data(&mut emu).unwrap();
         let interrupt_time = base + offset_of!(KuserSharedData, InterruptTime) as u64;
         let mut invalidations = Vec::new();
@@ -460,7 +466,7 @@ mod tests {
     // right width/value, so a wrong write width or a dropped field is caught.
     #[test]
     fn writes_expected_fields() {
-        let mut emu = crate::emu64();
+        let mut emu = emu64();
         let base = init_kuser_shared_data(&mut emu).unwrap();
         assert_eq!(base, USER_KUSER_SHARED_ADDR);
 

@@ -5,7 +5,8 @@ test-macho = "test --release --locked -p libmwemu --lib tests::loaders::macho::"
 test-windows-driver = "test --release --locked -p libmwemu --lib --features host-tests tests::kernel::windows_driver_tests::lifecycle::"
 test-pe = "test-assets -p libmwemu --lib tests::loaders::pe::"
 bench-pe = "bench --locked -p libmwemu --features asset-tests --bench packed_pe"
-clippy-all = "clippy --locked --all-targets --features libmwemu/asset-tests,libmwemu/host-tests"
+coverage = "tarpaulin --locked --package libmwemu --no-default-features --timeout 200 --out Lcov --out Html --output-dir coverage"
+clippy-all = "clippy --locked --workspace --all-targets --features libmwemu/asset-tests,libmwemu/host-tests,libmwemu/examples"
 
 # Intel/AMD Linux
 [target.x86_64-unknown-linux-gnu]

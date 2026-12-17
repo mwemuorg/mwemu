@@ -5,6 +5,8 @@
 //! adding one is a new module plus a dispatch arm — the dispatcher itself
 //! never has to change.
 
+use std::fs;
+
 use rs_header::pe::{IMAGE_FILE_MACHINE_I386, pe_machine_type};
 
 use crate::api::abi::windows::{X64_SHADOW_SPACE, X64_STACK_ALIGNMENT};
@@ -91,7 +93,7 @@ impl Emu {
         if force_shellcode {
             return false;
         }
-        let raw = std::fs::read(filename).unwrap_or_default();
+        let raw = fs::read(filename).unwrap_or_default();
         BinaryFormat::detect(&raw, filename, false).is_non_windows()
     }
 
@@ -108,7 +110,7 @@ impl Emu {
     /// detector is `rs_header::pe::pe_machine_type`, the same one `load_code`
     /// uses for its dispatch, so this never disagrees with the loader.
     pub fn detect_pe_arch(filename: &str) -> Option<u16> {
-        let raw = std::fs::read(filename).unwrap_or_default();
+        let raw = fs::read(filename).unwrap_or_default();
         pe_machine_type(&raw)
     }
 
@@ -153,7 +155,7 @@ impl Emu {
         // A missing/unreadable file must fail loudly here: swallowing the
         // error into empty bytes gets it misdetected as shellcode and panics
         // later creating the code map. Report clearly and bail instead.
-        let bytes = match std::fs::read(filename) {
+        let bytes = match fs::read(filename) {
             Ok(bytes) => bytes,
             Err(e) => {
                 log::error!("cannot read '{}': {}", filename, e);

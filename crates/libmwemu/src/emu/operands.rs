@@ -1,18 +1,18 @@
-use crate::arch::Arch;
-use crate::windows::constants::exceptions::WOW64_USER_CODE_SELECTOR;
-use crate::windows::constants::nls::*;
+use std::hint::cold_path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
+use crate::arch::Arch;
+use crate::emu::Emu;
+use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::maps::mem64::Permission;
+use crate::regs64;
 use crate::utils::helpers::{OP_KIND_BIT_WIDTH, unlikely};
 use crate::winapi::common::process;
-use crate::windows::structures::{TEB, TEB64};
-use crate::{
-    emu::Emu,
-    exception::types::{ExceptionType, MemoryAccess},
-    regs64,
-    windows::structures::{self, MemoryOperation},
-};
+use crate::windows::constants::exceptions::WOW64_USER_CODE_SELECTOR;
+use crate::windows::constants::nls::*;
+use crate::windows::structures::{self, MemoryOperation, TEB, TEB64};
 
 impl Emu {
     fn linux_i386_tls_segment(&self, segment: Register) -> bool {
@@ -34,11 +34,11 @@ impl Emu {
                 Some(ins.near_branch_target())
             }
             OpKind::FarBranch16 => {
-                std::hint::cold_path();
+                cold_path();
                 Some(ins.far_branch16() as u64)
             }
             OpKind::FarBranch32 => {
-                std::hint::cold_path();
+                cold_path();
                 Some(ins.far_branch32() as u64)
             }
             _ => self.get_operand_value(ins, 0, true),
@@ -67,7 +67,8 @@ impl Emu {
         let fs = mem_seg == Register::FS;
         let gs = mem_seg == Register::GS;
         let linux_tls = self.linux_i386_tls_segment(mem_seg);
-        let derref = do_derref && (linux_tls || !(fs || gs));
+        let linux_fs = fs && !linux_tls && self.os.is_linux() && self.regs().fs != 0;
+        let derref = do_derref && (linux_tls || linux_fs || !(fs || gs));
         let mem_addr = self.effective_offset(ins, noperand)?;
         if ins.mnemonic() == Mnemonic::Lea {
             return Some(mem_addr);
@@ -80,22 +81,14 @@ impl Emu {
                 ins.memory_size().size(),
                 false,
             )?
+        } else if unlikely(linux_fs) {
+            self.regs().fs.wrapping_add(mem_addr)
         } else {
             mem_addr
         };
 
-        if unlikely(fs && !linux_tls) {
+        if unlikely(fs && !linux_tls && !linux_fs) {
             if self.os.is_linux() {
-                // Real TLS: once ld.so/libc install a thread pointer via
-                // arch_prctl(ARCH_SET_FS), `fs:[disp]` addresses real memory at
-                // fs_base+disp (the TCB, whose first qword is the self pointer,
-                // the stack canary at +0x28, errno, etc.).
-                let fs_base = self.regs().fs;
-                if fs_base != 0 {
-                    let real = fs_base.wrapping_add(mem_addr);
-                    let v = self.maps.read_qword(real).unwrap_or(0);
-                    return Some(v);
-                }
                 return if let Some(val) = self.fs().get(&mem_addr) {
                     if self.cfg.verbose > 0 {
                         log::trace!("reading FS[0x{:x}] -> 0x{:x}", mem_addr, *val);
@@ -127,7 +120,7 @@ impl Emu {
                     tib
                 }
                 0x30 => {
-                    let peb = self.maps.get_mem("peb");
+                    let peb = self.maps.get_map_by_name("peb")?;
                     if self.cfg.verbose >= 3 {
                         log::trace!("{} Reading PEB 0x{:x}", self.pos, peb.get_base());
                     }
@@ -212,7 +205,7 @@ impl Emu {
                     0
                 }
                 0x60 => {
-                    let peb = self.maps.get_mem("peb");
+                    let peb = self.maps.get_map_by_name("peb")?;
                     if self.cfg.verbose >= 3 {
                         log::trace!("{} Reading PEB 0x{:x}", self.pos, peb.get_base());
                     }
@@ -223,7 +216,7 @@ impl Emu {
                 TEB64::CLIENT_ID_THREAD_ID_OFFSET => self.current_thread().id,
                 TEB64::LAST_ERROR_VALUE_OFFSET => self.get_last_error(),
                 0x10 => {
-                    let stack = self.maps.get_mem("stack");
+                    let stack = self.maps.get_map_by_name("stack")?;
                     if self.cfg.verbose >= 1 {
                         log::trace!("{} Reading StackLimit 0x{:x}", self.pos, &stack.size());
                     }
@@ -244,9 +237,9 @@ impl Emu {
                         log::trace!("Reading SEH 0x{:x}", self.seh());
                     }
                     if self.cfg.is_x64() {
-                        self.maps.get_mem("peb").get_base()
+                        self.maps.get_map_by_name("peb")?.get_base()
                     } else {
-                        let teb = self.maps.get_mem("teb");
+                        let teb = self.maps.get_map_by_name("teb")?;
                         let teb_struct = structures::TEB::new(teb.get_base() as u32);
                         teb_struct.thread_id as u64
                     }
@@ -258,15 +251,11 @@ impl Emu {
                     let teb_addr = teb_base.wrapping_add(mem_addr);
                     let sz = self.get_operand_sz(ins, noperand);
                     let v = match sz {
-                        8 => self.maps.read_byte(teb_addr).map(|x| x as u64).unwrap_or(0),
-                        16 => self.maps.read_word(teb_addr).map(|x| x as u64).unwrap_or(0),
-                        32 => self
-                            .maps
-                            .read_dword(teb_addr)
-                            .map(|x| x as u64)
-                            .unwrap_or(0),
-                        _ => self.maps.read_qword(teb_addr).unwrap_or(0),
-                    };
+                        8 => self.maps.read_byte(teb_addr).map(u64::from),
+                        16 => self.maps.read_word(teb_addr).map(u64::from),
+                        32 => self.maps.read_dword(teb_addr).map(u64::from),
+                        _ => self.maps.read_qword(teb_addr),
+                    }?;
                     if self.cfg.verbose >= 3 {
                         log::trace!("gs:[0x{:x}] -> 0x{:x}  (teb+0x{:x})", mem_addr, v, mem_addr);
                     }
@@ -295,9 +284,9 @@ impl Emu {
 
             let value = match sz {
                 64 => self.maps.read_qword(mem_addr).or_else(|| {
-                    std::hint::cold_path();
+                    cold_path();
                     if self.try_grow_stack(mem_addr) {
-                        Some(self.maps.read_qword(mem_addr).unwrap_or(0))
+                        self.maps.read_qword(mem_addr)
                     } else {
                         if self.kernel.is_some() {
                             // Lenient kernel MMU: unmodeled kernel/device memory
@@ -316,8 +305,7 @@ impl Emu {
                             );
                             if self.cfg.soft_exception_recovery && self.process_terminated {
                                 self.process_terminated = false;
-                                self.is_running
-                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                                self.is_running.store(1, Ordering::Relaxed);
                                 Some(0)
                             } else {
                                 None
@@ -331,9 +319,9 @@ impl Emu {
                     .read_dword(mem_addr)
                     .map(|v| v as u64)
                     .or_else(|| {
-                        std::hint::cold_path();
+                        cold_path();
                         if self.try_grow_stack(mem_addr) {
-                            Some(self.maps.read_dword(mem_addr).unwrap_or(0) as u64)
+                            self.maps.read_dword(mem_addr).map(u64::from)
                         } else {
                             if self.kernel.is_some() {
                                 Some(0)
@@ -347,8 +335,7 @@ impl Emu {
                                 );
                                 if self.cfg.soft_exception_recovery && self.process_terminated {
                                     self.process_terminated = false;
-                                    self.is_running
-                                        .store(1, std::sync::atomic::Ordering::Relaxed);
+                                    self.is_running.store(1, Ordering::Relaxed);
                                     Some(0)
                                 } else {
                                     None
@@ -358,9 +345,9 @@ impl Emu {
                     }),
 
                 16 => self.maps.read_word(mem_addr).map(|v| v as u64).or_else(|| {
-                    std::hint::cold_path();
+                    cold_path();
                     if self.try_grow_stack(mem_addr) {
-                        Some(self.maps.read_word(mem_addr).unwrap_or(0) as u64)
+                        self.maps.read_word(mem_addr).map(u64::from)
                     } else {
                         if self.kernel.is_some() {
                             Some(0)
@@ -374,8 +361,7 @@ impl Emu {
                             );
                             if self.cfg.soft_exception_recovery && self.process_terminated {
                                 self.process_terminated = false;
-                                self.is_running
-                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                                self.is_running.store(1, Ordering::Relaxed);
                                 Some(0)
                             } else {
                                 None
@@ -385,9 +371,9 @@ impl Emu {
                 }),
 
                 _ => self.maps.read_byte(mem_addr).map(|v| v as u64).or_else(|| {
-                    std::hint::cold_path();
+                    cold_path();
                     if self.try_grow_stack(mem_addr) {
-                        Some(self.maps.read_byte(mem_addr).unwrap_or(0) as u64)
+                        self.maps.read_byte(mem_addr).map(u64::from)
                     } else {
                         if self.kernel.is_some() {
                             Some(0)
@@ -401,8 +387,7 @@ impl Emu {
                             );
                             if self.cfg.soft_exception_recovery && self.process_terminated {
                                 self.process_terminated = false;
-                                self.is_running
-                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                                self.is_running.store(1, Ordering::Relaxed);
                                 Some(0)
                             } else {
                                 None
@@ -495,23 +480,23 @@ impl Emu {
                 OpKind::Immediate16 => Some(ins.immediate16() as u64),
                 OpKind::Immediate32 => Some(ins.immediate32() as u64),
                 OpKind::Immediate8to64 => {
-                    std::hint::cold_path();
+                    cold_path();
                     Some(ins.immediate8to64() as u64)
                 }
                 OpKind::Immediate32to64 => {
-                    std::hint::cold_path();
+                    cold_path();
                     Some(ins.immediate32to64() as u64)
                 }
                 OpKind::Immediate8to32 => {
-                    std::hint::cold_path();
+                    cold_path();
                     Some(ins.immediate8to32() as u32 as u64)
                 }
                 OpKind::Immediate8to16 => {
-                    std::hint::cold_path();
+                    cold_path();
                     Some(ins.immediate8to16() as u16 as u64)
                 }
                 _ => {
-                    std::hint::cold_path();
+                    cold_path();
                     log::warn!(
                         "operand: unexpected immediate kind {:?}",
                         ins.op_kind(noperand)
@@ -595,32 +580,12 @@ impl Emu {
                         _ => false,
                     };
                 }
-                if unlikely(mem_seg == Register::FS && !linux_tls) {
+                let linux_fs = mem_seg == Register::FS
+                    && !linux_tls
+                    && self.os.is_linux()
+                    && self.regs().fs != 0;
+                if unlikely(mem_seg == Register::FS && !linux_tls && !linux_fs) {
                     if self.os.is_linux() {
-                        // Real TLS active: write through to memory at fs_base+offset.
-                        // The offset must include any base register (e.g.
-                        // `mov rax, fs:[rdx]` in __uselocale) — using only the
-                        // displacement would smash the TCB self pointer at fs:[0].
-                        let fs_base = self.regs().fs;
-                        if fs_base != 0 {
-                            let real = fs_base.wrapping_add(offset);
-                            let fs_sz = self.get_operand_sz(ins, noperand);
-                            match fs_sz {
-                                8 => {
-                                    let _ = self.maps.write_byte(real, value as u8);
-                                }
-                                16 => {
-                                    let _ = self.maps.write_word(real, value as u16);
-                                }
-                                32 => {
-                                    let _ = self.maps.write_dword(real, value as u32);
-                                }
-                                _ => {
-                                    let _ = self.maps.write_qword(real, value);
-                                }
-                            }
-                            return true;
-                        }
                         if self.cfg.verbose > 0 {
                             log::trace!("writing FS[0x{:x}] = 0x{:x}", offset, value);
                         }
@@ -648,6 +613,8 @@ impl Emu {
                         return false;
                     };
                     address
+                } else if unlikely(linux_fs) {
+                    self.regs().fs.wrapping_add(offset)
                 } else {
                     offset
                 };
@@ -702,8 +669,7 @@ impl Emu {
                                     );
                                     if self.cfg.soft_exception_recovery && self.process_terminated {
                                         self.process_terminated = false;
-                                        self.is_running
-                                            .store(1, std::sync::atomic::Ordering::Relaxed);
+                                        self.is_running.store(1, Ordering::Relaxed);
                                     }
                                     false
                                 };
@@ -749,8 +715,7 @@ impl Emu {
                                     );
                                     if self.cfg.soft_exception_recovery && self.process_terminated {
                                         self.process_terminated = false;
-                                        self.is_running
-                                            .store(1, std::sync::atomic::Ordering::Relaxed);
+                                        self.is_running.store(1, Ordering::Relaxed);
                                     }
                                     false
                                 };
@@ -796,8 +761,7 @@ impl Emu {
                                     );
                                     if self.cfg.soft_exception_recovery && self.process_terminated {
                                         self.process_terminated = false;
-                                        self.is_running
-                                            .store(1, std::sync::atomic::Ordering::Relaxed);
+                                        self.is_running.store(1, Ordering::Relaxed);
                                     }
                                     false
                                 };
@@ -812,11 +776,9 @@ impl Emu {
                             {
                                 // grew + retry succeeded
                             } else {
-                                static FIRST_BYTE_OOB: std::sync::atomic::AtomicBool =
-                                    std::sync::atomic::AtomicBool::new(false);
+                                static FIRST_BYTE_OOB: AtomicBool = AtomicBool::new(false);
                                 if (0x412000..=0x420000).contains(&mem_addr)
-                                    && !FIRST_BYTE_OOB
-                                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                                    && !FIRST_BYTE_OOB.swap(true, Ordering::Relaxed)
                                 {
                                     log::trace!(
                                         "DEBUG first OOB byte write at 0x{:x} from rip=0x{:x} pos={} rcx=0x{:x} rdi=0x{:x} rsi=0x{:x}",
@@ -860,8 +822,7 @@ impl Emu {
                                     );
                                     if self.cfg.soft_exception_recovery && self.process_terminated {
                                         self.process_terminated = false;
-                                        self.is_running
-                                            .store(1, std::sync::atomic::Ordering::Relaxed);
+                                        self.is_running.store(1, Ordering::Relaxed);
                                     }
                                     false
                                 };

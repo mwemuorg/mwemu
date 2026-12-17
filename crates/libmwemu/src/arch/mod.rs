@@ -1,6 +1,8 @@
 pub mod aarch64;
 pub mod x86;
 
+use std::str;
+
 use serde::{Deserialize, Serialize};
 
 /// CPU architecture for emulation.
@@ -46,7 +48,7 @@ impl std::fmt::Display for Arch {
     }
 }
 
-impl std::str::FromStr for Arch {
+impl str::FromStr for Arch {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
@@ -71,7 +73,7 @@ impl std::fmt::Display for OperatingSystem {
     }
 }
 
-impl std::str::FromStr for OperatingSystem {
+impl str::FromStr for OperatingSystem {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {

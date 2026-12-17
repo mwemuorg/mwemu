@@ -1,8 +1,8 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::objects::{self, GraphicObject};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
-
-use super::objects::{self, GraphicObject};
 
 // Deterministic metrics for the virtual system font. Arbitrary guest fonts need a font engine.
 const CELL_WIDTH: u32 = 8;
@@ -71,6 +71,7 @@ fn metrics(emu: &mut Emu, api: &str, wide: bool) {
 pub fn GetTextMetricsA(emu: &mut Emu) {
     metrics(emu, "GetTextMetricsA", false);
 }
+
 pub fn GetTextMetricsW(emu: &mut Emu) {
     metrics(emu, "GetTextMetricsW", true);
 }
@@ -113,6 +114,7 @@ fn extent(emu: &mut Emu, api: &str, wide: bool) {
 pub fn GetTextExtentPoint32A(emu: &mut Emu) {
     extent(emu, "GetTextExtentPoint32A", false);
 }
+
 pub fn GetTextExtentPoint32W(emu: &mut Emu) {
     extent(emu, "GetTextExtentPoint32W", true);
 }
@@ -146,12 +148,15 @@ fn widths(emu: &mut Emu, api: &str, abc: bool) {
 pub fn GetCharWidth32A(emu: &mut Emu) {
     widths(emu, "GetCharWidth32A", false);
 }
+
 pub fn GetCharWidth32W(emu: &mut Emu) {
     widths(emu, "GetCharWidth32W", false);
 }
+
 pub fn GetCharABCWidthsA(emu: &mut Emu) {
     widths(emu, "GetCharABCWidthsA", true);
 }
+
 pub fn GetCharABCWidthsW(emu: &mut Emu) {
     widths(emu, "GetCharABCWidthsW", true);
 }

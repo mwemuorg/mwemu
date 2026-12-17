@@ -7,11 +7,13 @@
 //! module image and a driver struct so the resolver is exercised without a real
 //! module on disk.
 
+use rs_header::elf::Perm;
+use rs_header::elf::relocatable::{RelSection, RelSymbol};
+
+use crate::emu::Emu;
 use crate::emu64;
 use crate::kernel::KernelOs;
 use crate::maps::mem64::Permission;
-use rs_header::elf::Perm;
-use rs_header::elf::relocatable::{RelSection, RelSymbol};
 
 const MODULE_BASE: u64 = 0xffffffffc0000000; // Linux layout module_base.
 const TEXT: u64 = MODULE_BASE; //            [BASE .. BASE+0x1000)  r-x
@@ -20,7 +22,7 @@ const DATA: u64 = MODULE_BASE + 0x1000; //   [+0x1000 .. +0x3000)   r--
 /// Bring up a kernel env with a synthetic module: one executable text section
 /// and one read-only data section, backed by a single writable map so the test
 /// can plant pointers in either.
-fn boot_with_module() -> crate::emu::Emu {
+fn boot_with_module() -> Emu {
     let mut emu = emu64();
     emu.cfg.verbose = 0;
     emu.kernel_init(KernelOs::Linux);
@@ -54,7 +56,7 @@ fn boot_with_module() -> crate::emu::Emu {
 /// Lay down a driver ops struct at `at`: { name, probe, id_table } qwords, with
 /// the probe pointing into text and name/id_table into data. Returns
 /// (struct_ptr, probe_addr, id_table_addr).
-fn plant_driver(emu: &mut crate::emu::Emu, at: u64) -> (u64, u64, u64) {
+fn plant_driver(emu: &mut Emu, at: u64) -> (u64, u64, u64) {
     let probe = TEXT + 0x120;
     let name = DATA + 0x40;
     let id_table = DATA + 0x400;

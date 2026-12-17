@@ -2,10 +2,8 @@
 
 // Auto-generated module declarations for instructions
 
-pub mod aaa;
 pub mod aad;
 pub mod aam;
-pub mod aas;
 pub mod adc;
 pub mod adcx;
 pub mod add;
@@ -107,9 +105,8 @@ pub mod cvttsd2si;
 pub mod cvttss2si;
 pub mod cwd;
 pub mod cwde;
-pub mod daa;
-pub mod das;
 pub mod dec;
+pub mod decimal_adjust;
 pub mod div;
 pub mod divpd;
 pub mod divps;

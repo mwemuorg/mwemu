@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::policy::api_try;
@@ -23,12 +24,15 @@ fn probe(emu: &mut Emu, permission: Permission, code: bool) {
     call.set_return(emu, u64::from(!ok));
     call.cleanup_args(emu, if code { 1 } else { 2 });
 }
+
 pub fn IsBadCodePtr(emu: &mut Emu) {
     probe(emu, Permission::READ, true);
 }
+
 pub fn IsBadReadPtr(emu: &mut Emu) {
     probe(emu, Permission::READ, false);
 }
+
 pub fn IsBadWritePtr(emu: &mut Emu) {
     probe(emu, Permission::WRITE, false);
 }

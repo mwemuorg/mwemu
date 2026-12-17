@@ -1,14 +1,15 @@
+use crate::emu::Emu;
+use crate::emu64;
 use crate::exception::raise;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
-use crate::*;
 
 const RETURN_RIP: u64 = 0x401000;
 const HANDLER: u64 = 0x500000;
 const SEEN_CODE: u64 = 0x500800;
 const DBG_PRINTEXCEPTION_C: u32 = 0x40010006;
 
-fn emu_with_code() -> crate::emu::Emu {
+fn emu_with_code() -> Emu {
     let mut emu = emu64();
     emu.init_stack64();
     emu.maps

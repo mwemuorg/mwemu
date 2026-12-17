@@ -12,71 +12,36 @@ impl Emu {
         let mut callbacks = Vec::new();
         // Older versions kept one top-level exception filter per thread. Prefer
         // the interrupted thread's filter if it differs from the primary thread's.
-        let current_filter = match &self.current_thread().arch {
-            ArchThreadState::X86 { uef, .. } => *uef,
-            _ => 0,
-        };
+        let current_filter = self.current_thread().windows.top_level_filter;
         let mut other_filter = 0;
         for (index, thread) in self.threads.iter_mut().enumerate() {
             if let ArchThreadState::X86 {
-                tls32,
-                tls64,
-                veh,
-                uef,
-                ..
+                tls32, tls64, veh, ..
             } = &mut thread.arch
             {
                 slots = slots.max(if is64 { tls64.len() } else { tls32.len() });
                 if index != 0 {
                     callbacks.append(veh);
                     if other_filter == 0 {
-                        other_filter = *uef;
+                        other_filter = thread.windows.top_level_filter;
                     }
-                    *uef = 0;
+                    thread.windows.top_level_filter = 0;
                 }
             }
         }
         self.windows_tls_slots
             .resize(slots.min(TLS_MAXIMUM_AVAILABLE), true);
         if let Some(thread) = self.threads.first_mut()
-            && let ArchThreadState::X86 { veh, uef, .. } = &mut thread.arch
+            && let ArchThreadState::X86 { veh, .. } = &mut thread.arch
         {
             if current_filter != 0 {
-                *uef = current_filter;
-            } else if *uef == 0 {
-                *uef = other_filter;
+                thread.windows.top_level_filter = current_filter;
+            } else if thread.windows.top_level_filter == 0 {
+                thread.windows.top_level_filter = other_filter;
             }
             veh.extend(callbacks);
             // Old snapshots used callback addresses as removal handles.
             self.veh_registration_ids.resize(veh.len(), 0);
-        }
-    }
-
-    pub fn tls32(&self) -> &Vec<u32> {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls32, .. } => tls32,
-            _ => unreachable!("tls32() called on aarch64 emu"),
-        }
-    }
-
-    pub fn tls32_mut(&mut self) -> &mut Vec<u32> {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls32, .. } => tls32,
-            _ => unreachable!("tls32_mut() called on aarch64 emu"),
-        }
-    }
-
-    pub fn tls64(&self) -> &Vec<u64> {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls64, .. } => tls64,
-            _ => unreachable!("tls64() called on aarch64 emu"),
-        }
-    }
-
-    pub fn tls64_mut(&mut self) -> &mut Vec<u64> {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls64, .. } => tls64,
-            _ => unreachable!("tls64_mut() called on aarch64 emu"),
         }
     }
 
@@ -191,8 +156,8 @@ impl Emu {
                     Permission::READ_WRITE,
                 );
                 self.maps.write_dword(tls_ptrs_addr, tls_data_addr as u32);
-                if self.maps.exists_mapname("teb") {
-                    let teb_base = self.maps.get_mem("teb").get_base();
+                if let Some(teb) = self.maps.get_map_by_name("teb") {
+                    let teb_base = teb.get_base();
                     self.maps.write_dword(teb_base + 0x2C, tls_ptrs_addr as u32);
                     log::info!(
                         "TLS-reinit: TEB+0x2C=0x{:x} -> [0]=0x{:x} ({}+{} bytes) for PE at 0x{:x}",
@@ -309,8 +274,8 @@ impl Emu {
                     Permission::READ_WRITE,
                 );
                 self.maps.write_qword(tls_ptrs_addr, tls_data_addr);
-                if self.maps.exists_mapname("teb64") {
-                    let teb_base = self.maps.get_mem("teb64").get_base();
+                if let Some(teb) = self.maps.get_map_by_name("teb64") {
+                    let teb_base = teb.get_base();
                     self.maps.write_qword(teb_base + 0x58, tls_ptrs_addr);
                     log::info!(
                         "TLS-reinit64: TEB+0x58=0x{:x} -> [0]=0x{:x} ({}+{} bytes) for PE at 0x{:x}",
@@ -325,5 +290,39 @@ impl Emu {
         }
 
         true
+    }
+}
+
+#[expect(
+    clippy::unreachable,
+    reason = "These fields only exist in the x86 thread state"
+)]
+impl Emu {
+    pub fn tls32(&self) -> &Vec<u32> {
+        match &self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { tls32, .. } => tls32,
+            _ => unreachable!("tls32() called on aarch64 emu"),
+        }
+    }
+
+    pub fn tls32_mut(&mut self) -> &mut Vec<u32> {
+        match &mut self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { tls32, .. } => tls32,
+            _ => unreachable!("tls32_mut() called on aarch64 emu"),
+        }
+    }
+
+    pub fn tls64(&self) -> &Vec<u64> {
+        match &self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { tls64, .. } => tls64,
+            _ => unreachable!("tls64() called on aarch64 emu"),
+        }
+    }
+
+    pub fn tls64_mut(&mut self) -> &mut Vec<u64> {
+        match &mut self.threads[self.current_thread_id].arch {
+            ArchThreadState::X86 { tls64, .. } => tls64,
+            _ => unreachable!("tls64_mut() called on aarch64 emu"),
+        }
     }
 }

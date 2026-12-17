@@ -1,10 +1,7 @@
 /target/
 .gitconfig
-# memory maps: ship only mwemu's own support files (banzai.csv, loader.exe,
-# m*.bin, the *_stub.c sources and the small libc/libSystem stubs). The
-# Microsoft/Apple proprietary binaries are NOT redistributable, so keep them
-# out of the repo (they are fetched on demand, extracted via --iso, or copied
-# from the host System32 in CI).
+# Keep locally supplied Apple and Microsoft libraries out of the repository.
+maps/**/*.dylib
 maps/**/*.dll
 maps/**/*.DLL
 maps/**/*.drv

@@ -1,61 +1,5 @@
-// Tests for instruction pointer operations
-// Note: Most set_rip/set_eip functionality requires complex setup
-// These tests verify basic behavior
-
-#[test]
-fn test_set_rip_nonmapped_linux() {
-    let mut emu = emu64();
-    emu.os = OperatingSystem::Linux;
-
-    let result = emu.set_rip_with_check(0xdeadbeef, false);
-    assert!(!result);
-}
-
-#[test]
-fn test_set_eip_nonmapped_linux() {
-    let mut emu = emu32();
-    emu.os = OperatingSystem::Linux;
-
-    let result = emu.set_eip(0xdeadbeef, false);
-    assert!(!result);
-}
-
-#[test]
-fn test_force_reload_flag_exists() {
-    let mut emu = emu64();
-
-    emu.force_reload = false;
-    assert!(!emu.force_reload);
-
-    emu.force_reload = true;
-    assert!(emu.force_reload);
-}
-
-#[test]
-fn test_os_default_is_windows() {
-    let emu = emu64();
-    assert!(emu.os.is_windows());
-}
-
-#[test]
-fn test_skip_apicall_flag() {
-    let mut emu = emu64();
-
-    emu.skip_apicall = false;
-    assert!(!emu.skip_apicall);
-
-    emu.skip_apicall = true;
-    assert!(emu.skip_apicall);
-}
-
-// ---------------------------------------------------------------------------
-// Native x64 msvcrt execution regressions.
-//
-// These tests verify that legacy `msvcrt.dll` calls land in the mapped
-// `msvcrt.text` / `msvcrtfothk` machine code instead of running any Rust-side
-// emulation. They cover the direct mapped call path and the unresolved IAT
-// thunk path inside `Emu::set_rip_with_check`, and the manual
-// `Emu::handle_winapi` path. No sample bundle or network is required.
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 use rs_header::pe::pe32::PE32;
@@ -64,7 +8,8 @@ use rs_header::pe::pe64::PE64;
 use crate::api::windows::policy::{ApiDisposition, ApiMode, ApiRoute, ApiStopReason};
 use crate::arch::OperatingSystem;
 use crate::emu::Emu;
-use crate::tests::helpers::{LOADER32, LOADER64, prepare_winapi};
+use crate::maps::mem64::Permission;
+use crate::tests::helpers::{self, LOADER32, LOADER64, prepare_winapi};
 use crate::{emu32, emu64};
 
 const MODULE_BASE: u64 = 0x7FF0_0000_0000;
@@ -72,6 +17,19 @@ const NATIVE_MAP_BASE: u64 = MODULE_BASE + 0x1_000;
 const STACK_TOP: u64 = 0x8000_0000_0800;
 const CALLER_IP: u64 = 0x0001_0000;
 const CALLER_NEXT: u64 = CALLER_IP + 2;
+
+#[test]
+fn linux_rejects_an_unmapped_instruction_pointer() {
+    const UNMAPPED: u64 = 0xdead_beef;
+    let mut x86 = emu32();
+    let mut x64 = emu64();
+    for emu in [&mut x86, &mut x64] {
+        assert!(emu.os.is_windows());
+        emu.set_os(OperatingSystem::Linux);
+    }
+    assert!(!x86.set_eip(UNMAPPED, false));
+    assert!(!x64.set_rip_with_check(UNMAPPED, false));
+}
 
 #[test]
 fn unmapped_imports_retain_their_name_in_strict_mode() {
@@ -108,9 +66,6 @@ fn unmapped_imports_retain_their_name_in_strict_mode() {
 }
 
 fn build_native_emu(module: &str, map_name: &str, export_name: &str) -> Emu {
-    use crate::maps::mem64::Permission;
-    use crate::tests::helpers;
-
     let mut emu = emu64();
     emu.os = OperatingSystem::Windows;
     emu.cfg.verbose = 0;
@@ -224,8 +179,6 @@ fn msvcrt_synthetic_exports_dispatch_instead_of_executing_the_ret_slot() {
 fn msvcrt_native_executes_text_section_bytes() {
     let mut emu = build_native_emu("msvcrt.dll", "msvcrt.text", "_initterm");
 
-    use std::cell::RefCell;
-    use std::rc::Rc;
     let calls: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
     let calls_for_hook = Rc::clone(&calls);
     emu.hooks.on_winapi_call(move |_emu, _rip, called_addr| {
@@ -304,8 +257,6 @@ fn msvcrt_native_resolved_iat_thunk_executes_natively() {
 
 #[test]
 fn msvcrt_native_unresolved_msvcrt_dll_thunk_warns_and_skips() {
-    use crate::maps::mem64::Permission;
-
     let mut emu = emu64();
     emu.os = OperatingSystem::Windows;
     emu.cfg.verbose = 0;

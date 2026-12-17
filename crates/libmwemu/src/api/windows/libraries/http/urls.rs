@@ -1,4 +1,6 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::result;
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
@@ -110,18 +112,21 @@ fn url(emu: &mut Emu, api: &str, wide: bool, join: bool) {
         emu,
         "wininet!{api} url={value:?} output={output:#x} length={length:#x} flags={flags:#x}"
     );
-    super::result(emu, output_slot + 3, status);
+    result(emu, output_slot + 3, status);
 }
 
 pub fn InternetCanonicalizeUrlA(emu: &mut Emu) {
     url(emu, "InternetCanonicalizeUrlA", false, false);
 }
+
 pub fn InternetCanonicalizeUrlW(emu: &mut Emu) {
     url(emu, "InternetCanonicalizeUrlW", true, false);
 }
+
 pub fn InternetCombineUrlA(emu: &mut Emu) {
     url(emu, "InternetCombineUrlA", false, true);
 }
+
 pub fn InternetCombineUrlW(emu: &mut Emu) {
     url(emu, "InternetCombineUrlW", true, true);
 }

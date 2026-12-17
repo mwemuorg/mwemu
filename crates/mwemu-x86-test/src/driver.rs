@@ -126,7 +126,7 @@ fn apply_input(emu: &mut libmwemu::emu::Emu, key: &str, bytes: &[u8]) -> Result<
             // Mirror the low 128 bits into the separate xmm field so instructions
             // that read the register as xmm see the architectural value.
             let xmm_name = name.replacen("ymm", "xmm", 1);
-            let low = u128::from_le_bytes(buf[0..16].try_into().unwrap());
+            let low = keys::le_u128(&buf);
             emu.regs_mut().set_xmm_by_name(&xmm_name, low);
             Ok(())
         }

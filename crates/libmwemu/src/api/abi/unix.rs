@@ -4,16 +4,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::abi::{
     self, ARM64_REGISTER_ARGS, ArgumentFault, BYTE_BYTES, CallFrame, DWORD_BYTES, QWORD_BYTES,
-    WORD_BYTES, set_integer_return,
+    WORD_BYTES, set_integer_return, set_u64_return,
 };
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::threading::context::ThreadContext;
 
-const SYSTEM_V_REGISTER_ARGS: usize = 6;
+pub(crate) const SYSTEM_V_REGISTER_ARGS: usize = 6;
+pub(crate) const SYSTEM_V_STACK_ALIGNMENT: u64 = 16;
 
-/// System V AMD64 and the currently supported AAPCS64 register arguments.
+/// i386 cdecl, System V AMD64 and the supported AAPCS64 register arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnixApi;
 
@@ -37,8 +38,57 @@ impl UnixApi {
         }
     }
 
+    pub(crate) fn word_size(self, emu: &Emu) -> usize {
+        if emu.cfg.arch.is_64bits() {
+            QWORD_BYTES
+        } else {
+            DWORD_BYTES
+        }
+    }
+
+    pub(crate) fn word_bits(self, emu: &Emu) -> u32 {
+        if emu.cfg.arch.is_64bits() {
+            u64::BITS
+        } else {
+            u32::BITS
+        }
+    }
+
+    pub(crate) fn size_max(self, emu: &Emu) -> u64 {
+        if emu.cfg.arch.is_64bits() {
+            u64::MAX
+        } else {
+            u32::MAX as u64
+        }
+    }
+
+    pub(crate) fn long_max(self, emu: &Emu) -> u64 {
+        self.size_max(emu) >> 1
+    }
+
+    /// A pointer or size_t occupies one guest word. On i386 indices count stack words.
     pub fn arg(self, emu: &Emu, index: usize) -> Result<u64, ArgumentError> {
-        self.integer_arg(emu, index, QWORD_BYTES)
+        self.integer_arg(emu, index, self.word_size(emu))
+    }
+
+    /// Convert a guest size_t only when a host slice length is needed.
+    pub(crate) fn arg_size(self, emu: &Emu, index: usize) -> Result<usize, ArgumentError> {
+        usize::try_from(self.arg(emu, index)?).map_err(|_| {
+            CallFrame::new(emu, self).error(
+                index,
+                self.word_size(emu),
+                None,
+                ArgumentFault::AddressOverflow,
+            )
+        })
+    }
+
+    pub fn arg_long(self, emu: &Emu, index: usize) -> Result<i64, ArgumentError> {
+        if emu.cfg.arch.is_64bits() {
+            self.arg_i64(emu, index)
+        } else {
+            self.arg_i32(emu, index).map(i64::from)
+        }
     }
 
     pub fn arg_u8(self, emu: &Emu, index: usize) -> Result<u8, ArgumentError> {
@@ -82,6 +132,9 @@ impl UnixApi {
 
     fn integer_arg(self, emu: &Emu, index: usize, size: usize) -> Result<u64, ArgumentError> {
         let frame = CallFrame::new(emu, self);
+        if emu.cfg.arch == Arch::X86 {
+            return frame.stack_arg(index, index.checked_mul(DWORD_BYTES), size.max(DWORD_BYTES));
+        }
         if emu.cfg.arch.is_aarch64() && index < ARM64_REGISTER_ARGS {
             return Ok(emu.regs_aarch64().x[index]);
         }
@@ -135,8 +188,70 @@ impl UnixApi {
         self.arg(emu, index)
     }
 
+    /// i386 passes a variadic long long in two consecutive stack slots.
+    pub(crate) fn next_vararg(
+        self,
+        emu: &Emu,
+        first: usize,
+        slot: &mut usize,
+        convention: VariadicConvention,
+        wide: bool,
+    ) -> Result<u64, ArgumentError> {
+        if wide && emu.cfg.arch == Arch::X86 {
+            let index = first.checked_add(*slot).ok_or_else(|| {
+                CallFrame::new(emu, self).error(
+                    usize::MAX,
+                    QWORD_BYTES,
+                    None,
+                    ArgumentFault::AddressOverflow,
+                )
+            })?;
+            let value = self.arg_u64(emu, index)?;
+            *slot += 2;
+            Ok(value)
+        } else {
+            let value = self.integer_vararg(emu, first, *slot, convention)?;
+            *slot += 1;
+            Ok(value)
+        }
+    }
+
+    /// The i386 syscall ABI borrows four callee-saved cdecl registers.
+    pub(crate) fn invoke_syscall(
+        self,
+        emu: &mut Emu,
+        number: u64,
+        args: [u64; 6],
+        dispatch: fn(&mut Emu, LinuxSyscall),
+    ) -> Option<u64> {
+        let syscall = LinuxSyscall::new(emu.cfg.arch);
+        let context = (emu.processes.pid, emu.current_thread().id, emu.pc());
+        let saved = (syscall.arch == Arch::X86).then(|| {
+            let regs = emu.regs();
+            [regs.rbx, regs.rsi, regs.rdi, regs.rbp]
+        });
+        syscall.enter(emu, number, args);
+        dispatch(emu, syscall);
+        if context != (emu.processes.pid, emu.current_thread().id, emu.pc()) {
+            return None;
+        }
+        if let Some(registers) = saved {
+            let regs = emu.regs_mut();
+            [regs.rbx, regs.rsi, regs.rdi, regs.rbp] = registers;
+        }
+        Some(syscall.result(emu))
+    }
+
     pub fn set_return(self, emu: &mut Emu, value: u64) {
-        set_integer_return(emu, value);
+        if emu.cfg.arch == Arch::X86 {
+            emu.regs_mut().set_eax(value);
+        } else {
+            set_integer_return(emu, value);
+        }
+    }
+
+    pub fn set_u64_return(self, emu: &mut Emu, value: u64) {
+        set_u64_return(emu, value);
     }
 }
 

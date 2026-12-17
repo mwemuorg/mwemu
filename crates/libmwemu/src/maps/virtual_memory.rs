@@ -1,10 +1,12 @@
 //! Allocation identity and page state shared by virtual-memory APIs.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
 use crate::windows::constants::memory::*;
-
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 pub const PAGE_SIZE: u64 = 0x1000;
 pub const ALLOCATION_GRANULARITY: u64 = 0x10000;
@@ -135,7 +137,14 @@ pub struct MemoryInfo {
     pub kind: MemoryKind,
 }
 
+pub const fn page_base(address: u64) -> u64 {
+    address & !(PAGE_SIZE - 1)
+}
+
 pub fn align_up(value: u64, alignment: u64) -> Option<u64> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
     value
         .checked_add(alignment - 1)
         .map(|n| n & !(alignment - 1))
@@ -145,7 +154,7 @@ pub fn page_range(address: u64, size: u64) -> Result<(u64, u64), MemoryError> {
     if size == 0 {
         return Err(MemoryError::InvalidParameter);
     }
-    let start = address & !(PAGE_SIZE - 1);
+    let start = page_base(address);
     let end = address
         .checked_add(size)
         .and_then(|n| align_up(n, PAGE_SIZE))
@@ -155,12 +164,12 @@ pub fn page_range(address: u64, size: u64) -> Result<(u64, u64), MemoryError> {
 
 pub fn protection_for(permission: Permission) -> u32 {
     match permission.to_flags() {
-        (_, true, true) => 0x40,
-        (true, false, true) => 0x20,
-        (false, false, true) => 0x10,
-        (_, true, false) => 0x04,
-        (true, false, false) => 0x02,
-        _ => 0x01,
+        (_, true, true) => PAGE_EXECUTE_READWRITE,
+        (true, false, true) => PAGE_EXECUTE_READ,
+        (false, false, true) => PAGE_EXECUTE,
+        (_, true, false) => PAGE_READWRITE,
+        (true, false, false) => PAGE_READONLY,
+        _ => PAGE_NOACCESS,
     }
 }
 
@@ -552,7 +561,7 @@ impl Maps {
     }
 
     pub fn query_memory(&self, address: u64) -> MemoryInfo {
-        let base = address & !(PAGE_SIZE - 1);
+        let base = page_base(address);
         if let Some(allocation) = self.allocation_at(address) {
             let state = allocation.state(address);
             let end = allocation
@@ -651,7 +660,7 @@ impl Maps {
     }
 
     pub fn find_free_range(&self, size: u64, alignment: u64, bottom: u64, top: u64) -> Option<u64> {
-        if size == 0 || !alignment.is_power_of_two() {
+        if size == 0 {
             return None;
         }
         let mut cursor = align_up(bottom, alignment)?;

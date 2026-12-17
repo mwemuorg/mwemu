@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::process::Stdio;
 
 use crate::emu::Emu;
 
@@ -147,8 +149,8 @@ fn find_sevenzip() -> Option<String> {
         // it exists. We don't care about the exit code.
         if Command::new(bin)
             .arg("i")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .is_ok()
         {
@@ -192,8 +194,8 @@ fn clone_dir(src: &Path, dst: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 /// Lower-cased set of *.dll filenames present in the default maps folder.
-fn wanted_dlls(folder: &Path) -> Result<std::collections::HashSet<String>, Box<dyn Error>> {
-    let mut set = std::collections::HashSet::new();
+fn wanted_dlls(folder: &Path) -> Result<HashSet<String>, Box<dyn Error>> {
+    let mut set = HashSet::new();
     for entry in fs::read_dir(folder)? {
         let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
         if name.ends_with(".dll") {
@@ -248,7 +250,7 @@ fn pick_image_files(
     sevenzip: &str,
     image: &Path,
     win_dir: &str,
-    targets: &std::collections::HashSet<String>,
+    targets: &HashSet<String>,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let image_str = image
         .to_str()

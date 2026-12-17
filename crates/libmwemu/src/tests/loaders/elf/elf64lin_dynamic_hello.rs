@@ -1,12 +1,17 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::sync::atomic::Ordering;
 
 use goblin::elf::Elf;
-use goblin::elf::program_header::PT_INTERP;
+use goblin::elf::header::{ET_DYN, ET_EXEC};
+use goblin::elf::program_header::{PT_INTERP, PT_LOAD, PT_NULL};
 use tempfile::NamedTempFile;
 
+use crate::api::linux::libc::HOOK_MAP;
+use crate::emu64;
+use crate::syscall::linux::constants::elf::{AT_BASE, AT_ENTRY, AT_NULL, AT_PHDR};
+use crate::syscall::linux::constants::errors::ENOEXEC;
 use crate::tests::helpers;
-use crate::*;
+use crate::tests::loaders::{HELLO_INSTRUCTION_LIMIT, assert_hello_exit};
 
 /// Dynamic Linux x86_64 hello world using `puts`, built from
 /// `fixtures/elf64_x86_64_linux_hello.c`.
@@ -30,63 +35,18 @@ fn elf64lin_dynamic_hello_puts_bridge() {
 
     let elf = emu.elf64.as_ref().unwrap();
     assert!(
-        elf.needed_libs.iter().any(|lib| lib.contains("libc.so.6")),
+        elf.needed_libs.iter().any(|lib| lib == "libc.so.6"),
         "expected libc.so.6 in DT_NEEDED, got {:?}",
         elf.needed_libs
     );
 
-    let start_main_addr = *elf
-        .sym_to_addr
-        .get("__libc_start_main")
-        .expect("expected __libc_start_main to resolve into the linux stub libc");
-    let puts_addr = *elf
-        .sym_to_addr
-        .get("puts")
-        .expect("expected puts to resolve into the linux stub libc");
-
-    let start_main_map = emu
-        .maps
-        .get_addr_name(start_main_addr)
-        .unwrap_or("unmapped");
-    let puts_map = emu.maps.get_addr_name(puts_addr).unwrap_or("unmapped");
-    assert!(
-        start_main_map.contains("libc.so.6"),
-        "__libc_start_main should map into libc.so.6, got '{}'",
-        start_main_map
-    );
-    assert!(
-        puts_map.contains("libc.so.6"),
-        "puts should map into libc.so.6, got '{}'",
-        puts_map
-    );
-
-    let mut saw_unix_api_break = false;
-    for i in 0..32 {
-        let rip_before = emu.regs().rip;
-        let ok = emu.step();
-        assert!(ok, "step {} failed at rip=0x{:x}", i, rip_before);
-        assert_ne!(emu.regs().rip, 0, "rip should never fall to 0");
-
-        if emu.force_break {
-            saw_unix_api_break = true;
-            break;
-        }
+    for name in ["__libc_start_main", "puts"] {
+        let address = elf.sym_to_addr[name];
+        assert_eq!(emu.maps.get_addr_name(address), Some(HOOK_MAP), "{name}");
     }
 
-    assert!(
-        saw_unix_api_break,
-        "expected to intercept the Linux x86_64 startup/libc path"
-    );
-    assert_eq!(
-        emu.is_running.load(Ordering::Relaxed),
-        0,
-        "the process should be stopped after __libc_start_main drives main -> exit"
-    );
-    assert_eq!(
-        emu.regs().rdi,
-        7,
-        "main return value should be forwarded into exit(status)"
-    );
+    emu.cfg.max_instructions = Some(HELLO_INSTRUCTION_LIMIT);
+    assert_hello_exit(&mut emu, b"Hello, Linux x86_64!\n", 7);
 }
 
 #[test]
@@ -94,8 +54,7 @@ fn host_interpreter_requires_explicit_file_access() {
     helpers::setup();
     // A short relative name fits in the existing PT_INTERP slot on every host.
     let interpreter = NamedTempFile::new_in(".").unwrap();
-    // Only the interpreter mapping is tested. Use the repository's small shared object.
-    fs::copy("../../maps/linux/x86_64/libc.so.6", interpreter.path()).unwrap();
+    fs::write(interpreter.path(), interpreter_image()).unwrap();
     let name = interpreter
         .path()
         .file_name()
@@ -140,18 +99,11 @@ fn host_interpreter_requires_explicit_file_access() {
     }
 }
 
-#[test]
-fn guest_exec_starts_amd64_interpreter_with_main_entry_and_headers() {
-    use std::collections::BTreeMap;
-
-    use crate::syscall::linux::constants::elf::{AT_BASE, AT_ENTRY, AT_NULL, AT_PHDR};
-    use crate::syscall::linux::constants::errors::ENOEXEC;
-    use goblin::elf::header::{ET_DYN, ET_EXEC};
-    use goblin::elf::program_header::{PT_LOAD, PT_NULL};
-
-    let program = Elf::parse(ELF64_LINUX_X64_HELLO).unwrap();
-    let mut linker_bytes = ELF64_LINUX_X64_HELLO.to_vec();
-    linker_bytes[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+fn interpreter_image() -> Vec<u8> {
+    const PIE: &[u8] = include_bytes!("../../fixtures/hello_linux_x64");
+    let program = Elf::parse(PIE).unwrap();
+    assert_eq!(program.header.e_type, ET_DYN);
+    let mut linker_bytes = PIE.to_vec();
     // A standalone interpreter has no PT_INTERP of its own.
     let interp_index = program
         .program_headers
@@ -161,6 +113,12 @@ fn guest_exec_starts_amd64_interpreter_with_main_entry_and_headers() {
     let offset =
         program.header.e_phoff as usize + interp_index * program.header.e_phentsize as usize;
     linker_bytes[offset..offset + 4].copy_from_slice(&PT_NULL.to_le_bytes());
+    linker_bytes
+}
+
+#[test]
+fn guest_exec_starts_amd64_interpreter_with_main_entry_and_headers() {
+    let linker_bytes = interpreter_image();
     let linker = Elf::parse(&linker_bytes).unwrap();
 
     for kind in [ET_EXEC, ET_DYN] {

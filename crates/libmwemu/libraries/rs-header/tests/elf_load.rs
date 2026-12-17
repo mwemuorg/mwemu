@@ -18,6 +18,7 @@ use rs_header::elf::{ElfLoader, Perm};
 /// can assert what the loader mapped and what landed in "guest" memory.
 #[derive(Default)]
 struct Mock {
+    no_library_space: bool,
     mem: HashMap<u64, u8>,
     maps: Vec<(String, u64, u64)>,
 }
@@ -29,6 +30,7 @@ impl Mock {
             .find(|(n, _, _)| n == name)
             .map(|(_, a, s)| (*a, *s))
     }
+
     fn byte(&self, addr: u64) -> u8 {
         self.mem.get(&addr).copied().unwrap_or(0)
     }
@@ -39,15 +41,18 @@ impl ElfLoader for Mock {
         self.maps.push((name.to_string(), addr, size));
         Some(addr)
     }
+
     fn lib_alloc(&mut self, _size: u64) -> Option<u64> {
-        Some(0x7f00_0000_0000)
+        (!self.no_library_space).then_some(0x7f00_0000_0000)
     }
+
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> bool {
         for (i, b) in data.iter().enumerate() {
             self.mem.insert(addr + i as u64, *b);
         }
         true
     }
+
     fn read_qword(&self, addr: u64) -> Option<u64> {
         let mut v = 0u64;
         for i in 0..8 {
@@ -55,6 +60,7 @@ impl ElfLoader for Mock {
         }
         Some(v)
     }
+
     fn write_qword(&mut self, addr: u64, val: u64) -> bool {
         for i in 0..8 {
             self.mem.insert(addr + i, (val >> (8 * i)) as u8);
@@ -66,9 +72,11 @@ impl ElfLoader for Mock {
 fn put_u16(b: &mut [u8], off: usize, v: u16) {
     b[off..off + 2].copy_from_slice(&v.to_le_bytes());
 }
+
 fn put_u32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
+
 fn put_u64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
@@ -168,7 +176,7 @@ fn load_elf64_static_maps_segments() {
     let mut elf = Elf64::parse(&raw).expect("parse");
     let mut mock = Mock::default();
 
-    elf.load(&mut mock, "test", false, false, 0x400000);
+    elf.load(&mut mock, "test", false, false, 0x400000).unwrap();
 
     assert_eq!(elf.base, 0x400000);
     // Static ELFs with PT_LOAD segments map kernel-style: the page-aligned first
@@ -189,7 +197,7 @@ fn load_elf64_static_no_segments_maps_header() {
     let mut elf = Elf64::parse(&raw).expect("parse");
     let mut mock = Mock::default();
 
-    elf.load(&mut mock, "test", false, false, 0x400000);
+    elf.load(&mut mock, "test", false, false, 0x400000).unwrap();
 
     assert_eq!(elf.base, 0x400000);
     let (addr, size) = mock.mapped("elf64.hdr").expect("header map created");
@@ -261,7 +269,9 @@ fn elf64_pie_uses_a_separate_load_range_with_or_without_dependencies() {
     ] {
         let mut image = Elf64::parse(&raw).expect("parse ELF64");
         let mut maps = Mock::default();
-        image.load(&mut maps, "main", false, dependencies, requested_base);
+        image
+            .load(&mut maps, "main", false, dependencies, requested_base)
+            .unwrap();
 
         let (start, size) = maps.mapped("main.seg0").expect("PIE segment");
         assert_eq!(start, image.base);
@@ -363,4 +373,18 @@ fn vaddr_to_file_offset_skips_bss_tail() {
     // Inside the BSS tail (post p_filesz=0x400, pre p_memsz=0x410000):
     // must NOT resolve.
     assert!(elf.vaddr_to_file_offset(0x408_0000).is_none());
+}
+
+#[test]
+fn elf64_reports_library_allocation_failure() {
+    let mut image = Elf64::parse(&build_elf64()).unwrap();
+    let mut loader = Mock {
+        no_library_space: true,
+        ..Mock::default()
+    };
+    let error = image
+        .load(&mut loader, "libtest.so", true, true, 0)
+        .unwrap_err();
+    assert!(error.to_string().contains("libtest.so"));
+    assert!(loader.maps.is_empty());
 }

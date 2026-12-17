@@ -1,5 +1,5 @@
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu32, emu64};
 
 #[test]
 // test shrd shld and load_code_bytes() instead of load_code()
@@ -16,8 +16,8 @@ pub fn basic_test_code_bytes_shld_shrd() {
 
     let mut emu = emu32();
 
-    emu.load_code_bytes(&shellcode32);
-    emu.run_to(2);
+    emu.load_code_bytes(&shellcode32).unwrap();
+    emu.run_to(2).unwrap();
     assert_eq!(emu.regs().get_edx(), 0x9abcdef0);
     emu.step(); // shld edx, eax, 4
     assert_eq!(emu.regs().get_edx(), 0xabcdef01);
@@ -35,8 +35,8 @@ pub fn basic_test_code_bytes_shld_shrd() {
     ];
 
     let mut emu = emu64();
-    emu.load_code_bytes(&shellcode64);
-    emu.run_to(2);
+    emu.load_code_bytes(&shellcode64).unwrap();
+    emu.run_to(2).unwrap();
     assert_eq!(emu.regs().rax, 0x123456789abcdef0);
     assert_eq!(emu.regs().rdx, 0xfedcba9876543210);
 

@@ -1,17 +1,12 @@
 use std::fs::File;
-use std::io::BufReader;
-use std::io::{self, BufRead};
-use std::sync::atomic::Ordering;
-use std::vec::Vec;
+use std::io::{self, BufRead, BufReader};
 
 use crate::debug::console::Console;
+use crate::debug::display_structure;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::winapi::winapi32;
-use crate::winapi::winapi64;
-use crate::windows::peb::peb32;
-use crate::windows::peb::peb64;
-use crate::windows::structures;
+use crate::winapi::{winapi32, winapi64};
+use crate::windows::peb::{peb32, peb64};
 
 pub struct Script {
     code: Vec<String>,
@@ -92,6 +87,45 @@ impl Script {
         let result = self.execute_lines(emu);
         emu.running_script = previous;
         result
+    }
+
+    fn push(emu: &mut Emu, value: u64, line: usize) -> Result<(), String> {
+        let sp = emu.sp();
+        let written = if emu.cfg.arch.is_64bits() {
+            emu.stack_push64(value)
+        } else {
+            emu.stack_push32(value as u32)
+        };
+        if !written {
+            emu.set_sp(sp);
+            return Err(format!("line {line}: stack write failed at SP {sp:#x}"));
+        }
+        Ok(())
+    }
+
+    fn call(&self, emu: &mut Emu, args: &[&str], line: usize) -> Result<(), String> {
+        let Some((target, operands)) = args.split_first() else {
+            return Err(format!("line {line}: call with no address"));
+        };
+        let address = self.address(target, emu, line)?;
+        // Resolve every operand against the original registers, including SP.
+        let values = operands
+            .iter()
+            .map(|arg| self.address(arg, emu, line))
+            .collect::<Result<Vec<_>, _>>()?;
+        let original_sp = emu.sp();
+        let return_address = emu.pc();
+        for value in values.into_iter().rev().chain([return_address]) {
+            if let Err(error) = Self::push(emu, value, line) {
+                emu.set_sp(original_sp);
+                return Err(error);
+            }
+        }
+        emu.set_pc(address);
+        // A breakpoint can return control to the script before the callee returns.
+        emu.run(Some(return_address))
+            .map_err(|error| format!("line {line}: {error}"))?;
+        Ok(())
     }
 
     fn execute_lines(&mut self, emu: &mut Emu) -> Result<(), String> {
@@ -408,10 +442,12 @@ impl Script {
                     log::trace!("pos = 0x{:x}", emu.pos);
                 }
                 "c" => {
-                    let _ = emu.run(None);
+                    emu.run(None)
+                        .map_err(|error| format!("line {i}: {error}"))?;
                 }
                 "cr" => {
-                    let _ = emu.run_until_ret();
+                    emu.run_until_ret()
+                        .map_err(|error| format!("line {i}: {error}"))?;
                 }
                 "f" => {
                     if emu.cfg.arch.is_aarch64() {
@@ -677,11 +713,7 @@ impl Script {
 
                     let value = self.address(args[1], emu, i)?;
 
-                    if emu.cfg.arch.is_aarch64() || emu.cfg.is_x64() {
-                        emu.stack_push64(value);
-                    } else {
-                        emu.stack_push32((value & 0xffffffff) as u32);
-                    }
+                    Self::push(emu, value, i)?;
                 }
                 "pop" => {
                     // pop
@@ -689,19 +721,13 @@ impl Script {
                         return Err(format!("line {i}: no args required."));
                     }
 
-                    if emu.cfg.arch.is_aarch64() || emu.cfg.is_x64() {
-                        let Some(value) = emu.stack_pop64(false) else {
-                            return Err(format!("line {i}: pop failed"));
-                        };
-                        log::trace!("poped value 0x{:x}", value);
-                        self.result = value;
+                    self.result = if emu.cfg.arch.is_64bits() {
+                        emu.stack_pop64(false)
                     } else {
-                        let Some(value) = emu.stack_pop32(false) else {
-                            return Err(format!("line {i}: pop failed"));
-                        };
-                        log::trace!("poped value 0x{:x}", value);
-                        self.result = value as u64;
+                        emu.stack_pop32(false).map(u64::from)
                     }
+                    .ok_or_else(|| format!("line {i}: pop failed"))?;
+                    log::trace!("popped value {:#x}", self.result);
                 }
                 "fpu" => emu.fpu_mut().print(),
                 "md5" => {
@@ -915,62 +941,7 @@ impl Script {
 
                     let addr = self.address(args[2], emu, i)?;
 
-                    match args[1] {
-                        "peb" => {
-                            let s = structures::Peb::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "teb" => {
-                            let s = structures::TEB::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "peb_ldr_data" => {
-                            let s = structures::PebLdrData::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "ldr_data_table_entry" => {
-                            let s = structures::LdrDataTableEntry::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "list_entry" => {
-                            let s = structures::ListEntry::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "cppeh_record" => {
-                            let s = structures::CppEhRecord::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "exception_pointers" => {
-                            let s = structures::ExceptionPointers::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "eh3_exception_registgration" => {
-                            let s = structures::Eh3ExceptionRegistration::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "memory_basic_information" => {
-                            let s = structures::MemoryBasicInformation::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "peb64" => {
-                            let s = structures::Peb64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "teb64" => {
-                            let s = structures::TEB64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "ldrdatatableentry64" => {
-                            let s = structures::LdrDataTableEntry64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "image_export_directory" => {
-                            let s = structures::ImageExportDirectory::load(addr, &emu.maps);
-                            s.print();
-                        }
-
-                        _ => log::trace!("unrecognized structure."),
-                    }
+                    display_structure(args[1], addr, &emu.maps);
                 }
                 "if" => {
                     // if result == rax
@@ -1014,39 +985,7 @@ impl Script {
                 "console" => {
                     Console::spawn_console(emu);
                 }
-                "call" => {
-                    // call <addr> <args>
-                    if args.len() < 2 {
-                        {
-                            return Err(format!("line {i}: call with no address"));
-                        }
-                    }
-
-                    let addr = self.address(args[1], emu, i)?;
-
-                    // push arguments
-                    for j in (2..args.len()).rev() {
-                        let v = self.address(args[j], emu, i)?;
-                        if emu.cfg.arch.is_aarch64() || emu.cfg.is_x64() {
-                            emu.stack_push64(v);
-                        } else {
-                            emu.stack_push32(v as u32);
-                        }
-                    }
-
-                    // push return address
-                    let retaddr = emu.pc();
-                    if emu.cfg.arch.is_aarch64() || emu.cfg.is_x64() {
-                        emu.stack_push64(retaddr);
-                    } else {
-                        emu.stack_push32(retaddr as u32);
-                    }
-
-                    emu.set_pc(addr);
-
-                    emu.is_running.store(1, Ordering::Relaxed);
-                    emu.run(Some(retaddr));
-                }
+                "call" => self.call(emu, &args[1..], i)?,
                 "set" => {
                     //set <hexnum>
                     if args.len() < 2 {

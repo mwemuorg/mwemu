@@ -1,18 +1,138 @@
-//! Linux libc stubs, called directly through the libc gateway.
+//! Linux libc contracts after the emulator consumes the return address.
 
 use rs_header::elf::elf64::Elf64;
 
-use super::unix_api_helpers::{aarch64_env, put_str, ret, scratch, set_args, stdout_text};
+use super::unix_api_helpers::{
+    LINUX_ARCHES, aarch64_env, linux_env, put_str, ret, scratch, set_args, stdout_text,
+};
 use crate::api::abi::ArgumentFault;
-use crate::api::linux;
 use crate::api::linux::libc::gateway;
-use crate::api::unix::{self, ApiStopReason};
-use crate::arch::OperatingSystem;
+use crate::api::unix::ApiStopReason;
+use crate::api::{linux, unix};
+use crate::arch::{Arch, OperatingSystem};
+use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-
+use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::syscall::linux::constants::errors::{EINVAL, ENOMEM, ENOSYS, EOVERFLOW, ERANGE};
+use crate::syscall::linux::constants::syscalls::{NR32_GETPID, NR64_GETPID, NRA64_GETPID};
 use crate::tests::helpers::{roundtrip_snapshot, setup};
+use crate::threading::process::exit_status;
 use crate::windows::constants::memory::LIBS64_MIN;
-use crate::{emu_aarch64, emu64};
+use crate::{emu_aarch64, emu32, emu64};
+
+const MAP_PRIVATE: u64 = 2;
+const MAP_ANONYMOUS: u64 = 0x20;
+const READ_WRITE: u64 = Permission::READ_WRITE.bits() as u64;
+
+fn invoke(emu: &mut Emu, name: &str, args: &[u64]) -> u64 {
+    set_args(emu, args);
+    gateway(name, emu);
+    assert!(!emu.api_stopped(), "{name} on {:?}", emu.cfg.arch);
+    ret(emu)
+}
+
+fn assert_errno(emu: &mut Emu, error: u64) {
+    let address = invoke(emu, "__errno_location", &[]);
+    assert_eq!(
+        emu.maps.read_dword(address),
+        Some(error.wrapping_neg() as u32)
+    );
+}
+
+#[test]
+fn integer_varargs_follow_guest_widths_and_default_promotions() {
+    const WIDE: u64 = 0x1234_5678_89ab_cdef;
+    for arch in LINUX_ARCHES {
+        let (mut emu, fmt) = linux_env(arch);
+        put_str(&mut emu, fmt, "%lld %d %zu %ld %hhd %*d %05d");
+        let mut words = vec![fmt, WIDE];
+        if arch == Arch::X86 {
+            words.push(WIDE >> u32::BITS);
+        }
+        words.extend([
+            u32::MAX as u64,
+            42,
+            (-3i64) as u64,
+            255,
+            (-4i32) as u64,
+            5,
+            (-2i32) as u64,
+        ]);
+        let result = invoke(&mut emu, "printf", &words);
+        let expected = format!("{WIDE} -1 42 -3 -1 5    -0002");
+        assert_eq!(stdout_text(&emu), expected, "{arch:?}");
+        assert_eq!(result, expected.len() as u64);
+    }
+}
+
+#[test]
+fn time_and_integer_conversions_write_guest_words_and_return_wide_values() {
+    const CANARY: u32 = 0x1234_5678;
+    const WIDE: u64 = 4_294_967_297;
+    for arch in LINUX_ARCHES {
+        let (mut emu, source) = linux_env(arch);
+        let out = source + 0x100;
+        let width = if arch == Arch::X86 { 4 } else { 8 };
+        let read_word = |emu: &Emu| {
+            if arch == Arch::X86 {
+                emu.maps.read_dword(out).map(u64::from)
+            } else {
+                emu.maps.read_qword(out)
+            }
+        };
+        assert!(emu.maps.write_dword(out + width, CANARY));
+        let now = invoke(&mut emu, "time", &[out]);
+        assert_eq!(read_word(&emu), Some(now));
+        assert_eq!(emu.maps.read_dword(out + width), Some(CANARY));
+        put_str(&mut emu, source, "4294967297!");
+        let args = [source, out, 10];
+        let value = invoke(&mut emu, "strtol", &args);
+        if arch == Arch::X86 {
+            assert_eq!(value, i32::MAX as u64);
+            assert_errno(&mut emu, ERANGE);
+            assert_eq!(invoke(&mut emu, "strtoul", &args), u32::MAX as u64);
+        } else {
+            assert_eq!(value, WIDE);
+        }
+        assert_eq!(read_word(&emu), Some(source + 10));
+        assert_eq!(emu.maps.read_dword(out + width), Some(CANARY));
+        let mut result = invoke(&mut emu, "strtoll", &args);
+        if arch == Arch::X86 {
+            result |= emu.regs().get_edx() << u32::BITS;
+        }
+        assert_eq!(result, WIDE);
+        assert_eq!(emu.maps.read_dword(out + width), Some(CANARY));
+    }
+}
+
+#[test]
+fn mmap64_reads_the_entire_offset() {
+    for arch in LINUX_ARCHES {
+        let (mut emu, _) = linux_env(arch);
+        let mut args = vec![
+            0,
+            PAGE_SIZE,
+            READ_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            u64::MAX,
+        ];
+        if arch == Arch::X86 {
+            args.extend([0, u32::MAX as u64]);
+        } else {
+            args.push((-1i64 << u32::BITS) as u64);
+        }
+        let failed = invoke(&mut emu, "mmap64", &args);
+        assert_eq!(
+            failed,
+            if arch == Arch::X86 {
+                u32::MAX as u64
+            } else {
+                u64::MAX
+            }
+        );
+        assert_errno(&mut emu, EINVAL);
+    }
+}
 
 #[test]
 fn printf_family_uses_register_varargs() {
@@ -44,6 +164,22 @@ fn printf_spills_ninth_argument_to_stack() {
 }
 
 #[test]
+fn stdio_preserves_guest_bytes_and_rejects_overflow_before_output() {
+    for arch in LINUX_ARCHES {
+        let (mut emu, data) = linux_env(arch);
+        let bytes = b"\xff!\0";
+        assert!(emu.maps.write_bytes(data, bytes));
+        assert_eq!(invoke(&mut emu, "fwrite", &[data, 0, 3, 0]), 0);
+        assert_eq!(invoke(&mut emu, "fwrite", &[data, u64::MAX, 2, 0]), 0);
+        assert_errno(&mut emu, EOVERFLOW);
+        assert!(emu.emulated_stdout.is_empty());
+        assert_eq!(invoke(&mut emu, "fwrite", &[data, 1, 2, 0]), 2);
+        invoke(&mut emu, "puts", &[data]);
+        assert_eq!(emu.emulated_stdout, b"\xff!\xff!\n");
+    }
+}
+
+#[test]
 fn puts_and_write_reach_stdout() {
     let (mut emu, d) = aarch64_env();
     let s = put_str(&mut emu, d, "line");
@@ -59,44 +195,57 @@ fn puts_and_write_reach_stdout() {
 
 #[test]
 fn heap_allocation_round_trip() {
-    let (mut emu, _) = aarch64_env();
-    set_args(&mut emu, &[4, 8]);
-    gateway("calloc", &mut emu);
-    let p = ret(&emu);
-    assert_ne!(p, 0);
-    assert_eq!(emu.maps.read_qword(p + 24), Some(0));
-    emu.maps.write_qword(p, 0x1122_3344);
+    const MARKER: u64 = 0x1122_3344;
+    for arch in LINUX_ARCHES {
+        let (mut emu, _) = linux_env(arch);
+        let p = invoke(&mut emu, "calloc", &[4, 8]);
+        assert_ne!(p, 0);
+        assert_eq!(emu.maps.read_qword(p + 24), Some(0));
+        assert!(emu.maps.write_qword(p, MARKER));
 
-    set_args(&mut emu, &[p, 64]);
-    gateway("realloc", &mut emu);
-    let q = ret(&emu);
-    assert_eq!(emu.maps.read_qword(q), Some(0x1122_3344));
-    assert!(!emu.maps.is_mapped(p), "old block released");
+        assert_eq!(invoke(&mut emu, "realloc", &[p, u64::MAX]), 0);
+        assert_errno(&mut emu, ENOMEM);
+        assert_eq!(emu.maps.read_qword(p), Some(MARKER));
+        let q = invoke(&mut emu, "realloc", &[p, 64]);
+        assert_eq!(emu.maps.read_qword(q), Some(MARKER));
+        assert!(!emu.maps.is_mapped(p));
+        assert_eq!(invoke(&mut emu, "realloc", &[q, 0]), 0);
+        assert!(!emu.maps.is_mapped(q));
 
-    set_args(&mut emu, &[q]);
-    gateway("free", &mut emu);
-    assert!(!emu.maps.is_mapped(q));
+        assert_eq!(invoke(&mut emu, "calloc", &[u64::MAX, 2]), 0);
+        assert_errno(&mut emu, ENOMEM);
+        let empty = invoke(&mut emu, "malloc", &[0]);
+        assert_ne!(empty, 0);
+        invoke(&mut emu, "free", &[empty]);
+        assert!(!emu.maps.is_mapped(empty));
+    }
 }
 
 #[test]
 fn mmap_and_munmap() {
-    let (mut emu, _) = aarch64_env();
-    set_args(&mut emu, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
-    gateway("mmap", &mut emu);
-    let p = ret(&emu);
-    assert_ne!(p, u64::MAX);
-    assert!(emu.maps.write_qword(p + 0x1ff8, 5));
-
-    set_args(&mut emu, &[p, 0x1000, Permission::READ.bits() as u64]);
-    gateway("mprotect", &mut emu);
-    assert_eq!(ret(&emu), 0);
-    assert!(!emu.maps.validate_write_range(p, 1));
-    assert!(emu.maps.validate_write_range(p + 0x1000, 1));
-
-    set_args(&mut emu, &[p, 0x2000]);
-    gateway("munmap", &mut emu);
-    assert_eq!(ret(&emu), 0);
-    assert!(!emu.maps.is_mapped(p));
+    for arch in LINUX_ARCHES {
+        let (mut emu, _) = linux_env(arch);
+        let len = 2 * PAGE_SIZE;
+        let args = [0, len, READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0];
+        let address = invoke(&mut emu, "mmap", &args);
+        assert!(emu.maps.is_mapped(address));
+        assert!(
+            emu.maps
+                .write_qword(address + len - size_of::<u64>() as u64, 5)
+        );
+        assert_eq!(
+            invoke(
+                &mut emu,
+                "mprotect",
+                &[address, PAGE_SIZE, Permission::READ.bits() as u64]
+            ),
+            0
+        );
+        assert!(!emu.maps.validate_write_range(address, 1));
+        assert!(emu.maps.validate_write_range(address + PAGE_SIZE, 1));
+        assert_eq!(invoke(&mut emu, "munmap", &[address, len]), 0);
+        assert!(!emu.maps.is_mapped(address));
+    }
 }
 
 #[test]
@@ -259,6 +408,30 @@ fn invalid_vararg_stops_execution_without_printing_or_returning() {
 }
 
 #[test]
+fn i386_exit_consumes_only_the_return_slot() {
+    const SLOT: u64 = size_of::<u32>() as u64;
+    const CODE_ARG: u32 = 7;
+
+    let mut emu = emu32();
+    emu.os = OperatingSystem::Linux;
+    emu.maps
+        .create_map("stack", STACK, 2 * SLOT, Permission::READ_WRITE)
+        .unwrap();
+    emu.set_sp(STACK);
+    assert!(emu.maps.write_dword(STACK, RETURN_MARKER as u32));
+    assert!(emu.maps.write_dword(STACK + SLOT, CODE_ARG));
+
+    assert!(unix::consume_return(&mut emu));
+    gateway("exit", &mut emu);
+    assert_eq!(emu.pc(), RETURN_MARKER);
+    assert_eq!(emu.sp(), STACK + SLOT);
+    assert_eq!(
+        emu.processes.exit_status,
+        Some(exit_status(CODE_ARG as u64))
+    );
+}
+
+#[test]
 fn invalid_return_address_does_not_dispatch_the_unix_handler() {
     let mut emu = emu64();
     emu.os = OperatingSystem::Linux;
@@ -306,62 +479,67 @@ fn nested_unix_argument_fault_keeps_the_inner_call_context() {
 
 #[test]
 fn libc_syscall_uses_kernel_return_and_sets_errno_on_failure() {
-    use crate::syscall::linux::constants::{errors::ENOSYS, syscalls::NRA64_GETPID};
-    let (mut emu, _) = aarch64_env();
-    set_args(&mut emu, &[NRA64_GETPID]);
-    gateway("syscall", &mut emu);
-    assert_eq!(ret(&emu), emu.process_table().pid);
-    set_args(&mut emu, &[u64::MAX]);
-    gateway("syscall", &mut emu);
-    assert_eq!(ret(&emu), u64::MAX);
-    gateway("__errno_location", &mut emu);
-    assert_eq!(
-        emu.maps.read_dword(ret(&emu)),
-        Some(ENOSYS.wrapping_neg() as u32)
-    );
+    for (arch, getpid) in [
+        (Arch::X86, NR32_GETPID),
+        (Arch::X86_64, NR64_GETPID),
+        (Arch::Aarch64, NRA64_GETPID),
+    ] {
+        let (mut emu, _) = linux_env(arch);
+        assert_eq!(
+            invoke(&mut emu, "syscall", &[getpid]),
+            emu.process_table().pid
+        );
+        let failure = invoke(&mut emu, "syscall", &[u64::MAX]);
+        assert_eq!(
+            failure,
+            if arch == Arch::X86 {
+                u32::MAX as u64
+            } else {
+                u64::MAX
+            }
+        );
+        assert_errno(&mut emu, ENOSYS);
+    }
 }
 
 #[test]
-fn libc_syscall_publishes_all_six_arguments_before_the_hook() {
+fn libc_syscall_publishes_all_six_arguments_and_preserves_callee_saved_registers() {
     const NUMBER: u64 = 1_000_000;
     const ARGS: [u64; 6] = [11, 22, 33, 44, 55, 66];
-    const RESULT: u64 = 77;
-    let (arm, _) = aarch64_env();
-    for mut emu in [emu64(), arm] {
-        if emu.cfg.arch.is_aarch64() {
-            set_args(&mut emu, &[NUMBER, 11, 22, 33, 44, 55, 66]);
-        } else {
-            let stack = scratch(&mut emu, "syscall argument", 8);
+    const SAVED: [u64; 4] = [7, 8, 9, 10];
+    const RESULT: u64 = 0xb000_0000;
+    for arch in LINUX_ARCHES {
+        let (mut emu, _) = linux_env(arch);
+        if arch == Arch::X86 {
             let regs = emu.regs_mut();
-            [regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.r8, regs.r9] =
-                [NUMBER, 11, 22, 33, 44, 55];
-            regs.rsp = stack;
-            emu.maps.write_qword(stack, ARGS[5]);
+            [regs.rbx, regs.rsi, regs.rdi, regs.rbp] = SAVED;
         }
         emu.hooks.on_syscall(|emu, nr| {
             assert_eq!(nr, NUMBER);
-            if emu.cfg.arch.is_aarch64() {
-                let regs = emu.regs_aarch64_mut();
-                assert_eq!(regs.x[8], NUMBER);
-                assert_eq!(regs.x[..6], ARGS);
-                regs.x[0] = RESULT;
-            } else {
-                let regs = emu.regs_mut();
-                assert_eq!(regs.rax, NUMBER);
-                assert_eq!(
-                    [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
-                    ARGS
-                );
-                regs.rax = RESULT;
+            match emu.cfg.arch {
+                Arch::X86 => {
+                    let r = emu.regs_mut();
+                    assert_eq!([r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp], ARGS);
+                    r.set_eax(RESULT);
+                }
+                Arch::X86_64 => {
+                    let r = emu.regs_mut();
+                    assert_eq!([r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9], ARGS);
+                    r.rax = RESULT;
+                }
+                Arch::Aarch64 => {
+                    let r = emu.regs_aarch64_mut();
+                    assert_eq!(r.x[..6], ARGS);
+                    r.x[0] = RESULT;
+                }
             }
             false
         });
-        gateway("syscall", &mut emu);
-        let value = if emu.cfg.arch.is_aarch64() {
-            ret(&emu)
-        } else {
-            emu.regs().rax
-        };
+        let value = invoke(&mut emu, "syscall", &[NUMBER, 11, 22, 33, 44, 55, 66]);
         assert_eq!(value, RESULT);
+        if arch == Arch::X86 {
+            let r = emu.regs();
+            assert_eq!([r.rbx, r.rsi, r.rdi, r.rbp], SAVED);
+        }
     }
 }

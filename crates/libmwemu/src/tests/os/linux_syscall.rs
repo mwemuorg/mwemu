@@ -1,10 +1,12 @@
+use iced_x86::{Decoder, DecoderOptions};
+
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::syscall::linux::constants::errors::{EFAULT, EINVAL, ENODEV, ENOSYS, ESRCH};
 use crate::syscall::linux::constants::syscalls::*;
 use crate::syscall::linux::constants::system::{ARCH_GET_CPUID, ARCH_GET_FS, ARCH_SET_CPUID};
-use crate::syscall::linux::{syscall_aarch64, syscall32, syscall64};
+use crate::syscall::linux::{GUEST_ID, syscall_aarch64, syscall32, syscall64};
 use crate::tests::helpers;
 use crate::{emu_aarch64, emu32, emu64};
 
@@ -261,7 +263,6 @@ fn linux_system_calls_write_only_the_requested_guest_buffer() {
 
 #[test]
 fn linux_credential_queries_use_the_guest_id_and_native_element_width() {
-    use crate::syscall::linux::GUEST_ID;
     const DATA: u64 = 0x500000;
     for (mut emu, uid, groups, res, width) in [
         (emu32(), NR32_GETUID, NR32_GETGROUPS, NR32_GETRESUID, 2usize),
@@ -368,8 +369,6 @@ fn raw_x86_arch_prctl_respects_the_trap_abi() {
 
 #[test]
 fn i386_thread_area_uses_the_selected_descriptor_for_sized_tls_access() {
-    use iced_x86::{Decoder, DecoderOptions};
-
     const DATA: u64 = 0x80000;
     const TLS: u64 = DATA + 0x100;
     let mut emu = emu32();

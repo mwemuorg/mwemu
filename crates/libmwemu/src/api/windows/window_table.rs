@@ -83,9 +83,11 @@ impl WindowTable {
     pub fn contains(&self, hwnd: u64) -> bool {
         self.windows.contains_key(&hwnd)
     }
+
     pub fn get(&self, hwnd: u64) -> Option<&Window> {
         self.windows.get(&hwnd)
     }
+
     pub fn get_mut(&mut self, hwnd: u64) -> Option<&mut Window> {
         self.windows.get_mut(&hwnd)
     }

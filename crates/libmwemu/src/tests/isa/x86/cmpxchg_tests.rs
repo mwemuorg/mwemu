@@ -1,9 +1,9 @@
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu32, emu64};
 
 #[test]
-pub fn test_cmpxchg8b_equal() {
+fn cmpxchg8b_equal() {
     helpers::setup();
     let mut emu = emu32();
 
@@ -31,7 +31,7 @@ pub fn test_cmpxchg8b_equal() {
     emu.regs_mut().set_ecx(0xAABBCCDD);
     emu.regs_mut().set_ebx(0xEEFF0011);
 
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     emu.step();
 
     // Check ZF = 1
@@ -43,7 +43,7 @@ pub fn test_cmpxchg8b_equal() {
 }
 
 #[test]
-pub fn test_cmpxchg8b_not_equal() {
+fn cmpxchg8b_not_equal() {
     helpers::setup();
     let mut emu = emu32();
 
@@ -62,7 +62,7 @@ pub fn test_cmpxchg8b_not_equal() {
     emu.regs_mut().set_edx(0x11223344);
     emu.regs_mut().set_eax(0x55667788);
 
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     emu.step();
 
     // Check ZF = 0
@@ -86,7 +86,7 @@ pub fn test_cmpxchg8b_not_equal() {
 }
 
 #[test]
-pub fn test_cmpxchg16b_equal() {
+fn cmpxchg16b_equal() {
     helpers::setup();
     let mut emu = emu64();
 
@@ -118,7 +118,7 @@ pub fn test_cmpxchg16b_equal() {
     emu.regs_mut().rcx = 0xFFEEDDCCBBAA9988;
     emu.regs_mut().rbx = 0x7766554433221100;
 
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     emu.step();
 
     // Check ZF = 1
@@ -136,7 +136,7 @@ pub fn test_cmpxchg16b_equal() {
 }
 
 #[test]
-pub fn test_cmpxchg16b_not_equal() {
+fn cmpxchg16b_not_equal() {
     helpers::setup();
     let mut emu = emu64();
 
@@ -158,7 +158,7 @@ pub fn test_cmpxchg16b_not_equal() {
     emu.regs_mut().rdx = 0x0;
     emu.regs_mut().rax = 0x0;
 
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     emu.step();
 
     // Check ZF = 0

@@ -1,5 +1,5 @@
+use super::layout;
 use super::list_entry::ListEntry;
-use crate::maps::Maps;
 
 #[derive(Debug)]
 pub struct PebLdrData {
@@ -48,65 +48,18 @@ impl PebLdrData {
             shutdown_thread_id: 0,
         }
     }
+}
 
-    pub fn load(addr: u64, maps: &Maps) -> PebLdrData {
-        PebLdrData {
-            length: maps.read_dword(addr).unwrap_or(0),
-            initializated: maps
-                .read_dword(addr + Self::INITIALIZED_OFFSET)
-                .unwrap_or(0),
-            sshandle: maps.read_dword(addr + Self::SSHANDLE_OFFSET).unwrap_or(0),
-            in_load_order_module_list: ListEntry::load(
-                addr + Self::IN_LOAD_ORDER_MODULE_LIST_OFFSET,
-                maps,
-            ),
-            in_memory_order_module_list: ListEntry::load(
-                addr + Self::IN_MEMORY_ORDER_MODULE_LIST_OFFSET,
-                maps,
-            ),
-            in_initialization_order_module_list: ListEntry::load(
-                addr + Self::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET,
-                maps,
-            ),
-            entry_in_progress: maps
-                .read_dword(addr + Self::ENTRY_IN_PROGRESS_OFFSET)
-                .unwrap_or(0),
-            shutdown_in_progress: maps
-                .read_dword(addr + Self::SHUTDOWN_IN_PROGRESS_OFFSET)
-                .unwrap_or(0),
-            shutdown_thread_id: maps
-                .read_dword(addr + Self::SHUTDOWN_THREAD_ID_OFFSET)
-                .unwrap_or(0),
-        }
-    }
-
-    pub fn save(&self, addr: u64, maps: &mut Maps) {
-        maps.write_dword(addr, self.length);
-        maps.write_dword(addr + Self::INITIALIZED_OFFSET, self.initializated);
-        maps.write_dword(addr + Self::SSHANDLE_OFFSET, self.sshandle);
-        self.in_load_order_module_list
-            .save(addr + Self::IN_LOAD_ORDER_MODULE_LIST_OFFSET, maps);
-        self.in_memory_order_module_list
-            .save(addr + Self::IN_MEMORY_ORDER_MODULE_LIST_OFFSET, maps);
-        self.in_initialization_order_module_list.save(
-            addr + Self::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET,
-            maps,
-        );
-        maps.write_dword(
-            addr + Self::ENTRY_IN_PROGRESS_OFFSET,
-            self.entry_in_progress,
-        );
-        maps.write_dword(
-            addr + Self::SHUTDOWN_IN_PROGRESS_OFFSET,
-            self.shutdown_in_progress,
-        );
-        maps.write_dword(
-            addr + Self::SHUTDOWN_THREAD_ID_OFFSET,
-            self.shutdown_thread_id,
-        );
-    }
-
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
+layout::fields! {
+    PebLdrData {
+        length: 0,
+        initializated: Self::INITIALIZED_OFFSET,
+        sshandle: Self::SSHANDLE_OFFSET,
+        in_load_order_module_list: Self::IN_LOAD_ORDER_MODULE_LIST_OFFSET,
+        in_memory_order_module_list: Self::IN_MEMORY_ORDER_MODULE_LIST_OFFSET,
+        in_initialization_order_module_list: Self::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET,
+        entry_in_progress: Self::ENTRY_IN_PROGRESS_OFFSET,
+        shutdown_in_progress: Self::SHUTDOWN_IN_PROGRESS_OFFSET,
+        shutdown_thread_id: Self::SHUTDOWN_THREAD_ID_OFFSET,
     }
 }

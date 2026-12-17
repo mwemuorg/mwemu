@@ -1,18 +1,22 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicI32, AtomicU64};
 
+use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::exception::types::ExceptionType;
+use crate::hooks::Hooks;
 use crate::maps::mem64::Permission;
+use crate::syscall::windows::syscall64;
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu32, emu64};
 
 #[test]
 // test hooks system basic functionality
 pub fn hooks_system() {
     helpers::setup();
 
-    let mut hooks = crate::hooks::Hooks::new();
+    let mut hooks = Hooks::new();
 
     // Test initial state - all hooks should be None
     assert!(hooks.hook_on_interrupt.is_none());
@@ -61,10 +65,8 @@ pub fn hooks_system() {
 }
 
 #[test]
-pub fn test_on_syscall() {
+fn on_syscall() {
     helpers::setup();
-
-    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
     let mut emu = emu64();
 
@@ -84,7 +86,7 @@ pub fn test_on_syscall() {
 
     // Drive the Windows x64 syscall gateway directly with an arbitrary number.
     emu.regs_mut().rax = 0x55;
-    crate::syscall::windows::syscall64::gateway(&mut emu);
+    syscall64::gateway(&mut emu);
 
     assert_eq!(call_counter.load(SeqCst), 1, "hook should fire once");
     assert_eq!(
@@ -100,7 +102,7 @@ pub fn test_on_syscall() {
 }
 
 #[test]
-pub fn test_on_syscall_proceeds() {
+fn on_syscall_proceeds() {
     helpers::setup();
 
     let mut emu = emu64();
@@ -112,18 +114,14 @@ pub fn test_on_syscall_proceeds() {
     // an NTSTATUS (failure for an arbitrary/unimplemented number).
     emu.hooks
         .on_syscall(move |_emu: &mut Emu, _nr: u64| -> bool {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter.fetch_add(1, SeqCst);
             true
         });
 
     emu.regs_mut().rax = 0x55;
-    crate::syscall::windows::syscall64::gateway(&mut emu);
+    syscall64::gateway(&mut emu);
 
-    assert_eq!(
-        call_counter.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "hook should fire once"
-    );
+    assert_eq!(call_counter.load(SeqCst), 1, "hook should fire once");
     let rax = emu.regs().rax;
     assert_ne!(
         rax, 0x55,
@@ -137,7 +135,7 @@ pub fn test_on_syscall_proceeds() {
 }
 
 #[test]
-pub fn test_on_interrupt() {
+fn on_interrupt() {
     helpers::setup();
 
     let mut emu = emu32();
@@ -152,7 +150,7 @@ pub fn test_on_interrupt() {
 
     emu.hooks
         .on_interrupt(move |emu: &mut Emu, ip: u64, int: u64| -> bool {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter.fetch_add(1, SeqCst);
             assert_eq!(ip, code_base);
             assert_eq!(int, 0x80);
             true
@@ -162,11 +160,11 @@ pub fn test_on_interrupt() {
     emu.step();
 
     // it should have been triggered once
-    assert_eq!(call_counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(call_counter.load(SeqCst), 1);
 }
 
 #[test]
-pub fn test_on_exception() {
+fn on_exception() {
     helpers::setup();
 
     let mut emu = emu32();
@@ -181,7 +179,7 @@ pub fn test_on_exception() {
 
     emu.hooks.on_exception(
         move |emu: &mut Emu, ip: u64, ex_type: ExceptionType| -> bool {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter.fetch_add(1, SeqCst);
             assert_eq!(ip, code_base);
             assert_eq!(ex_type, ExceptionType::Int3);
             true
@@ -192,11 +190,11 @@ pub fn test_on_exception() {
     emu.step();
 
     // it should have been triggered once
-    assert_eq!(call_counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(call_counter.load(SeqCst), 1);
 }
 
 #[test]
-pub fn test_on_memory_read() {
+fn on_memory_read() {
     helpers::setup();
 
     let mut emu = emu32();
@@ -222,7 +220,7 @@ pub fn test_on_memory_read() {
 
     emu.hooks
         .on_memory_read(move |emu: &mut Emu, ip: u64, addr: u64, sz: u32| {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter.fetch_add(1, SeqCst);
             assert_eq!(ip, code_base);
             assert_eq!(addr, data_base);
             assert_eq!(sz, 32); // size in bits
@@ -232,11 +230,11 @@ pub fn test_on_memory_read() {
     emu.step();
 
     // it should have been triggered once
-    assert_eq!(call_counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(call_counter.load(SeqCst), 1);
 }
 
 #[test]
-pub fn test_on_memory_write() {
+fn on_memory_write() {
     helpers::setup();
 
     let mut emu = emu32();
@@ -260,7 +258,7 @@ pub fn test_on_memory_write() {
 
     emu.hooks.on_memory_write(
         move |emu: &mut Emu, ip: u64, addr: u64, sz: u32, value: u128| -> u128 {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter.fetch_add(1, SeqCst);
             assert_eq!(ip, code_base);
             assert_eq!(addr, data_base);
             assert_eq!(sz, 32); // size in bits
@@ -273,11 +271,11 @@ pub fn test_on_memory_write() {
     emu.step();
 
     // it should have been triggered once
-    assert_eq!(call_counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(call_counter.load(SeqCst), 1);
 }
 
 #[test]
-pub fn test_pre_post_hooks() {
+fn pre_post_hooks() {
     helpers::setup();
 
     let mut emu = emu32();
@@ -292,12 +290,12 @@ pub fn test_pre_post_hooks() {
 
     emu.hooks.on_pre_instruction(
         move |emu: &mut Emu, ip: u64, ins: &DecodedInstruction, sz: usize| -> bool {
-            let ctr_value = counter.load(std::sync::atomic::Ordering::SeqCst);
+            let ctr_value = counter.load(SeqCst);
             if ctr_value == 1 {
                 println!("Refused to skip");
                 false
             } else {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                counter.fetch_add(1, SeqCst);
                 true
             }
         },
@@ -308,17 +306,17 @@ pub fn test_pre_post_hooks() {
     emu.step();
 
     // it should have been triggered once
-    assert_eq!(call_counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(call_counter.load(SeqCst), 1);
     assert_eq!(emu.regs().get_eax(), 1);
 
     // should refuse the skip
     emu.step();
-    assert_eq!(call_counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(call_counter.load(SeqCst), 1);
     assert_eq!(emu.regs().get_eax(), 1);
 }
 
 #[test]
-pub fn test_post_instruction_hook() {
+fn post_instruction_hook() {
     helpers::setup();
 
     let mut emu = emu32();
@@ -331,7 +329,7 @@ pub fn test_post_instruction_hook() {
 
     emu.hooks.on_post_instruction(
         move |emu: &mut Emu, ip: u64, ins: &DecodedInstruction, sz: usize, ok: bool| {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter.fetch_add(1, SeqCst);
             assert_eq!(ip, code_base);
             assert!(ok);
         },
@@ -341,19 +339,19 @@ pub fn test_post_instruction_hook() {
     emu.step();
 
     // it should have been triggered once
-    assert_eq!(call_counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(call_counter.load(SeqCst), 1);
 }
 
 #[cfg(feature = "asset-tests")]
 #[test]
-pub fn test_winapi_hook() {
+fn winapi_hook() {
     helpers::setup();
 
     let mut emu = emu64();
     emu.cfg.maps_folder = helpers::fixture_maps64();
 
     let sample = sample!("exe64win_msgbox.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
     emu.run(Some(emu.base + helpers::MSGBOX64_CALL_RVA))
         .expect("reach the sample's MessageBoxA call");
 

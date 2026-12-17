@@ -1,8 +1,9 @@
 //! Scalar floating-point arithmetic on S and D registers.
-use crate::emu::Emu;
+
 use yaxpeax_arm::armv8::a64::Instruction;
 
 use super::super::helpers::*;
+use crate::emu::Emu;
 
 #[derive(Clone, Copy)]
 pub enum FpBinary {

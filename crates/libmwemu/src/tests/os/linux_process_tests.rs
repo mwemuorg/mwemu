@@ -1,14 +1,20 @@
+use byteorder::{LE, WriteBytesExt};
+use goblin::elf::header::{ELFCLASS64, ELFDATA2LSB, ELFMAG, EM_X86_64, ET_EXEC};
+use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_LOAD};
+use itertools::iproduct;
+
 use super::linux_syscall::syscall;
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::maps::writes::WriteOrigin;
 use crate::syscall::linux::constants::errors::*;
 use crate::syscall::linux::constants::syscalls::*;
 use crate::syscall::linux::constants::system::*;
 use crate::syscall::linux::syscall32;
 use crate::tests::helpers::{self, roundtrip_snapshot};
+use crate::threading::process::exit_status;
 use crate::{emu_aarch64, emu32, emu64};
-use itertools::iproduct;
 
 #[test]
 fn refused_linux_fork_retries_after_raising_the_memory_limit() {
@@ -94,14 +100,6 @@ fn amd64_fork_resumes_the_parent_and_reaps_the_child_once() {
 
 #[test]
 fn i386_parent_reaps_child_that_execs_an_amd64_image() {
-    use crate::maps::writes::WriteOrigin;
-    use crate::threading::process::exit_status;
-    use byteorder::{LittleEndian as LE, WriteBytesExt};
-    use goblin::elf::{
-        header::{ELFCLASS64, ELFDATA2LSB, ELFMAG, EM_X86_64, ET_EXEC},
-        program_header::{PF_R, PF_W, PF_X, PT_LOAD},
-    };
-
     const CHILD_STATUS: u8 = 37;
     const CHILD_PATH: &str = "/bin/child64";
     const CHILD_BASE: u64 = 0x0040_0000;
@@ -610,9 +608,6 @@ fn shared_clone_resumes_the_child_and_exit_wakes_its_joiner() {
 
 #[test]
 fn shared_memory_clone_only_shares_descriptors_with_clone_files() {
-    use crate::syscall::linux::constants::errors::EBADF;
-    use crate::syscall::linux::constants::system::{CLONE_FILES, CLONE_VFORK};
-
     const DATA: u64 = 0x500000;
     const ALIAS: u64 = 32;
     let calls = [

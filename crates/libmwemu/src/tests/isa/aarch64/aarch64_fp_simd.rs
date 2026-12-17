@@ -1,7 +1,9 @@
 //! Scalar floating-point and SIMD element moves emitted by clang/gcc for
 //! ordinary `double`/`float` code. Encodings come from `clang -target arm64`.
+
 use super::{data_map, emu_with, step_ok};
 use crate::emu::Emu;
+use crate::maps::virtual_memory::PAGE_SIZE;
 
 #[test]
 fn structure_lane_transfer_preserves_other_lanes_and_updates_address() {
@@ -458,4 +460,41 @@ fn structure_transfer_interleaves_register_lanes_in_memory() {
     let regs = emu.regs_aarch64();
     assert_eq!(regs.v[2], regs.v[0]);
     assert_eq!(regs.v[3], regs.v[1]);
+}
+
+#[test]
+fn simd_pair_requires_both_values_before_writeback() {
+    // ldp q0, q1, [x2], #32
+    let mut emu = emu_with(&[0xacc1_0440]);
+    let base = data_map(&mut emu);
+    let last = base + PAGE_SIZE - size_of::<u128>() as u64;
+    let regs = emu.regs_aarch64_mut();
+    regs.x[2] = last;
+    regs.v[0] = 11;
+    regs.v[1] = 22;
+    assert!(!emu.step());
+    let regs = emu.regs_aarch64();
+    assert_eq!((regs.v[0], regs.v[1], regs.x[2]), (11, 22, last));
+
+    let mut emu = emu_with(&[0xacc1_0440]);
+    let base = data_map(&mut emu);
+    assert!(emu.maps.write_128bits_le(base, 42));
+    assert!(emu.maps.write_128bits_le(base + 16, 43));
+    emu.regs_aarch64_mut().x[2] = base;
+    step_ok(&mut emu);
+    let regs = emu.regs_aarch64();
+    assert_eq!((regs.v[0], regs.v[1], regs.x[2]), (42, 43, base + 32));
+}
+
+#[test]
+fn simd_load_requires_a_complete_operand_before_writeback() {
+    // ldr q0, [x2], #16
+    let mut emu = emu_with(&[0x3cc1_0440]);
+    let addr = data_map(&mut emu) + PAGE_SIZE - 8;
+    let regs = emu.regs_aarch64_mut();
+    regs.x[2] = addr;
+    regs.v[0] = 123;
+    assert!(!emu.step());
+    let regs = emu.regs_aarch64();
+    assert_eq!((regs.v[0], regs.x[2]), (123, addr));
 }

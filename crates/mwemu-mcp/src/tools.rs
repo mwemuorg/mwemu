@@ -4,11 +4,11 @@
 //! session lifecycle: open -> configure -> prepare -> emulate -> inspect ->
 //! close. Handlers operate on the single open `Emu` held by the `Server`.
 
-use serde_json::{Value, json};
-
 use libmwemu::maps::mem64::Permission;
 use libmwemu::{emu_aarch64, emu32, emu64};
+use serde_json::{Value, json};
 
+use crate::kernel_tools;
 use crate::server::Server;
 use crate::util::*;
 
@@ -64,7 +64,7 @@ fn parse_u128_arg(a: &Value, key: &str) -> Result<u128, String> {
                 s.parse::<u128>().map_err(|e| format!("'{key}': {e}"))
             }
         }
-        Some(v) if v.is_u64() => Ok(v.as_u64().unwrap() as u128),
+        Some(v) if let Some(value) = v.as_u64() => Ok(value as u128),
         _ => Err(format!(
             "missing '{key}' (pass a 128-bit value as a hex string)"
         )),
@@ -457,10 +457,8 @@ fn t_maps(s: &mut Server, a: &Value) -> Result<Value, String> {
     for (_base, idx) in e.maps.maps.iter() {
         if let Some(m) = e.maps.mem_slab.get(*idx) {
             let name = m.get_name();
-            if let Some(k) = keyword {
-                if !name.contains(k) {
-                    continue;
-                }
+            if keyword.is_some_and(|keyword| !name.contains(keyword)) {
+                continue;
             }
             let b = m.get_base();
             let sz = m.size() as u64;
@@ -848,9 +846,11 @@ fn sc_open() -> Value {
         &["arch"],
     )
 }
+
 fn sc_empty() -> Value {
     obj(json!({}), &[])
 }
+
 fn sc_config() -> Value {
     obj(
         json!({
@@ -872,6 +872,7 @@ fn sc_config() -> Value {
         &[],
     )
 }
+
 fn sc_load_code_bytes() -> Value {
     obj(
         json!({
@@ -881,12 +882,15 @@ fn sc_load_code_bytes() -> Value {
         &[],
     )
 }
+
 fn sc_load_binary() -> Value {
     obj(json!({ "path": { "type": "string" } }), &["path"])
 }
+
 fn sc_load_maps() -> Value {
     obj(json!({ "folder": { "type": "string" } }), &["folder"])
 }
+
 fn sc_set_winver() -> Value {
     obj(
         json!({
@@ -896,9 +900,11 @@ fn sc_set_winver() -> Value {
         &["winver"],
     )
 }
+
 fn sc_init_linux64() -> Value {
     obj(json!({ "dynamic": { "type": "boolean" } }), &[])
 }
+
 fn sc_alloc() -> Value {
     obj(
         json!({
@@ -910,9 +916,11 @@ fn sc_alloc() -> Value {
         &["name", "size"],
     )
 }
+
 fn sc_free() -> Value {
     obj(json!({ "name": { "type": "string" } }), &["name"])
 }
+
 fn sc_read_mem() -> Value {
     obj(
         json!({
@@ -922,6 +930,7 @@ fn sc_read_mem() -> Value {
         &["address", "size"],
     )
 }
+
 fn sc_read_string() -> Value {
     obj(
         json!({
@@ -931,6 +940,7 @@ fn sc_read_string() -> Value {
         &["address"],
     )
 }
+
 fn sc_write_mem() -> Value {
     obj(
         json!({
@@ -941,6 +951,7 @@ fn sc_write_mem() -> Value {
         &["address"],
     )
 }
+
 fn sc_write_string() -> Value {
     obj(
         json!({
@@ -951,6 +962,7 @@ fn sc_write_string() -> Value {
         &["address", "string"],
     )
 }
+
 fn sc_write_int() -> Value {
     obj(
         json!({
@@ -961,6 +973,7 @@ fn sc_write_int() -> Value {
         &["address", "value", "size"],
     )
 }
+
 fn sc_memset() -> Value {
     obj(
         json!({
@@ -971,6 +984,7 @@ fn sc_memset() -> Value {
         &["address", "byte", "size"],
     )
 }
+
 fn sc_search() -> Value {
     obj(
         json!({
@@ -981,42 +995,51 @@ fn sc_search() -> Value {
         &["pattern"],
     )
 }
+
 fn sc_maps() -> Value {
     obj(json!({ "keyword": { "type": "string" } }), &[])
 }
+
 fn sc_get_reg() -> Value {
     obj(json!({ "reg": { "type": "string" } }), &["reg"])
 }
+
 fn sc_set_reg() -> Value {
     obj(
         json!({ "reg": { "type": "string" }, "value": { "type": ["string","integer"] } }),
         &["reg", "value"],
     )
 }
+
 fn sc_get_xmm() -> Value {
     obj(json!({ "reg": { "type": "string" } }), &["reg"])
 }
+
 fn sc_set_xmm() -> Value {
     obj(
         json!({ "reg": { "type": "string" }, "value": { "type": "string", "description": "128-bit hex" } }),
         &["reg", "value"],
     )
 }
+
 fn sc_stack_push() -> Value {
     obj(
         json!({ "value": { "type": ["string","integer"] }, "size": { "type": "integer", "description": "4 or 8 bytes" } }),
         &["value"],
     )
 }
+
 fn sc_stack_pop() -> Value {
     obj(json!({ "size": { "type": "integer" } }), &[])
 }
+
 fn sc_step() -> Value {
     obj(
         json!({ "count": { "type": "integer", "description": "instructions to step (default 1)" } }),
         &[],
     )
 }
+
 fn sc_run() -> Value {
     obj(
         json!({
@@ -1026,12 +1049,14 @@ fn sc_run() -> Value {
         &[],
     )
 }
+
 fn sc_run_to() -> Value {
     obj(
         json!({ "position": { "type": ["string","integer"], "description": "instruction count to reach" } }),
         &["position"],
     )
 }
+
 fn sc_call() -> Value {
     obj(
         json!({
@@ -1042,12 +1067,14 @@ fn sc_call() -> Value {
         &["address"],
     )
 }
+
 fn sc_set_pc() -> Value {
     obj(
         json!({ "address": { "type": ["string","integer"] } }),
         &["address"],
     )
 }
+
 fn sc_disassemble() -> Value {
     obj(
         json!({
@@ -1057,21 +1084,25 @@ fn sc_disassemble() -> Value {
         &["address"],
     )
 }
+
 fn sc_api_addr() -> Value {
     obj(
         json!({ "address": { "type": ["string","integer"] } }),
         &["address"],
     )
 }
+
 fn sc_api_name() -> Value {
     obj(json!({ "name": { "type": "string" } }), &["name"])
 }
+
 fn sc_api_call_trace() -> Value {
     obj(
         json!({ "action": { "type": "string", "enum": ["get", "clear"], "description": "default 'get'" } }),
         &[],
     )
 }
+
 fn sc_bp() -> Value {
     obj(
         json!({
@@ -1330,104 +1361,104 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "mwemu_kernel_load_module",
         description: "Load a Linux kernel module (.ko) and link it against mwemu's emulated kernel: place its sections, apply its relocations, and resolve every imported kernel symbol to an interceptable stub. Returns the module name, base, sections, symbol count and any imports with no implementation. Open an x64 session first; nothing executes until mwemu_kernel_init. Disk-gated.",
-        schema: crate::kernel_tools::sc_load_module,
-        handler: crate::kernel_tools::t_load_module,
+        schema: kernel_tools::sc_load_module,
+        handler: kernel_tools::t_load_module,
     },
     ToolDef {
         name: "mwemu_kernel_init",
         description: "Run the loaded module's init function, as insmod would. Returns its result (0 = success) plus any memory-safety findings it produced.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_init,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_init,
     },
     ToolDef {
         name: "mwemu_kernel_exit",
         description: "Run the loaded module's cleanup function, as rmmod would. Returns any memory-safety findings it produced.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_exit,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_exit,
     },
     ToolDef {
         name: "mwemu_kernel_call",
         description: "Call one of the module's own functions by symbol name (or address) with the kernel calling convention — the way to drive an ioctl, a file operation or a work callback. Build argument structs with mwemu_alloc + mwemu_write_int first. Returns the value, and the findings this specific call caused. A driver that faults is reported, not raised.",
-        schema: crate::kernel_tools::sc_call,
-        handler: crate::kernel_tools::t_call,
+        schema: kernel_tools::sc_call,
+        handler: kernel_tools::t_call,
     },
     ToolDef {
         name: "mwemu_kernel_symbols",
         description: "List the symbols the loaded module defines (functions and objects, including static ones), optionally filtered by substring. Use it to find the handlers worth driving.",
-        schema: crate::kernel_tools::sc_symbols,
-        handler: crate::kernel_tools::t_symbols,
+        schema: kernel_tools::sc_symbols,
+        handler: kernel_tools::t_symbols,
     },
     ToolDef {
         name: "mwemu_kernel_findings",
         description: "All memory-safety findings so far: use-after-free (read, write, indirect call, poisoned-pointer dereference), double free, invalid free, slab out-of-bounds and leaks. Each finding carries the faulting instruction plus the object's allocation and free sites.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_findings,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_findings,
     },
     ToolDef {
         name: "mwemu_kernel_heap",
         description: "Dump the emulated slab/vmalloc ledger: every chunk with its size, cache, state (live or quarantined) and the call sites that allocated and freed it. Filter with state=live|freed.",
-        schema: crate::kernel_tools::sc_heap,
-        handler: crate::kernel_tools::t_heap,
+        schema: kernel_tools::sc_heap,
+        handler: kernel_tools::t_heap,
     },
     ToolDef {
         name: "mwemu_kernel_log",
         description: "The emulated dmesg: lines the driver emitted through printk/dev_*, plus any kernel API it called that mwemu does not implement.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_log,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_log,
     },
     ToolDef {
         name: "mwemu_kernel_run_deferred",
         description: "Run the callbacks the driver queued (work items, timers, RCU callbacks) instead of leaving them pending. Deferred frees are where many driver use-after-free bugs live, so draining is often what makes one fire.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_run_deferred,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_run_deferred,
     },
     ToolDef {
         name: "mwemu_kernel_leak_check",
         description: "Report every allocation still live as a leak. Call after mwemu_kernel_exit, when the module should have released everything.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_leak_check,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_leak_check,
     },
     ToolDef {
         name: "mwemu_kernel_driver",
         description: "Windows driver (.sys): what DriverEntry exposed — devices, symbolic links, the IRP_MJ_* dispatch table, DriverUnload, registered callbacks, unimplemented imports. Call after mwemu_kernel_init.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_driver,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_driver,
     },
     ToolDef {
         name: "mwemu_kernel_ioctl",
         description: "Windows driver (.sys): send IRP_MJ_DEVICE_CONTROL with a control code and input buffer to a device the driver created, as DeviceIoControl would. Returns the NTSTATUS, IoStatus, the output buffer, the privileged operations the request performed (rdmsr/wrmsr, in/out, MmMapIoSpace, PCI config, physical copies) and any memory-safety finding.",
-        schema: crate::kernel_tools::sc_ioctl,
-        handler: crate::kernel_tools::t_ioctl,
+        schema: kernel_tools::sc_ioctl,
+        handler: kernel_tools::t_ioctl,
     },
     ToolDef {
         name: "mwemu_kernel_send_irp",
         description: "Windows driver (.sys): send a bufferless IRP (create, close, cleanup, shutdown) to a device.",
-        schema: crate::kernel_tools::sc_send_irp,
-        handler: crate::kernel_tools::t_send_irp,
+        schema: kernel_tools::sc_send_irp,
+        handler: kernel_tools::t_send_irp,
     },
     ToolDef {
         name: "mwemu_kernel_scan_ioctls",
         description: "Windows driver (.sys): harvest the IOCTL control codes from the driver's own code (immediates and switch tables) and send each one with several input sizes, reporting per code the status, the privileged operations reached and the checks that rejected it. The BYOVD starting point.",
-        schema: crate::kernel_tools::sc_scan_ioctls,
-        handler: crate::kernel_tools::t_scan_ioctls,
+        schema: kernel_tools::sc_scan_ioctls,
+        handler: kernel_tools::t_scan_ioctls,
     },
     ToolDef {
         name: "mwemu_kernel_privops",
         description: "Every privileged operation the driver performed so far: MSR reads/writes, port I/O, physical-memory mappings and copies, PCI config access, with the faulting PC and step.",
-        schema: crate::kernel_tools::sc_empty,
-        handler: crate::kernel_tools::t_privops,
+        schema: kernel_tools::sc_empty,
+        handler: kernel_tools::t_privops,
     },
     ToolDef {
         name: "mwemu_kernel_preset",
         description: "Preset what the driver will read from an MSR, an I/O port or a device register / PCI config byte, so a capability probe or device-detection check passes.",
-        schema: crate::kernel_tools::sc_preset,
-        handler: crate::kernel_tools::t_preset,
+        schema: kernel_tools::sc_preset,
+        handler: kernel_tools::t_preset,
     },
     ToolDef {
         name: "mwemu_kernel_surface",
         description: "List the kernel API mwemu implements for drivers, grouped by subsystem. os = linux (default), windows (ntoskrnl/HAL/FltMgr/WdfLdr) or macos.",
-        schema: crate::kernel_tools::sc_surface,
-        handler: crate::kernel_tools::t_surface,
+        schema: kernel_tools::sc_surface,
+        handler: kernel_tools::t_surface,
     },
     ToolDef {
         name: "mwemu_bp",

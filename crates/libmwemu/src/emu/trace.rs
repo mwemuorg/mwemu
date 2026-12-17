@@ -1,14 +1,13 @@
-use crate::windows::constants::system::*;
-use std::fmt;
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io::Write as _;
+use std::{fmt, io};
 
-use crate::{
-    emu::{Emu, decoded_instruction::DecodedInstruction},
-    flags::Flags,
-    regs_aarch64::{FlagsNZCV, RegsAarch64},
-    regs64::Regs64,
-};
+use crate::emu::Emu;
+use crate::emu::decoded_instruction::DecodedInstruction;
+use crate::flags::Flags;
+use crate::regs_aarch64::{FlagsNZCV, RegsAarch64};
+use crate::regs64::Regs64;
+use crate::windows::constants::system::*;
 
 pub(super) struct InstructionTrace {
     position: u64,
@@ -385,8 +384,8 @@ impl Emu {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::arch::{Arch, OperatingSystem};
+    use crate::emu::Emu;
     use crate::maps::mem64::Permission;
     use crate::threading::context::ThreadContext;
     use std::error::Error;

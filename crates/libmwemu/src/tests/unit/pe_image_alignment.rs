@@ -853,9 +853,9 @@ fn main_image_placement_honors_aslr_relocations_and_address_conflicts() {
             emu.set_seed(seed);
             emu.cfg.code_base_addr = configured_base;
             if loader.is_64() {
-                peb64::init_peb(&mut emu);
+                peb64::init_peb(&mut emu).unwrap();
             } else {
-                peb32::init_peb(&mut emu);
+                peb32::init_peb(&mut emu).unwrap();
             }
             if occupied {
                 emu.maps
@@ -979,9 +979,9 @@ fn pe_dependencies_preserve_main_image_identity() {
     for (loader, emulate_winapi) in iproduct!([Loader::Pe32, Loader::Pe64], [false, true]) {
         let mut emu = loader.emu();
         if loader.is_64() {
-            peb64::init_peb(&mut emu);
+            peb64::init_peb(&mut emu).unwrap();
         } else {
-            peb32::init_peb(&mut emu);
+            peb32::init_peb(&mut emu).unwrap();
         }
         let raw = image(loader, PAGE, PAGE, 0x800, 0x200, PAGE);
         let path = env::temp_dir().join("mwemu_pe_main_identity.exe");
@@ -1077,9 +1077,9 @@ fn failed_library_load_does_not_register_a_module() {
         let mut emu = loader.emu();
         emu.cfg.maps_folder = directory.to_string_lossy().into_owned();
         if loader.is_64() {
-            peb64::init_peb(&mut emu);
+            peb64::init_peb(&mut emu).unwrap();
         } else {
-            peb32::init_peb(&mut emu);
+            peb32::init_peb(&mut emu).unwrap();
         }
         let count = emu.maps.maps.len();
         let base = if loader.is_64() {

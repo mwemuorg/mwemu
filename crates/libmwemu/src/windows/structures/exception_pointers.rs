@@ -1,24 +1,12 @@
-use crate::maps::Maps;
+use super::layout;
 
 #[derive(Debug)]
-pub struct ExceptionPointers {
-    exception_record: u32,
-    context_record: u32,
+#[repr(C)]
+pub(crate) struct ExceptionPointers<Pointer> {
+    pub exception_record: Pointer,
+    pub context_record: Pointer,
 }
 
-impl ExceptionPointers {
-    pub fn load(addr: u64, maps: &Maps) -> ExceptionPointers {
-        ExceptionPointers {
-            exception_record: maps.read_dword(addr).unwrap_or(0),
-            context_record: maps.read_dword(addr + 4).unwrap_or(0),
-        }
-    }
-
-    pub fn size() -> u64 {
-        8
-    }
-
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
-    }
+layout::fields! {
+    ExceptionPointers<Pointer> { exception_record, context_record }
 }
