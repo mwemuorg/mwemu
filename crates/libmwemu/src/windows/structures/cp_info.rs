@@ -27,14 +27,12 @@ impl CpInfo {
         let mut info = CpInfo::new();
         info.max_char_size = maps.read_dword(addr).unwrap_or(0);
 
-        // Read default char array
-        for i in 0..2 {
-            info.default_char[i] = maps.read_byte(addr + 4 + i as u64).unwrap_or(0);
+        for (i, byte) in info.default_char.iter_mut().enumerate() {
+            *byte = maps.read_byte(addr + 4 + i as u64).unwrap_or(0);
         }
 
-        // Read lead byte array
-        for i in 0..12 {
-            info.lead_byte[i] = maps.read_byte(addr + 6 + i as u64).unwrap_or(0);
+        for (i, byte) in info.lead_byte.iter_mut().enumerate() {
+            *byte = maps.read_byte(addr + 6 + i as u64).unwrap_or(0);
         }
 
         info

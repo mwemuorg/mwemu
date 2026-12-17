@@ -60,7 +60,7 @@ pub(crate) fn sid_string(sid: &[u8]) -> String {
     } else {
         format!("S-1-{authority}")
     };
-    for sub in sid[SID_HEADER_SIZE..].chunks_exact(4) {
+    for sub in sid[SID_HEADER_SIZE..].as_chunks::<4>().0 {
         let _ = write!(
             text,
             "-{}",

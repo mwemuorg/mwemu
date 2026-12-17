@@ -360,7 +360,13 @@ fn capture(emu: &Emu, reason: &str) -> (Value, Annotations) {
     let mut annotations = Annotations::default();
     annotations.flag("mwemu.stop.pc", pc, 1);
     annotations.flag("mwemu.stop.sp", sp, 1);
-    annotations.comment(pc, format!("{reason} (step {})", emu.pos));
+    // a live session has no stop reason worth a label, only its position
+    let stop = if reason.is_empty() {
+        format!("step {}", emu.pos)
+    } else {
+        format!("{reason} (step {})", emu.pos)
+    };
+    annotations.comment(pc, stop);
     if emu.maps.get_mem_by_addr(image_base).is_some() {
         annotations.flag("mwemu.image.base", image_base, 1);
     }
@@ -427,7 +433,7 @@ fn capture(emu: &Emu, reason: &str) -> (Value, Annotations) {
 }
 
 pub(super) fn write_live_annotations(emu: &Emu, out: impl Write) -> io::Result<()> {
-    let reason = automatic_reason(emu).unwrap_or_else(|| "Debugger stop".into());
+    let reason = automatic_reason(emu).unwrap_or_default();
     capture(emu, &reason).1.write(out)
 }
 

@@ -105,7 +105,7 @@ fn access_descriptor(emu: &mut Emu, address: u64, get: bool) -> Result<u64, u64>
                 flags: DESC_READ_ONLY | DESC_NOT_PRESENT,
             });
         let mut bytes = [0u8; 16];
-        for (output, value) in bytes.chunks_exact_mut(4).zip([
+        for (output, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
             entry,
             descriptor.base,
             descriptor.limit,

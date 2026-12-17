@@ -13,6 +13,7 @@ use crate::api::abi::unix::LinuxSyscall;
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::sandbox;
 use crate::syscall::linux::constants::errors::{
     EBADF, EFAULT, EINVAL, EISDIR, ENOENT, ENOTDIR, EOVERFLOW, EROFS, ESPIPE,
 };
@@ -104,7 +105,13 @@ fn resolve(emu: &Emu, dir: i32, ptr: u64, allow_empty: bool) -> Result<PathBuf, 
     }
     let path = Path::new(&name);
     let path = if path.is_absolute() || name.starts_with('/') || dir == AT_FDCWD {
-        PathBuf::from(path)
+        // When a rootfs jail is configured, translate absolute guest paths
+        // into the jail; without rootfs this falls back to the raw path.
+        if emu.cfg.rootfs.is_some() {
+            sandbox::translate_unix(&emu.cfg.rootfs, &name).map_err(|_| ENOENT)?
+        } else {
+            PathBuf::from(path)
+        }
     } else {
         let parent = Path::new(emu.linux_fds().host_path(dir as u32).ok_or(EBADF)?);
         if !parent.is_dir() {

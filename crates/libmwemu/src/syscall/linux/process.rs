@@ -75,8 +75,9 @@ impl ForkArgs {
             return Err(E2BIG);
         }
         let mut words = [0; 8];
-        for (word, bytes) in words.iter_mut().zip(base.chunks_exact(size_of::<u64>())) {
-            *word = u64::from_le_bytes(bytes.try_into().map_err(|_| EINVAL)?);
+        let (chunks, _) = base.as_chunks::<{ size_of::<u64>() }>();
+        for (word, bytes) in words.iter_mut().zip(chunks) {
+            *word = u64::from_le_bytes(*bytes);
         }
         let [
             flags,

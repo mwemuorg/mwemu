@@ -814,10 +814,13 @@ pub(crate) fn version_info(emu: &mut emu::Emu, api: &str) {
         }
         let build = build_number(emu);
         let mut info = [0; VERSION_HEADER + 2 * SERVICE_PACK_UNITS + EXTENDED_FIELDS];
-        for (field, value) in
-            info.chunks_exact_mut(4)
-                .zip([size as u32, 10, 0, build, VER_PLATFORM_WIN32_NT])
-        {
+        for (field, value) in info.as_chunks_mut::<4>().0.iter_mut().zip([
+            size as u32,
+            10,
+            0,
+            build,
+            VER_PLATFORM_WIN32_NT,
+        ]) {
             field.copy_from_slice(&value.to_le_bytes());
         }
         if size > basic {

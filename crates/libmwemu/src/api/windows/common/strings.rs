@@ -370,7 +370,9 @@ pub(crate) fn read_text_checked(emu: &Emu, address: u64, wide: bool) -> Option<S
     let bytes = string_bytes(emu, address, wide, None)?;
     if wide {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|word| u16::from_le_bytes([word[0], word[1]]))
             .collect();
         Some(String::from_utf16_lossy(&units))

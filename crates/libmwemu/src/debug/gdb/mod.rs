@@ -80,11 +80,16 @@ impl GdbServer {
     /// when the session ends, including on protocol errors.
     pub fn serve_connection(&self, emu: &mut Emu, stream: TcpStream) -> Result<(), GdbServerError> {
         let console_enabled = std::mem::replace(&mut emu.cfg.console_enabled, false);
+        let saved_verbose = std::mem::replace(&mut emu.cfg.verbose, 0);
+        let log_level = log::max_level();
+        log::set_max_level(log::LevelFilter::Error);
         let result = match self.arch {
             Arch::Aarch64 => run_aarch64(emu, stream),
             Arch::X86_64 => run_64bit(emu, stream),
             Arch::X86 => run_32bit(emu, stream),
         };
+        log::set_max_level(log_level);
+        emu.cfg.verbose = saved_verbose;
         emu.cfg.console_enabled = console_enabled;
         result
     }

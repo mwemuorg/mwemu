@@ -39,7 +39,9 @@ impl<'a> Node<'a> {
         }
         let mut units = block
             .get(VERSION_HEADER_BYTES..)?
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
         let mut key = Vec::new();
         loop {
@@ -91,7 +93,9 @@ impl<'a> Node<'a> {
     fn ansi_value(&self) -> Vec<u8> {
         let units = self
             .bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect::<Vec<_>>();
         Encoding::Ansi.encode(&units)

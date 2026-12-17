@@ -1,7 +1,7 @@
 use crate::windows::constants::memory::*;
 use crate::windows::constants::system::*;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::arch::Arch;
 use crate::debug::definitions::Definition;
@@ -119,6 +119,10 @@ pub struct Config {
     // --- Fault tolerance ---
     pub soft_exception_recovery: bool, // continue past unhandled memory faults instead of terminating
 
+    // --- Filesystem sandbox ---
+    #[serde(default)]
+    pub rootfs: Option<PathBuf>,
+
     // --- Testing ---
     pub test_mode: bool,
     pub emulate_winapi_once: bool,
@@ -205,6 +209,7 @@ impl Config {
             allow_empty_code_blocks: false,
             ssdt_use_ldr_initialize_thunk: false,
             soft_exception_recovery: false,
+            rootfs: None,
         }
     }
 
@@ -632,6 +637,13 @@ impl Config {
     /// Continue past unhandled memory faults instead of terminating.
     pub fn set_soft_exception_recovery(&mut self, enabled: bool) -> &mut Self {
         self.soft_exception_recovery = enabled;
+        self
+    }
+
+    /// Set the guest filesystem root (jail). Without this, file I/O syscalls
+    /// return "not found" and never touch the host filesystem.
+    pub fn set_rootfs(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.rootfs = Some(path.into());
         self
     }
 

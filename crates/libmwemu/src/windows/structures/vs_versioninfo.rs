@@ -75,9 +75,8 @@ impl VS_VERSIONINFO {
         emu.maps.write_word(offset, self.w_type);
         offset += 2;
 
-        // Write szKey
-        for i in 0..16 {
-            emu.maps.write_word(offset, self.sz_key[i]);
+        for &word in &self.sz_key {
+            emu.maps.write_word(offset, word);
             offset += 2;
         }
 

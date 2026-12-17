@@ -50,11 +50,18 @@ fn run(emu: &mut Emu, address: u64, command: &mut Command) -> io::Result<()> {
 
     let connection = accept_child(&listener, &mut child);
     drop(listener);
+    // radare2 owns the terminal while it runs: suppress all emulator output
+    let log_level = log::max_level();
+    let saved_verbose = emu.cfg.verbose;
+    log::set_max_level(log::LevelFilter::Error);
+    emu.cfg.verbose = 0;
     let result = connection.and_then(|stream| {
         GdbServer::new(port, emu.cfg.arch)
             .serve_connection(emu, stream)
             .map_err(io::Error::other)
     });
+    emu.cfg.verbose = saved_verbose;
+    log::set_max_level(log_level);
     if result.is_err() {
         // A failed connection must not leave a child waiting for a dead server.
         let _ = child.kill();

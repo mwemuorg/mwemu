@@ -67,11 +67,10 @@ pub fn read_regs_64(emu: &Emu) -> gdbstub_arch::x86::reg::X86_64CoreRegs {
     };
 
     // ST registers (FPU) - 80-bit extended precision, stored as [u8; 10]
-    for i in 0..8 {
+    for (i, st_slot) in gdb_regs.st.iter_mut().enumerate() {
         let st_val = fpu.st.peek(i).get();
-        // Convert u128 to [u8; 10] for 80-bit float
         let bytes = st_val.to_le_bytes();
-        gdb_regs.st[i] = [
+        *st_slot = [
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             bytes[8], bytes[9],
         ];
@@ -90,27 +89,13 @@ pub fn read_regs_64(emu: &Emu) -> gdbstub_arch::x86::reg::X86_64CoreRegs {
     };
 
     // XMM registers
-    for i in 0..16 {
-        let xmm_val = match i {
-            0 => regs.xmm0,
-            1 => regs.xmm1,
-            2 => regs.xmm2,
-            3 => regs.xmm3,
-            4 => regs.xmm4,
-            5 => regs.xmm5,
-            6 => regs.xmm6,
-            7 => regs.xmm7,
-            8 => regs.xmm8,
-            9 => regs.xmm9,
-            10 => regs.xmm10,
-            11 => regs.xmm11,
-            12 => regs.xmm12,
-            13 => regs.xmm13,
-            14 => regs.xmm14,
-            15 => regs.xmm15,
-            _ => 0,
-        };
-        gdb_regs.xmm[i] = xmm_val;
+    let xmm_vals = [
+        regs.xmm0, regs.xmm1, regs.xmm2, regs.xmm3, regs.xmm4, regs.xmm5, regs.xmm6, regs.xmm7,
+        regs.xmm8, regs.xmm9, regs.xmm10, regs.xmm11, regs.xmm12, regs.xmm13, regs.xmm14,
+        regs.xmm15,
+    ];
+    for (slot, &val) in gdb_regs.xmm.iter_mut().zip(&xmm_vals) {
+        *slot = val;
     }
 
     // MXCSR register
@@ -176,10 +161,9 @@ pub fn write_regs_64(emu: &mut Emu, gdb_regs: &gdbstub_arch::x86::reg::X86_64Cor
     fpu.mxcsr = gdb_regs.mxcsr;
 
     // ST registers
-    for i in 0..8 {
-        let bytes = gdb_regs.st[i];
+    for (i, bytes) in gdb_regs.st.iter().enumerate() {
         let mut val_bytes = [0u8; 16];
-        val_bytes[..10].copy_from_slice(&bytes);
+        val_bytes[..10].copy_from_slice(bytes);
         let val = u128::from_le_bytes(val_bytes);
         fpu.set_st_u80(i, val);
     }
@@ -221,10 +205,10 @@ pub fn read_regs_32(emu: &Emu) -> X86CoreRegs {
     };
 
     // ST registers (FPU)
-    for i in 0..8 {
+    for (i, st_slot) in gdb_regs.st.iter_mut().enumerate() {
         let st_val = fpu.st.peek(i).get();
         let bytes = st_val.to_le_bytes();
-        gdb_regs.st[i] = [
+        *st_slot = [
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             bytes[8], bytes[9],
         ];
@@ -243,19 +227,11 @@ pub fn read_regs_32(emu: &Emu) -> X86CoreRegs {
     };
 
     // XMM registers (only 8 for 32-bit)
-    for i in 0..8 {
-        let xmm_val = match i {
-            0 => regs.xmm0,
-            1 => regs.xmm1,
-            2 => regs.xmm2,
-            3 => regs.xmm3,
-            4 => regs.xmm4,
-            5 => regs.xmm5,
-            6 => regs.xmm6,
-            7 => regs.xmm7,
-            _ => 0,
-        };
-        gdb_regs.xmm[i] = xmm_val;
+    let xmm_vals = [
+        regs.xmm0, regs.xmm1, regs.xmm2, regs.xmm3, regs.xmm4, regs.xmm5, regs.xmm6, regs.xmm7,
+    ];
+    for (slot, &val) in gdb_regs.xmm.iter_mut().zip(&xmm_vals) {
+        *slot = val;
     }
 
     // MXCSR register
@@ -305,10 +281,9 @@ pub fn write_regs_32(emu: &mut Emu, gdb_regs: &X86CoreRegs) {
     fpu.mxcsr = gdb_regs.mxcsr;
 
     // ST registers
-    for i in 0..8 {
-        let bytes = gdb_regs.st[i];
+    for (i, bytes) in gdb_regs.st.iter().enumerate() {
         let mut val_bytes = [0u8; 16];
-        val_bytes[..10].copy_from_slice(&bytes);
+        val_bytes[..10].copy_from_slice(bytes);
         let val = u128::from_le_bytes(val_bytes);
         fpu.set_st_u80(i, val);
     }

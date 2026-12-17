@@ -149,8 +149,8 @@ fn build_arm64_context(regs: &RegsAarch64) -> io::Result<Vec<u8>> {
     output.write_u32::<LittleEndian>(regs.nzcv.as_u64() as u32)?;
 
     // iregs[31] (x0-x28, fp=x29, lr=x30)
-    for i in 0..31 {
-        output.write_u64::<LittleEndian>(regs.x[i])?;
+    for &val in &regs.x[..31] {
+        output.write_u64::<LittleEndian>(val)?;
     }
 
     // sp (u64)
@@ -160,8 +160,8 @@ fn build_arm64_context(regs: &RegsAarch64) -> io::Result<Vec<u8>> {
     output.write_u64::<LittleEndian>(regs.pc)?;
 
     // float_regs[32] (V0-V31 as u128)
-    for i in 0..32 {
-        write_u128(&mut output, regs.v[i])?;
+    for &val in &regs.v {
+        write_u128(&mut output, val)?;
     }
 
     // fpcr (u32)

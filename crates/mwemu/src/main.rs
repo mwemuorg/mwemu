@@ -275,6 +275,7 @@ fn cli() -> App<'static, 'static> {
                 .takes_value(false),
         )
         .arg(clap_arg!("memory_guard", "", "memory-guard", "enable heap memory-safety analysis: detects use-after-free, double-free, heap overflow and leaks"))
+        .arg(clap_arg!("rootfs", "", "rootfs", "jail all guest filesystem access under this host directory; without it every file I/O syscall returns ENOENT", "PATH"))
         .arg(clap_arg!("gdb", "g", "gdb", "enable GDB remote debugging server"))
         .arg(clap_arg!("gdb_port", "P", "gdb-port", "set GDB server port (default: 9001)", "PORT"))
         .arg(clap_arg!("gdb_wait", "W", "gdb-wait", "wait for GDB connection before starting"))
@@ -667,6 +668,10 @@ fn main() -> process::ExitCode {
 
     if matches.is_present("memory_guard") {
         emu.cfg.memory_guard = true;
+    }
+
+    if let Some(rootfs) = matches.value_of("rootfs") {
+        emu.cfg.set_rootfs(rootfs);
     }
 
     // endpoint

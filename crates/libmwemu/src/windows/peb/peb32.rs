@@ -252,10 +252,7 @@ impl Flink {
     }
 
     pub fn has_module(&self) -> bool {
-        if self.mod_base == 0 || self.flink_addr == 0 {
-            return false;
-        }
-        true
+        !(self.mod_base == 0 || self.flink_addr == 0)
     }
 
     pub fn get_pe_hdr(&mut self, emu: &mut emu::Emu) {

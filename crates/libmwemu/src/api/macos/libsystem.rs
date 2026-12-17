@@ -1870,15 +1870,17 @@ fn api_fts_open(emu: &mut Emu) {
         emu.colors.nc
     );
 
-    // Read the real host filesystem and collect entries
     let mut entries: Vec<FtsEntry> = Vec::new();
     for path in &paths {
-        let p = std::path::Path::new(path);
-        if let Ok(meta) = p.symlink_metadata() {
+        let host = match crate::sandbox::translate_unix(&emu.cfg.rootfs, path) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if let Ok(meta) = host.symlink_metadata() {
             entries.push(FtsEntry::from_metadata(path.clone(), &meta, true));
         }
-        if p.is_dir()
-            && let Ok(rd) = std::fs::read_dir(p)
+        if host.is_dir()
+            && let Ok(rd) = std::fs::read_dir(&host)
         {
             for de in rd.flatten() {
                 let name = de.file_name().to_string_lossy().to_string();
@@ -2203,12 +2205,15 @@ fn api_stat(emu: &mut Emu) {
         buf,
         emu.colors.nc
     );
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            let st = StatData::from_metadata(&meta);
-            write_stat_at(emu, buf, &st);
-            call.set_return(emu, 0);
-        }
+    match crate::sandbox::translate_unix(&emu.cfg.rootfs, &path) {
+        Ok(host) => match std::fs::metadata(&host) {
+            Ok(meta) => {
+                let st = StatData::from_metadata(&meta);
+                write_stat_at(emu, buf, &st);
+                call.set_return(emu, 0);
+            }
+            Err(_) => call.set_return(emu, -1i64 as u64),
+        },
         Err(_) => call.set_return(emu, -1i64 as u64),
     }
 }
@@ -2226,12 +2231,15 @@ fn api_lstat(emu: &mut Emu) {
         buf,
         emu.colors.nc
     );
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) => {
-            let st = StatData::from_metadata(&meta);
-            write_stat_at(emu, buf, &st);
-            call.set_return(emu, 0);
-        }
+    match crate::sandbox::translate_unix(&emu.cfg.rootfs, &path) {
+        Ok(host) => match std::fs::symlink_metadata(&host) {
+            Ok(meta) => {
+                let st = StatData::from_metadata(&meta);
+                write_stat_at(emu, buf, &st);
+                call.set_return(emu, 0);
+            }
+            Err(_) => call.set_return(emu, -1i64 as u64),
+        },
         Err(_) => call.set_return(emu, -1i64 as u64),
     }
 }

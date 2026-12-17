@@ -652,7 +652,9 @@ pub(crate) fn load_string(emu: &mut Emu, library: &str, api: &str) {
                 let raw =
                     read_guest_bytes(emu, at, (n * 2) as usize).ok_or(ERROR_BAD_EXE_FORMAT)?;
                 let units: Vec<_> = raw
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| u16::from_le_bytes([b[0], b[1]]))
                     .collect();
                 let out = encoding.terminated(&units);

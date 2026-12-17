@@ -708,7 +708,7 @@ fn query_thread(
         ]) {
             slot.copy_from_slice(&value.to_le_bytes()[..width]);
         }
-        for priority in data[5 * width..].chunks_exact_mut(size_of::<i32>()) {
+        for priority in data[5 * width..].as_chunks_mut::<{ size_of::<i32>() }>().0 {
             priority.copy_from_slice(&(BASE_PRIORITY_NORMAL as i32).to_le_bytes());
         }
     } else if let Some(start) = thread.windows_start_address {

@@ -282,7 +282,9 @@ pub(crate) fn char_case(emu: &mut Emu, api: &str) {
             let bytes = read_guest_bytes(emu, ptr, len)?;
             if wide {
                 bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                     .collect()
             } else {
@@ -329,7 +331,9 @@ fn wide_slice(emu: &Emu, ptr: u64, length: i32) -> Result<Vec<u16>, u64> {
     }
     let raw = read_guest_bytes(emu, ptr, bytes).ok_or(ERROR_NOACCESS)?;
     Ok(raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect())
 }

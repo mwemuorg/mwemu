@@ -93,7 +93,8 @@ fn uname(emu: &mut Emu, call: LinuxSyscall) {
         }
     };
     let mut data = [0; FIELD_SIZE * 6];
-    for (field, slot) in fields.iter().zip(data.chunks_exact_mut(FIELD_SIZE)) {
+    let (slots, _) = data.as_chunks_mut::<FIELD_SIZE>();
+    for (field, slot) in fields.iter().zip(slots) {
         slot[..field.len()].copy_from_slice(field.as_bytes());
     }
     let ok = address != 0

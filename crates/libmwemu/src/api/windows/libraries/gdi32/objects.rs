@@ -606,7 +606,9 @@ fn create_font(emu: &mut Emu, api: &str, wide: bool, indirect: bool) {
                 let face = &bytes[LOGFONT_HEADER..];
                 let face = if wide {
                     let units: Vec<_> = face
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                         .take_while(|&c| c != 0)
                         .collect();
@@ -626,7 +628,12 @@ fn create_font(emu: &mut Emu, api: &str, wide: bool, indirect: bool) {
         };
         face.map(|face| {
             let mut header = [0; LOGFONT_HEADER];
-            for (destination, field) in header[..20].chunks_exact_mut(4).zip(&fields[..5]) {
+            for (destination, field) in header[..20]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&fields[..5])
+            {
                 destination.copy_from_slice(&(*field as u32).to_le_bytes());
             }
             for (destination, field) in header[20..].iter_mut().zip(&fields[5..13]) {

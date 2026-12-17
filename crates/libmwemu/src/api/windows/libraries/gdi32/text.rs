@@ -47,13 +47,13 @@ fn metrics(emu: &mut Emu, api: &str, wide: bool) {
         96,
         96,
     ];
-    for (dest, value) in data.chunks_exact_mut(4).zip(fields) {
+    for (dest, value) in data.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
         dest.copy_from_slice(&value.to_le_bytes());
     }
     let characters = [0x20u16, 0xff, b'?' as u16, 0x20];
     let at = fields.len() * 4;
     if wide {
-        for (dest, c) in data[at..].chunks_exact_mut(2).zip(characters) {
+        for (dest, c) in data[at..].as_chunks_mut::<2>().0.iter_mut().zip(characters) {
             dest.copy_from_slice(&c.to_le_bytes());
         }
     } else {

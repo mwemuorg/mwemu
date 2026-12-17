@@ -89,7 +89,7 @@ fn save(emu: &mut Emu, addr: u64, mask: u64, count: usize, wide: bool) -> bool {
         let mut env = x87_env(emu.fpu(), wide);
         let mut registers = [0; X87_REGISTERS * SLOT];
         let stack = &emu.fpu().st;
-        for (i, slot) in registers.chunks_exact_mut(SLOT).enumerate() {
+        for (i, slot) in registers.as_chunks_mut::<SLOT>().0.iter_mut().enumerate() {
             let raw = stack.peek(stack.physical_index(i)).get().to_le_bytes();
             slot[..X87_REGISTER_BYTES].copy_from_slice(&raw[..X87_REGISTER_BYTES]);
         }
@@ -110,7 +110,12 @@ fn save(emu: &mut Emu, addr: u64, mask: u64, count: usize, wide: bool) -> bool {
             continue;
         }
         let mut bytes = [0; VECTOR_BYTES];
-        for (i, slot) in bytes[..count * SLOT].chunks_exact_mut(SLOT).enumerate() {
+        for (i, slot) in bytes[..count * SLOT]
+            .as_chunks_mut::<SLOT>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let value = if feature == XSAVE_SSE {
                 emu.regs().get_xmm_reg(Register::XMM0 + i as u32)
             } else {

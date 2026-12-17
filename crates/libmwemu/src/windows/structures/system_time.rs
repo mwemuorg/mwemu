@@ -67,7 +67,12 @@ impl SystemTime {
             self.millis,
         ];
         let mut bytes = [0; SYSTEMTIME_BYTES];
-        for (output, value) in bytes.chunks_exact_mut(size_of::<u16>()).zip(fields) {
+        for (output, value) in bytes
+            .as_chunks_mut::<{ size_of::<u16>() }>()
+            .0
+            .iter_mut()
+            .zip(fields)
+        {
             output.copy_from_slice(&value.to_le_bytes());
         }
         bytes

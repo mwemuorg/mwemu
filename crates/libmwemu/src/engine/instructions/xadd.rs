@@ -57,8 +57,5 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_ste
     let same_reg = ins.op0_kind() == iced_x86::OpKind::Register
         && ins.op1_kind() == iced_x86::OpKind::Register
         && ins.op0_register() == ins.op1_register();
-    if !same_reg && !emu.set_operand_value(ins, 1, value0) {
-        return false;
-    }
-    true
+    !(!same_reg && !emu.set_operand_value(ins, 1, value0))
 }

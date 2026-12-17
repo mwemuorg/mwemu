@@ -52,7 +52,9 @@ fn utc_information() -> Vec<u8> {
     for _ in 0..2 {
         let mut name = [0; TIME_ZONE_NAME_UNITS * size_of::<u16>()];
         for (word, code_unit) in name
-            .chunks_exact_mut(size_of::<u16>())
+            .as_chunks_mut::<{ size_of::<u16>() }>()
+            .0
+            .iter_mut()
             .zip("UTC".encode_utf16())
         {
             word.copy_from_slice(&code_unit.to_le_bytes());
