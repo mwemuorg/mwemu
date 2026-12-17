@@ -52,18 +52,18 @@ pub(crate) fn current_tid(emu: &Emu) -> u64 {
 }
 
 fn getpid(emu: &mut Emu, call: LinuxSyscall) {
-    log::trace!("linux getpid pid={}", emu.processes.pid);
+    log_red!(emu, "linux getpid pid={}", emu.processes.pid);
     call.set_return(emu, emu.processes.pid);
 }
 
 fn getppid(emu: &mut Emu, call: LinuxSyscall) {
-    log::trace!("linux getppid ppid={}", emu.processes.ppid);
+    log_red!(emu, "linux getppid ppid={}", emu.processes.ppid);
     call.set_return(emu, emu.processes.ppid);
 }
 
 fn gettid(emu: &mut Emu, call: LinuxSyscall) {
     let tid = current_tid(emu);
-    log::trace!("linux gettid tid={tid}");
+    log_red!(emu, "linux gettid tid={tid}");
     call.set_return(emu, tid);
 }
 
@@ -71,7 +71,7 @@ fn set_tid_address(emu: &mut Emu, call: LinuxSyscall) {
     let address = call.args(emu)[0];
     let tid = current_tid(emu);
     emu.threads[emu.current_thread_id].clear_child_tid = address;
-    log::trace!("linux set_tid_address address={address:#x} tid={tid}");
+    log_red!(emu, "linux set_tid_address address={address:#x} tid={tid}");
     call.set_return(emu, tid);
 }
 
@@ -100,7 +100,7 @@ fn uname(emu: &mut Emu, call: LinuxSyscall) {
     let ok = address != 0
         && emu.maps.validate_write_range(address, data.len() as u64)
         && emu.maps.write_bytes(address, &data);
-    log::trace!("linux uname address={address:#x}");
+    log_red!(emu, "linux uname address={address:#x}");
     call.set_return(emu, if ok { 0 } else { EFAULT });
 }
 
@@ -119,7 +119,7 @@ fn getrandom(emu: &mut Emu, call: LinuxSyscall) {
         } else {
             EFAULT
         };
-    log::trace!("Linux getrandom({address:#x}, {size}, {flags:#x})");
+    log_red!(emu, "linux getrandom({address:#x}, {size}, {flags:#x})");
     call.set_return(emu, result);
 }
 

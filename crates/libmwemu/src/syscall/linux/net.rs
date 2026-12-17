@@ -95,7 +95,7 @@ fn socket_op(
 ) -> Result<u64, u64> {
     let [first, second, third, _, ..] = args;
     if operation == SYS_SOCKET {
-        log::trace!("linux socket domain={first} type={second} protocol={third}");
+        log_red!(emu, "linux socket domain={first} type={second} protocol={third}");
         return Ok(emu.linux_fds_mut().open_socket(second as u32));
     }
     if operation == SYS_SOCKETPAIR {
@@ -114,7 +114,7 @@ fn socket_op(
             } else {
                 "connect"
             };
-            log::trace!("linux {name} fd={fd} sockaddr={address:02x?}");
+            log_red!(emu, "linux {name} fd={fd} sockaddr={address:02x?}");
             let Some(Resource::Socket { local, peer }) = emu.linux_fds_mut().resource_mut(fd)
             else {
                 return Err(ENOTSOCK);

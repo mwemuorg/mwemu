@@ -160,7 +160,8 @@ pub(super) fn futex(emu: &mut Emu, call: LinuxSyscall) {
             _ => ENOSYS,
         }
     };
-    log::trace!(
+    log_red!(
+        emu,
         "linux futex address={address:#x} operation={operation:#x} value={value} result={}",
         result as i64
     );

@@ -40,7 +40,8 @@ pub(super) fn eventfd(emu: &mut Emu, call: LinuxSyscall, has_flags: bool) {
         emu.linux_fds_mut()
             .allocate(event, flags & !EFD_SEMAPHORE | O_RDWR as u32)
     };
-    log::trace!(
+    log_red!(
+        emu,
         "syscall eventfd(initial:{initial} flags:{flags:#x}) ={}",
         result as i64
     );
@@ -71,7 +72,8 @@ pub(super) fn pipe(emu: &mut Emu, call: LinuxSyscall, has_flags: bool) {
             EFAULT
         }
     };
-    log::trace!(
+    log_red!(
+        emu,
         "syscall pipe(output:{output:#x} flags:{flags:#x}) ={}",
         result as i64
     );
@@ -81,7 +83,7 @@ pub(super) fn pipe(emu: &mut Emu, call: LinuxSyscall, has_flags: bool) {
 pub(super) fn close(emu: &mut Emu, call: LinuxSyscall) {
     let [fd, ..] = call.args(emu);
     let result = close_fd(emu, fd as u32);
-    log::trace!("syscall close(fd:{fd}) ={}", result as i64);
+    log_red!(emu, "syscall close(fd:{fd}) ={}", result as i64);
     call.set_return(emu, result);
 }
 
@@ -149,7 +151,8 @@ fn read_object(emu: &mut Emu, arch: Arch, fd: u32, address: u64, count: u64) -> 
 pub(super) fn read(emu: &mut Emu, call: LinuxSyscall) {
     let [fd, buffer, count, ..] = call.args(emu);
     let result = read_fd(emu, call.arch, fd as u32, buffer, count);
-    log::trace!(
+    log_red!(
+        emu,
         "syscall read(fd:{fd} buf:{buffer:#x} count:{count}) ={}",
         result as i64
     );
@@ -339,7 +342,8 @@ pub(super) fn write(emu: &mut Emu, call: LinuxSyscall) {
     let [fd, buffer, count, ..] = call.args(emu);
     let result = write_buffers(emu, call.arch, fd as u32, &[(buffer, count)], emit)
         .unwrap_or_else(|error| error);
-    log::trace!(
+    log_red!(
+        emu,
         "syscall write(fd:{fd} buf:{buffer:#x} count:{count}) ={}",
         result as i64
     );
@@ -430,7 +434,8 @@ pub(super) fn writev(emu: &mut Emu, call: LinuxSyscall) {
             }
         })
         .unwrap_or_else(|error| error);
-    log::trace!(
+    log_red!(
+        emu,
         "syscall writev(fd:{fd} iov:{address:#x} count:{count}) ={}",
         result as i64
     );
@@ -445,7 +450,8 @@ pub(super) fn ioctl(emu: &mut Emu, call: LinuxSyscall) {
     } else {
         EBADF
     };
-    log::trace!(
+    log_red!(
+        emu,
         "linux ioctl fd={fd} request={request:#x} result={}",
         result as i64
     );
@@ -485,7 +491,8 @@ pub(super) fn lseek(emu: &mut Emu, call: LinuxSyscall) {
         Some(_) => ESPIPE,
         None => EBADF,
     };
-    log::trace!(
+    log_red!(
+        emu,
         "linux lseek fd={fd} offset={offset} whence={whence} result={}",
         result as i64
     );
@@ -499,6 +506,6 @@ pub(super) fn fcntl(emu: &mut Emu, call: LinuxSyscall) {
         .linux_fds_mut()
         .fcntl(fd, command as u32, argument)
         .unwrap_or_else(|e| e);
-    log::trace!("syscall fcntl(fd:{fd} cmd:{command}) ={}", result as i64);
+    log_red!(emu, "syscall fcntl(fd:{fd} cmd:{command}) ={}", result as i64);
     call.set_return(emu, result);
 }

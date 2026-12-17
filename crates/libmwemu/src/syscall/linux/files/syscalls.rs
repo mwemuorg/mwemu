@@ -457,7 +457,7 @@ fn handle(
                 (a as i32, b, c, d)
             };
             let path = fs.path(dir, &text(emu, path)?)?;
-            log::trace!("guest open path={path:?} flags={flags:#x}");
+            log_red!(emu, "guest open path={path:?} flags={flags:#x}");
             if path == "/proc/self/maps" {
                 return fs.proc_snapshot(path, proc_maps(emu, fs), flags as u32);
             }
@@ -547,7 +547,8 @@ fn handle(
                 return Err(EINVAL);
             }
             let path = text(emu, path)?;
-            log::trace!(
+            log_red!(
+                emu,
                 "linux guest {op:?} pid={} dirfd={dir} path={path:?}",
                 fs.pid
             );
@@ -638,7 +639,8 @@ fn handle(
                 (a as i32, b, c)
             };
             let path = text(emu, path)?;
-            log::trace!(
+            log_red!(
+                emu,
                 "linux guest {op:?} pid={} dirfd={dir} path={path:?} mode={mode:#o}",
                 fs.pid
             );
@@ -663,7 +665,8 @@ fn handle(
                 return Err(EINVAL);
             }
             let path = text(emu, ptr)?;
-            log::trace!(
+            log_red!(
+                emu,
                 "linux guest {op:?} pid={} dirfd={dir} path={path:?} flags={flags:#x}",
                 fs.pid
             );
@@ -768,10 +771,16 @@ fn fallback(emu: &mut Emu, call: LinuxSyscall, op: Op, args: [u64; 6]) -> bool {
             };
             call.set_return(emu, errno);
         }
-        Op::Exec if thread::vfork_parent(emu).is_some() => {
-            // Without a guest filesystem there is no replacement image to run.
-            log::info!("linux vfork execve path={:?}", text(emu, a));
-            thread::retire_current_thread(emu, 0);
+        Op::Exec | Op::ExecAt => {
+            let path = text(emu, a).unwrap_or_default();
+            let argv = exec_args(emu, call.arch, b).unwrap_or_default();
+            log_red!(emu, "linux execve path={path:?} argv={argv:?}");
+            if thread::vfork_parent(emu).is_some() {
+                thread::retire_current_thread(emu, 0);
+            } else {
+                call.set_return(emu, 0);
+                emu.stop();
+            }
         }
         _ => return false,
     }
@@ -898,6 +907,6 @@ fn emulate(emu: &mut Emu, arch: Arch, op: Op, args: [u64; 6]) -> Option<u64> {
     fs.sync_mappings(&emu.maps);
     emu.linux_files = Some(fs);
 
-    log::trace!("linux guest files {op:?} => {}", result as i64);
+    log_red!(emu, "linux guest files {op:?} => {}", result as i64);
     Some(result)
 }

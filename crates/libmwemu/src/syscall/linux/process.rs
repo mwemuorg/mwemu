@@ -279,7 +279,8 @@ fn spawn_thread(emu: &mut Emu, call: LinuxSyscall, args: ForkArgs, tls32: Option
         emu.current_thread_mut().blocked_on_cs = Some(VFORK_WAIT_KEY | tid);
     }
     emu.cfg.enable_threading = true;
-    log::trace!(
+    log_red!(
+        emu,
         "linux clone flags={:#x} stack={:#x} tid={tid}",
         args.flags,
         args.stack
@@ -333,7 +334,7 @@ pub(super) fn prlimit64(emu: &mut Emu, call: LinuxSyscall) {
 
 pub(super) fn exit(emu: &mut Emu, call: LinuxSyscall) {
     let [code, ..] = call.args(emu);
-    log::trace!("linux exit status={code}");
+    log_red!(emu, "linux exit status={code}");
     let clear = emu.threads[emu.current_thread_id].clear_child_tid;
     if clear != 0 {
         emu.maps.write_dword(clear, 0);
@@ -445,7 +446,7 @@ pub(super) fn wait_child(emu: &mut Emu, call: LinuxSyscall, kind: Wait) {
             emu.maps
                 .write_bytes(usage, &[0; RUSAGE64_SIZE][..usage_size]);
         }
-        log::trace!("linux wait pid={pid} status={status:#x}");
+        log_red!(emu, "linux wait pid={pid} status={status:#x}");
         if waitid { 0 } else { pid }
     } else if let Some(index) = emu.processes.sleeping_child(pid) {
         if options & WNOHANG == 0 {

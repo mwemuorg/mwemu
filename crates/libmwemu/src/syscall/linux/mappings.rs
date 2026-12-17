@@ -63,7 +63,8 @@ pub(super) fn old_mmap(emu: &mut Emu, call: LinuxSyscall) {
 fn finish_mmap(emu: &mut Emu, call: LinuxSyscall, args: [u64; 6]) {
     let value = map(emu, call.arch, args).unwrap_or_else(|errno| errno);
     let [addr, len, prot, flags, fd, offset] = args;
-    log::trace!(
+    log_red!(
+        emu,
         "mmap(addr={addr:#x} len={len:#x} prot={prot:#x} flags={flags:#x} fd={} offset={offset:#x}) = {value:#x}",
         fd as i32
     );
@@ -329,7 +330,8 @@ fn move_program_break(emu: &mut Emu, requested: u64, start: u64, limit: u64) -> 
             }
         }
     }
-    log::trace!(
+    log_red!(
+        emu,
         "brk({requested:#x}) = {:#x}",
         emu.processes.linux.program_break
     );

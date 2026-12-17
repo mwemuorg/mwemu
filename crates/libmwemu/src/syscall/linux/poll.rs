@@ -45,7 +45,8 @@ fn create(emu: &mut Emu, call: LinuxSyscall, has_flags: bool) {
         emu.linux_fds_mut()
             .allocate(Resource::Epoll, flags | O_RDWR as u32)
     };
-    log::trace!(
+    log_red!(
+        emu,
         "linux epoll_create flags={flags:#x} result={}",
         result as i64
     );
@@ -68,7 +69,8 @@ fn control(emu: &mut Emu, call: LinuxSyscall) {
         Ok(()) if emu.linux_fds().same_description(epfd as u32, fd as u32) => EINVAL,
         Ok(()) => 0,
     };
-    log::trace!(
+    log_red!(
+        emu,
         "linux epoll_ctl epfd={epfd} op={op} fd={fd} result={}",
         result as i64
     );
@@ -84,6 +86,6 @@ fn wait(emu: &mut Emu, call: LinuxSyscall) {
             0
         }
     };
-    log::trace!("linux epoll_wait epfd={epfd} result={}", result as i64);
+    log_red!(emu, "linux epoll_wait epfd={epfd} result={}", result as i64);
     call.set_return(emu, result);
 }

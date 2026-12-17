@@ -2555,8 +2555,6 @@ pub mod user32 {
         MapPointsByVisualIdentifier,
         MapVisualRelativePoints,
         MapWindowPoints,
-        MsgWaitForMultipleObjects,
-        MsgWaitForMultipleObjectsEx,
         OpenClipboard,
         OpenIcon,
         PrivateRegisterICSProc,

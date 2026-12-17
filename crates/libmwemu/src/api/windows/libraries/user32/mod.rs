@@ -65,8 +65,9 @@ pub use timers::{DispatchMessageA, DispatchMessageW, KillTimer, SetTimer};
 mod messages;
 pub(crate) use messages::registered_message;
 pub use messages::{
-    DefWindowProcA, DefWindowProcW, GetMessageA, GetMessageTime, GetMessageW, PeekMessageA,
-    PeekMessageW, PostMessageA, PostMessageW, PostQuitMessage, RegisterWindowMessageA,
+    DefWindowProcA, DefWindowProcW, GetMessageA, GetMessageTime, GetMessageW,
+    MsgWaitForMultipleObjects, MsgWaitForMultipleObjectsEx, PeekMessageA, PeekMessageW,
+    PostMessageA, PostMessageW, PostQuitMessage, RegisterWindowMessageA,
     RegisterWindowMessageW, SendMessageA, SendMessageW, TranslateMessage, WaitMessage,
 };
 

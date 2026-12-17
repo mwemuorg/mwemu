@@ -22,7 +22,8 @@ pub(crate) fn gateway(emu: &mut Emu, call: LinuxSyscall) {
     }
     if emu.cfg.trace_calls {
         let name = syscall_name(call, nr);
-        log::trace!(
+        log_red!(
+            emu,
             "linux {:?} syscall {name} number={nr} pc={:#x}",
             call.arch,
             emu.pc()
@@ -191,7 +192,8 @@ fn syscall_name(call: LinuxSyscall, nr: u64) -> &'static str {
 
 fn unsupported(emu: &mut Emu, call: LinuxSyscall, nr: u64) {
     let name = syscall_name(call, nr);
-    log::trace!(
+    log_red!(
+        emu,
         "linux {:?} syscall {name} number={nr} unsupported",
         call.arch
     );

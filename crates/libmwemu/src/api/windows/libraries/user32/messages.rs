@@ -8,6 +8,7 @@ use crate::winapi::window_table::{PostedMessage, WindowTable};
 use crate::windows::constants::controls::{
     PM_REMOVE, QS_TIMER, USER_TIMER_MINIMUM, WM_KEYFIRST, WM_KEYLAST, WM_QUIT, WM_TIMER,
 };
+use crate::windows::constants::process::WAIT_TIMEOUT;
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS, ERROR_NOT_ENOUGH_QUOTA,
 };
@@ -435,4 +436,29 @@ pub fn WaitMessage(emu: &mut Emu) {
     }
     log_red!(emu, "user32!WaitMessage thread={thread}");
     call.set_return(emu, 1);
+}
+
+pub fn MsgWaitForMultipleObjects(emu: &mut Emu) {
+    let call = WinApi(Stdcall);
+    let n_count = api_try!(emu, call.arg(emu, 0)) as u32;
+    let dw_milliseconds = api_try!(emu, call.arg(emu, 3)) as u32;
+    let dw_wake_mask = api_try!(emu, call.arg(emu, 4)) as u32;
+    log_red!(
+        emu,
+        "user32!MsgWaitForMultipleObjects n_count={n_count} ms={dw_milliseconds} mask=0x{dw_wake_mask:x}"
+    );
+    call.set_return(emu, WAIT_TIMEOUT);
+}
+
+pub fn MsgWaitForMultipleObjectsEx(emu: &mut Emu) {
+    let call = WinApi(Stdcall);
+    let n_count = api_try!(emu, call.arg(emu, 0)) as u32;
+    let dw_milliseconds = api_try!(emu, call.arg(emu, 2)) as u32;
+    let dw_wake_mask = api_try!(emu, call.arg(emu, 3)) as u32;
+    let dw_flags = api_try!(emu, call.arg(emu, 4)) as u32;
+    log_red!(
+        emu,
+        "user32!MsgWaitForMultipleObjectsEx n_count={n_count} ms={dw_milliseconds} mask=0x{dw_wake_mask:x} flags=0x{dw_flags:x}"
+    );
+    call.set_return(emu, WAIT_TIMEOUT);
 }

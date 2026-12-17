@@ -144,10 +144,7 @@ pub(super) fn clock_gettime(emu: &mut Emu, call: LinuxSyscall, layout: Timespec)
     let [id, address, ..] = call.args(emu);
     let result = stamp(emu, id as u32)
         .and_then(|t| write_pair(emu, address, t.as_secs(), t.subsec_nanos(), layout));
-    log::trace!(
-        "{} syscall clock_gettime({id}, {address:#x}): {result:?}",
-        emu.pos
-    );
+    log_red!(emu, "syscall clock_gettime({id}, {address:#x}): {result:?}");
     call.set_status(emu, result);
 }
 
@@ -165,10 +162,7 @@ pub(super) fn gettimeofday(emu: &mut Emu, call: LinuxSyscall, layout: Timespec) 
     {
         value = Err(EFAULT);
     }
-    log::trace!(
-        "{} syscall gettimeofday({tv:#x}, {tz:#x}): {value:?}",
-        emu.pos
-    );
+    log_red!(emu, "syscall gettimeofday({tv:#x}, {tz:#x}): {value:?}");
     call.set_status(emu, value);
 }
 
