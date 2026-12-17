@@ -8,6 +8,7 @@ use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::common::strings::write_text;
+use crate::winapi::common::wait;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
@@ -233,10 +234,28 @@ pub(crate) fn win_performance(emu: &mut Emu, frequency: bool) {
 }
 
 pub(crate) fn native_delay(emu: &mut Emu, call: WindowsAbi) {
-    let _alertable = api_try!(emu, call.arg_u8(emu, 0));
+    let alertable = api_try!(emu, call.arg_u8(emu, 0)) != 0;
     let pointer = api_try!(emu, call.arg(emu, 1));
     let status = if let Some(raw) = emu.maps.read_qword(pointer) {
         let interval = raw as i64;
+        if alertable {
+            let timeout = wait::timeout_ms(emu, interval);
+            match wait::alertable_delay(emu, Some(timeout)) {
+                Ok(Some(status)) => call.set_return(emu, status),
+                Ok(None) => {}
+                Err(wait::WaitError::Interrupted) => return,
+                Err(_) => {
+                    return policy::unsupported_with_abi(
+                        emu,
+                        "ntdll",
+                        "NtDelayExecution",
+                        emu.pc(),
+                        call,
+                    );
+                }
+            }
+            return call.cleanup_args(emu, 2);
+        }
         let duration = if interval < 0 {
             interval.unsigned_abs()
         } else {

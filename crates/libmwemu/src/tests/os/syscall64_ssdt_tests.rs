@@ -13,6 +13,8 @@ use crate::maps::virtual_memory::{
 use crate::syscall::windows::syscall64;
 use crate::tests::helpers;
 use crate::threading::context::ThreadContext;
+use crate::winapi::common::memory::{pointer_size, read_pointer};
+use crate::winapi::common::process::current_process_id;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
@@ -1782,56 +1784,91 @@ fn qsi_module_information_ex_extra_bytes_unchanged() {
 // Process information / thread state
 // ---------------------------------------------------------------------------
 
+const SYSTEM_PROCESS_INFORMATION: u64 = 0x05;
+const PROCESS_INFO: u64 = 0x800100;
+const PROCESS_INFO_LENGTH: u64 = 0x101100;
+const FIRST_THREAD: u64 = PROCESS_INFO + NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE as u64;
+const THREAD_COUNT: u64 = 0x04;
+const THREAD_STATE: u64 = 0x44;
+const WAIT_REASON: u64 = 0x48;
+
 #[test]
 fn qsi_process_information_short_buffer_reports_required_length() {
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    setup_qsi(&mut emu, 0x05, 0x800100, 0x80, 0x101100);
+    let required = NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE + NATIVE_SYSTEM_THREAD_INFO_SIZE;
+    setup_qsi(
+        &mut emu,
+        SYSTEM_PROCESS_INFORMATION,
+        PROCESS_INFO,
+        required - 1,
+        PROCESS_INFO_LENGTH,
+    );
     syscall64::gateway(&mut emu);
     assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    // Default thread (1 entry): 0x100 + 0x50 * 1 = 0x150.
-    let expected = NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE + NATIVE_SYSTEM_THREAD_INFO_SIZE;
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(0), expected);
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO_LENGTH), Some(required));
 }
 
 #[test]
 fn qsi_process_information_writes_one_thread_by_default() {
+    const BASE_PRIORITY: u64 = 0x48;
+    const PROCESS_ID: u64 = 0x50;
+    const PARENT_PROCESS_ID: u64 = 0x58;
+    const HANDLE_COUNT: u64 = 0x60;
+    const SESSION_ID: u64 = 0x64;
+    const CLIENT_PROCESS_ID: u64 = 0x28;
+    const CLIENT_THREAD_ID: u64 = 0x30;
+    const RUNNING: u32 = 2;
+
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
     let total = NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE + NATIVE_SYSTEM_THREAD_INFO_SIZE;
-    setup_qsi(&mut emu, 0x05, 0x800100, total, ret_len);
+    setup_qsi(
+        &mut emu,
+        SYSTEM_PROCESS_INFORMATION,
+        PROCESS_INFO,
+        total,
+        PROCESS_INFO_LENGTH,
+    );
     syscall64::gateway(&mut emu);
     assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(emu.maps.read_dword(ret_len).unwrap_or(0), total);
-    // NextEntryOffset at +0x00 is zero (terminator).
-    assert_eq!(emu.maps.read_dword(0x800100).unwrap_or(0xFF), 0);
-    // NumberOfThreads at +0x04 == 1.
-    assert_eq!(emu.maps.read_dword(0x800104).unwrap_or(0), 1);
-    // SYSTEM_PROCESS_INFORMATION x64 ABI: BasePriority at +0x48 and
-    // UniqueProcessId at +0x50.
-    assert_eq!(emu.maps.read_dword(0x800148).unwrap_or(0), 8);
-    assert_eq!(emu.maps.read_qword(0x800150).unwrap_or(0), 1);
-    // InheritedFromUniqueProcessId at +0x58, HandleCount at +0x60,
-    // SessionId at +0x64. Non-zero sentinels make offset regressions visible.
-    assert_eq!(emu.maps.read_qword(0x800158).unwrap_or(0), 4);
-    assert_eq!(emu.maps.read_dword(0x800160).unwrap_or(0), 3);
-    assert_eq!(emu.maps.read_dword(0x800164).unwrap_or(0), 1);
-    // The first SYSTEM_THREAD_INFORMATION begins at the native prefix +0x100.
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO_LENGTH), Some(total));
+
+    let process_id = current_process_id(&emu);
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO), Some(0));
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO + THREAD_COUNT), Some(1));
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO + BASE_PRIORITY), Some(8));
     assert_eq!(
-        emu.maps.read_qword(0x800100 + 0x100 + 0x30).unwrap_or(0),
-        0x1000
+        emu.maps.read_qword(PROCESS_INFO + PROCESS_ID),
+        Some(process_id)
     );
-    // Thread at +0x100: ClientId.UniqueProcess at +0x28 == 0x228.
-    assert_eq!(emu.maps.read_qword(0x800228).unwrap_or(0), 1);
-    // ClientId.UniqueThread at +0x100 + 0x30 == 0x230 == emu.threads[0].id (0x1000).
-    assert_eq!(emu.maps.read_qword(0x800230).unwrap_or(0), 0x1000);
-    // ThreadState at +0x100 + 0x44 == 0x244 == Running (2).
-    assert_eq!(emu.maps.read_dword(0x800244).unwrap_or(0), 2);
+    assert_eq!(
+        emu.maps.read_qword(PROCESS_INFO + PARENT_PROCESS_ID),
+        Some(SYSTEM_PROCESS_ID as u64)
+    );
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO + HANDLE_COUNT), Some(3));
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO + SESSION_ID), Some(1));
+    assert_eq!(
+        emu.maps.read_qword(FIRST_THREAD + CLIENT_PROCESS_ID),
+        Some(process_id)
+    );
+    assert_eq!(
+        emu.maps.read_qword(FIRST_THREAD + CLIENT_THREAD_ID),
+        Some(emu.current_thread().id)
+    );
+    assert_eq!(
+        emu.maps.read_dword(FIRST_THREAD + THREAD_STATE),
+        Some(RUNNING)
+    );
 }
 
 #[test]
 fn qsi_process_information_enumerates_live_threads() {
+    const WAITING: u32 = 5;
+    const SUSPENDED: u32 = 5;
+    const WR_EXECUTIVE: u32 = 7;
+    const DELAY_EXECUTION: u32 = 4;
+
     helpers::setup();
     let mut emu = setup_emu64_syscall();
     // Append three more threads with distinct scheduler states.
@@ -1848,26 +1885,27 @@ fn qsi_process_information_enumerates_live_threads() {
     let thread_count = u32::try_from(emu.threads.len()).expect("test thread count fits u32");
     let total =
         NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE + thread_count * NATIVE_SYSTEM_THREAD_INFO_SIZE;
-    let ret_len = 0x101100;
-    setup_qsi(&mut emu, 0x05, 0x800100, total, ret_len);
+    setup_qsi(
+        &mut emu,
+        SYSTEM_PROCESS_INFORMATION,
+        PROCESS_INFO,
+        total,
+        PROCESS_INFO_LENGTH,
+    );
     syscall64::gateway(&mut emu);
     assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(emu.maps.read_dword(ret_len).unwrap_or(0), total);
-    assert_eq!(emu.maps.read_dword(0x800104).unwrap_or(0), thread_count);
+    assert_eq!(emu.maps.read_dword(PROCESS_INFO_LENGTH), Some(total));
+    assert_eq!(
+        emu.maps.read_dword(PROCESS_INFO + THREAD_COUNT),
+        Some(thread_count)
+    );
 
-    let base_thread = 0x800100 + u64::from(NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE);
-    let t1 = base_thread + u64::from(NATIVE_SYSTEM_THREAD_INFO_SIZE); // first appended thread
-    let t2 = t1 + u64::from(NATIVE_SYSTEM_THREAD_INFO_SIZE);
-    let t3 = t2 + u64::from(NATIVE_SYSTEM_THREAD_INFO_SIZE);
-    // Suspended -> ThreadState=Waiting (5), WaitReason=Suspended (5).
-    assert_eq!(emu.maps.read_dword(t1 + 0x44).unwrap_or(0), 5);
-    assert_eq!(emu.maps.read_dword(t1 + 0x48).unwrap_or(0), 5);
-    // Blocked on cs -> ThreadState=Waiting (5), WaitReason=WrExecutive (7).
-    assert_eq!(emu.maps.read_dword(t2 + 0x44).unwrap_or(0), 5);
-    assert_eq!(emu.maps.read_dword(t2 + 0x48).unwrap_or(0), 7);
-    // Sleeping -> ThreadState=Waiting (5), WaitReason=DelayExecution (4).
-    assert_eq!(emu.maps.read_dword(t3 + 0x44).unwrap_or(0), 5);
-    assert_eq!(emu.maps.read_dword(t3 + 0x48).unwrap_or(0), 4);
+    let mut entry = FIRST_THREAD;
+    for reason in [SUSPENDED, WR_EXECUTIVE, DELAY_EXECUTION] {
+        entry += NATIVE_SYSTEM_THREAD_INFO_SIZE as u64;
+        assert_eq!(emu.maps.read_dword(entry + THREAD_STATE), Some(WAITING));
+        assert_eq!(emu.maps.read_dword(entry + WAIT_REASON), Some(reason));
+    }
 }
 
 #[test]
@@ -2470,9 +2508,16 @@ fn native_allocation_honors_extended_address_requirements() {
 }
 
 #[test]
-fn completion_bootstrap_reports_target_state_on_both_windows_abis() {
+fn wait_packets_queue_once_until_consumed_or_cancelled() {
     const OUTPUT: u64 = 0x101200;
     const FLAG: u64 = OUTPUT + 8;
+    const TIMEOUT: u64 = FLAG + 8;
+    const KEY: u64 = TIMEOUT + 8;
+    const CONTEXT: u64 = KEY + 8;
+    const IOSB: u64 = CONTEXT + 8;
+    const COUNT: u64 = IOSB + 16;
+    const ENTRIES: u64 = COUNT + 8;
+
     for mut emu in [emu32(), emu64()] {
         emu.maps
             .create_map("outputs", OUTPUT, PAGE_SIZE, Permission::READ_WRITE)
@@ -2482,28 +2527,80 @@ fn completion_bootstrap_reports_target_state_on_both_windows_abis() {
         };
         let mut create = |name, args: &[u64]| {
             assert_eq!(call(&mut emu, name, args), STATUS_SUCCESS);
-            emu.maps.read_qword(OUTPUT).unwrap()
+            read_pointer(&emu, OUTPUT).unwrap()
         };
         let port = create("NtCreateIoCompletion", &[OUTPUT, 2, 0, 1]);
         let packet = create("NtCreateWaitCompletionPacket", &[OUTPUT, 1, 0]);
         let event = create("NtCreateEvent", &[OUTPUT, SYNCHRONIZE as u64, 0, 0, 0]);
-        let associate = |emu: &mut emu::Emu, packet, flag| {
+        let associate = |emu: &mut emu::Emu, flag| {
             call(
                 emu,
                 "NtAssociateWaitCompletionPacket",
-                &[packet, port, event, 0, 0, 0, 0, flag],
+                &[packet, port, event, 11, 12, STATUS_INVALID_HANDLE, 13, flag],
             )
         };
+        let remove = |emu: &mut emu::Emu, iosb| {
+            call(
+                emu,
+                "NtRemoveIoCompletion",
+                &[port, KEY, CONTEXT, iosb, TIMEOUT],
+            )
+        };
+        let cancel = |emu: &mut emu::Emu, remove| {
+            call(emu, "NtCancelWaitCompletionPacket", &[packet, remove])
+        };
         emu.maps.write_dword(FLAG, u32::MAX);
-        assert_eq!(associate(&mut emu, packet, FLAG), STATUS_SUCCESS);
+        assert_eq!(associate(&mut emu, FLAG), STATUS_SUCCESS);
         assert_eq!(emu.maps.read_dword(FLAG), Some(0xffff_ff00));
+        assert_eq!(remove(&mut emu, IOSB), STATUS_TIMEOUT);
+        assert_eq!(cancel(&mut emu, 0), STATUS_SUCCESS);
+        assert_eq!(cancel(&mut emu, 0), STATUS_CANCELLED);
+        assert_eq!(associate(&mut emu, 0), STATUS_SUCCESS);
+        emu = helpers::roundtrip_snapshot(&emu);
         assert_eq!(call(&mut emu, "NtSetEvent", &[event, 0]), STATUS_SUCCESS);
-        assert_eq!(associate(&mut emu, packet, FLAG), STATUS_SUCCESS);
+        assert_eq!(associate(&mut emu, FLAG), STATUS_INVALID_PARAMETER_1);
+        assert_eq!(cancel(&mut emu, 0), STATUS_PENDING);
+        assert_eq!(remove(&mut emu, 1), STATUS_ACCESS_VIOLATION);
+        assert_eq!(remove(&mut emu, IOSB), STATUS_SUCCESS);
+        let word = pointer_size(&emu);
+        assert_eq!(read_pointer(&emu, KEY), Some(11));
+        assert_eq!(read_pointer(&emu, CONTEXT), Some(12));
+        assert_eq!(
+            emu.maps.read_dword(IOSB),
+            Some(STATUS_INVALID_HANDLE as u32)
+        );
+        assert_eq!(read_pointer(&emu, IOSB + word), Some(13));
+        assert_eq!(remove(&mut emu, IOSB), STATUS_TIMEOUT);
+
+        assert_eq!(associate(&mut emu, FLAG), STATUS_SUCCESS);
         assert_eq!(emu.maps.read_dword(FLAG), Some(0xffff_ff01));
-        assert_eq!(associate(&mut emu, packet, 0), STATUS_SUCCESS);
-        assert_eq!(associate(&mut emu, packet, 1), STATUS_ACCESS_VIOLATION);
+        assert_eq!(cancel(&mut emu, 1), STATUS_SUCCESS);
+        assert_eq!(associate(&mut emu, 1), STATUS_ACCESS_VIOLATION);
+        for key in [20, 30] {
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "NtSetIoCompletion",
+                    &[port, key, key + 1, 0, key + 2]
+                ),
+                STATUS_SUCCESS
+            );
+        }
+        emu = helpers::roundtrip_snapshot(&emu);
+        assert_eq!(
+            call(
+                &mut emu,
+                "NtRemoveIoCompletionEx",
+                &[port, ENTRIES, 2, COUNT, TIMEOUT, 0]
+            ),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_dword(COUNT), Some(2));
+        for (i, value) in [20, 21, 0, 22, 30, 31, 0, 32].into_iter().enumerate() {
+            assert_eq!(read_pointer(&emu, ENTRIES + i as u64 * word), Some(value));
+        }
         assert_eq!(call(&mut emu, "NtClose", &[packet]), STATUS_SUCCESS);
-        assert_eq!(associate(&mut emu, packet, FLAG), STATUS_INVALID_HANDLE);
+        assert_eq!(associate(&mut emu, FLAG), STATUS_INVALID_HANDLE);
     }
 }
 

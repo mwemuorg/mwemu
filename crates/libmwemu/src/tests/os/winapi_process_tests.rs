@@ -68,6 +68,97 @@ fn process_dep_policy_tracks_opt_in_and_permanent_settings() {
 }
 
 #[test]
+fn process_execute_flags_share_dep_state_with_win32() {
+    let (mut emu, data) = helpers::prepare_winapi(false);
+    let call = helpers::call_winapi_export;
+    let size = size_of::<u32>() as u64;
+    let returned = data + size;
+    let set = [NT_CURRENT_PROCESS, PROCESS_EXECUTE_FLAGS, data, size];
+    let query = [
+        NT_CURRENT_PROCESS,
+        PROCESS_EXECUTE_FLAGS,
+        data,
+        size,
+        returned,
+    ];
+    let win32 = [NT_CURRENT_PROCESS, data, returned];
+    for (options, expected, permanent) in [
+        (MEM_EXECUTE_OPTION_DISABLE, PROCESS_DEP_ENABLE, 0),
+        (MEM_EXECUTE_OPTION_ENABLE, 0, 0),
+        (
+            MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMANENT,
+            PROCESS_DEP_ENABLE,
+            1,
+        ),
+    ] {
+        emu.maps.write_dword(data, options);
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtSetInformationProcess", &set),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "GetProcessDEPPolicy", &win32),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(expected));
+        assert_eq!(emu.maps.read_dword(returned), Some(permanent));
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "ZwQueryInformationProcess", &query),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(options));
+        assert_eq!(emu.maps.read_dword(returned), Some(size as u32));
+    }
+    let mut emu = roundtrip_snapshot(&emu);
+    emu.maps.write_dword(data, MEM_EXECUTE_OPTION_ENABLE);
+    assert_eq!(
+        call(&mut emu, "ntdll.dll", "ZwSetInformationProcess", &set),
+        STATUS_ACCESS_DENIED
+    );
+}
+
+#[test]
+fn process_execute_flags_reject_invalid_updates() {
+    let call = helpers::call_winapi_export;
+    for is64 in [false, true] {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let size = size_of::<u32>() as u64;
+        for (flags, handle, buffer, length, status) in [
+            (
+                0,
+                NT_CURRENT_PROCESS,
+                data,
+                size - 1,
+                STATUS_INFO_LENGTH_MISMATCH,
+            ),
+            (0, NT_CURRENT_PROCESS, 0, size, STATUS_ACCESS_VIOLATION),
+            (
+                MEM_EXECUTE_OPTION_DISABLE,
+                0,
+                data,
+                size,
+                STATUS_INVALID_HANDLE,
+            ),
+            (0, NT_CURRENT_PROCESS, data, size, STATUS_INVALID_PARAMETER),
+            (
+                MEM_EXECUTE_OPTION_ENABLE | MEM_EXECUTE_OPTION_DISABLE,
+                NT_CURRENT_PROCESS,
+                data,
+                size,
+                STATUS_INVALID_PARAMETER,
+            ),
+        ] {
+            emu.maps.write_dword(data, flags);
+            let args = [handle, PROCESS_EXECUTE_FLAGS, buffer, length];
+            assert_eq!(
+                call(&mut emu, "ntdll.dll", "NtSetInformationProcess", &args),
+                status
+            );
+        }
+    }
+}
+
+#[test]
 fn process_dep_policy_checks_image_process_and_outputs() {
     let call = helpers::call_winapi_export;
     let dll = "kernel32.dll";
@@ -476,6 +567,10 @@ fn process_queries_share_layouts_and_preserve_output_boundaries() {
                 assert_eq!(emu.maps.read_dword(basic), Some(STATUS_PENDING as u32));
                 assert_eq!(read_pointer(&emu, basic + width), Some(peb));
                 assert_eq!(read_pointer(&emu, basic + 4 * width), Some(pid));
+                assert_eq!(
+                    read_pointer(&emu, basic + 5 * width),
+                    Some(SYSTEM_PROCESS_ID as u64)
+                );
             } else if class == PROCESS_INFORMATION_CLASS_PROCESS_DEBUG_FLAGS {
                 assert_eq!(emu.maps.read_dword(output), Some(1));
             } else if class != PROCESS_INFORMATION_CLASS_PROCESS_COOKIE {
@@ -657,9 +752,26 @@ fn toolhelp_lists_share_native_layouts_and_snapshot_cursors() {
                 assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
                 assert_eq!(emu.maps.read_dword(output), Some(size as u32));
             }
+            let mut count = 1;
             match flags {
                 TH32CS_SNAPPROCESS => {
+                    assert_eq!(emu.maps.read_dword(output + 8), Some(SYSTEM_PROCESS_ID));
+                    assert_eq!(
+                        helpers::call_winapi_export(
+                            &mut emu,
+                            "kernel32.dll",
+                            next,
+                            &[handle, output]
+                        ),
+                        1
+                    );
+                    count += 1;
                     assert_eq!(emu.maps.read_dword(output + 8), Some(pid as u32));
+                    let parent_offset = if is64 { 32 } else { 24 };
+                    assert_eq!(
+                        emu.maps.read_dword(output + parent_offset),
+                        Some(SYSTEM_PROCESS_ID)
+                    );
                     let name = output + if is64 { 44 } else { 36 };
                     let actual = if wide {
                         emu.maps.read_wide_string(name)
@@ -703,7 +815,6 @@ fn toolhelp_lists_share_native_layouts_and_snapshot_cursors() {
                 emu.maps.read_bytes(output + size as u64, 16).as_ref(),
                 [0xcc; 16]
             );
-            let mut count = 1;
             while helpers::call_winapi_export(&mut emu, "kernel32.dll", next, &[handle, output])
                 != 0
             {
@@ -711,7 +822,7 @@ fn toolhelp_lists_share_native_layouts_and_snapshot_cursors() {
                 assert!(count <= 3, "{next} must terminate");
             }
             assert_eq!(emu.get_last_error(), ERROR_NO_MORE_FILES);
-            assert_eq!(count, if flags == TH32CS_SNAPMODULE { 2 } else { 1 });
+            assert_eq!(count, if flags == TH32CS_SNAPTHREAD { 1 } else { 2 });
             let exhausted = emu.maps.read_bytes(output, size + 16).to_vec();
             assert_eq!(
                 helpers::call_winapi_export(&mut emu, "kernel32.dll", next, &[handle, output]),
@@ -784,6 +895,17 @@ fn toolhelp_validates_buffers_flags_and_serializes_independent_cursors() {
         );
         let saved = Serialization::serialize(&emu).expect("serialize test snapshot");
         emu = Serialization::deserialize(&saved).expect("restore test snapshot");
+        assert_eq!(emu.maps.read_dword(output + 8), Some(SYSTEM_PROCESS_ID));
+        assert_eq!(
+            helpers::call_winapi_export(
+                &mut emu,
+                "kernel32.dll",
+                "Process32NextW",
+                &[snapshot, output]
+            ),
+            1
+        );
+        assert_ne!(emu.maps.read_dword(output + 8), Some(SYSTEM_PROCESS_ID));
         assert_eq!(
             helpers::call_winapi_export(
                 &mut emu,

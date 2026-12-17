@@ -52,7 +52,7 @@ https://github.com/mwemuorg/mwemu
 
 ## Usage
 
-### Quick start (no maps download needed, using `--winver`)
+### Quick start with `--winver`
 
 You don't need a local maps folder: `load_maps_from_winver()` fetches the genuine
 Windows system DLLs straight from Microsoft's symbol server and caches them under
@@ -67,9 +67,10 @@ emu.load_binary("sample.exe")          # PE/shellcode; sets up PEB/TEB/LDR autom
 emu.run()                              # emulate (run(addr) to stop at an address)
 ```
 
-`version` accepts a friendly name (`"win11"`, `"win10"`, `"win2019"`) or an exact
-build number (`"26100.7920"`). Any extra DLL the loader needs later is fetched on
-demand. First run needs network access; afterwards everything is served from the cache.
+`version` accepts a name such as `"win11"` or a build number such as `"26100.7920"`.
+Use `emu.load_maps_from_winver("win11", offline=True)` to read cached DLLs only.
+This applies at startup and when the guest requests another library.
+
 
 ### Fully emulation of a shellcode
 

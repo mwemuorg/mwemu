@@ -9,8 +9,15 @@ use std::collections::BTreeMap;
 
 use crate::windows::constants::crypto::{
     CALG_3DES, CALG_AES_128, CALG_AES_256, CALG_DES, CALG_MD5, CALG_RC4, CALG_SHA_256, CALG_SHA1,
-    HP_ALGID, HP_HASHSIZE, HP_HASHVAL, KP_ALGID, KP_BLOCKLEN, KP_KEYLEN,
+    HP_ALGID, HP_HASHSIZE, HP_HASHVAL, KP_ALGID, KP_BLOCKLEN, KP_KEYLEN, KP_SALT, MS_DEF_PROV,
+    MS_STRONG_PROV, PROV_RSA_FULL, RC4_BASE_KEY_BYTES, RC4_STRONG_KEY_BYTES,
 };
+
+pub(crate) const DEFAULT_CSP_NAME: &str = MS_STRONG_PROV;
+pub(crate) const CSP_PROVIDERS: &[(u32, &str)] = &[
+    (PROV_RSA_FULL, MS_DEF_PROV),
+    (PROV_RSA_FULL, MS_STRONG_PROV),
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 enum HashState {
@@ -31,6 +38,8 @@ struct CryptoKey {
     alg_id: u32,
     exportable: bool,
     key_data: Vec<u8>,
+    salt: Vec<u8>,
+    stream: Option<Rc4Stream>,
 }
 
 mod digest_state {
@@ -70,6 +79,21 @@ impl CryptoStore {
 
     pub(crate) fn name(&self, handle: u64) -> &str {
         self.names.get(&handle).map_or("", String::as_str)
+    }
+
+    pub(crate) fn provider(&self, handle: u64) -> Option<&'static str> {
+        let name = self.name(handle);
+        CSP_PROVIDERS
+            .iter()
+            .find_map(|&(_, candidate)| (candidate == name).then_some(candidate))
+    }
+
+    pub(crate) fn rc4_key_bytes(&self, provider: u64) -> Option<usize> {
+        match self.provider(provider)? {
+            MS_DEF_PROV => Some(RC4_BASE_KEY_BYTES),
+            MS_STRONG_PROV => Some(RC4_STRONG_KEY_BYTES),
+            _ => None,
+        }
     }
 
     pub(crate) fn close(&mut self, handle: u64) -> bool {
@@ -161,6 +185,8 @@ impl CryptoStore {
                 alg_id,
                 key_data,
                 exportable: false,
+                salt: Vec::new(),
+                stream: None,
             },
         );
         true
@@ -194,6 +220,8 @@ impl CryptoStore {
                 alg_id,
                 key_data,
                 exportable: false,
+                salt: Vec::new(),
+                stream: None,
             },
         );
         true
@@ -205,6 +233,8 @@ impl CryptoStore {
         }
         if let Some(k) = self.keys.get_mut(&handle) {
             k.key_data = data.to_vec();
+            k.salt.clear();
+            k.stream = None;
             true
         } else {
             false
@@ -214,6 +244,7 @@ impl CryptoStore {
     pub(crate) fn get_key_param(&self, handle: u64, param: u32) -> Option<Vec<u8>> {
         let k = self.keys.get(&handle)?;
         match param {
+            KP_SALT if k.alg_id == CALG_RC4 => Some(k.salt.clone()),
             KP_KEYLEN => {
                 let bits = (k.key_data.len() * 8) as u32;
                 Some(bits.to_le_bytes().to_vec())
@@ -231,13 +262,51 @@ impl CryptoStore {
         }
     }
 
+    pub(crate) fn derive_rc4(&mut self, handle: u64, hash: u64, provider: u64) -> bool {
+        let Some(len) = self.rc4_key_bytes(provider) else {
+            return false;
+        };
+        if !self.derive_key_from_hash(handle, hash, CALG_RC4) {
+            return false;
+        }
+        let Some(key) = self.keys.get_mut(&handle) else {
+            return false;
+        };
+        key.key_data.truncate(len);
+        // The Base CSP keeps the unused bytes as zero salt. KP_KEYLEN and
+        // PLAINTEXTKEYBLOB report just the effective key, without that salt.
+        key.salt.resize(RC4_STRONG_KEY_BYTES - len, 0);
+        true
+    }
+
+    pub(crate) fn transform_rc4(&mut self, handle: u64, data: &mut [u8], last: bool) -> bool {
+        let Some(key) = self.keys.get_mut(&handle) else {
+            return false;
+        };
+        if key.alg_id != CALG_RC4 || key.key_data.is_empty() {
+            return false;
+        }
+        let stream = key.stream.get_or_insert_with(|| {
+            let mut material = key.key_data.clone();
+            material.extend_from_slice(&key.salt);
+            Rc4Stream::new(&material)
+        });
+        if !stream.apply(data) {
+            return false;
+        }
+        if last {
+            key.stream = None;
+        }
+        true
+    }
+
     pub(crate) fn encrypt_data(&self, handle: u64, data: &mut [u8]) -> bool {
         if let Some(k) = self.keys.get(&handle) {
             if k.key_data.is_empty() {
                 return false;
             }
             match k.alg_id {
-                CALG_RC4 => rc4_crypt(&k.key_data, data),
+                CALG_RC4 => return Rc4Stream::new(&k.key_data).apply(data),
                 CALG_DES => des_encrypt_ecb(&k.key_data, data),
                 CALG_3DES => tdes_encrypt_ecb(&k.key_data, data),
                 CALG_AES_128 => aes128_encrypt_ecb(&k.key_data, data),
@@ -256,7 +325,7 @@ impl CryptoStore {
                 return false;
             }
             match k.alg_id {
-                CALG_RC4 => rc4_crypt(&k.key_data, data),
+                CALG_RC4 => return Rc4Stream::new(&k.key_data).apply(data),
                 CALG_DES => des_decrypt_ecb(&k.key_data, data),
                 CALG_3DES => tdes_decrypt_ecb(&k.key_data, data),
                 CALG_AES_128 => aes128_decrypt_ecb(&k.key_data, data),
@@ -304,21 +373,46 @@ impl CryptoStore {
     }
 }
 
-fn rc4_crypt(key: &[u8], data: &mut [u8]) {
-    let mut s: Vec<u8> = (0..=255u8).collect();
-    let mut j: u8 = 0;
-    for i in 0..256 {
-        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
-        s.swap(i, j as usize);
+const RC4_PERMUTATION_SIZE: usize = 256;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Rc4Stream {
+    permutation: Vec<u8>,
+    i: u8,
+    j: u8,
+}
+
+impl Rc4Stream {
+    fn new(key: &[u8]) -> Self {
+        let mut permutation: Vec<u8> = (0..=u8::MAX).collect();
+        let mut j = 0u8;
+        for i in 0..RC4_PERMUTATION_SIZE {
+            j = j
+                .wrapping_add(permutation[i])
+                .wrapping_add(key[i % key.len()]);
+            permutation.swap(i, j as usize);
+        }
+        Self {
+            permutation,
+            i: 0,
+            j: 0,
+        }
     }
-    let mut i: u8 = 0;
-    let mut j: u8 = 0;
-    for byte in data.iter_mut() {
-        i = i.wrapping_add(1);
-        j = j.wrapping_add(s[i as usize]);
-        s.swap(i as usize, j as usize);
-        let k = s[(s[i as usize].wrapping_add(s[j as usize])) as usize];
-        *byte ^= k;
+
+    fn apply(&mut self, data: &mut [u8]) -> bool {
+        let s = &mut self.permutation;
+        if s.len() != RC4_PERMUTATION_SIZE {
+            return false;
+        }
+        for byte in data {
+            self.i = self.i.wrapping_add(1);
+            let i = self.i as usize;
+            self.j = self.j.wrapping_add(s[i]);
+            let j = self.j as usize;
+            s.swap(i, j);
+            *byte ^= s[s[i].wrapping_add(s[j]) as usize];
+        }
+        true
     }
 }
 

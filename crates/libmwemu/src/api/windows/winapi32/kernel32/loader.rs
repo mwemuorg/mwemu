@@ -15,16 +15,11 @@ pub fn load_library(emu: &mut emu::Emu, libname: &str) -> u64 {
         dll = modules::api_set_hosts(&dll)[0].to_owned();
     }
 
-    let dll_path = emu.cfg.get_maps_folder(&dll);
-
     match peb32::get_module_base(&dll, emu) {
         Some(base) => base,
         None => {
-            // Safety net: fetch from the symbol server if missing (no-op until
-            // winver gains 32-bit support; harmless meanwhile).
-            emu.ensure_maps_dll(&dll);
-            if std::path::Path::new(dll_path.as_str()).exists() {
-                let image = match emu.load_pe32(&dll_path, false, 0) {
+            if let Some(path) = emu.ensure_maps_dll(&dll) {
+                let image = match emu.load_pe32(&path.to_string_lossy(), false, 0) {
                     Ok(image) => image,
                     Err(error) => {
                         log::error!("cannot load library {dll}: {error}");
@@ -43,7 +38,7 @@ pub fn load_library(emu: &mut emu::Emu, libname: &str) -> u64 {
                 }
                 base
             } else {
-                log::trace!("dll {} not found.", dll_path);
+                log::trace!("dll {dll} not found.");
                 0
             }
         }

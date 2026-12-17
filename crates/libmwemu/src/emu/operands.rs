@@ -8,7 +8,6 @@ use crate::utils::helpers::{OP_KIND_BIT_WIDTH, unlikely};
 use crate::winapi::common::process;
 use crate::windows::structures::{TEB, TEB64};
 use crate::{
-    console::Console,
     emu::Emu,
     exception::types::{ExceptionType, MemoryAccess},
     regs64,
@@ -441,11 +440,7 @@ impl Emu {
 
             if unlikely(self.bp.is_bp_mem_read(mem_addr)) {
                 log::trace!("Memory breakpoint on read 0x{:x}", mem_addr);
-                if self.running_script {
-                    self.force_break = true;
-                } else {
-                    Console::spawn_console(self);
-                }
+                self.on_memory_breakpoint();
             }
 
             value
@@ -909,26 +904,9 @@ impl Emu {
                     );
                 }
 
-                /*
-                let name = match self.maps.get_addr_name(mem_addr) {
-                    Some(n) => n,
-                    None => "not mapped".to_string(),
-                };
-
-                if name == "code" {
-                    if self.cfg.verbose >= 1 {
-                        log::trace!("/!\\ polymorfic code, addr 0x{:x}", mem_addr);
-                    }
-                    self.force_break = true;
-                }*/
-
                 if unlikely(self.bp.is_bp_mem_write_addr(mem_addr)) {
                     log::trace!("Memory breakpoint on write 0x{:x}", mem_addr);
-                    if self.running_script {
-                        self.force_break = true;
-                    } else {
-                        Console::spawn_console(self);
-                    }
+                    self.on_memory_breakpoint();
                 }
             }
         };

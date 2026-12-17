@@ -439,26 +439,34 @@ pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
     true
 }
 
-fn process_heap(emu: &mut Emu) -> u64 {
+fn process_heap(emu: &mut Emu) -> Option<u64> {
+    let base = emu.heap_mut()?.base();
     let key = emu.handle_management.get_or_insert_process_heap();
-    if let Some(base) = emu.handle_management.heap_base_addr(key) {
-        return base;
-    }
-    let base = emu.heap_mut().base();
     emu.handle_management.set_heap_base_addr(key, base);
-    base
+    Some(base)
 }
+
 pub fn GetProcessHeap(emu: &mut Emu) {
     let call = WinApi(Stdcall);
-    let base = process_heap(emu);
+    let base = process_heap(emu).unwrap_or_else(|| {
+        emu.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        0
+    });
     log_red!(emu, "GetProcessHeap base={base:#x}");
     call.set_return(emu, base);
 }
+
 pub(crate) fn process_heaps(emu: &mut Emu, native: bool) {
     let call = WinApi(Stdcall);
     let count = api_try!(emu, call.arg_u32(emu, 0)) as usize;
     let out = api_try!(emu, call.arg(emu, 1));
-    process_heap(emu);
+    if process_heap(emu).is_none() {
+        if !native {
+            emu.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        call.set_return(emu, 0);
+        return;
+    }
     let keys = emu.handle_management.heap_handle_keys();
     let total = keys.len();
     let width = pointer_size(emu);

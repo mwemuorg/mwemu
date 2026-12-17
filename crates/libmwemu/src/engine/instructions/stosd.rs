@@ -1,7 +1,7 @@
 use crate::color;
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
-use crate::engine::string::{StringRegisters, advance_index};
+use crate::engine::string::{StringRegisters, advance_index, write_fault};
 use iced_x86::Instruction;
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
@@ -15,7 +15,7 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_st
     let value =
         emu.call_memory_write_hook(destination, u32::BITS, emu.regs().get_eax().into()) as u32;
     if !emu.maps.write_dword(destination, value) {
-        log::trace!("stosd: cannot write {destination:#x}");
+        write_fault::<u32>(emu, destination);
         return false;
     }
     advance_index(emu, regs.destination, size_of::<u32>() as u64);

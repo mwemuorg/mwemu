@@ -1,20 +1,21 @@
-use super::provider_crypto::{BASE_PROVIDER_NAME, PROVIDER_URI, is_csp_hash, is_csp_key};
+use super::provider_crypto::{is_csp_hash, is_csp_key, return_bool};
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
-use crate::winapi::common::memory;
-use crate::winapi::common::trace;
+use crate::winapi::common::crypto_state::{CSP_PROVIDERS, DEFAULT_CSP_NAME};
+use crate::winapi::common::{memory, trace};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 
-fn return_bool(emu: &mut Emu, result: Result<(), u64>, words: usize) {
-    let call = WinApi(Stdcall);
-    if let Err(error) = result {
-        emu.set_last_error(error);
+const MAX_RC4_KEY_BYTES: usize = 256;
+
+fn valid_object(emu: &Emu, handle: u64, is_hash: bool) -> bool {
+    if is_hash {
+        is_csp_hash(emu, handle)
+    } else {
+        is_csp_key(emu, handle)
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, words);
 }
 
 fn destroy(emu: &mut Emu, name: &str, is_hash: bool) {
@@ -39,9 +40,11 @@ fn destroy(emu: &mut Emu, name: &str, is_hash: bool) {
         1,
     );
 }
+
 pub fn CryptDestroyKey(emu: &mut Emu) {
     destroy(emu, "CryptDestroyKey", false);
 }
+
 pub fn CryptDestroyHash(emu: &mut Emu) {
     destroy(emu, "CryptDestroyHash", true);
 }
@@ -54,10 +57,13 @@ fn parameter(emu: &mut Emu, name: &str, is_hash: bool) {
         "advapi32!{name} handle={handle:#x} parameter={parameter} output={output:#x} size={size:#x} flags={flags:#x}"
     );
     let result = (|| {
-        if flags as u32 != 0 || size == 0 || !emu.maps.validate_write_range(size, 4) {
+        if flags as u32 != 0
+            || size == 0
+            || !emu.maps.validate_write_range(size, size_of::<u32>() as u64)
+        {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        if (is_hash && !is_csp_hash(emu, handle)) || (!is_hash && !is_csp_key(emu, handle)) {
+        if !valid_object(emu, handle, is_hash) {
             return Err(ERROR_INVALID_HANDLE);
         }
         let capacity = if output == 0 {
@@ -101,12 +107,15 @@ fn parameter(emu: &mut Emu, name: &str, is_hash: bool) {
     })();
     return_bool(emu, result, 5);
 }
+
 pub fn CryptGetHashParam(emu: &mut Emu) {
     parameter(emu, "CryptGetHashParam", true);
 }
+
 pub fn CryptGetKeyParam(emu: &mut Emu) {
     parameter(emu, "CryptGetKeyParam", false);
 }
+
 pub fn CryptGenKey(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let [provider, alg_id, flags, output] = api_try!(emu, call.args(emu));
@@ -114,34 +123,45 @@ pub fn CryptGenKey(emu: &mut Emu) {
         emu,
         "advapi32!CryptGenKey provider={provider:#x} algorithm={alg_id:#x} flags={flags:#x} output={output:#x}"
     );
-    let bits = flags as u32 >> 16;
+    let bits = flags as u32 >> u16::BITS;
+    let options = flags as u32 & u16::MAX as u32;
+    let requested = (bits / u8::BITS) as usize;
     if alg_id as u32 != CALG_RC4
-        || (flags as u32 & 0xffff & !CRYPT_EXPORTABLE) != 0
-        || (bits != 0 && (!bits.is_multiple_of(8) || !(40..=2048).contains(&bits)))
+        || options & !CRYPT_EXPORTABLE != 0
+        || !bits.is_multiple_of(u8::BITS)
+        || (requested != 0 && !(RC4_BASE_KEY_BYTES..=MAX_RC4_KEY_BYTES).contains(&requested))
     {
         policy::unsupported(emu, "advapi32", "CryptGenKey", emu.pc());
         return;
     }
-    let result = if emu.crypto.name(provider) != PROVIDER_URI {
-        Err(ERROR_INVALID_HANDLE)
-    } else if !memory::writable_pointer(emu, output) {
+    let Some(default_length) = emu.crypto.rc4_key_bytes(provider) else {
+        return_bool(emu, Err(ERROR_INVALID_HANDLE), 4);
+        return;
+    };
+    let result = if !memory::writable_pointer(emu, output) {
         Err(ERROR_NOACCESS)
     } else {
         let handle = emu.crypto.open("cryptkey:rc4");
-        let length = if bits == 0 { 16 } else { bits / 8 } as usize;
-        let bytes: Vec<u8> = (0..length.div_ceil(8))
+        let length = if requested == 0 {
+            default_length
+        } else {
+            requested
+        };
+        let bytes: Vec<u8> = (0..length.div_ceil(size_of::<u64>()))
             .flat_map(|_| emu.random_u64().to_le_bytes())
             .take(length)
             .collect();
-        emu.crypto.create_key(handle, CALG_RC4, (length * 8) as u32);
+        emu.crypto
+            .create_key(handle, CALG_RC4, length as u32 * u8::BITS);
         emu.crypto.set_key_data(handle, &bytes);
         emu.crypto
-            .set_exportable(handle, flags as u32 & CRYPT_EXPORTABLE != 0);
+            .set_exportable(handle, options & CRYPT_EXPORTABLE != 0);
         memory::write_pointer(emu, output, handle);
         Ok(())
     };
     return_bool(emu, result, 4);
 }
+
 pub fn CryptDeriveKey(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let [provider, alg_id, base_hash, flags, output] = api_try!(emu, call.args(emu));
@@ -153,13 +173,13 @@ pub fn CryptDeriveKey(emu: &mut Emu) {
         policy::unsupported(emu, "advapi32", "CryptDeriveKey", emu.pc());
         return;
     }
-    let result = if emu.crypto.name(provider) != PROVIDER_URI || !is_csp_hash(emu, base_hash) {
+    let result = if emu.crypto.provider(provider).is_none() || !is_csp_hash(emu, base_hash) {
         Err(ERROR_INVALID_HANDLE)
     } else if !memory::writable_pointer(emu, output) {
         Err(ERROR_NOACCESS)
     } else {
         let handle = emu.crypto.open("derivedkey:rc4");
-        if emu.crypto.derive_key_from_hash(handle, base_hash, CALG_RC4) {
+        if emu.crypto.derive_rc4(handle, base_hash, provider) {
             emu.crypto
                 .set_exportable(handle, flags as u32 & CRYPT_EXPORTABLE != 0);
             memory::write_pointer(emu, output, handle);
@@ -172,46 +192,44 @@ pub fn CryptDeriveKey(emu: &mut Emu) {
     return_bool(emu, result, 5);
 }
 
+const PROVIDER_TYPES: &[(u32, &str)] = &[(PROV_RSA_FULL, "RSA Full (Signature and Key Exchange)")];
+
 pub fn CryptEnumProviderTypesA(emu: &mut Emu) {
-    provider_name(emu, "CryptEnumProviderTypesA", Encoding::Ansi, true, true);
+    enumerate_providers(
+        emu,
+        "CryptEnumProviderTypesA",
+        Encoding::Ansi,
+        PROVIDER_TYPES,
+    );
 }
 
 pub fn CryptEnumProviderTypesW(emu: &mut Emu) {
-    provider_name(emu, "CryptEnumProviderTypesW", Encoding::Wide, true, true);
+    enumerate_providers(
+        emu,
+        "CryptEnumProviderTypesW",
+        Encoding::Wide,
+        PROVIDER_TYPES,
+    );
 }
 
 pub fn CryptEnumProvidersA(emu: &mut Emu) {
-    provider_name(emu, "CryptEnumProvidersA", Encoding::Ansi, true, false);
+    enumerate_providers(emu, "CryptEnumProvidersA", Encoding::Ansi, CSP_PROVIDERS);
 }
 
 pub fn CryptEnumProvidersW(emu: &mut Emu) {
-    provider_name(emu, "CryptEnumProvidersW", Encoding::Wide, true, false);
+    enumerate_providers(emu, "CryptEnumProvidersW", Encoding::Wide, CSP_PROVIDERS);
 }
 
 pub fn CryptGetDefaultProviderA(emu: &mut Emu) {
-    provider_name(
-        emu,
-        "CryptGetDefaultProviderA",
-        Encoding::Ansi,
-        false,
-        false,
-    );
+    default_provider(emu, "CryptGetDefaultProviderA", Encoding::Ansi);
 }
 
 pub fn CryptGetDefaultProviderW(emu: &mut Emu) {
-    provider_name(
-        emu,
-        "CryptGetDefaultProviderW",
-        Encoding::Wide,
-        false,
-        false,
-    );
+    default_provider(emu, "CryptGetDefaultProviderW", Encoding::Wide);
 }
 
-const BASE_PROVIDER_TYPE_NAME: &str = "RSA Full (Signature and Key Exchange)";
-
 fn put_bytes(emu: &mut Emu, output: u64, size: u64, data: &[u8]) -> Result<(), u64> {
-    if size == 0 || !emu.maps.validate_write_range(size, 4) {
+    if size == 0 || !emu.maps.validate_write_range(size, size_of::<u32>() as u64) {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let capacity = emu.maps.read_dword(size).ok_or(ERROR_NOACCESS)? as usize;
@@ -229,52 +247,61 @@ fn put_bytes(emu: &mut Emu, output: u64, size: u64, data: &[u8]) -> Result<(), u
     Ok(())
 }
 
-fn provider_name(emu: &mut Emu, api: &str, encoding: Encoding, enumerate: bool, type_name: bool) {
+fn write_provider_name(
+    emu: &mut Emu,
+    encoding: Encoding,
+    name: &str,
+    output: u64,
+    size: u64,
+) -> Result<(), u64> {
+    let name = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+    put_bytes(emu, output, size, &encoding.encode(&name))
+}
+
+fn enumerate_providers(emu: &mut Emu, api: &str, encoding: Encoding, entries: &[(u32, &str)]) {
     let call = WinApi(Stdcall);
-    let [selector, reserved, flags] = api_try!(emu, call.args(emu));
-    let (kind_out, output, size) = if enumerate {
-        (
-            api_try!(emu, call.arg(emu, 3)),
-            api_try!(emu, call.arg(emu, 4)),
-            api_try!(emu, call.arg(emu, 5)),
-        )
-    } else {
-        (
-            0,
-            api_try!(emu, call.arg(emu, 3)),
-            api_try!(emu, call.arg(emu, 4)),
-        )
-    };
+    let index = api_try!(emu, call.arg_u32(emu, 0)) as usize;
+    let reserved = api_try!(emu, call.arg(emu, 1));
+    let flags = api_try!(emu, call.arg_u32(emu, 2));
+    let kind_out = api_try!(emu, call.arg(emu, 3));
+    let output = api_try!(emu, call.arg(emu, 4));
+    let size = api_try!(emu, call.arg(emu, 5));
     trace::export(emu, call, "advapi32", api);
+
     let result = (|| {
-        if reserved != 0 || (enumerate && flags as u32 != 0) {
+        if reserved != 0 || flags != 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        if enumerate && selector as u32 != 0 {
-            return Err(ERROR_NO_MORE_ITEMS);
-        }
-        if !enumerate && selector as u32 != PROV_RSA_FULL {
-            return Err(NTE_PROV_TYPE_NOT_DEF);
-        }
-        if !enumerate && !matches!(flags as u32, 0 | CRYPT_MACHINE_DEFAULT | CRYPT_USER_DEFAULT) {
-            return Err(NTE_BAD_FLAGS);
-        }
-        if enumerate && (kind_out == 0 || !emu.maps.validate_write_range(kind_out, 4)) {
+        let &(kind, name) = entries.get(index).ok_or(ERROR_NO_MORE_ITEMS)?;
+        if kind_out == 0
+            || !emu
+                .maps
+                .validate_write_range(kind_out, size_of::<u32>() as u64)
+        {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let name = if type_name {
-            BASE_PROVIDER_TYPE_NAME
-        } else {
-            BASE_PROVIDER_NAME
-        };
-        let bytes = encoding.encode(&name.encode_utf16().chain([0]).collect::<Vec<_>>());
-        put_bytes(emu, output, size, &bytes)?;
-        if enumerate {
-            emu.maps.write_dword(kind_out, PROV_RSA_FULL);
-        }
+        write_provider_name(emu, encoding, name, output, size)?;
+        emu.maps.write_dword(kind_out, kind);
         Ok(())
     })();
-    return_bool(emu, result, if enumerate { 6 } else { 5 });
+    return_bool(emu, result, 6);
+}
+
+fn default_provider(emu: &mut Emu, api: &str, encoding: Encoding) {
+    let call = WinApi(Stdcall);
+    let [kind, reserved, flags, output, size] = api_try!(emu, call.args(emu));
+    trace::export(emu, call, "advapi32", api);
+
+    let result = if reserved != 0 {
+        Err(ERROR_INVALID_PARAMETER)
+    } else if kind as u32 != PROV_RSA_FULL {
+        Err(NTE_PROV_TYPE_NOT_DEF)
+    } else if !matches!(flags as u32, 0 | CRYPT_MACHINE_DEFAULT | CRYPT_USER_DEFAULT) {
+        Err(NTE_BAD_FLAGS)
+    } else {
+        write_provider_name(emu, encoding, DEFAULT_CSP_NAME, output, size)
+    };
+    return_bool(emu, result, 5);
 }
 
 pub fn CryptGetProvParam(emu: &mut Emu) {
@@ -285,12 +312,12 @@ pub fn CryptGetProvParam(emu: &mut Emu) {
         policy::unsupported(emu, "advapi32", "CryptGetProvParam", emu.pc());
         return;
     }
-    let result = if emu.crypto.name(provider) != PROVIDER_URI {
+    let result = if emu.crypto.provider(provider).is_none() {
         Err(ERROR_INVALID_HANDLE)
     } else if parameter as u32 == PP_PROVTYPE {
         put_bytes(emu, output, size, &PROV_RSA_FULL.to_le_bytes())
     } else {
-        let mut bytes = BASE_PROVIDER_NAME.as_bytes().to_vec();
+        let mut bytes = emu.crypto.name(provider).as_bytes().to_vec();
         bytes.push(0);
         put_bytes(emu, output, size, &bytes)
     };
@@ -305,11 +332,7 @@ fn copy_object(emu: &mut Emu, api: &str, is_hash: bool) {
         if reserved != 0 || flags as u32 != 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        if !(if is_hash {
-            is_csp_hash(emu, source)
-        } else {
-            is_csp_key(emu, source)
-        }) {
+        if !valid_object(emu, source, is_hash) {
             return Err(ERROR_INVALID_HANDLE);
         }
         if output == 0 || !memory::writable_pointer(emu, output) {
@@ -325,24 +348,28 @@ fn copy_object(emu: &mut Emu, api: &str, is_hash: bool) {
     })();
     return_bool(emu, result, 4);
 }
+
 pub fn CryptDuplicateHash(emu: &mut Emu) {
     copy_object(emu, "CryptDuplicateHash", true);
 }
+
 pub fn CryptDuplicateKey(emu: &mut Emu) {
     copy_object(emu, "CryptDuplicateKey", false);
 }
 
 const KEY_BLOB_VERSION: u8 = 2;
 const PLAINTEXT_KEY_HEADER: usize = 12;
-const MAX_RC4_KEY_BYTES: usize = 256;
 
 pub fn CryptImportKey(emu: &mut Emu) {
     let call = WinApi(Stdcall);
-    let [provider, blob, length, wrapping_key, flags, output] = api_try!(emu, call.args(emu));
+    let [provider, blob] = api_try!(emu, call.args(emu));
+    let size = api_try!(emu, call.arg_u32(emu, 2)) as usize;
+    let wrapping_key = api_try!(emu, call.arg(emu, 3));
+    let flags = api_try!(emu, call.arg_u32(emu, 4));
+    let output = api_try!(emu, call.arg(emu, 5));
     trace::export(emu, call, "advapi32", "CryptImportKey");
-    let size = length as u32 as usize;
     let result = (|| {
-        if emu.crypto.name(provider) != PROVIDER_URI {
+        if emu.crypto.provider(provider).is_none() {
             return Err(ERROR_INVALID_HANDLE);
         }
         if output == 0 || !memory::writable_pointer(emu, output) {
@@ -356,14 +383,14 @@ pub fn CryptImportKey(emu: &mut Emu) {
         if hdr[0] != PLAINTEXTKEYBLOB
             || algorithm != CALG_RC4
             || wrapping_key != 0
-            || flags as u32 & !CRYPT_EXPORTABLE != 0
+            || flags & !CRYPT_EXPORTABLE != 0
         {
             return Ok(None);
         }
         let key_size = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
         if hdr[1] != KEY_BLOB_VERSION
             || hdr[2..4] != [0, 0]
-            || !(5..=MAX_RC4_KEY_BYTES).contains(&key_size)
+            || !(RC4_BASE_KEY_BYTES..=MAX_RC4_KEY_BYTES).contains(&key_size)
             || size - PLAINTEXT_KEY_HEADER != key_size
         {
             return Err(NTE_BAD_DATA);
@@ -378,10 +405,10 @@ pub fn CryptImportKey(emu: &mut Emu) {
             .into_owned();
         let handle = emu.crypto.open("cryptkey:rc4");
         emu.crypto
-            .create_key(handle, CALG_RC4, (key_size * 8) as u32);
+            .create_key(handle, CALG_RC4, key_size as u32 * u8::BITS);
         emu.crypto.set_key_data(handle, &bytes);
         emu.crypto
-            .set_exportable(handle, flags as u32 & CRYPT_EXPORTABLE != 0);
+            .set_exportable(handle, flags & CRYPT_EXPORTABLE != 0);
         memory::write_pointer(emu, output, handle);
         Ok(Some(()))
     })();
@@ -392,6 +419,7 @@ pub fn CryptImportKey(emu: &mut Emu) {
         other => return_bool(emu, other.map(|_| ()), 6),
     }
 }
+
 pub fn CryptExportKey(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let [source, wrapping_key, blob_type, flags, output, size] = api_try!(emu, call.args(emu));

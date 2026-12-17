@@ -1,6 +1,7 @@
 use crate::emu::Emu;
 use crate::serialization::Serialization;
 use crate::threading::context::ArchThreadState;
+use crate::winapi::common::wait;
 use log;
 use std::io::Write;
 
@@ -16,56 +17,31 @@ impl ThreadScheduler {
             return false;
         }
 
-        let current_tick = emu.tick;
-        let current_thread_id = emu.current_thread_id;
-
-        // Round-robin: always try to switch to the next thread
-        // This ensures fair scheduling - each thread gets one instruction
-        for i in 1..=emu.threads.len() {
-            let thread_idx = (current_thread_id + i) % emu.threads.len();
-
-            // Skip back to current thread only if no other threads are runnable
-            if thread_idx == current_thread_id {
-                // We've checked all other threads, none are runnable
-                // Check if current thread can continue
-                if Self::is_thread_runnable(emu, current_thread_id) {
-                    return false; // Stay on current thread
+        loop {
+            if emu.os.is_windows() {
+                wait::poll(emu);
+            }
+            let current = emu.current_thread_id;
+            let count = emu.threads.len();
+            // The current thread keeps the CPU only if no peer can run.
+            for offset in 1..=count {
+                let index = (current + offset) % count;
+                if Self::is_thread_runnable(emu, index) {
+                    Self::switch_to_thread(emu, index);
+                    if emu.os.is_windows() {
+                        wait::deliver_apcs(emu);
+                    }
+                    return index != current;
                 }
-                // Current thread also can't run
-                break;
             }
 
-            if Self::is_thread_runnable(emu, thread_idx) {
-                // Found a runnable thread - switch to it
-                /*log::debug!(
-                    "🔄 Thread switch: {} -> {} at step {}",
-                    current_thread_id,
-                    thread_idx,
-                    emu.pos
-                );
-                log::debug!(
-                    "   From RIP: 0x{:x} -> To RIP: 0x{:x}",
-                    emu.threads[current_thread_id].regs_x86().rip,
-                    emu.threads[thread_idx].regs_x86().rip
-                );*/
-
-                Self::switch_to_thread(emu, thread_idx);
-                return true;
+            // More than one timer may expire before a wait-all becomes ready.
+            if !Self::advance_to_next_wake(emu) {
+                Self::log_thread_states(emu);
+                log::error!("all threads blocked or suspended");
+                return false;
             }
         }
-
-        // No threads are runnable (including current)
-        // Try to advance time if threads are just sleeping
-        if Self::advance_to_next_wake(emu) {
-            // Recursively try scheduling again after time advance
-            return Self::schedule_next_thread(emu);
-        }
-
-        // All threads are permanently blocked
-        Self::log_thread_states(emu);
-        log::error!("⚠️ All threads blocked or suspended - deadlock detected");
-
-        false
     }
 
     /// Check if a specific thread is runnable
@@ -88,6 +64,11 @@ impl ThreadScheduler {
                 thread.wake_tick > current_tick && thread.is_runnable(thread.wake_tick)
             })
             .map(|thread| thread.wake_tick)
+            .chain(if emu.os.is_windows() {
+                wait::next_deadline(emu)
+            } else {
+                None
+            })
             .min();
 
         if let Some(next_wake) = next_wake {
@@ -140,6 +121,8 @@ impl ThreadScheduler {
             "SUSPENDED".to_string()
         } else if thread.wake_tick > emu.tick {
             format!("SLEEPING(wake={})", thread.wake_tick)
+        } else if thread.windows.pending_wait.is_some() {
+            "WAITING_WINDOWS".to_string()
         } else if thread.blocked_on_cs.is_some() {
             "BLOCKED_CS".to_string()
         } else if thread.joining.is_some() {

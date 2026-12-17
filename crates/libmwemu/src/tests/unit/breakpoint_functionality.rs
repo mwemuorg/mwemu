@@ -1,8 +1,10 @@
 use crate::arch::{Arch, OperatingSystem};
 use crate::debug::breakpoint::Breakpoint;
+use crate::debug::script::Script;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::threading::context::ThreadContext;
+use std::fs;
 
 const ENTRY: u64 = 0x1000;
 
@@ -46,6 +48,56 @@ fn guest(arch: Arch, code: &[u8]) -> Emu {
     assert!(emu.maps.write_bytes(ENTRY, code));
     emu.set_pc(ENTRY);
     emu
+}
+
+#[test]
+fn script_memory_breakpoints_pause_after_the_access_and_resume_once() {
+    const DATA: u64 = 0x2000;
+    const STACK: u64 = 0x3000;
+    const RETURN: u64 = ENTRY + 8;
+    // mov [rbx],eax; mov eax,[rbx]; mov [rbx+4],eax; ret
+    let code = [0x89, 0x03, 0x8b, 0x03, 0x89, 0x43, 0x04, 0xc3, 0x90];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.mwemu");
+    fs::write(
+        &path,
+        format!("bmw {DATA:#x}\nbmr {DATA:#x}\ncall {ENTRY:#x}\n"),
+    )
+    .unwrap();
+
+    for arch in [Arch::X86, Arch::X86_64] {
+        for scheduled in [false, true] {
+            let mut emu = guest(arch, &code);
+            emu.maps
+                .create_map("data", DATA, STACK - DATA, Permission::READ_WRITE)
+                .unwrap();
+            emu.set_sp(STACK);
+            emu.set_pc(RETURN);
+            emu.regs_mut().rbx = DATA;
+            emu.regs_mut().rax = 42;
+            if scheduled {
+                let mut other = ThreadContext::new(2, arch);
+                other.suspended = true;
+                emu.threads.push(other);
+                emu.enable_threading(true);
+            }
+
+            let mut script = Script::new();
+            script.load(path.to_str().unwrap()).unwrap();
+            script.run(&mut emu).unwrap();
+            assert_eq!(emu.pc(), ENTRY + 2, "{arch:?} scheduled={scheduled}");
+            assert_eq!(emu.maps.read_dword(DATA), Some(42));
+            assert_eq!(emu.maps.read_dword(DATA + 4), Some(0));
+
+            emu.running_script = true;
+            emu.regs_mut().rax = 0;
+            assert_eq!(emu.run(Some(RETURN)).unwrap(), ENTRY + 4);
+            assert_eq!(emu.regs().rax, 42);
+            assert_eq!(emu.maps.read_dword(DATA + 4), Some(0));
+            assert_eq!(emu.run(Some(RETURN)).unwrap(), RETURN);
+            assert_eq!(emu.maps.read_dword(DATA + 4), Some(42));
+        }
+    }
 }
 
 #[test]

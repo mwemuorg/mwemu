@@ -6,9 +6,7 @@ use crate::winapi::libraries::kernel32::file_time::nt_performance;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::{
-    NT_CURRENT_PROCESS, PROCESS_CONSOLE_HOST_PROCESS,
-    PROCESS_RAISE_UM_EXCEPTION_ON_INVALID_HANDLE_CLOSE, PROCESS_SCHEDULER_SHARED_DATA,
-    PROCESS_TLS_INFORMATION,
+    NT_CURRENT_PROCESS, PROCESS_SCHEDULER_SHARED_DATA, PROCESS_TLS_INFORMATION,
 };
 use crate::windows::constants::syscalls::*;
 use crate::windows::structures::TEB64;
@@ -296,13 +294,10 @@ pub fn nt_query_information_process(emu: &mut Emu) {
 
 pub(super) fn set_information_process(emu: &mut Emu) {
     let call = WinSyscall;
+    if process::dispatch_set_information(emu, call) {
+        return;
+    }
     let [process, class, buffer, size] = api_try!(emu, call.args(emu));
-    if class as u32 == PROCESS_CONSOLE_HOST_PROCESS as u32 {
-        return process::set_console_host_process(emu, call);
-    }
-    if class as u32 == PROCESS_RAISE_UM_EXCEPTION_ON_INVALID_HANDLE_CLOSE as u32 {
-        return process::set_invalid_close_policy(emu, call);
-    }
     if class as u32 == PROCESS_TLS_INFORMATION
         && process == NT_CURRENT_PROCESS
         && let Some(status) = replace_process_tls(emu, buffer, size as u32)

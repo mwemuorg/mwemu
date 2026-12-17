@@ -1,7 +1,7 @@
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
-use crate::windows::constants::controls::WS_VISIBLE;
+use crate::windows::constants::controls::{DESKTOP_WINDOW, WS_VISIBLE};
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,
 };
@@ -16,7 +16,6 @@ const SWP_NOMOVE: u32 = 2;
 const SWP_NOZORDER: u32 = 4;
 const SWP_SHOWWINDOW: u32 = 0x40;
 const SWP_HIDEWINDOW: u32 = 0x80;
-pub(super) const DESKTOP_WINDOW: u64 = 0x0001_0000;
 pub(super) const SCREEN_WIDTH: i32 = 1920;
 pub(super) const SCREEN_HEIGHT: i32 = 1080;
 pub(super) const WORK_HEIGHT: i32 = 1040;

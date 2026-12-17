@@ -13,7 +13,7 @@ use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAb
 use crate::winapi::common::guest_files::{self, GuestFileRead};
 use crate::winapi::common::memory::read_pointer;
 use crate::winapi::common::memory::{pointer_size, read_array, read_guest_bytes, write_pointer};
-use crate::winapi::common::{file_names, heap, ipc, ntdll};
+use crate::winapi::common::{completion, file_names, heap, ipc, ntdll};
 use crate::winapi::environment_store;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
@@ -25,9 +25,7 @@ use std::io::{self, SeekFrom};
 
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
-use crate::emu::object_handle::file_handle::guest_file_metadata;
 use crate::maps::mem64::Permission;
-use crate::winapi::helper;
 use crate::windows::constants::time::{
     FILETIME_TICKS_PER_SECOND, NANOSECONDS_PER_FILETIME_TICK, UNIX_EPOCH_AS_FILETIME,
 };
@@ -175,7 +173,8 @@ fn query_metadata(emu: &Emu, pointer: u64, wide: bool) -> Result<Metadata, u64> 
         return Err(ERROR_PATH_NOT_FOUND);
     }
     let path = absolute_guest_path(emu, pointer, wide)?;
-    guest_file_metadata(&path).map_err(|error| io_error(&error, ERROR_ACCESS_DENIED))
+    emu.guest_file_metadata(&path)
+        .map_err(|error| io_error(&error, ERROR_ACCESS_DENIED))
 }
 
 fn absolute_guest_path(emu: &Emu, pointer: u64, wide: bool) -> Result<String, u64> {
@@ -361,7 +360,7 @@ fn open_file(
         }
     }
     Some(
-        FileHandle::open(name, access, disposition, flags, share)
+        FileHandle::open(emu, name, access, disposition, flags, share)
             .map(|(file, existed)| {
                 (
                     u64::from(emu.handle_management.insert_file_handle(file)),
@@ -564,15 +563,10 @@ fn transfer(
     if write {
         let bytes = read_guest_bytes(emu, buffer, size).ok_or(ERROR_NOACCESS)?;
         let standard = handle == (handle as u32 as u64) || handle == (handle as i32 as i64 as u64);
-        let standard_output = matches!(
-            helper::handler_get_uri(handle).as_str(),
-            "stdio://stdout" | "stdio://stderr"
-        );
         if emu
             .handle_management
             .console(handle)
             .is_some_and(|(selector, _)| selector != STD_INPUT_HANDLE)
-            || standard_output
             || standard && matches!(handle as u32, STD_OUTPUT_HANDLE | STD_ERROR_HANDLE)
         {
             log_red!(
@@ -692,7 +686,8 @@ pub(crate) fn set_end_of_file(emu: &mut Emu, api: &str) {
 }
 
 pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    if legacy::dispatch(library, api, emu)
+    if completion::win32::dispatch(library, api, emu)
+        || legacy::dispatch(library, api, emu)
         || information::dispatch(library, api, emu)
         || names::dispatch(library, api, emu)
         || mutation::dispatch(library, api, emu)
@@ -767,22 +762,16 @@ pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
 fn get_file_type(emu: &mut Emu, api: &str) {
     let call = WinApi(Stdcall);
     let handle = api_try!(emu, call.arg(emu, 0));
-    let uri = helper::handler_get_uri(handle);
     let ty = if let Ok(guest) = file(emu, handle) {
         if guest.is_null_device() {
             FILE_TYPE_CHAR
         } else {
             FILE_TYPE_DISK
         }
-    } else if emu.ipc.contains(handle)
-        || uri.starts_with("pipe://")
-        || uri.starts_with("named_pipe://")
-    {
+    } else if emu.ipc.contains(handle) {
         FILE_TYPE_PIPE
     } else if emu.handle_management.is_console_device(handle)
         || emu.handle_management.console(handle).is_some()
-        || uri.starts_with("stdio://")
-        || uri.starts_with("console://")
         || (handle == u64::from(handle as u32) || handle == handle as i32 as i64 as u64)
             && matches!(
                 handle as u32,
@@ -839,15 +828,14 @@ pub(crate) fn get_disk_free_space(emu: &mut Emu, api: &str, wide: bool) {
 pub(crate) fn set_current_directory(emu: &mut Emu, api: &str, wide: bool) {
     let call = WinApi(Stdcall);
     let path_ptr = api_try!(emu, call.arg(emu, 0));
-    let path =
-        absolute_guest_path(emu, path_ptr, wide).and_then(|path| {
-            match guest_file_metadata(&path) {
-                Ok(meta) if meta.is_dir() => Ok(path),
-                Ok(_) => Err(ERROR_DIRECTORY),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ERROR_PATH_NOT_FOUND),
-                Err(error) => Err(io_error(&error, ERROR_PATH_NOT_FOUND)),
-            }
-        });
+    let path = absolute_guest_path(emu, path_ptr, wide).and_then(|path| {
+        match emu.guest_file_metadata(&path) {
+            Ok(meta) if meta.is_dir() => Ok(path),
+            Ok(_) => Err(ERROR_DIRECTORY),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ERROR_PATH_NOT_FOUND),
+            Err(error) => Err(io_error(&error, ERROR_PATH_NOT_FOUND)),
+        }
+    });
     log_red!(emu, "{} path={:?}", api, path);
     match path {
         Ok(path) => {
@@ -1087,7 +1075,7 @@ pub(crate) fn native_path(emu: &mut Emu) {
             "ntdll!RtlDosPathNameToNtPathName_U path={:?}",
             String::from_utf16_lossy(&units)
         );
-        let (name, last) = file_names::native_path(&emu.cfg.cwd_path, units).ok()?;
+        let (name, last) = file_names::native_path(emu, units).ok()?;
         let size = u16::try_from(name.len().checked_add(1)?.checked_mul(2)?).ok()?;
         if descriptor == 0
             || !emu.maps.validate_write_range(descriptor, 2 * width)
@@ -1226,6 +1214,7 @@ pub(crate) fn native_open_file(emu: &mut Emu, api: &str) {
             _ => return Err(STATUS_INVALID_PARAMETER),
         };
         let (file, existed) = FileHandle::open(
+            emu,
             path.to_owned(),
             access as u32,
             disp as u32,

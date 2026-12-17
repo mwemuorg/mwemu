@@ -319,9 +319,7 @@ fn load_named(emu: &mut Emu, name: &str) -> Option<Result<u64, u64>> {
             return Some(Ok(base));
         }
     }
-    let path = match file_names::absolute_path(&emu.cfg.cwd_path, name.encode_utf16().collect())
-        .and_then(|units| String::from_utf16(&units).map_err(|_| ERROR_INVALID_PARAMETER))
-    {
+    let path = match file_names::absolute_text(emu, name) {
         Ok(path) => path,
         Err(_) => return Some(Err(STATUS_INVALID_PARAMETER)),
     };

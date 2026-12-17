@@ -44,6 +44,7 @@ fn open(emu: &mut Emu, library: &str, api: &str, create: bool) {
         let name = absolute_guest_path(emu, pointer, false)?;
         let disposition = if create { CREATE_ALWAYS } else { OPEN_EXISTING };
         let file = FileHandle::new(
+            emu,
             name,
             access,
             disposition as u32,

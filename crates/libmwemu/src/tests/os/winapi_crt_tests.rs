@@ -602,14 +602,15 @@ fn tell_crt(emu: &mut Emu, library: &str, file: u64) -> u64 {
 fn crt_streams_share_binary_io_seek_widths_and_output_layouts() {
     const FILE_DATA: &[u8] = b"\xff\0A\nrest";
     const FAR_POSITION: i64 = 0x1_0000_0007;
-    let host_dir = helpers::file_system_root().join("c/crt-streams");
+    let sandbox = tempfile::tempdir().unwrap();
+    let host_dir = sandbox.path().join("c/crt-streams");
     fs::create_dir_all(&host_dir).unwrap();
     for (is64, library, wide) in iproduct!([false, true], CRT_LIBRARIES, [false, true]) {
         let filename = format!("stream-{is64}-{library}-{wide}.bin");
         let host = host_dir.join(&filename);
         fs::write(&host, FILE_DATA).unwrap();
         let guest = format!("C:\\crt-streams\\{filename}");
-        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let mode = data + 0x180;
         let output = data + 0x200;
         let buffer = data + 0x300;
@@ -731,19 +732,20 @@ fn crt_streams_share_binary_io_seek_widths_and_output_layouts() {
 
 #[test]
 fn crt_streams_belong_to_the_emulator_and_runtime() {
-    let host_dir = helpers::file_system_root().join("c/crt-streams");
-    fs::create_dir_all(&host_dir).unwrap();
+    let sandbox = tempfile::tempdir().unwrap();
     for (is64, library) in iproduct!([false, true], CRT_LIBRARIES) {
         let mut emulators = Vec::new();
         for (index, bytes) in [b"first".as_slice(), b"second".as_slice()]
             .into_iter()
             .enumerate()
         {
-            let filename = format!("owner-{is64}-{library}-{index}.bin");
-            fs::write(host_dir.join(&filename), bytes).unwrap();
-            let (mut emu, data) = helpers::prepare_winapi(is64);
-            emu.maps
-                .write_string(data, &format!("C:\\crt-streams\\{filename}"));
+            let root = sandbox.path().join(index.to_string());
+            let host_dir = root.join("c/crt-streams");
+            fs::create_dir_all(&host_dir).unwrap();
+            fs::write(host_dir.join("owner.bin"), bytes).unwrap();
+            let (mut emu, data) = helpers::prepare_file_api(is64, &root);
+            emu.cfg.cwd_path = r"C:\crt-streams".into();
+            emu.maps.write_string(data, "owner.bin");
             emu.maps.write_string(data + 0x180, "rb");
             let file = call_crt(&mut emu, library, "fopen", &[data, data + 0x180]);
             assert_ne!(file, 0);
@@ -755,6 +757,10 @@ fn crt_streams_belong_to_the_emulator_and_runtime() {
         );
         let (mut first, _, first_file) = emulators.remove(0);
         let (mut second, data, second_file) = emulators.remove(0);
+        assert_eq!(
+            call_crt(&mut first, library, "fgetc", &[first_file]),
+            b'f' as u64
+        );
         assert_eq!(call_crt(&mut first, library, "fclose", &[first_file]), 0);
         assert_eq!(
             call_crt(&mut second, library, "fgetc", &[second_file]),
@@ -882,13 +888,14 @@ fn crt_environment_narrow_wide_mutation_and_invalid_parameters_share_contracts()
 
 #[test]
 fn crt_descriptors_share_stream_ownership_and_binary_file_effects() {
-    let host_dir = helpers::file_system_root().join("c/crt-descriptors");
+    let sandbox = tempfile::tempdir().unwrap();
+    let host_dir = sandbox.path().join("c/crt-descriptors");
     fs::create_dir_all(&host_dir).unwrap();
     for (is64, library, wide) in iproduct!([false, true], CRT_LIBRARIES, [false, true]) {
         let filename = format!("descriptor-{is64}-{library}-{wide}.bin");
         let host = host_dir.join(&filename);
         fs::write(&host, b"old").unwrap();
-        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let path = format!("C:\\crt-descriptors\\{filename}");
         if wide {
             emu.maps.write_wide_string(data, &path);
@@ -1115,10 +1122,11 @@ fn crt_argument_parsing_handles_quotes_and_rejects_unmodeled_expansion() {
 
 #[test]
 fn standard_streams_share_descriptors_and_reopen_preserves_file_pointer() {
-    let dir = helpers::file_system_root().join("c/crt-streams");
+    let sandbox = tempfile::tempdir().unwrap();
+    let dir = sandbox.path().join("c/crt-streams");
     fs::create_dir_all(&dir).unwrap();
     for (is64, library) in iproduct!([false, true], CRT_LIBRARIES) {
-        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let stdout = call_crt(&mut emu, library, "__acrt_iob_func", &[1]);
         assert_ne!(stdout, 0);
         assert_eq!(call_crt(&mut emu, library, "_fileno", &[stdout]), 1);

@@ -1,5 +1,6 @@
-use crate::tests::helpers::roundtrip_snapshot;
+use crate::tests::helpers::{call_winapi_export, roundtrip_snapshot};
 use crate::windows::constants::errors::*;
+use crate::windows::constants::process::PROCESS_DEP_ENABLE;
 use std::{env, fs};
 
 use itertools::iproduct;
@@ -193,6 +194,36 @@ fn cached_fetch_uses_execute_permission_without_data_read_access() {
             .unwrap()
             .set_permission_range(BASE, PAGE, Permission::NONE);
         assert!(emu.run(Some(BASE + 4)).is_err());
+    }
+}
+
+#[test]
+fn windows_dep_rechecks_cached_code_after_protection_changes() {
+    for is64 in [false, true] {
+        let mut emu = if is64 { emu64() } else { emu32() };
+        emu.cfg.console_enabled = false;
+        emu.cfg.soft_exception_recovery = false;
+        emu.maps = allocation();
+        assert!(emu.maps.write_bytes(BASE, &[0x90; 16]));
+        emu.set_pc(BASE);
+        assert_eq!(emu.run(Some(BASE + 1)).unwrap(), BASE + 1);
+        protect(&mut emu.maps, BASE, PAGE, PAGE_READONLY).unwrap();
+        if !is64 {
+            assert_eq!(emu.run(Some(BASE + 2)).unwrap(), BASE + 2);
+            emu.init_stack32();
+            assert_eq!(
+                call_winapi_export(
+                    &mut emu,
+                    "kernel32.dll",
+                    "SetProcessDEPPolicy",
+                    &[PROCESS_DEP_ENABLE as u64]
+                ),
+                1
+            );
+        }
+        emu.set_pc(BASE);
+        assert!(emu.run(Some(BASE + 1)).is_err() || emu.process_terminated);
+        assert_eq!(emu.pc(), BASE);
     }
 }
 

@@ -1,9 +1,8 @@
-use super::window_state::DESKTOP_WINDOW;
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::controls::{
-    GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, WS_DISABLED,
+    DESKTOP_WINDOW, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, WS_DISABLED,
 };
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,

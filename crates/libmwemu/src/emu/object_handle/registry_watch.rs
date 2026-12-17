@@ -91,13 +91,13 @@ impl HandleManagement {
         }
     }
 
-    pub(super) fn release_unreferenced_waitable(&mut self, id: u64) {
+    pub(crate) fn release_unreferenced_waitable(&mut self, id: u64) {
         let referenced = self.handle_types.iter().any(|(_, handle)| match handle {
             HandleType::Waitable(other, _) => *other == id,
             HandleType::RegistryKey(key) => key.notifications.iter().any(|watch| watch.event == id),
             _ => false,
         });
-        if !referenced {
+        if !referenced && !self.completions.references(id) {
             self.waitables.remove(&id);
         }
     }

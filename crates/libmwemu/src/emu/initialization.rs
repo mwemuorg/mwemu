@@ -13,6 +13,7 @@ use crate::api::windows::policy::ApiPolicy;
 use crate::arch::aarch64::regs::RegsAarch64;
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::object_handle::{HandleManagement, HeapHandle};
+use crate::emu::winver::CORE_DLLS;
 use crate::emu::{Emu, InstructionState, LastOp};
 use crate::err::MwemuError;
 use crate::maps::heap_allocation::O1Heap;
@@ -25,7 +26,9 @@ use crate::threading::context::ArchThreadState;
 use crate::threading::process::ProcessTable;
 use crate::winapi::common::crt_stdio::CrtIoState;
 use crate::winapi::common::winsock::sockets::SocketState;
-use crate::windows::constants::memory::{DEFAULT_STACK_RESERVE, USER32_ADDRESS_LIMIT};
+use crate::windows::constants::memory::{
+    DEFAULT_STACK_RESERVE, HEAP_CREATE_ENABLE_EXECUTE, USER32_ADDRESS_LIMIT,
+};
 use crate::windows::peb::{peb32, peb64};
 use crate::windows::structures::TEB;
 use crate::{
@@ -33,6 +36,8 @@ use crate::{
     threading::context::ThreadContext, threading::global_locks::GlobalLocks, utils::colors::Colors,
     winapi::winapi32, winapi::winapi64, windows::kuser_shared, windows::structures,
 };
+
+const DEFAULT_HEAP_ARENA_SIZE: usize = 4 * 1024 * 1024;
 
 pub struct CustomLogFormat;
 impl RecordFormat for CustomLogFormat {
@@ -76,6 +81,7 @@ impl Emu {
             hooks: Hooks::new(),
             exp: u64::MAX,
             stopped_breakpoint: None,
+            memory_breakpoint_hit: false,
             break_on_alert: false,
             bp: Breakpoints::new(),
             cfg,
@@ -93,7 +99,8 @@ impl Emu {
             process_error_mode: 0,
             console_host_process: 0,
             raise_on_invalid_handle_close: false,
-            process_dep_flags: 0,
+            process_execute_flags: None,
+            windows_file_system: None,
             ipc: Default::default(),
             priorities: Default::default(),
             last_luid: 0x10000,
@@ -192,6 +199,7 @@ impl Emu {
             section_handles: HashMap::new(),
             file_section_names: HashMap::new(),
             file_handles: HashMap::new(),
+            failed_dll_downloads: HashSet::new(),
             virtual_system32_dlls: HashSet::new(),
             section_view_dll: HashMap::new(),
             last_closed_section_dll: None,
@@ -563,60 +571,25 @@ impl Emu {
         Ok(())
     }
 
-    /// Return a mutable reference to the managed heap, creating it on demand.
-    ///
-    /// `heap_arenas` is only set up eagerly by the 64-bit Windows and Linux
-    /// init paths. The 32-bit Windows path (`init_win32_mem32`), the SSDT/syscall
-    /// mode (which returns early before the heap block), and a freshly
-    /// deserialized emulator all leave it empty. Without this, the first
-    /// `HeapAlloc`/`LocalAlloc` of a small block panicked on `unwrap()`.
-    /// Lazily reserve a 4 MiB arena the first time it's needed so every path
-    /// has a working heap. Entry 0 of `heap_arenas` is always the process heap.
-    pub fn heap_mut(&mut self) -> &mut O1Heap {
+    /// Lazily create the process heap for guests without an eager arena.
+    /// A failed reservation leaves the guest free to retry after a limit change.
+    pub fn heap_mut(&mut self) -> Option<&mut O1Heap> {
         if self.heap_arenas.is_empty() {
-            let heap_sz: u64 = 4 * 1024 * 1024; // 4 MiB
-            let base = match self.maps.alloc(heap_sz) {
-                Some(b) => b,
-                None => {
-                    log::error!(
-                        "cannot reserve heap arena (alloc returned None), using fallback at 0x10000"
-                    );
-                    0x10000
-                }
-            };
-            let map_name = if !self.maps.exists_mapname(".heap") {
-                ".heap"
-            } else {
+            let size = DEFAULT_HEAP_ARENA_SIZE as u64;
+            let base = self.maps.alloc(size)?;
+            let heap = O1Heap::new(base, DEFAULT_HEAP_ARENA_SIZE as u32).ok()?;
+            let name = if self.maps.exists_mapname(".heap") {
                 ".heap_lazy"
+            } else {
+                ".heap"
             };
-            if let Err(e) = self
-                .maps
-                .create_map(map_name, base, heap_sz, Permission::READ_WRITE)
-            {
-                log::error!("cannot create {} map: {}", map_name, e);
-            }
-            if self.heap_addr == 0 {
-                self.heap_addr = base;
-            }
-            match O1Heap::new(base, heap_sz as u32) {
-                Ok(heap) => self.heap_arenas.push(Box::new(heap)),
-                Err(e) => {
-                    log::error!("cannot init heap management: {}", e);
-                    match O1Heap::new(base, O1Heap::MIN_ARENA_SIZE as u32) {
-                        Ok(heap) => self.heap_arenas.push(Box::new(heap)),
-                        Err(e2) => {
-                            log::error!("fatal: cannot initialize any heap arena: {}", e2);
-                        }
-                    }
-                }
-            }
+            self.maps
+                .create_map(name, base, size, Permission::READ_WRITE)
+                .ok()?;
+            self.heap_addr = base;
+            self.heap_arenas.push(Box::new(heap));
         }
-        // SAFETY: all success paths above push at least one arena; the only way
-        // heap_arenas is still empty is if O1Heap::new failed twice, which should
-        // not happen with a valid memory range.
-        self.heap_arenas
-            .first_mut()
-            .expect("heap arena init failed")
+        self.heap_arenas.first_mut().map(Box::as_mut)
     }
 
     /// Create a fresh private O1Heap arena for `HeapCreate`. Ensures entry 0
@@ -629,10 +602,9 @@ impl Emu {
         maximum_size: usize,
         opts: u32,
     ) -> Option<usize> {
-        let _ = self.heap_mut();
-        let default_size = 4 * 1024 * 1024;
+        self.heap_mut()?;
         let requested_size = if maximum_size == 0 {
-            initial_size.max(default_size)
+            initial_size.max(DEFAULT_HEAP_ARENA_SIZE)
         } else {
             initial_size.max(maximum_size)
         };
@@ -647,7 +619,7 @@ impl Emu {
                 name.as_str(),
                 base,
                 arena_size as u64,
-                if opts & 0x40000 != 0 {
+                if opts & HEAP_CREATE_ENABLE_EXECUTE != 0 {
                     Permission::READ_WRITE_EXECUTE
                 } else {
                     Permission::READ_WRITE
@@ -692,7 +664,7 @@ impl Emu {
 
     pub fn heap_arena_mut(&mut self, idx: usize) -> Option<&mut O1Heap> {
         if idx == 0 {
-            Some(self.heap_mut())
+            self.heap_mut()
         } else {
             self.heap_arenas
                 .get_mut(idx)
@@ -1566,12 +1538,10 @@ impl Emu {
         kuser_shared::init_kuser_shared_data(self)?;
 
         let mut metadata = Vec::new();
-        let core_libraries = ["ntdll.dll", "kernel32.dll", "kernelbase.dll"];
 
         // Map all system libraries before binding imports between them.
-        for dll in core_libraries {
-            self.ensure_maps_dll(dll); // fetch from the symbol server if missing
-            let filepath = self.cfg.get_maps_folder(dll);
+        for &dll in CORE_DLLS {
+            let filepath = self.required_maps_dll(dll)?;
             log::debug!("mapping base lib64: {}", filepath);
             metadata.push((dll.to_string(), self.map_dll_pe64(&filepath)?));
         }
@@ -1583,15 +1553,14 @@ impl Emu {
                 if !dep.ends_with(".dll") {
                     dep.push_str(".dll");
                 }
-                if !core_libraries.contains(&dep.as_str()) {
+                if !CORE_DLLS.contains(&dep.as_str()) {
                     dependencies.insert(dep);
                 }
             }
         }
 
         for dll in dependencies {
-            self.ensure_maps_dll(&dll); // fetch from the symbol server if missing
-            let filepath = self.cfg.get_maps_folder(&dll);
+            let filepath = self.required_maps_dll(&dll)?;
             log::debug!("mapping dependency {}", filepath);
             metadata.push((dll.to_string(), self.map_dll_pe64(&filepath)?));
         }

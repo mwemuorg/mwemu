@@ -127,13 +127,30 @@ impl Mem64 {
         runs
     }
 
+    // Readable pages can also hold decoded instructions. Once fetched, keep
+    // invalidating on writes even if guest permissions change.
+    pub(crate) fn may_contain_code(&self) -> bool {
+        self.fetched_as_code.get() || self.has_permission(Permission::EXECUTE)
+    }
+
     /// Accept executable bytes without granting guest data READ access.
-    /// Retain the emulator's existing ability to execute readable pages.
     pub fn read_code(&self, addr: u64, limit: usize) -> Cow<'_, [u8]> {
-        let len = self.accessible_prefix_matching(addr, limit, |p| p.can_read() || p.can_execute());
+        self.fetch_code(addr, limit, false)
+    }
+
+    pub(crate) fn fetch_code(
+        &self,
+        addr: u64,
+        limit: usize,
+        require_execute: bool,
+    ) -> Cow<'_, [u8]> {
+        let len = self.accessible_prefix_matching(addr, limit, |p| {
+            p.can_execute() || (!require_execute && p.can_read())
+        });
         if len == 0 {
             return Cow::Borrowed(&[]);
         }
+        self.fetched_as_code.set(true);
         let start = (addr - self.base_addr) as usize;
         self.backing_bytes(start, len)
     }

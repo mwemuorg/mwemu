@@ -163,7 +163,7 @@ fn nt_path(emu: &Emu, path: &str) -> Result<Vec<u16>, Failure> {
     if path.starts_with(r"\??\") || path.starts_with(r"\Device\") {
         return Ok(path.encode_utf16().collect());
     }
-    file_names::native_path(&emu.cfg.cwd_path, path.encode_utf16().collect())
+    file_names::native_path(emu, path.encode_utf16().collect())
         .map(|(name, _)| name)
         .map_err(|error| {
             Failure::Status(if error == ERROR_PATH_NOT_FOUND {

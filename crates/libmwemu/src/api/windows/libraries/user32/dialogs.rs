@@ -3,26 +3,26 @@ use crate::emu::Emu;
 use crate::winapi::common::strings;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{ERROR_INVALID_PARAMETER, ERROR_NOACCESS};
-use crate::windows::constants::system::IDOK;
+use crate::windows::constants::system::*;
 
-const MB_TYPEMASK: u32 = 0xf;
-const MB_DEFMASK: u32 = 0xf00;
-const IDCANCEL: u64 = 2;
-const IDABORT: u64 = 3;
-const IDRETRY: u64 = 4;
-const IDIGNORE: u64 = 5;
-const IDYES: u64 = 6;
-const IDNO: u64 = 7;
-const IDTRYAGAIN: u64 = 10;
-const IDCONTINUE: u64 = 11;
+impl Emu {
+    /// Queue a guest button ID for the next message box that offers it.
+    /// Other dialogs keep their default button and leave the queue untouched.
+    pub fn queue_message_box_response(&mut self, button: u64) {
+        self.guest_windows
+            .user
+            .message_box_responses
+            .push_back(button);
+    }
+}
 
 fn message_box(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
     let call = WinApi(Stdcall);
     let [hwnd, text, caption, style] = api_try!(emu, call.args(emu));
-    let language = if extended {
-        api_try!(emu, call.arg_u16(emu, 4))
+    let (language, arguments) = if extended {
+        (api_try!(emu, call.arg_u16(emu, 4)), 5)
     } else {
-        0
+        (0, 4)
     };
     let message = if text == 0 {
         Some(String::new())
@@ -40,13 +40,13 @@ fn message_box(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
         "user32!{api} hwnd={hwnd:#x} text={message:?} caption={title:?} style={style:#x} language={language}"
     );
     let buttons: &[u64] = match style & MB_TYPEMASK {
-        0 => &[IDOK],
-        1 => &[IDOK, IDCANCEL],
-        2 => &[IDABORT, IDRETRY, IDIGNORE],
-        3 => &[IDYES, IDNO, IDCANCEL],
-        4 => &[IDYES, IDNO],
-        5 => &[IDRETRY, IDCANCEL],
-        6 => &[IDCANCEL, IDTRYAGAIN, IDCONTINUE],
+        MB_OK => &[IDOK],
+        MB_OKCANCEL => &[IDOK, IDCANCEL],
+        MB_ABORTRETRYIGNORE => &[IDABORT, IDRETRY, IDIGNORE],
+        MB_YESNOCANCEL => &[IDYES, IDNO, IDCANCEL],
+        MB_YESNO => &[IDYES, IDNO],
+        MB_RETRYCANCEL => &[IDRETRY, IDCANCEL],
+        MB_CANCELTRYCONTINUE => &[IDCANCEL, IDTRYAGAIN, IDCONTINUE],
         _ => &[],
     };
     let button = if title.is_none() || message.is_none() {
@@ -56,14 +56,19 @@ fn message_box(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     } else {
-        buttons
-            .get(((style & MB_DEFMASK) >> 8) as usize)
-            .copied()
-            .unwrap_or(buttons[0])
+        let responses = &mut emu.guest_windows.user.message_box_responses;
+        if let Some(button) = responses.front().copied().filter(|id| buttons.contains(id)) {
+            responses.pop_front();
+            button
+        } else {
+            let default = (style & MB_DEFMASK) >> MB_DEFMASK.trailing_zeros();
+            buttons.get(default as usize).copied().unwrap_or(buttons[0])
+        }
     };
     call.set_return(emu, button);
-    call.cleanup_args(emu, 4 + usize::from(extended));
+    call.cleanup_args(emu, arguments);
 }
+
 pub fn MessageBoxA(emu: &mut Emu) {
     message_box(emu, "MessageBoxA", false, false);
 }

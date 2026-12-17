@@ -155,7 +155,7 @@ impl Maps {
             return;
         }
         mem.write_wide_string(to, from);
-        let exec = mem.has_permission(Permission::EXECUTE);
+        let exec = mem.may_contain_code();
         if exec {
             self.note_code_write(to, (from.len() * 2 + 2) as u64);
         }

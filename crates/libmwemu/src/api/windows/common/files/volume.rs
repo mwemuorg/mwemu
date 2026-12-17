@@ -1,6 +1,6 @@
 use super::{
     BYTES_PER_SECTOR, FREE_CLUSTERS, SECTORS_PER_CLUSTER, TOTAL_CLUSTERS, absolute_guest_path,
-    file_names, guest_file_metadata,
+    file_names,
 };
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
@@ -84,7 +84,9 @@ pub(super) fn check_disk_directory(emu: &Emu, address: u64, wide: bool) -> Resul
             return Err(ERROR_PATH_NOT_FOUND);
         }
         if !path.eq_ignore_ascii_case(ROOT)
-            && !guest_file_metadata(&path).is_ok_and(|meta| meta.is_dir())
+            && !emu
+                .guest_file_metadata(&path)
+                .is_ok_and(|meta| meta.is_dir())
         {
             return Err(ERROR_PATH_NOT_FOUND);
         }

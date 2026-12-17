@@ -20,6 +20,8 @@ pub const STAP_ALLOW_NONCLIENT: u32 = 0x1;
 pub const STAP_ALLOW_CONTROLS: u32 = 0x2;
 pub const STAP_ALLOW_WEBCONTENT: u32 = 0x4;
 
+pub const DESKTOP_WINDOW: u64 = 0x0001_0000;
+
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_DISABLED: u32 = 0x0800_0000;

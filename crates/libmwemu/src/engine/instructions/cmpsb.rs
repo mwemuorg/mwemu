@@ -1,7 +1,7 @@
 use crate::color;
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
-use crate::engine::string::{StringRegisters, advance_index};
+use crate::engine::string::{StringRegisters, advance_index, read_fault};
 use iced_x86::Instruction;
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
@@ -13,12 +13,12 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_st
     };
     let source = emu.regs().get_reg(regs.source);
     let Some(source_value) = emu.maps.read_byte(source) else {
-        log::trace!("cmpsb: cannot read {source:#x}");
+        read_fault::<u8>(emu, source);
         return false;
     };
     let destination = emu.regs().get_reg(regs.destination);
     let Some(destination_value) = emu.maps.read_byte(destination) else {
-        log::trace!("cmpsb: cannot read {destination:#x}");
+        read_fault::<u8>(emu, destination);
         return false;
     };
     let left = source_value as u64;

@@ -1,10 +1,8 @@
-//! `--winver`: fetch genuine Windows system DLLs from Microsoft's public
-//! symbol server on demand, keyed by the binary's PE `TimeDateStamp` +
-//! `SizeOfImage`. This replaces the 8 GB `--iso` download with a few hundred
-//! KB per DLL fetched lazily (~30 MB total for a typical process), and lets a
-//! user select a build by a friendly name (`win11`) instead of a raw number.
+//! `--winver` selects a build by alias or version and uses its local DLL cache.
+//! Unless `--winver-offline` is set, the loader downloads missing DLLs at startup
+//! and on demand.
 //!
-//! Two public services are used:
+//! Downloads use two public services:
 //!   * winbindex (`winbindex.m417z.com`) — a community index that maps every
 //!     Windows binary + version to its PE `timestamp` and `virtualSize`, i.e.
 //!     exactly the two fields that form the symbol-server key. We use it to
@@ -14,11 +12,11 @@
 //!     the actual binary at `…/<name>/<KEY>/<name>` where
 //!     `KEY = format!("{:08X}{:X}", timestamp, virtual_size)`.
 //!
-//! Cached layout: `maps/winver/<build>/x86_64/<dll>`, mirroring the `--iso`
-//! cache so the rest of the emulator is unchanged — it just sees a maps folder.
+//! The loader uses `maps/winver/<build>/<arch>/` as its maps folder.
 
-use crate::windows::constants::system::*;
-use std::collections::HashSet;
+use crate::emu::Emu;
+use crate::err::MwemuError;
+use crate::windows::constants::system::EXE_NAME;
 use std::error::Error;
 use std::fs;
 use std::io::Read;
@@ -28,9 +26,6 @@ use std::sync::Mutex;
 /// Serializes symbol-server fetches so concurrent emulator threads don't race
 /// on the shared maps cache or burst-hammer the server.
 static FETCH_LOCK: Mutex<()> = Mutex::new(());
-
-/// DLLs that already failed to fetch this session — never retry them.
-static FAILED_DLLS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// PE `Machine` values used to pick the right architecture from winbindex.
 pub const MACHINE_I386: u64 = 0x14C; // 32-bit x86
@@ -95,7 +90,9 @@ pub fn ensure_dll(
     // would otherwise hammer the symbol server and race on the shared cache /
     // index files. Re-check under the lock so we don't re-download what another
     // thread just fetched.
-    let _guard = FETCH_LOCK.lock().unwrap();
+    let _guard = FETCH_LOCK
+        .lock()
+        .map_err(|_| "winver fetch lock poisoned")?;
     if dest.is_file() {
         return Ok(dest);
     }
@@ -224,69 +221,75 @@ fn load_winbindex_index(basename: &str) -> Result<serde_json::Value, Box<dyn Err
 /// has one; otherwise the loader runs with zeroed NLS (same as before any iso).
 const SEED_DATA_FILES: &[&str] = &["C_1252.NLS", "C_437.NLS", "locale.nls"];
 
-/// DLLs to fetch eagerly so the maps folder passes the loader's validity check
-/// and the first steps don't stall on a network round-trip. Everything else is
-/// pulled lazily on first `NtOpenFile`.
-const SEED_DLLS: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll"];
+/// DLLs required before the loader can resolve dependencies on demand.
+pub(crate) const CORE_DLLS: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll"];
 
-impl crate::emu::Emu {
-    /// Ensure a Windows system `dll` is present in the current maps folder,
-    /// fetching it from the symbol server when missing. This is the library-wide
-    /// safety net: any consumer (CLI, pymwemu, MCP, a test, a third party) that
-    /// loads a Windows image/shellcode gets the DLLs auto-provisioned instead of
-    /// hitting "required DLL not found". Best-effort — on failure it logs and
-    /// returns so the caller's own missing-DLL handling still runs.
-    ///
-    /// Works for both 32-bit (`machineType` I386) and 64-bit (AMD64) guests,
-    /// picking the architecture from `cfg.arch`.
-    pub(crate) fn ensure_maps_dll(&self, dll: &str) {
-        let filepath = self.cfg.get_maps_folder(dll);
-        if std::path::Path::new(&filepath).exists() {
-            return;
+impl Emu {
+    fn winver_dll(
+        &self,
+        cache: &Path,
+        build: &str,
+        basename: &str,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        let path = cache.join(basename);
+        if path.is_file() {
+            return Ok(path);
         }
-        if cfg!(test) {
-            return;
+        if !self.cfg.winver_downloads {
+            return Err(format!("offline: missing {basename} in {}", cache.display()).into());
         }
-        let dll_lower = dll.to_lowercase();
-        {
-            let mut guard = FAILED_DLLS.lock().unwrap();
-            let set = guard.get_or_insert_with(HashSet::new);
-            if set.contains(&dll_lower) {
-                return;
-            }
-        }
-        let Some(build) = self.cfg.winver.clone() else {
-            log::warn!(
-                "winver: {} missing from the bundled maps; pass --winver to fetch it",
-                dll
-            );
-            return;
-        };
+
         let machine = if self.cfg.arch.is_x64() {
             MACHINE_AMD64
         } else {
             MACHINE_I386
         };
-        let folder = self.cfg.maps_folder.clone();
-        if let Err(e) = ensure_dll(std::path::Path::new(&folder), &build, &dll_lower, machine) {
-            log::warn!("winver: could not fetch {} (build {}): {}", dll, build, e);
-            eprintln!(
-                "dll {} not found on symbol server. Use --iso to extract it from a Windows image.",
-                dll
-            );
-            let mut guard = FAILED_DLLS.lock().unwrap();
-            guard.get_or_insert_with(HashSet::new).insert(dll_lower);
+        ensure_dll(cache, build, basename, machine)
+    }
+
+    /// The loader, WinAPI and SSDT share the same cache and download policy.
+    pub(crate) fn ensure_maps_dll(&mut self, dll: &str) -> Option<PathBuf> {
+        let cache = Path::new(&self.cfg.maps_folder);
+        let path = cache.join(dll);
+        if path.is_file() {
+            return Some(path);
+        }
+        let build = self.cfg.winver.as_deref()?;
+        let basename = dll.to_ascii_lowercase();
+        if !basename.ends_with(".dll") || (cfg!(test) && self.cfg.winver_downloads) {
+            return None;
+        }
+
+        if self.cfg.winver_downloads && self.failed_dll_downloads.contains(&path) {
+            return None;
+        }
+        match self.winver_dll(cache, build, &basename) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                log::warn!("winver: {dll} (build {build}): {error}");
+                if self.cfg.winver_downloads {
+                    self.failed_dll_downloads.insert(path);
+                }
+                None
+            }
         }
     }
 
-    /// Point the maps folder at a build's symbol-server cache, fetching the seed
-    /// DLLs up front and enabling lazy fetch for the rest. `name` is a friendly
-    /// alias (`win11`) or an exact build number (`26100.7920`).
-    ///
-    /// Architecture follows `cfg.arch`: a 64-bit guest fetches the AMD64 DLLs
-    /// (cached under `…/x86_64/`), a 32-bit guest fetches the I386 DLLs (cached
-    /// under `…/x86/`). Set the guest architecture (e.g. `init_win64()` /
-    /// `--64bits`) before calling, since the default is 32-bit.
+    pub(super) fn required_maps_dll(&mut self, dll: &str) -> Result<String, MwemuError> {
+        self.ensure_maps_dll(dll)
+            .map(|path| path.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                MwemuError::new(&format!(
+                    "required DLL {dll} missing from {}",
+                    self.cfg.maps_folder
+                ))
+            })
+    }
+
+    /// Select a Windows build and its architecture-specific DLL cache.
+    /// Call `cfg.set_winver_downloads(false)` before setup to stay offline
+    /// during both initialization and subsequent DLL loads.
+    /// Set the guest architecture before selecting the build.
     pub fn set_maps_from_winver(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
         self.set_maps_from_winver_in(name, Path::new(""))
     }
@@ -298,38 +301,20 @@ impl crate::emu::Emu {
     ) -> Result<(), Box<dyn Error>> {
         let build = resolve_build(name);
         let is_x64 = self.cfg.arch.is_x64();
-        let machine = if is_x64 { MACHINE_AMD64 } else { MACHINE_I386 };
         let cache = root.join(cache_folder(&build, is_x64));
-        fs::create_dir_all(&cache)?;
-        eprintln!(
-            "[mwemu] --winver {}: build {} ({}) → fetching system DLLs from the symbol server",
-            name,
-            build,
-            if is_x64 { "x64" } else { "x86" },
-        );
+        let folder = cache.to_str().ok_or("winver cache path is not UTF-8")?;
 
-        // Seed the non-PE NLS data files from an existing iso cache if present.
-        seed_data_files(&cache, is_x64);
-
-        // Seed loader.exe, mwemu's placeholder host EXE used as the PEB's main
-        // image when loading shellcode. It's not on the symbol server, so copy
-        // it from the bundled `maps/windows/<arch>/` folder. Without it,
-        // shellcode loading would point the PEB ImageBase at a missing file.
-        seed_loader_exe(&cache, is_x64);
-
-        for dll in SEED_DLLS {
-            match ensure_dll(&cache, &build, dll, machine) {
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(format!("--winver: failed to fetch {}: {}", dll, e).into());
-                }
-            }
+        for dll in CORE_DLLS {
+            self.winver_dll(&cache, &build, dll)
+                .map_err(|error| format!("{dll}: {error}"))?;
         }
 
+        if self.cfg.winver_downloads {
+            seed_data_files(&cache, is_x64);
+            seed_loader_exe(&cache, is_x64);
+        }
         self.cfg.winver = Some(build);
-        if let Some(s) = cache.to_str() {
-            self.set_maps_folder(s);
-        }
+        self.cfg.set_maps_folder(folder);
         Ok(())
     }
 }
@@ -395,18 +380,9 @@ pub(crate) fn seed_loader_exe(cache: &Path, is_x64: bool) {
     }
 }
 
-/// One retry at most, after a pause: enough for a stale CDN redirect without
-/// hammering Microsoft's servers.
-///
-/// Desktop Chrome on Windows, sent on every winver request.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 
-/// Minimal blocking HTTP GET returning the body bytes. Follows redirects (msdl
-/// 302s to its blob store). Transient failures are retried with backoff.
-/// One request, no retries. The symbol server is contacted only when the user
-/// explicitly asks for it (`--winver` / `--iso`), and a failure — a policy
-/// denial (403), a missing build (404), or a blocked egress — is reported
-/// rather than retried, so mwemu never hammers Microsoft's servers.
+/// Follow symbol-server redirects without retrying a failed request.
 fn http_get(url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     http_get_once(url).map_err(|e| e as Box<dyn Error>)
 }

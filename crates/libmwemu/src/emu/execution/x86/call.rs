@@ -96,23 +96,18 @@ impl Emu {
         };
 
         let orig_stack = self.regs().rsp;
-        self.push_call64_frame(args, ret_addr)?;
-
-        let regs = self.regs_mut();
-        for (register, &value) in [&mut regs.rcx, &mut regs.rdx, &mut regs.r8, &mut regs.r9]
-            .into_iter()
-            .zip(args)
-        {
-            *register = value;
-        }
-
-        self.regs_mut().rip = addr;
+        self.prepare_call64(addr, args, ret_addr)?;
         self.run_host_call(ret_addr)?;
         self.regs_mut().rsp = orig_stack;
         Ok(self.regs().rax)
     }
 
-    fn push_call64_frame(&mut self, args: &[u64], ret_addr: u64) -> Result<(), MwemuError> {
+    pub(crate) fn prepare_call64(
+        &mut self,
+        addr: u64,
+        args: &[u64],
+        ret_addr: u64,
+    ) -> Result<(), MwemuError> {
         let orig_stack = self.regs().rsp;
         let payload_size = (args.len().max(X64_REGISTER_ARGS) as u64)
             .checked_mul(X64_STACK_SLOT_SIZE)
@@ -143,6 +138,16 @@ impl Emu {
                 )));
             }
         }
+
+        let regs = self.regs_mut();
+        for (register, &value) in [&mut regs.rcx, &mut regs.rdx, &mut regs.r8, &mut regs.r9]
+            .into_iter()
+            .zip(args)
+        {
+            *register = value;
+        }
+
+        self.regs_mut().rip = addr;
         Ok(())
     }
 

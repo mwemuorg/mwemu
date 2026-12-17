@@ -1,4 +1,5 @@
 //! Enumerates the guest process, loaded images, and live emulated threads.
+
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::emu::object_handle::toolhelp::{SnapshotModule, ToolhelpSnapshot};
@@ -115,30 +116,39 @@ fn module(emu: &Emu, base: u64, name: &str, path: String) -> SnapshotModule {
 pub fn Process32First(emu: &mut Emu) {
     enumerate(emu, "Process32First", List::Process, true, false);
 }
+
 pub fn Process32FirstW(emu: &mut Emu) {
     enumerate(emu, "Process32FirstW", List::Process, true, true);
 }
+
 pub fn Process32Next(emu: &mut Emu) {
     enumerate(emu, "Process32Next", List::Process, false, false);
 }
+
 pub fn Process32NextW(emu: &mut Emu) {
     enumerate(emu, "Process32NextW", List::Process, false, true);
 }
+
 pub fn Module32First(emu: &mut Emu) {
     enumerate(emu, "Module32First", List::Module, true, false);
 }
+
 pub fn Module32FirstW(emu: &mut Emu) {
     enumerate(emu, "Module32FirstW", List::Module, true, true);
 }
+
 pub fn Module32Next(emu: &mut Emu) {
     enumerate(emu, "Module32Next", List::Module, false, false);
 }
+
 pub fn Module32NextW(emu: &mut Emu) {
     enumerate(emu, "Module32NextW", List::Module, false, true);
 }
+
 pub fn Thread32First(emu: &mut Emu) {
     enumerate(emu, "Thread32First", List::Thread, true, false);
 }
+
 pub fn Thread32Next(emu: &mut Emu) {
     enumerate(emu, "Thread32Next", List::Thread, false, false);
 }
@@ -186,11 +196,7 @@ fn write_entry(
         }
     };
     let bytes = match list {
-        List::Process => snapshot
-            .process
-            .as_ref()
-            .filter(|_| index == 0)
-            .map(|(pid, name)| process_entry(*pid, name, snapshot.process_threads, pointer, wide)),
+        List::Process => process_entry(snapshot, index, pointer, wide),
         List::Module => snapshot
             .modules
             .get(index)
@@ -221,7 +227,26 @@ fn write_entry(
     Ok(())
 }
 
-fn process_entry(pid: u32, name: &str, threads: u32, pointer: usize, wide: bool) -> Vec<u8> {
+fn process_entry(
+    snapshot: &ToolhelpSnapshot,
+    index: usize,
+    pointer: usize,
+    wide: bool,
+) -> Option<Vec<u8>> {
+    let (owner, name) = snapshot.process.as_ref()?;
+    let guest = (*owner, name.as_str(), snapshot.process_threads);
+    let processes: &[_] = if *owner == SYSTEM_PROCESS_ID {
+        &[guest]
+    } else {
+        &[(SYSTEM_PROCESS_ID, "System", 0), guest]
+    };
+    let &(pid, name, threads) = processes.get(index)?;
+    let parent = if pid == SYSTEM_PROCESS_ID {
+        0
+    } else {
+        SYSTEM_PROCESS_ID
+    };
+
     let mut bytes: Vec<u8> = [0u32, 0, pid]
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -229,12 +254,12 @@ fn process_entry(pid: u32, name: &str, threads: u32, pointer: usize, wide: bool)
     align(&mut bytes, pointer);
     bytes.resize(bytes.len() + pointer, 0); // th32DefaultHeapID
     bytes.extend(
-        [0, threads, 0, BASE_PRIORITY_NORMAL, 0]
+        [0, threads, parent, BASE_PRIORITY_NORMAL, 0]
             .into_iter()
             .flat_map(u32::to_le_bytes),
     );
     fixed_text(&mut bytes, name, MAX_PATH, wide);
-    finish_entry(bytes, pointer)
+    Some(finish_entry(bytes, pointer))
 }
 
 fn module_entry(module: &SnapshotModule, pid: u32, pointer: usize, wide: bool) -> Vec<u8> {

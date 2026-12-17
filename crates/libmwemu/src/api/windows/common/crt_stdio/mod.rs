@@ -9,7 +9,7 @@ use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
 use crate::winapi::common::buffers;
 use crate::winapi::common::crt::{self, Runtime};
-use crate::winapi::common::strings;
+use crate::winapi::common::{file_names, strings};
 use crate::windows::constants::crt::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::security::*;
@@ -275,9 +275,10 @@ fn open_descriptor(
                 && state.descriptors.iter().all(|entry| entry.fd != *fd)
         })
         .ok_or(EMFILE)?;
+    let path = file_names::absolute_text(emu, path).map_err(|_| EINVAL)?;
     let file =
-        FileHandle::new(path.to_string(), access, disposition, 0, 0).map_err(
-            |error| match error
+        FileHandle::new(emu, path, access, disposition, 0, 0).map_err(|error| {
+            match error
                 .downcast_ref::<std::io::Error>()
                 .map(|error| error.kind())
             {
@@ -285,8 +286,8 @@ fn open_descriptor(
                 Some(ErrorKind::AlreadyExists) => EEXIST,
                 Some(ErrorKind::PermissionDenied) => EACCES,
                 _ => EINVAL,
-            },
-        )?;
+            }
+        })?;
     let handle = emu.handle_management.insert_file_handle(file);
     runtime.io(emu).descriptors.push(Descriptor {
         fd,

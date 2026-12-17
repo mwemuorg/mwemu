@@ -3,7 +3,6 @@ use std::io;
 use std::path::Path;
 
 use crate::emu::Emu;
-use crate::serialization::emu::SerializableEmu;
 
 mod context;
 mod reader;
@@ -13,7 +12,7 @@ pub(crate) fn dump_to_minidump(emu: &Emu, filename: &str) -> io::Result<()> {
     writer::MinidumpWriter::write_to_file(emu, filename)
 }
 
-pub(crate) fn load_from_minidump(filename: &str) -> Result<SerializableEmu, Box<dyn Error>> {
+pub(crate) fn load_from_minidump(filename: &str) -> Result<Emu, Box<dyn Error>> {
     reader::MinidumpReader::from_minidump_file(filename)
 }
 

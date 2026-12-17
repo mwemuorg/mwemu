@@ -1,8 +1,10 @@
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::emu::Emu;
 use crate::winapi::common::ntdll::read_unicode_string;
+use crate::winapi::common::process::current_process_id;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
+use crate::windows::constants::process::SYSTEM_PROCESS_ID;
 use crate::windows::constants::syscalls::*;
 use crate::windows::constants::system;
 
@@ -13,11 +15,6 @@ const FAKE_KERNEL_SIZE: u32 = 0x00A0_0000;
 const FAKE_KERNEL_DIR: &[u8] = b"\\SystemRoot\\system32\\";
 const FAKE_KERNEL_FULL_PATH: &[u8] = b"\\SystemRoot\\system32\\ntoskrnl.exe";
 
-/// Synthetic `SYSTEM_PROCESS_INFORMATION` PID. Mirrors Sogen's behaviour where
-/// the emulated process reports PID 1 and uses `ThreadContext.id` for thread
-/// IDs (since `ThreadContext` does not own per-thread TEBs).
-const SYNTHETIC_PROCESS_ID: u64 = 1;
-const SYNTHETIC_PARENT_PROCESS_ID: u64 = 4;
 const SYNTHETIC_HANDLE_COUNT: u32 = 3;
 const SYNTHETIC_SESSION_ID: u32 = 1;
 
@@ -249,7 +246,34 @@ fn thread_state_reason(emu: &Emu, thread_idx: usize) -> (u32, u32) {
     }
 }
 
-/// Write one x64 `SYSTEM_THREAD_INFORMATION` (0x50 bytes) at `addr`.
+fn write_system_process_information(emu: &mut Emu, info: u64, thread_count: u32) -> bool {
+    const NEXT_ENTRY_OFFSET: u64 = 0;
+    const NUMBER_OF_THREADS: u64 = 0x04;
+    const BASE_PRIORITY: u64 = 0x48;
+    const PROCESS_ID: u64 = 0x50;
+    const PARENT_PROCESS_ID: u64 = 0x58;
+    const HANDLE_COUNT: u64 = 0x60;
+    const SESSION_ID: u64 = 0x64;
+
+    emu.maps.write_dword(info + NEXT_ENTRY_OFFSET, 0)
+        && emu.maps.write_dword(info + NUMBER_OF_THREADS, thread_count)
+        && emu
+            .maps
+            .write_dword(info + BASE_PRIORITY, THREAD_BASE_PRIORITY)
+        && emu
+            .maps
+            .write_qword(info + PROCESS_ID, current_process_id(emu))
+        && emu
+            .maps
+            .write_qword(info + PARENT_PROCESS_ID, SYSTEM_PROCESS_ID as u64)
+        && emu
+            .maps
+            .write_dword(info + HANDLE_COUNT, SYNTHETIC_HANDLE_COUNT)
+        && emu
+            .maps
+            .write_dword(info + SESSION_ID, SYNTHETIC_SESSION_ID)
+}
+
 fn write_system_thread_information(
     emu: &mut Emu,
     addr: u64,
@@ -257,18 +281,28 @@ fn write_system_thread_information(
     state: u32,
     wait_reason: u32,
 ) -> bool {
+    const CLIENT_PROCESS_ID: u64 = 0x28;
+    const CLIENT_THREAD_ID: u64 = 0x30;
+    const PRIORITY: u64 = 0x38;
+    const BASE_PRIORITY: u64 = 0x3c;
+    const CONTEXT_SWITCHES: u64 = 0x40;
+    const THREAD_STATE: u64 = 0x44;
+    const WAIT_REASON: u64 = 0x48;
+
     if !bulk_write_zero(emu, addr, SYSTEM_THREAD_INFO_SIZE) {
         return false;
     }
-    // ClientId at +0x28, Priority/BasePriority at +0x38/+0x3C,
-    // ContextSwitches at +0x40, ThreadState at +0x44, WaitReason at +0x48.
-    emu.maps.write_qword(addr + 0x28, SYNTHETIC_PROCESS_ID)
-        && emu.maps.write_qword(addr + 0x30, tid)
-        && emu.maps.write_dword(addr + 0x38, THREAD_BASE_PRIORITY)
-        && emu.maps.write_dword(addr + 0x3C, THREAD_BASE_PRIORITY)
-        && emu.maps.write_dword(addr + 0x40, 0)
-        && emu.maps.write_dword(addr + 0x44, state)
-        && emu.maps.write_dword(addr + 0x48, wait_reason)
+
+    emu.maps
+        .write_qword(addr + CLIENT_PROCESS_ID, current_process_id(emu))
+        && emu.maps.write_qword(addr + CLIENT_THREAD_ID, tid)
+        && emu.maps.write_dword(addr + PRIORITY, THREAD_BASE_PRIORITY)
+        && emu
+            .maps
+            .write_dword(addr + BASE_PRIORITY, THREAD_BASE_PRIORITY)
+        && emu.maps.write_dword(addr + CONTEXT_SWITCHES, 0)
+        && emu.maps.write_dword(addr + THREAD_STATE, state)
+        && emu.maps.write_dword(addr + WAIT_REASON, wait_reason)
 }
 
 /// Write a single x64 `RTL_PROCESS_MODULE_INFORMATION` (0x128 bytes) at
@@ -497,23 +531,8 @@ pub(crate) fn query_system_information(
             if !validate_modeled_output_buffer(emu, info, len, ret_len_ptr, total) {
                 return;
             }
-            if !bulk_write_zero(emu, info, total) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
-            }
-            // Native x64 PHNT layout:
-            // BasePriority +0x48, UniqueProcessId +0x50,
-            // InheritedFromUniqueProcessId +0x58, HandleCount +0x60,
-            // SessionId +0x64, and the first thread at +0x100.
-            if !emu.maps.write_dword(info, 0)
-                || !emu.maps.write_dword(info + 0x04, thread_count)
-                || !emu.maps.write_dword(info + 0x048, THREAD_BASE_PRIORITY)
-                || !emu.maps.write_qword(info + 0x050, SYNTHETIC_PROCESS_ID)
-                || !emu
-                    .maps
-                    .write_qword(info + 0x058, SYNTHETIC_PARENT_PROCESS_ID)
-                || !emu.maps.write_dword(info + 0x060, SYNTHETIC_HANDLE_COUNT)
-                || !emu.maps.write_dword(info + 0x064, SYNTHETIC_SESSION_ID)
+            if !bulk_write_zero(emu, info, total)
+                || !write_system_process_information(emu, info, thread_count)
             {
                 emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
                 return;

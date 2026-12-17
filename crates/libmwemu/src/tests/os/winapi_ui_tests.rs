@@ -6,9 +6,10 @@ use crate::winapi::window_table::Window;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::{
-    E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, RPC_E_CALL_COMPLETE,
-    STATUS_INVALID_HANDLE,
+    E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_GUI_PROCESS, RPC_E_CALL_COMPLETE, STATUS_INVALID_HANDLE,
 };
+use crate::windows::constants::process::{NT_CURRENT_PROCESS, WAIT_FAILED};
 use crate::windows::constants::system::*;
 use crate::*;
 
@@ -346,6 +347,23 @@ fn display_objects_and_saved_dc_can_be_released() {
 }
 
 #[test]
+fn message_box_consumes_only_available_guest_buttons_once() {
+    let prompt = (MB_YESNOCANCEL | MB_DEFBUTTON3) as u64;
+    for is64 in [false, true] {
+        let (mut emu, _) = helpers::prepare_winapi(is64);
+        let show = |emu: &mut Emu, api, style| {
+            helpers::call_winapi_export(emu, "user32.dll", api, &[0, 0, 0, style])
+        };
+        emu.queue_message_box_response(IDYES);
+        emu.queue_message_box_response(IDNO);
+        assert_eq!(show(&mut emu, "MessageBoxW", MB_OK as u64), IDOK);
+        assert_eq!(show(&mut emu, "MessageBoxA", prompt), IDYES);
+        assert_eq!(show(&mut emu, "MessageBoxW", prompt), IDNO);
+        assert_eq!(show(&mut emu, "MessageBoxW", prompt), IDCANCEL);
+    }
+}
+
+#[test]
 fn message_box_w_64() {
     helpers::setup();
     let mut emu = emu64();
@@ -398,6 +416,51 @@ fn get_key_state_64() {
 
     let ret = helpers::call_winapi64(&mut emu, winapi64::user32::GetAsyncKeyState, &[0x41]);
     assert_eq!(ret, 0, "GetAsyncKeyState must return 0");
+}
+
+#[test]
+fn input_idle_distinguishes_invalid_and_non_gui_processes() {
+    for is64 in [false, true] {
+        let (mut emu, _) = helpers::prepare_winapi(is64);
+        for (process, error) in [
+            (0, ERROR_INVALID_HANDLE),
+            (NT_CURRENT_PROCESS, ERROR_NOT_GUI_PROCESS),
+        ] {
+            let result = helpers::call_winapi_export(
+                &mut emu,
+                "user32.dll",
+                "WaitForInputIdle",
+                &[process, 0],
+            );
+            assert_eq!(result, WAIT_FAILED);
+            assert_eq!(emu.get_last_error(), error);
+        }
+    }
+}
+
+#[test]
+fn input_blocking_belongs_to_the_guest_thread_until_release_or_exit() {
+    for is64 in [false, true] {
+        let (mut emu, _) = helpers::prepare_winapi(is64);
+        let mut peer = emu.current_thread().clone();
+        peer.id += 1;
+        emu.threads.push(peer);
+        emu.cfg.enable_threading = true;
+        let block = |emu: &mut Emu, value| {
+            helpers::call_winapi_export(emu, "user32.dll", "BlockInput", &[value])
+        };
+        assert_eq!(block(&mut emu, 1), 1);
+        assert_eq!(block(&mut emu, 1), 0);
+        emu.current_thread_id = 1;
+        assert_eq!(block(&mut emu, 0), 0);
+        assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+        emu.current_thread_id = 0;
+        assert_eq!(block(&mut emu, 0), 1);
+        assert_eq!(block(&mut emu, 1), 1);
+        helpers::call_winapi_export(&mut emu, "kernel32.dll", "ExitThread", &[0]);
+        emu.current_thread_id = 1;
+        assert_eq!(block(&mut emu, 1), 1);
+    }
 }
 
 #[test]
@@ -497,6 +560,12 @@ fn shared_libraries_dispatch_named_imports_and_mapped_exports() {
             let desktop = invoke(&mut emu, "user32.dll", "GetDesktopWindow", &[]);
             assert_ne!(desktop, 0);
             assert_eq!(invoke(&mut emu, "user32.dll", "IsWindow", &[desktop]), 1);
+            let dc = invoke(&mut emu, "user32.dll", "GetDC", &[desktop]);
+            assert_ne!(dc, 0);
+            assert_eq!(
+                invoke(&mut emu, "user32.dll", "ReleaseDC", &[desktop, dc]),
+                1
+            );
             assert_eq!(
                 invoke(&mut emu, "ole32.dll", "CoTestCancel", &[]),
                 RPC_E_CALL_COMPLETE

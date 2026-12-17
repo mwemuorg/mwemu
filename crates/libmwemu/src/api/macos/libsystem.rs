@@ -17,8 +17,7 @@ const LARGE_ALLOC_THRESHOLD: u64 = 0x8000;
 /// region otherwise (same threshold as kernel32!HeapAlloc).
 pub(super) fn allocate_memory(emu: &mut Emu, size: u64) -> Option<u64> {
     if size < LARGE_ALLOC_THRESHOLD {
-        let heap_manage = emu.heap_mut();
-        return heap_manage.allocate(size as usize);
+        return emu.heap_mut()?.allocate(size as usize);
     }
 
     let allocation = emu.maps.alloc(size)?;

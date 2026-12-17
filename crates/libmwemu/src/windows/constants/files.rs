@@ -41,6 +41,7 @@ pub const FILE_READ_DATA: u32 = 1;
 pub const FILE_WRITE_DATA: u32 = 2;
 pub const FILE_APPEND_DATA: u32 = 4;
 pub const FILE_READ_EA: u32 = 0x0008;
+pub const FILE_EXECUTE: u32 = 0x0020;
 pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
 

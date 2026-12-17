@@ -16,6 +16,16 @@ impl Emu {
         self.break_on_next_return = false;
         self.exp = u64::MAX;
         self.stopped_breakpoint = None;
+        self.memory_breakpoint_hit = false;
+    }
+
+    pub(super) fn on_memory_breakpoint(&mut self) {
+        if self.running_script {
+            // Pause only after the accessing instruction has committed its result and PC.
+            self.memory_breakpoint_hit = true;
+        } else {
+            Console::spawn_console(self);
+        }
     }
 
     pub(super) fn has_execution_breakpoints(&self) -> bool {

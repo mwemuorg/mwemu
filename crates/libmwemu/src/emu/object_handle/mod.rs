@@ -1,4 +1,5 @@
 use crate::maps::mem64::Permission;
+use crate::winapi::common::completion::CompletionState;
 use crate::winapi::common::wait::WaitObject;
 use crate::winapi::libraries::gdi32::{DeviceContext, GraphicHandle};
 pub(crate) use file_handle::FileHandle;
@@ -120,7 +121,14 @@ pub(crate) struct MemoryHandles {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) enum WindowsHandle {
+pub(crate) struct WindowsHandles {
+    entries: Vec<(usize, WindowsHandle)>,
+    waitables: BTreeMap<u64, WaitObject>,
+    completions: CompletionState,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WindowsHandle {
     Toolhelp(ToolhelpSnapshot),
     Thread(u64, u32),
     RegistryKey(String),
@@ -128,7 +136,7 @@ pub(crate) enum WindowsHandle {
     Process(u32),
     Ipc,
     ProcessToken(u32),
-    Waitable(u64, WaitObject, HandleGrant),
+    Waitable(u64, HandleGrant),
     ProcessAccess(u32, HandleGrant),
     Console(u32, u32),
     DeviceContext(DeviceContext),
@@ -139,10 +147,11 @@ pub(crate) enum WindowsHandle {
     EventLog { source: bool },
     Graphic(GraphicHandle),
     Native(NativeObject),
-    TaggedRegistryKey(RegistryHandle, Vec<(u64, WaitObject)>),
+    TaggedRegistryKey(RegistryHandle),
 }
 
 pub struct HandleManagement {
+    pub(crate) completions: CompletionState,
     waitables: BTreeMap<u64, WaitObject>,
     number_of_handle: usize,
     handle_types: Slab<HandleType>,
@@ -166,6 +175,7 @@ impl HandleManagement {
             process_heap_key: None,
             sections: BTreeMap::new(),
             waitables: BTreeMap::new(),
+            completions: CompletionState::default(),
         }
     }
 
@@ -214,11 +224,13 @@ impl HandleManagement {
             process_heap_key: snapshot.process_heap_key,
             sections: snapshot.sections,
             waitables: BTreeMap::new(),
+            completions: CompletionState::default(),
         }
     }
 
-    pub(crate) fn windows_snapshot(&self) -> Vec<(usize, WindowsHandle)> {
-        self.handle_types
+    pub(crate) fn windows_snapshot(&self) -> WindowsHandles {
+        let entries = self
+            .handle_types
             .iter()
             .filter_map(|(key, handle)| {
                 let saved = match handle {
@@ -227,9 +239,7 @@ impl HandleManagement {
                     HandleType::Process(id) => WindowsHandle::Process(*id),
                     HandleType::ProcessAccess(id, mask) => WindowsHandle::ProcessAccess(*id, *mask),
                     HandleType::Ipc => WindowsHandle::Ipc,
-                    HandleType::Waitable(id, grant) => {
-                        WindowsHandle::Waitable(*id, self.waitables.get(id)?.clone(), *grant)
-                    }
+                    HandleType::Waitable(id, grant) => WindowsHandle::Waitable(*id, *grant),
                     HandleType::Console(selector, mode) => WindowsHandle::Console(*selector, *mode),
                     HandleType::UrlCacheGroup => WindowsHandle::UrlCacheGroup,
                     HandleType::Internet(handle) => WindowsHandle::Internet(handle.clone()),
@@ -239,29 +249,27 @@ impl HandleManagement {
                     HandleType::Service(service) => WindowsHandle::Service(service.clone()),
                     HandleType::DeviceContext(dc) => WindowsHandle::DeviceContext(dc.clone()),
                     HandleType::ProcessToken(rights) => WindowsHandle::ProcessToken(*rights),
-                    HandleType::RegistryKey(key) => WindowsHandle::TaggedRegistryKey(
-                        key.clone(),
-                        key.notifications
-                            .iter()
-                            .filter_map(|watch| {
-                                self.waitables
-                                    .get(&watch.event)
-                                    .cloned()
-                                    .map(|event| (watch.event, event))
-                            })
-                            .collect(),
-                    ),
+                    HandleType::RegistryKey(key) => WindowsHandle::TaggedRegistryKey(key.clone()),
                     HandleType::FileSearch(entries) => WindowsHandle::FileSearch(entries.clone()),
                     _ => return None,
                 };
                 Some((key, saved))
             })
-            .collect()
+            .collect();
+        // Keep shared targets once, including objects a pending packet retains
+        // after the last guest handle has closed.
+        WindowsHandles {
+            entries,
+            waitables: self.waitables.clone(),
+            completions: self.completions.clone(),
+        }
     }
 
-    pub(crate) fn restore_windows_snapshot(&mut self, snapshot: Vec<(usize, WindowsHandle)>) {
+    pub(crate) fn restore_windows_snapshot(&mut self, snapshot: WindowsHandles) {
+        self.waitables = snapshot.waitables;
+        self.completions = snapshot.completions;
         // The memory snapshot reserves these keys, keeping older formats unchanged.
-        for (key, saved) in snapshot {
+        for (key, saved) in snapshot.entries {
             if let Some(handle @ HandleType::Reserved) = self.handle_types.get_mut(key) {
                 *handle = match saved {
                     WindowsHandle::Toolhelp(snapshot) => HandleType::Toolhelp(snapshot),
@@ -270,10 +278,7 @@ impl HandleManagement {
                     WindowsHandle::Process(id) => HandleType::Process(id),
                     WindowsHandle::ProcessAccess(id, mask) => HandleType::ProcessAccess(id, mask),
                     WindowsHandle::Ipc => HandleType::Ipc,
-                    WindowsHandle::Waitable(id, obj, grant) => {
-                        self.waitables.entry(id).or_insert(obj);
-                        HandleType::Waitable(id, grant)
-                    }
+                    WindowsHandle::Waitable(id, grant) => HandleType::Waitable(id, grant),
                     WindowsHandle::Console(selector, mode) => HandleType::Console(selector, mode),
                     WindowsHandle::UrlCacheGroup => HandleType::UrlCacheGroup,
                     WindowsHandle::Internet(handle) => HandleType::Internet(handle),
@@ -297,12 +302,7 @@ impl HandleManagement {
                         tags: 0,
                         notifications: Vec::new(),
                     }),
-                    WindowsHandle::TaggedRegistryKey(key, events) => {
-                        for (id, event) in events {
-                            self.waitables.entry(id).or_insert(event);
-                        }
-                        HandleType::RegistryKey(key)
-                    }
+                    WindowsHandle::TaggedRegistryKey(key) => HandleType::RegistryKey(key),
                 };
                 self.number_of_handle += 1;
             }
@@ -429,6 +429,18 @@ impl HandleManagement {
             HandleType::Waitable(id, grant) => Some((*id, grant.access)),
             _ => None,
         }
+    }
+
+    pub(crate) fn waitable_ref(&self, id: u64) -> Option<&WaitObject> {
+        self.waitables.get(&id)
+    }
+
+    pub(crate) fn waitables(&self) -> impl Iterator<Item = &WaitObject> {
+        self.waitables.values()
+    }
+
+    pub(crate) fn waitables_mut(&mut self) -> impl Iterator<Item = &mut WaitObject> {
+        self.waitables.values_mut()
     }
 
     pub(crate) fn waitable(&mut self, id: u64) -> Option<&mut WaitObject> {
@@ -1007,6 +1019,13 @@ impl HandleManagement {
         }
         match self.handle_types.try_remove(key) {
             Some(HandleType::FileHandle(mut file)) => file.close(),
+            Some(HandleType::Native(
+                NativeObject::IoCompletion | NativeObject::WaitCompletionPacket,
+            )) => {
+                for id in self.completions.close(key as u64) {
+                    self.release_unreferenced_waitable(id);
+                }
+            }
             Some(HandleType::Waitable(id, _)) => self.release_unreferenced_waitable(id),
             _ => {}
         }

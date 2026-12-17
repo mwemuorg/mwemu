@@ -1,7 +1,7 @@
 use super::{absolute_guest_path, attribute_bits, file_names, io_error, to_filetime};
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
-use crate::emu::object_handle::{FoundFile, file_handle::guest_directory_entries};
+use crate::emu::object_handle::FoundFile;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::{errors::*, files::MAX_PATH, process::*};
 use std::collections::VecDeque;
@@ -47,6 +47,7 @@ fn matches(pattern: &str, name: &str, sensitive: bool) -> bool {
 }
 
 fn find_entries(
+    emu: &Emu,
     path: &str,
     directories: bool,
     sensitive: bool,
@@ -55,7 +56,8 @@ fn find_entries(
     if pattern.is_empty() {
         return Err(ERROR_FILE_NOT_FOUND);
     }
-    let entries = guest_directory_entries(&format!("{directory}\\"))
+    let entries = emu
+        .guest_directory_entries(&format!("{directory}\\"))
         .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
     Ok(entries
         .into_iter()
@@ -125,6 +127,7 @@ fn first(emu: &mut Emu, library: &str, api: &str, extended: bool) {
         }
         let path = absolute_guest_path(emu, path, wide)?;
         let mut entries = find_entries(
+            emu,
             &path,
             mode == FIND_EX_SEARCH_LIMIT_TO_DIRECTORIES,
             flags & FIND_FIRST_EX_CASE_SENSITIVE != 0,

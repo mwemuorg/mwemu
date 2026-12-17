@@ -1,6 +1,4 @@
-use super::{
-    DISPATCHER_OFFSET, ESTABLISHER_FRAME, Frame, REGISTRATION_HANDLER, UNWIND_MAGIC, guard_owner,
-};
+use super::{DISPATCHER_OFFSET, ESTABLISHER_FRAME, Frame, UNWIND_MAGIC, guard_owner};
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionRecord, MemoryAccess};
 use crate::maps::mem64::Permission;
@@ -113,16 +111,11 @@ fn next_handler(frame: Frame, emu: &mut Emu, target: u32, record: u64) {
         invalid(frame, emu, STATUS_BAD_STACK);
         return;
     }
-    let handler_slot = registration as u64 + REGISTRATION_HANDLER;
-    let Some(handler) = emu.maps.read_dword(handler_slot) else {
+    let Some(entry) = frame.push_arguments(emu, registration, record) else {
         invalid(frame, emu, STATUS_BAD_STACK);
         return;
     };
-    if !frame.push_arguments(emu, registration, record) {
-        invalid(frame, emu, STATUS_BAD_STACK);
-        return;
-    }
-    emu.set_eip(handler as u64, false);
+    emu.set_eip(entry, false);
 }
 
 pub(super) fn finish(frame: Frame, emu: &mut Emu) {

@@ -2,10 +2,14 @@ use crate::api::windows::common::{crypto_state::CryptoStore, ntdll as ntdll_comm
 use crate::emu::Emu;
 use crate::emu64;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers::{self, roundtrip_snapshot};
-use crate::winapi::common::memory::read_pointer;
+use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
+use crate::winapi::common::{
+    memory::{pointer_size, read_pointer, write_pointer},
+    strings,
+};
 use crate::winapi::winapi64;
 use crate::windows::constants::crypto::*;
+use crate::windows::constants::errors::ERROR_NO_MORE_ITEMS;
 use crate::windows::constants::memory::*;
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1051,10 +1055,10 @@ fn crypt_acquire_release_context() {
 #[test]
 fn invalid_random_provider_preserves_the_buffer() {
     for is64 in [false, true] {
-        let (mut emu, buf) = helpers::prepare_winapi(is64);
+        let (mut emu, buf) = prepare_winapi(is64);
         emu.maps.write_dword(buf, 0xa5a5a5a5);
         assert_eq!(
-            helpers::call_winapi_export(
+            call(
                 &mut emu,
                 "advapi32.dll",
                 "CryptGenRandom",
@@ -1100,7 +1104,6 @@ fn crypt_gen_key() {
 
 #[test]
 fn invalid_csp_handles_preserve_outputs_on_both_guest_widths() {
-    use helpers::{call_winapi_export as call, prepare_winapi};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let lib = "advapi32.dll";
@@ -1140,10 +1143,9 @@ fn random_providers_validate_handle_width_and_fill_only_the_guest_buffer() {
     use crate::windows::constants::errors::{
         STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
     };
-    use helpers::call_winapi_export as call;
     let mut sequences = Vec::new();
     for is64 in [false, true] {
-        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let (mut emu, data) = prepare_winapi(is64);
         emu.set_seed(101);
         let handle = data + 96;
         let buffer = data + 128;
@@ -1240,11 +1242,10 @@ fn random_providers_validate_handle_width_and_fill_only_the_guest_buffer() {
 #[test]
 fn crypt_memory_realloc_preserves_bytes_and_free_releases_the_allocation() {
     use crate::winapi::common::heap::heap_allocation_size;
-    use helpers::call_winapi_export as call;
 
     let dll = "crypt32.dll";
     for is64 in [false, true] {
-        let (mut emu, _) = helpers::prepare_winapi(is64);
+        let (mut emu, _) = prepare_winapi(is64);
         let buffer = call(&mut emu, dll, "CryptMemAlloc", &[8]);
         assert_ne!(buffer, 0);
         assert!(emu.maps.write_bytes(buffer, b"contents"));
@@ -1269,10 +1270,9 @@ fn crypt_memory_realloc_preserves_bytes_and_free_releases_the_allocation() {
 #[test]
 fn unsupported_digest_calls_preserve_context_and_have_no_return_value() {
     use crate::winapi::policy::ApiMode;
-    use helpers::call_winapi_export as call;
 
     for is64 in [false, true] {
-        let (mut emu, context) = helpers::prepare_winapi(is64);
+        let (mut emu, context) = prepare_winapi(is64);
         for mode in [ApiMode::SimulateFail, ApiMode::SimulateSuccess] {
             emu.set_api_mode(mode);
             assert!(emu.maps.write_bytes(context, &[0xa5; 32]));
@@ -1307,7 +1307,7 @@ fn bcrypt_hashes_validate_outputs_and_preserve_state_for_retry() {
         0x7e,
     ];
     for is64 in [false, true] {
-        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let (mut emu, data) = prepare_winapi(is64);
         let output = data + 0x40;
         assert_eq!(
             call(
@@ -1367,7 +1367,7 @@ fn cng_derivation_and_cipher_use_guest_buffers_and_x86_slots() {
         helpers::call_winapi_export(emu, "bcrypt.dll", api, args)
     };
     for is64 in [false, true] {
-        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let (mut emu, data) = prepare_winapi(is64);
         let key_out = data + 32;
         let output = data + 96;
         let size_out = output + 48;
@@ -1419,12 +1419,11 @@ fn cng_derivation_and_cipher_use_guest_buffers_and_x86_slots() {
 
 #[test]
 fn data_protection_roundtrip_uses_local_allocations_and_rejects_truncated_input() {
-    use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
     let call = |emu: &mut _, api: &str, args: &[u64]| {
         helpers::call_winapi_export(emu, "crypt32.dll", api, args)
     };
     for is64 in [false, true] {
-        let (mut emu, input) = helpers::prepare_winapi(is64);
+        let (mut emu, input) = prepare_winapi(is64);
         let width = pointer_size(&emu);
         let protected = input + 32;
         let output = input + 64;
@@ -1472,9 +1471,126 @@ fn data_protection_roundtrip_uses_local_allocations_and_rejects_truncated_input(
 }
 
 #[test]
+fn csp_enumeration_distinguishes_providers_from_types() {
+    const RSA_FULL: &str = "RSA Full (Signature and Key Exchange)";
+    const UNTOUCHED: u32 = u32::MAX;
+
+    for is64 in [false, true] {
+        let (mut emu, kind) = prepare_winapi(is64);
+        let size = kind + size_of::<u32>() as u64;
+        let output = size + size_of::<u32>() as u64;
+        for (api, names) in [
+            ("CryptEnumProviderTypesA", &[RSA_FULL][..]),
+            ("CryptEnumProviderTypesW", &[RSA_FULL][..]),
+            ("CryptEnumProvidersA", &[MS_DEF_PROV, MS_STRONG_PROV][..]),
+            ("CryptEnumProvidersW", &[MS_DEF_PROV, MS_STRONG_PROV][..]),
+        ] {
+            let wide = api.ends_with('W');
+            for (index, &name) in names.iter().enumerate() {
+                let mut args = [index as u64, 0, 0, kind, 0, size];
+                assert_eq!(call(&mut emu, "advapi32.dll", api, &args), 1, "{api}");
+                let bytes = (name.len() + 1) * if wide { 2 } else { 1 };
+                assert_eq!(emu.maps.read_dword(size), Some(bytes as u32));
+                assert_eq!(emu.maps.read_dword(kind), Some(PROV_RSA_FULL));
+                args[4] = output;
+                assert_eq!(call(&mut emu, "advapi32.dll", api, &args), 1, "{api}");
+                assert_eq!(strings::read_text(&emu, output, wide), name);
+            }
+
+            emu.maps.write_dword(kind, UNTOUCHED);
+            emu.maps.write_dword(size, UNTOUCHED);
+            let end = [names.len() as u64, 0, 0, kind, output, size];
+            assert_eq!(call(&mut emu, "advapi32.dll", api, &end), 0, "{api}");
+            assert_eq!(emu.get_last_error(), ERROR_NO_MORE_ITEMS);
+            assert_eq!(emu.maps.read_dword(kind), Some(UNTOUCHED));
+            assert_eq!(emu.maps.read_dword(size), Some(UNTOUCHED));
+        }
+
+        for api in ["CryptGetDefaultProviderA", "CryptGetDefaultProviderW"] {
+            let mut args = [PROV_RSA_FULL as u64, 0, 0, 0, size];
+            assert_eq!(call(&mut emu, "advapi32.dll", api, &args), 1);
+            args[3] = output;
+            assert_eq!(call(&mut emu, "advapi32.dll", api, &args), 1);
+            assert_eq!(
+                strings::read_text(&emu, output, api.ends_with('W')),
+                MS_STRONG_PROV
+            );
+        }
+    }
+}
+
+#[test]
+fn csp_rc4_continues_nonfinal_calls_and_resets_after_final() {
+    // Windows CryptoAPI, PROV_RSA_FULL, MD5("abc"), 16 zero bytes.
+    const BASE: [u8; 16] = [
+        0x7c, 0xd2, 0xe8, 0xeb, 0x6b, 0x58, 0xc5, 0xd6, 0x2a, 0xe7, 0x73, 0xa0, 0xe2, 0x8b, 0x58,
+        0x55,
+    ];
+    const DEFAULT: [u8; 16] = [
+        0x2b, 0xe4, 0xe9, 0xc0, 0x30, 0x84, 0x82, 0xea, 0x75, 0xae, 0x55, 0x12, 0x93, 0xfb, 0xbd,
+        0xad,
+    ];
+    for is64 in [false, true] {
+        let (mut emu, out) = prepare_winapi(is64);
+        let size = out + 16;
+        let data = out + 32;
+        let name = out + 128;
+        emu.maps.write_string(name, MS_DEF_PROV);
+        let invoke = |emu: &mut Emu, api, args: &[u64]| {
+            assert_eq!(
+                call(emu, "advapi32.dll", api, args),
+                1,
+                "{api} on is64={is64}"
+            );
+        };
+        for (provider_name, expected) in [(0, DEFAULT), (name, BASE)] {
+            invoke(
+                &mut emu,
+                "CryptAcquireContextA",
+                &[
+                    out,
+                    0,
+                    provider_name,
+                    PROV_RSA_FULL as u64,
+                    CRYPT_VERIFYCONTEXT as u64,
+                ],
+            );
+            let provider = read_pointer(&emu, out).unwrap();
+            invoke(
+                &mut emu,
+                "CryptCreateHash",
+                &[provider, CALG_MD5 as u64, 0, 0, out],
+            );
+            let hash = read_pointer(&emu, out).unwrap();
+            assert!(emu.maps.write_bytes(data, b"abc"));
+            invoke(&mut emu, "CryptHashData", &[hash, data, 3, 0]);
+            invoke(
+                &mut emu,
+                "CryptDeriveKey",
+                &[provider, CALG_RC4 as u64, hash, 0, out],
+            );
+            let key = read_pointer(&emu, out).unwrap();
+            invoke(&mut emu, "CryptDestroyHash", &[hash]);
+            assert!(emu.maps.write_bytes(data, &[0; 16]));
+            assert!(emu.maps.write_dword(size, 4));
+            invoke(&mut emu, "CryptEncrypt", &[key, 0, 0, 0, data, size, 4]);
+            emu = roundtrip_snapshot(&emu);
+            assert!(emu.maps.write_dword(size, 12));
+            invoke(
+                &mut emu,
+                "CryptEncrypt",
+                &[key, 0, 1, 0, data + 4, size, 12],
+            );
+            assert_eq!(emu.maps.read_bytes(data, 16).as_ref(), expected);
+            assert!(emu.maps.write_dword(size, 16));
+            invoke(&mut emu, "CryptDecrypt", &[key, 0, 1, 0, data, size]);
+            assert_eq!(emu.maps.read_bytes(data, 16).as_ref(), [0; 16]);
+        }
+    }
+}
+
+#[test]
 fn csp_operations_reject_cng_hashes_and_keys() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::read_pointer;
     use crate::windows::constants::errors::{NTE_BAD_HASH, NTE_BAD_KEY, STATUS_SUCCESS};
 
     for is64 in [false, true] {
@@ -1550,10 +1666,7 @@ fn csp_operations_reject_cng_hashes_and_keys() {
 fn historical_crypt32_hash_aliases_share_provider_state_with_advapi32() {
     use crate::winapi::common::memory;
     for is64 in [false, true] {
-        let (mut emu, data) = helpers::prepare_winapi(is64);
-        let call = |emu: &mut _, dll: &str, name: &str, args: &[u64]| {
-            helpers::call_winapi_export(emu, dll, name, args)
-        };
+        let (mut emu, data) = prepare_winapi(is64);
         assert_eq!(
             call(
                 &mut emu,
@@ -1616,8 +1729,6 @@ fn historical_crypt32_hash_aliases_share_provider_state_with_advapi32() {
 
 #[test]
 fn csp_plaintext_blob_and_duplicated_key_preserve_material_on_both_guests() {
-    use crate::api::windows::common::memory::read_pointer;
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     use crate::windows::constants::crypto::{
         CALG_RC4, CRYPT_EXPORTABLE, CRYPT_VERIFYCONTEXT, PLAINTEXTKEYBLOB, PROV_RSA_FULL,
     };
@@ -1728,7 +1839,6 @@ fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
     use crate::winapi::common::memory;
     use crate::windows::constants::errors::{STATUS_INVALID_HANDLE, STATUS_SUCCESS};
 
-    let call = helpers::call_winapi_export;
     let dll = "bcrypt.dll";
     let prefix = [0x5a; 79];
     for (algorithm, size) in [
@@ -1736,8 +1846,8 @@ fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
         (BCRYPT_SHA1_ALG_HANDLE, 20),
         (BCRYPT_SHA256_ALG_HANDLE, 32),
     ] {
-        let (mut original, buffer) = helpers::prepare_winapi(true);
-        let (mut other, _) = helpers::prepare_winapi(true);
+        let (mut original, buffer) = prepare_winapi(true);
+        let (mut other, _) = prepare_winapi(true);
         assert_eq!(
             call(
                 &mut original,
@@ -1785,9 +1895,8 @@ fn crypto_snapshots_preserve_partial_blocks_and_fork_object_lifetimes() {
 fn certificate_stores_and_csp_providers_belong_to_the_restored_guest() {
     use crate::winapi::common::memory;
 
-    let (mut original, buffer) = helpers::prepare_winapi(false);
-    let (mut other, _) = helpers::prepare_winapi(false);
-    let call = helpers::call_winapi_export;
+    let (mut original, buffer) = prepare_winapi(false);
+    let (mut other, _) = prepare_winapi(false);
     let store = call(
         &mut original,
         "crypt32.dll",

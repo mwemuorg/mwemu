@@ -1,6 +1,9 @@
 mod placement;
 
 use self::placement::{GuestImageBase, ImageRole};
+use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+use goblin::pe::header::{SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
+use goblin::pe::optional_header::{SIZEOF_STANDARD_FIELDS_32, SIZEOF_STANDARD_FIELDS_64};
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE};
 use std::fmt;
 use std::fs;
@@ -21,6 +24,9 @@ use rs_header::pe::pe32::PE32;
 use rs_header::pe::pe64::PE64;
 use rs_header::pe::shared::{IMAGE_DIRECTORY_ENTRY_EXPORT, ImageDataDirectory};
 
+const OPTIONAL_HEADER_OFFSET: usize = SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
+const IMAGE_BASE_OFFSET32: u64 = (OPTIONAL_HEADER_OFFSET + SIZEOF_STANDARD_FIELDS_32) as u64;
+const IMAGE_BASE_OFFSET64: u64 = (OPTIONAL_HEADER_OFFSET + SIZEOF_STANDARD_FIELDS_64) as u64;
 const INITIAL_LDR_PREVIOUS_LINK: u32 = 0x2c1950;
 
 #[derive(Debug)]
@@ -243,12 +249,49 @@ impl Emu {
                 MwemuError::new(&format!("cannot map PE32 image '{filename}': {error}"))
             })?;
 
+        // A system DLL exposes its assigned base in mapped headers. Relocations
+        // still use the preferred base from the unmodified file.
+        if role == ImageRole::SystemLibrary
+            && !is_reflective
+            && pe32.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0
+            && base != pe32.opt.image_base
+        {
+            let offset = pe32.dos.e_lfanew as u64 + IMAGE_BASE_OFFSET32;
+            self.update_dll_image_base(
+                base as u64,
+                image_span,
+                &regions,
+                offset,
+                &base.to_le_bytes(),
+            )?;
+        }
+
         Ok(MappedPe32 {
             base,
             image: pe32,
             raw,
             reflective: is_reflective,
         })
+    }
+
+    fn update_dll_image_base(
+        &mut self,
+        base: u64,
+        span: u64,
+        regions: &[ImageRegion<'_>],
+        offset: u64,
+        value: &[u8],
+    ) -> Result<(), MwemuError> {
+        let fits = regions.first().is_some_and(|header| {
+            header.offset == 0 && offset + value.len() as u64 <= header.data.len() as u64
+        });
+        if !fits || !self.maps.write_bytes(base + offset, value) {
+            self.maps.unmap_range(base, span);
+            return Err(MwemuError::new(
+                "DLL ImageBase lies outside the mapped header",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn bind_pe32_image(
@@ -316,7 +359,7 @@ impl Emu {
             let exe_name = self.cfg.exe_name.clone();
             peb32::update_ldr_entry_base(&exe_name, base as u64, self);
             self.initialize_pe32_tls(&pe32, &raw, base);
-            self.process_dep_flags = 0;
+            self.process_execute_flags = None;
             self.pe32_flat_loaded = is_reflective;
             self.pe32 = Some(pe32);
             self.pe32_raw = Some(raw);
@@ -386,6 +429,13 @@ impl Emu {
             .map_err(|error| {
                 MwemuError::new(&format!("cannot map PE64 image '{filename}': {error}"))
             })?;
+        if role == ImageRole::SystemLibrary
+            && image.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0
+            && base != image.opt.image_base
+        {
+            let offset = image.dos.e_lfanew as u64 + IMAGE_BASE_OFFSET64;
+            self.update_dll_image_base(base, image_span, &regions, offset, &base.to_le_bytes())?;
+        }
         // LdrInitializeThunk applies the EXE's relocation directory when it starts the process.
         let guest_relocates = role == ImageRole::Main
             && !image.is_dll()

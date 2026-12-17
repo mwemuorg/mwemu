@@ -26,8 +26,6 @@ pub fn load_library(emu: &mut emu::Emu, libname: &str) -> u64 {
         dll = modules::api_set_hosts(&dll)[0].to_string();
     }
 
-    let dll_path = emu.cfg.get_maps_folder(&dll);
-
     // Check if this DLL is already linked with a valid PE header.
     // During SSDT emulation, LdrInitializeThunk may have mapped placeholder
     // regions (from NtMapViewOfSection) that have no actual PE content.
@@ -62,15 +60,8 @@ pub fn load_library(emu: &mut emu::Emu, libname: &str) -> u64 {
                 return base;
             }
 
-            // Library-wide safety net: if the DLL isn't in the maps folder,
-            // fetch it from the symbol server (--winver, default win11). Covers
-            // PE-load-time deps, IAT/delay-load binding, runtime LoadLibrary and
-            // the SSDT `load_library("ntdll")` — so no consumer hits a missing DLL.
-            emu.ensure_maps_dll(&dll);
-
-            let path = std::path::Path::new(&dll_path);
-            if path.try_exists().unwrap_or(false) {
-                let image = match emu.load_pe64(&dll_path, false, 0) {
+            if let Some(path) = emu.ensure_maps_dll(&dll) {
+                let image = match emu.load_pe64(&path.to_string_lossy(), false, 0) {
                     Ok(image) => image,
                     Err(error) => {
                         log::error!("cannot load library {dll}: {error}");
@@ -88,7 +79,7 @@ pub fn load_library(emu: &mut emu::Emu, libname: &str) -> u64 {
                 }
                 base
             } else {
-                log::trace!("dll {} not found.", dll_path);
+                log::trace!("dll {dll} not found.");
                 0
             }
         }

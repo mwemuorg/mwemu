@@ -1,7 +1,8 @@
 use std::{env, fs};
 
-use goblin::pe::characteristic::IMAGE_FILE_RELOCS_STRIPPED;
+use goblin::pe::characteristic::{IMAGE_FILE_DLL, IMAGE_FILE_RELOCS_STRIPPED};
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+use goblin::pe::header::{Header, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
 use goblin::pe::section_table::{
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
@@ -10,19 +11,25 @@ use rs_header::pe::shared::{
     IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, ImageDosHeader,
 };
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::{
+    CallingConvention::Stdcall, WindowsAbi::WinApi, X64_SHADOW_SPACE, X64_STACK_ALIGNMENT,
+};
 use crate::api::windows::common::{memory, sections};
 use crate::api::windows::{winapi32, winapi64};
-use crate::emu::Emu;
+use crate::emu::{Emu, PeLoadOptions};
 use crate::err::MwemuError;
 use crate::maps::Maps;
+use crate::maps::image::ImageRegion;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, MemoryKind, PAGE_SIZE};
 use crate::serialization::Serialization;
-use crate::tests::helpers::{LOADER32, LOADER64, call_winapi32, call_winapi64, roundtrip_snapshot};
-use crate::windows::constants::errors::STATUS_SUCCESS;
+use crate::tests::helpers::{
+    LOADER32, LOADER64, call_winapi_export, call_winapi32, call_winapi64, prepare_winapi,
+    roundtrip_snapshot,
+};
+use crate::windows::constants::errors::{STATUS_PARTIAL_COPY, STATUS_SUCCESS};
 use crate::windows::constants::memory::*;
-use crate::windows::constants::process::NT_CURRENT_PROCESS;
+use crate::windows::constants::process::{DLL_PROCESS_ATTACH, NT_CURRENT_PROCESS};
 use crate::windows::peb::{peb32, peb64};
 use crate::{emu32, emu64};
 
@@ -377,6 +384,38 @@ fn pe_image_partial_unmap_keeps_owner_until_whole_view_is_released() {
 }
 
 #[test]
+fn win32_can_write_image_code_without_granting_write_access() {
+    const CODE: u64 = 0x400000;
+    const PATCH: u8 = 0xcc;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let written = data + size_of::<u64>() as u64;
+        let text = ImageRegion {
+            name: "sample.text".into(),
+            offset: 0,
+            size: PAGE_SIZE,
+            permission: Permission::READ_EXECUTE,
+            data: &[0x90],
+        };
+        emu.maps.map_image(CODE, PAGE_SIZE, &[text]).unwrap();
+        assert!(emu.maps.write_byte(data, PATCH));
+        let args = [NT_CURRENT_PROCESS, CODE, data, 1, written];
+        let result = call_winapi_export(&mut emu, "ntdll.dll", "NtWriteVirtualMemory", &args);
+        assert_eq!(result, STATUS_PARTIAL_COPY);
+        assert_eq!(memory::read_pointer(&emu, written), Some(0));
+        assert_eq!(emu.maps.read_byte(CODE), Some(0x90));
+        assert_eq!(
+            call_winapi_export(&mut emu, "kernel32.dll", "WriteProcessMemory", &args),
+            1
+        );
+        assert_eq!(memory::read_pointer(&emu, written), Some(1));
+        assert_eq!(emu.maps.read_byte(CODE), Some(PATCH));
+        assert!(emu.maps.can_access_range(CODE, 1, Permission::READ_EXECUTE));
+        assert!(!emu.maps.can_access_range(CODE, 1, Permission::WRITE));
+    }
+}
+
+#[test]
 fn pe_image_query_and_allocation_apis_respect_reserved_holes() {
     for loader in LOADERS {
         let mut emu = loader.emu();
@@ -587,6 +626,82 @@ fn low_alignment_last_page_is_owned_but_not_read_from_overlay() {
             assert!(!emu.maps.is_range_free(base + offset, 1));
         }
         assert!(!emu.maps.is_mapped(base + 0x3000));
+    }
+}
+
+#[test]
+fn pe_startup_can_reset_registers_and_flags_independently() {
+    for loader in [Loader::Pe32, Loader::Pe64] {
+        let directory = tempfile::tempdir().unwrap();
+        let raw = image(loader, PAGE, PAGE, PLACEMENT_SECTION, 0x200, PAGE);
+        for name in ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "sample.exe"] {
+            fs::write(directory.path().join(name), &raw).unwrap();
+        }
+        let path = directory.path().join("sample.exe");
+        for (clear_registers, clear_flags) in iproduct!([false, true], [false, true]) {
+            let mut emu = loader.emu();
+            emu.cfg.maps_folder = directory.path().to_string_lossy().into_owned();
+            emu.regs_mut().rsi = 42;
+            emu.flags_mut().f_cf = true;
+            let options = PeLoadOptions {
+                clear_registers,
+                clear_flags,
+            };
+            emu.load_code_with_pe_options(path.to_str().unwrap(), options)
+                .unwrap();
+            assert_eq!(emu.regs().rsi, if clear_registers { 0 } else { 42 });
+            assert_eq!(emu.flags().f_cf, !clear_flags);
+        }
+    }
+}
+
+#[test]
+fn dll_attach_can_return_to_the_image_base_on_both_abis() {
+    const RET: u8 = 0xc3;
+    const RET_STDCALL: u8 = 0xc2;
+    const ATTACH_ARGS: u8 = 3;
+    const SLOT: u64 = size_of::<u64>() as u64;
+    for loader in [Loader::Pe32, Loader::Pe64] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut raw = image(loader, PAGE, PAGE, PLACEMENT_SECTION, 0x200, PAGE);
+        let nt = ImageDosHeader::load(&raw, 0).e_lfanew as usize;
+        let opt = nt + SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
+        let flags = &mut raw[opt - size_of::<u16>()..opt];
+        let value = u16::from_le_bytes([flags[0], flags[1]]) | IMAGE_FILE_DLL;
+        flags.copy_from_slice(&value.to_le_bytes());
+        let entry = PLACEMENT_SECTION as usize;
+        if loader.is_64() {
+            raw[entry] = RET;
+        } else {
+            raw[entry..entry + 3].copy_from_slice(&[
+                RET_STDCALL,
+                ATTACH_ARGS * size_of::<u32>() as u8,
+                0,
+            ]);
+        }
+        for name in ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "sample.dll"] {
+            fs::write(directory.path().join(name), &raw).unwrap();
+        }
+        let mut emu = loader.emu();
+        emu.cfg.maps_folder = directory.path().to_string_lossy().into_owned();
+        emu.cfg.skip_unimplemented = false;
+        emu.load_code(directory.path().join("sample.dll").to_str().unwrap())
+            .unwrap();
+        let base = emu.base;
+        if loader.is_64() {
+            let regs = emu.regs();
+            assert_eq!(regs.rcx, base);
+            assert_eq!(regs.rdx, DLL_PROCESS_ATTACH as u64);
+            assert_eq!(regs.r8, 0);
+            assert_eq!(emu.maps.read_qword(regs.rsp), Some(base));
+            assert_eq!((regs.rsp + SLOT) % X64_STACK_ALIGNMENT, 0);
+            assert!(
+                emu.maps
+                    .validate_write_range(regs.rsp + SLOT, X64_SHADOW_SPACE)
+            );
+        }
+        assert_eq!(emu.run(Some(base)).unwrap(), base);
+        assert!(!emu.process_terminated);
     }
 }
 
@@ -820,23 +935,41 @@ fn main_image_placement_honors_aslr_relocations_and_address_conflicts() {
 }
 
 #[test]
-fn pe64_dll_loaders_preserve_fixed_bases_and_relocate_dynamic_images() {
-    const PREFERRED: u64 = 0x1_4000_0000;
-    for loader in [Loader::Pe64, Loader::Dll64] {
-        let raw = placement_image(loader, PREFERRED, false, Relocations::Stripped);
-        let mut emu = loader.emu();
-        assert_eq!(
-            loader.load(&mut emu, &raw, "preferred_dll_fixed"),
-            PREFERRED
-        );
+fn system_dll_headers_and_relocations_agree_on_the_load_address() {
+    for loader in LOADERS {
+        let preferred = if loader.is_64() {
+            0x1_4000_0000
+        } else {
+            0x0040_0000
+        };
+        if loader.is_64() {
+            let fixed = placement_image(loader, preferred, false, Relocations::Stripped);
+            let mut emu = loader.emu();
+            assert_eq!(
+                loader.load(&mut emu, &fixed, "preferred_dll_fixed"),
+                preferred
+            );
+        }
 
-        let raw = placement_image(loader, PREFERRED, true, Relocations::Present);
+        let raw = placement_image(loader, preferred, true, Relocations::Present);
         let mut emu = loader.emu();
         let base = loader.load(&mut emu, &raw, "preferred_dll_aslr");
-        assert!((LIBS64_MIN..LIBS64_MAX).contains(&base));
+        let range = if loader.is_64() {
+            LIBS64_MIN..LIBS64_MAX
+        } else {
+            LIBS32_MIN..LIBS32_MAX
+        };
+        assert!(range.contains(&base));
         assert_eq!(
             memory::read_pointer(&emu, base + POINTER_RVA),
             Some(base + PAGE_SIZE)
+        );
+        let mapped = emu.maps.try_read_bytes(base, PAGE as usize).unwrap();
+        let header = Header::parse(&mapped).unwrap();
+        assert_eq!(
+            header.optional_header.unwrap().windows_fields.image_base,
+            base,
+            "{loader:?}"
         );
     }
 }

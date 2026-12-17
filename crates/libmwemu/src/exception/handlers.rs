@@ -641,22 +641,24 @@ pub(crate) fn enter_record(
     record: &ExceptionRecord,
     kind: HandlerKind,
     veh_index: usize,
-) {
+    address: u64,
+) -> Option<u64> {
     if !emu.cfg.is_x64() && kind == HandlerKind::Seh {
-        seh32::enter_record(emu, record);
-        return;
+        return seh32::enter_record(emu, record);
     }
     let Some(frame) = Frame::allocate(emu, record, kind, veh_index) else {
         log::error!("cannot allocate exception dispatch frame");
         emu.stop();
-        return;
+        return None;
     };
     if !frame.prepare_call(emu, kind) {
         restore_context(emu, frame.context());
         frame.release(emu);
         log::error!("cannot build exception handler stack");
         emu.stop();
+        return None;
     }
+    Some(address)
 }
 
 pub fn enter(emu: &mut Emu, ex_type: ExceptionType) {
@@ -666,7 +668,7 @@ pub fn enter(emu: &mut Emu, ex_type: ExceptionType) {
 pub fn enter_for_handler(emu: &mut Emu, ex_type: ExceptionType, kind: HandlerKind) {
     let mut record = ExceptionRecord::new(ex_type, emu.pc());
     record.nested = active_record(emu).unwrap_or(0);
-    enter_record(emu, &record, kind, 0);
+    let _ = enter_record(emu, &record, kind, 0, emu.pc());
 }
 
 pub fn enter32(emu: &mut Emu, ex_type: ExceptionType, kind: HandlerKind) {

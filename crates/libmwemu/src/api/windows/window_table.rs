@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,12 +40,14 @@ pub(crate) struct UserState {
     pub message_times: BTreeMap<u64, u32>,
     pub focus: BTreeMap<u64, u64>,
     pub foreground: u64,
+    pub message_box_responses: VecDeque<u64>,
+    pub input_blocked_by: Option<u64>,
     pub cursor: u64,
     pub cursor_position: Option<[i32; 2]>,
     pub cursor_count: BTreeMap<u64, i32>,
     pub dpi_aware: bool,
-    pub gui_threads: std::collections::BTreeSet<u64>,
-    pub menus: std::collections::BTreeSet<u64>,
+    pub gui_threads: BTreeSet<u64>,
+    pub menus: BTreeSet<u64>,
     pub objects: BTreeMap<u64, (String, bool)>,
     pub last_object: u64,
 }

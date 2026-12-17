@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::api::unix::{ApiState, MemoryFault};
 use crate::api::windows::policy::ApiPolicy;
-use crate::emu::object_handle::{HandleManagement, MemoryHandles, WindowsHandle};
+use crate::emu::object_handle::{HandleManagement, MemoryHandles, WindowsHandles};
 use crate::emu::{Emu, RuntimeFunctionTable};
 use crate::kernel::heap::KernelHeap;
 use crate::maps::heap_allocation::{O1Heap, O1HeapSnapshot};
@@ -144,7 +144,7 @@ pub(crate) struct NativeSnapshotUnstable {
     linux_process: LinuxProcessState,
     state: NativeSnapshotV5,
     threads: Vec<ThreadState>,
-    windows_handles: Vec<(usize, WindowsHandle)>,
+    windows_handles: WindowsHandles,
     unix_memory_fault: Option<MemoryFault>,
     sockets: SocketState,
     oem_file_names: bool,
@@ -158,7 +158,7 @@ pub(crate) struct NativeSnapshotUnstable {
     process_error_mode: u32,
     console_host_process: u64,
     raise_on_invalid_handle_close: bool,
-    process_dep_flags: u32,
+    process_execute_flags: Option<u32>,
     ipc: IpcState,
     tls_slots: Vec<bool>,
     fls_slots: Vec<Option<u64>>,
@@ -197,7 +197,7 @@ impl From<&Emu> for NativeSnapshotUnstable {
                     signal_stack: thread.signal_stack,
                     linux: thread.linux,
                     linux_tls32: thread.linux_tls32,
-                    windows: thread.windows,
+                    windows: thread.windows.clone(),
                     error_mode: thread.error_mode,
                     windows_start_address: thread.windows_start_address,
                 })
@@ -216,7 +216,7 @@ impl From<&Emu> for NativeSnapshotUnstable {
             process_error_mode: emu.process_error_mode,
             console_host_process: emu.console_host_process,
             raise_on_invalid_handle_close: emu.raise_on_invalid_handle_close,
-            process_dep_flags: emu.process_dep_flags,
+            process_execute_flags: emu.process_execute_flags,
             ipc: emu.ipc.clone(),
             tls_slots: emu.windows_tls_slots.clone(),
             fls_slots: emu.windows_fls_slots.clone(),
@@ -287,7 +287,7 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.process_error_mode = snapshot.process_error_mode;
         emu.console_host_process = snapshot.console_host_process;
         emu.raise_on_invalid_handle_close = snapshot.raise_on_invalid_handle_close;
-        emu.process_dep_flags = snapshot.process_dep_flags;
+        emu.process_execute_flags = snapshot.process_execute_flags;
         emu.ipc = snapshot.ipc;
         emu.windows_tls_slots = snapshot.tls_slots;
         emu.windows_fls_slots = snapshot.fls_slots;

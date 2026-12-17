@@ -4,6 +4,7 @@ use crate::emu::Emu;
 use crate::engine;
 use crate::err::MwemuError;
 use crate::exception::types::{ExceptionType, MemoryAccess};
+use crate::winapi::common::process::dep_enabled;
 use crate::windows::constants::memory::BLOCK_LEN;
 
 use super::{MAX_X86_INSTRUCTION_LEN, assert_x86_arch};
@@ -25,10 +26,13 @@ pub(crate) fn ensure_instruction_cache_populated_x86(
         emu.drain_code_writes_x86(&mut scratch);
     }
 
+    let require_execute = emu.requires_executable_pages();
     let cache_hit = emu.x86_instruction_cache().lookup_entry(pc, 0);
     if cache_hit
         && emu.maps.get_mem_by_addr(pc).is_some_and(|mem| {
-            mem.read_code(pc, MAX_X86_INSTRUCTION_LEN).len() == MAX_X86_INSTRUCTION_LEN
+            mem.fetch_code(pc, MAX_X86_INSTRUCTION_LEN, require_execute)
+                .len()
+                == MAX_X86_INSTRUCTION_LEN
         })
     {
         return Ok(());
@@ -55,14 +59,19 @@ pub(crate) fn ensure_instruction_cache_populated_x86(
 }
 
 impl Emu {
+    fn requires_executable_pages(&self) -> bool {
+        self.os.is_windows() && self.kernel.is_none() && dep_enabled(self)
+    }
+
     /// Read a block from the current map. Only the first instruction may need
     /// bytes from the next map. Speculative lookahead must never raise a fault.
     fn fetch_x86_code(&mut self, pc: u64, bits: u32, limit: usize, bytes: &mut Vec<u8>) -> bool {
         bytes.clear();
+        let require_execute = self.requires_executable_pages();
         let mut cursor = pc;
         let mut remaining = limit;
         while let Some(mem) = self.maps.get_mem_by_addr(cursor) {
-            let chunk = mem.read_code(cursor, remaining);
+            let chunk = mem.fetch_code(cursor, remaining, require_execute);
             if chunk.is_empty() {
                 break;
             }

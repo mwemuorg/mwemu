@@ -6,7 +6,6 @@ use crate::api::windows::common::{handles, ntdll, wait};
 use crate::api::windows::policy;
 use crate::emu::Emu;
 use crate::emu::object_handle::NativeObject;
-use crate::emu::winver::{MACHINE_AMD64, ensure_dll};
 use crate::syscall::windows;
 use crate::syscall::windows::syscall64::memory::{
     read_object_attributes_name, read_object_attributes_root_directory,
@@ -28,32 +27,6 @@ mod system;
 mod win32k;
 pub(crate) mod wnf;
 pub(crate) use system::query_system_information;
-
-/// Resolve a system DLL `basename` (lowercase, e.g. "kernelbase.dll") to a host
-/// file inside the maps folder. When `--winver` is active and the file isn't
-/// cached yet, fetch it from the symbol server on demand and cache it. Returns
-/// `None` only when the file genuinely can't be obtained.
-pub(crate) fn resolve_maps_dll(emu: &Emu, basename: &str) -> Option<std::path::PathBuf> {
-    if basename.is_empty() {
-        return None;
-    }
-    let p = std::path::Path::new(&emu.cfg.maps_folder).join(basename);
-    if p.exists() {
-        return Some(p);
-    }
-    // Lazy symbol-server fetch (only DLLs; data files were seeded at setup).
-    if let Some(build) = emu.cfg.winver.clone()
-        && basename.ends_with(".dll")
-    {
-        let cache = std::path::Path::new(&emu.cfg.maps_folder);
-        // syscall64 is the x64 Windows path.
-        match ensure_dll(cache, &build, basename, MACHINE_AMD64) {
-            Ok(path) => return Some(path),
-            Err(e) => log::trace!("--winver: {} not fetched: {}", basename, e),
-        }
-    }
-    None
-}
 
 /// Translate loaded ntdll service numbers to the static x64 handler identifiers.
 pub fn build_syscall_translation_table(emu: &mut Emu) {
@@ -186,7 +159,7 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
                 .unwrap_or("")
                 .to_lowercase();
 
-            let resolved = resolve_maps_dll(emu, &basename);
+            let resolved = emu.ensure_maps_dll(&basename);
             if let Some(path) = resolved {
                 if file_info_ptr != 0 && emu.maps.is_mapped(file_info_ptr) {
                     // FILE_BASIC_INFORMATION: 4× LARGE_INTEGER + ULONG FileAttributes.
@@ -369,7 +342,7 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
                 .next()
                 .unwrap_or("")
                 .to_lowercase();
-            let resolved = resolve_maps_dll(emu, &basename).is_some();
+            let resolved = emu.ensure_maps_dll(&basename).is_some();
             let is_virtual_dll = !resolved
                 && basename.ends_with(".dll")
                 && nt_name.to_ascii_lowercase().contains("system32");
@@ -436,7 +409,7 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
                     .map(str::to_ascii_lowercase)
                     .eq(["device", "condrv"]))
                 || emu.handle_management.is_console_device(root_dir);
-            let resolved = resolve_maps_dll(emu, &basename).is_some();
+            let resolved = emu.ensure_maps_dll(&basename).is_some();
             let is_virtual_dll = !is_console
                 && !resolved
                 && basename.ends_with(".dll")
