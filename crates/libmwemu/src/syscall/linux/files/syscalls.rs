@@ -207,6 +207,40 @@ fn validate_exec_image(arch: Arch, elf: &Elf<'_>, file_len: usize) -> Result<(),
     }
 }
 
+struct ExecRequest {
+    dir: i32,
+    path: String,
+    argv: u64,
+    envp: u64,
+    flags: u64,
+}
+
+impl ExecRequest {
+    fn read(emu: &Emu, op: Op, args: [u64; 6]) -> Result<Self, u64> {
+        let (dir, ptr, argv, envp, flags) = if matches!(op, Op::ExecAt) {
+            let [dir, path, argv, envp, flags, _] = args;
+            (dir as i32, path, argv, envp, u64::from(flags as u32))
+        } else {
+            let [path, argv, envp, ..] = args;
+            (AT_FDCWD, path, argv, envp, 0)
+        };
+        if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+            return Err(EINVAL);
+        }
+        let path = text(emu, ptr)?;
+        if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
+            return Err(ENOENT);
+        }
+        Ok(Self {
+            dir,
+            path,
+            argv,
+            envp,
+            flags,
+        })
+    }
+}
+
 fn exec_args(emu: &Emu, arch: Arch, address: u64) -> Result<Vec<String>, u64> {
     const MAX_ARGS: usize = 256;
     const MAX_ARG_BYTES: usize = 128 * 1024;
@@ -656,15 +690,13 @@ fn handle(
         }
         Op::Fcntl => fs.open.fcntl(fd, b as u32, c),
         Op::Exec | Op::ExecAt => {
-            let (dir, ptr, argv, envp, flags) = if matches!(op, Op::Exec) {
-                (AT_FDCWD, a, b, c, 0)
-            } else {
-                (a as i32, b, c, d, e)
-            };
-            if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
-                return Err(EINVAL);
-            }
-            let path = text(emu, ptr)?;
+            let ExecRequest {
+                dir,
+                path,
+                argv,
+                envp,
+                flags,
+            } = ExecRequest::read(emu, op, args)?;
             log_red!(
                 emu,
                 "linux guest {op:?} pid={} dirfd={dir} path={path:?} flags={flags:#x}",
@@ -725,6 +757,38 @@ fn duplicate(
     )
 }
 
+fn exec_without_image(
+    emu: &mut Emu,
+    call: LinuxSyscall,
+    op: Op,
+    args: [u64; 6],
+) -> Result<(), u64> {
+    let request = ExecRequest::read(emu, op, args)?;
+    let argv = exec_args(emu, call.arch, request.argv)?;
+    exec_args(emu, call.arch, request.envp)?;
+    let name = if matches!(op, Op::ExecAt) {
+        "execveat"
+    } else {
+        "execve"
+    };
+    log_red!(
+        emu,
+        "linux {name} dirfd={} path={:?} argc={}",
+        request.dir,
+        request.path,
+        argv.len()
+    );
+
+    // Without a replacement image, only a successful exec ends the current guest path.
+    if thread::vfork_parent(emu).is_some() {
+        thread::retire_current_thread(emu, 0);
+    } else {
+        call.set_return(emu, 0);
+        emu.stop();
+    }
+    Ok(())
+}
+
 fn fallback(emu: &mut Emu, call: LinuxSyscall, op: Op, args: [u64; 6]) -> bool {
     let [a, b, ..] = args;
     if emu.uses_linux_host_files()
@@ -772,14 +836,8 @@ fn fallback(emu: &mut Emu, call: LinuxSyscall, op: Op, args: [u64; 6]) -> bool {
             call.set_return(emu, errno);
         }
         Op::Exec | Op::ExecAt => {
-            let path = text(emu, a).unwrap_or_default();
-            let argv = exec_args(emu, call.arch, b).unwrap_or_default();
-            log_red!(emu, "linux execve path={path:?} argv={argv:?}");
-            if thread::vfork_parent(emu).is_some() {
-                thread::retire_current_thread(emu, 0);
-            } else {
-                call.set_return(emu, 0);
-                emu.stop();
+            if let Err(errno) = exec_without_image(emu, call, op, args) {
+                call.set_return(emu, errno);
             }
         }
         _ => return false,

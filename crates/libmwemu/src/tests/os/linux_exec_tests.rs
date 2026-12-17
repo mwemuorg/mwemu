@@ -16,6 +16,39 @@ use crate::syscall::linux::constants::io::*;
 use crate::syscall::linux::constants::syscalls::*;
 
 #[test]
+fn exec_without_a_guest_filesystem_validates_arguments_before_stopping() {
+    for arch in ARCHITECTURES {
+        let mut emu = environment(arch);
+        emu.maps.write_string(DATA, "/bin/true");
+        let unmapped = DATA - 1;
+        for (op, args, expected) in [
+            (Operation::Exec, [0, 0, 0, 0, 0], EFAULT),
+            (Operation::ExecAt, [DATA, 0, 0, 0, 0], EFAULT),
+            (Operation::ExecAt, [AT_FDCWD, IOVEC, 0, 0, 0], ENOENT),
+            (Operation::Exec, [DATA, unmapped, 0, 0, 0], EFAULT),
+            (Operation::ExecAt, [AT_FDCWD, DATA, 0, unmapped, 0], EFAULT),
+            (
+                Operation::ExecAt,
+                [AT_FDCWD, DATA, 0, 0, u32::MAX as u64],
+                EINVAL,
+            ),
+        ] {
+            assert_eq!(
+                invoke(&mut emu, op, args),
+                expected as i64,
+                "{arch:?} {op:?}"
+            );
+            assert!(!emu.process_terminated);
+        }
+        assert_eq!(
+            invoke(&mut emu, Operation::ExecAt, [AT_FDCWD, DATA, 0, 0, 0]),
+            0
+        );
+        assert!(emu.process_terminated);
+    }
+}
+
+#[test]
 fn i386_exec_starts_the_guest_interpreter_with_the_main_program_auxv() {
     for kind in [ET_EXEC, ET_DYN] {
         check_i386_interpreter_handoff(kind);

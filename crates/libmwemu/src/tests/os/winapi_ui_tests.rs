@@ -7,7 +7,9 @@ use crate::winapi::window_table::Window;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::*;
-use crate::windows::constants::process::{NT_CURRENT_PROCESS, WAIT_FAILED, WAIT_TIMEOUT};
+use crate::windows::constants::process::{
+    NT_CURRENT_PROCESS, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use crate::windows::constants::shell::*;
 use crate::windows::constants::system::*;
 use crate::{ApiMode, emu, emu32, emu64};
@@ -1064,19 +1066,41 @@ fn gdi_objects_keep_their_type_selection_guest_layout_and_display_profile() {
 }
 
 #[test]
-fn message_waits_poll_an_empty_queue_and_preserve_the_caller_stack() {
+fn message_waits_respect_the_wake_mask_and_leave_input_for_peek() {
+    const DLL: &str = "user32.dll";
     for is64 in [false, true] {
-        let (mut emu, _) = prepare_winapi(is64);
-        let mask = QS_TIMER as u64;
-        for (api, args) in [
-            ("MsgWaitForMultipleObjects", [0, 0, 0, 0, mask]),
-            ("MsgWaitForMultipleObjectsEx", [0, 0, 0, mask, 0]),
-        ] {
+        for api in ["MsgWaitForMultipleObjects", "MsgWaitForMultipleObjectsEx"] {
+            let (mut emu, data) = prepare_winapi(is64);
+            let wait = |emu: &mut Emu, timeout: u64, mask: u32| {
+                let args = if api.ends_with("Ex") {
+                    [0, 0, timeout, mask as u64, 0]
+                } else {
+                    [0, 0, 0, timeout, mask as u64]
+                };
+                call(emu, DLL, api, &args)
+            };
+            let peek = [data, 0, 0, 0, PM_REMOVE as u64];
+            let message_id = data + pointer_size(&emu);
+            assert_eq!(wait(&mut emu, 0, QS_TIMER), WAIT_TIMEOUT);
             assert_eq!(
-                call(&mut emu, "user32.dll", api, &args),
-                WAIT_TIMEOUT,
-                "{api}"
+                call(&mut emu, DLL, "PostMessageW", &[0, WM_APP as u64, 0, 0]),
+                1
             );
+            assert_eq!(wait(&mut emu, 0, QS_TIMER), WAIT_TIMEOUT);
+            assert_eq!(wait(&mut emu, 0, QS_POSTMESSAGE), WAIT_OBJECT_0);
+            assert_eq!(call(&mut emu, DLL, "PeekMessageW", &peek), 1);
+            assert_eq!(emu.maps.read_dword(message_id), Some(WM_APP));
+
+            let period = USER_TIMER_MINIMUM as u64;
+            assert_ne!(call(&mut emu, DLL, "SetTimer", &[0, 0, period, 0]), 0);
+            let start = emu.tick;
+            assert_eq!(wait(&mut emu, period - 1, QS_TIMER), WAIT_TIMEOUT);
+            assert_eq!(emu.tick - start, period as usize - 1);
+            assert_eq!(wait(&mut emu, 1, QS_TIMER), WAIT_OBJECT_0);
+            assert_eq!(emu.tick - start, period as usize);
+            assert_eq!(call(&mut emu, DLL, "PeekMessageW", &peek), 1);
+            assert_eq!(emu.maps.read_dword(message_id), Some(WM_TIMER));
+            assert_eq!(call(&mut emu, DLL, "PeekMessageW", &peek), 0);
         }
     }
 }

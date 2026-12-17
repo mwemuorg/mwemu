@@ -7,12 +7,13 @@ use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
 use crate::winapi::window_table::{PostedMessage, WindowTable};
 use crate::windows::constants::controls::{
-    PM_REMOVE, QS_TIMER, USER_TIMER_MINIMUM, WM_KEYFIRST, WM_KEYLAST, WM_QUIT, WM_TIMER,
+    PM_REMOVE, QS_ALLPOSTMESSAGE, QS_POSTMESSAGE, QS_TIMER, USER_TIMER_MINIMUM, WM_KEYFIRST,
+    WM_KEYLAST, WM_QUIT, WM_TIMER,
 };
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS, ERROR_NOT_ENOUGH_QUOTA,
 };
-use crate::windows::constants::process::WAIT_TIMEOUT;
+use crate::windows::constants::process::{INFINITE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 
 const MAX_POSTED_MESSAGES: usize = 10_000;
 
@@ -140,6 +141,14 @@ struct MessageFilter {
 }
 
 impl MessageFilter {
+    const ALL: Self = Self {
+        window: 0,
+        thread_only: false,
+        minimum: 0,
+        maximum: 0,
+        include_timers: true,
+    };
+
     fn accepts_window(&self, windows: &WindowTable, hwnd: u64) -> bool {
         self.window == 0
             || (self.thread_only && hwnd == 0)
@@ -168,7 +177,7 @@ fn materialize_timer(
     emu: &mut Emu,
     thread: u64,
     filter: &MessageFilter,
-    wait: bool,
+    wait_until: Option<u64>,
 ) -> Option<(usize, PostedMessage)> {
     if !filter.accepts_id(WM_TIMER) {
         return None;
@@ -180,7 +189,7 @@ fn materialize_timer(
     let now = emu.tick as u64;
     if timer.deadline > now {
         let deadline = usize::try_from(timer.deadline).ok()?;
-        if !wait
+        if wait_until.is_some_and(|limit| timer.deadline > limit)
             || (emu.cfg.enable_threading
                 && emu
                     .threads
@@ -244,9 +253,10 @@ fn receive(emu: &mut Emu, api: &str, peek: bool) {
             maximum,
             include_timers: flags >> 16 == 0 || ((flags >> 16) & QS_TIMER) != 0,
         };
+        let wait_until = peek.then_some(emu.tick as u64);
         let next = filter
             .queued(emu, thread)
-            .or_else(|| materialize_timer(emu, thread, &filter, !peek));
+            .or_else(|| materialize_timer(emu, thread, &filter, wait_until));
         if let Some((index, m)) = next {
             if !write_message(emu, output, &m) {
                 emu.set_last_error(ERROR_NOACCESS);
@@ -419,19 +429,7 @@ pub fn WaitMessage(emu: &mut Emu) {
         .messages
         .get(&thread)
         .is_none_or(Vec::is_empty)
-        && materialize_timer(
-            emu,
-            thread,
-            &MessageFilter {
-                window: 0,
-                thread_only: false,
-                minimum: 0,
-                maximum: 0,
-                include_timers: true,
-            },
-            true,
-        )
-        .is_none()
+        && materialize_timer(emu, thread, &MessageFilter::ALL, None).is_none()
     {
         policy::unsupported(emu, "user32", "WaitMessage", emu.pc());
         return;
@@ -440,29 +438,56 @@ pub fn WaitMessage(emu: &mut Emu) {
     call.set_return(emu, 1);
 }
 
+fn wait_for_input(emu: &mut Emu, count: u32, timeout: u32, mask: u32) -> u64 {
+    // Mixed waits still need a joint check of the message queue and kernel objects.
+    if count != 0 {
+        return WAIT_TIMEOUT;
+    }
+    let thread = emu.current_thread().id;
+    let input = &emu.guest_windows.user;
+    if input.messages.get(&thread).is_some_and(|queue| {
+        queue.iter().any(|message| match message.id {
+            WM_TIMER => mask & QS_TIMER != 0,
+            _ => mask & (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) != 0,
+        })
+    }) {
+        return WAIT_OBJECT_0;
+    }
+
+    let deadline = (timeout != INFINITE).then(|| (emu.tick as u64).saturating_add(timeout as u64));
+    if mask & QS_TIMER != 0
+        && materialize_timer(emu, thread, &MessageFilter::ALL, deadline).is_some()
+    {
+        return WAIT_OBJECT_0;
+    }
+    if let Some(deadline) = deadline
+        && (!emu.cfg.enable_threading || emu.threads.len() == 1)
+    {
+        emu.advance_to_guest_tick(deadline as usize);
+    }
+    WAIT_TIMEOUT
+}
+
 pub fn MsgWaitForMultipleObjects(emu: &mut Emu) {
     let call = WinApi(Stdcall);
-    let n_count = api_try!(emu, call.arg_u32(emu, 0));
-    let dw_milliseconds = api_try!(emu, call.arg_u32(emu, 3));
-    let dw_wake_mask = api_try!(emu, call.arg_u32(emu, 4));
+    let [count, handles, wait_all, timeout, mask] = api_try!(emu, call.args(emu));
     log_red!(
         emu,
-        "user32!MsgWaitForMultipleObjects n_count={n_count} ms={dw_milliseconds} mask=0x{dw_wake_mask:x}"
+        "user32!MsgWaitForMultipleObjects count={count} handles={handles:#x} wait_all={wait_all} timeout={timeout} mask={mask:#x}"
     );
-    call.set_return(emu, WAIT_TIMEOUT);
+    let result = wait_for_input(emu, count as u32, timeout as u32, mask as u32);
+    call.set_return(emu, result);
     call.cleanup_args(emu, 5);
 }
 
 pub fn MsgWaitForMultipleObjectsEx(emu: &mut Emu) {
     let call = WinApi(Stdcall);
-    let n_count = api_try!(emu, call.arg_u32(emu, 0));
-    let dw_milliseconds = api_try!(emu, call.arg_u32(emu, 2));
-    let dw_wake_mask = api_try!(emu, call.arg_u32(emu, 3));
-    let dw_flags = api_try!(emu, call.arg_u32(emu, 4));
+    let [count, handles, timeout, mask, flags] = api_try!(emu, call.args(emu));
     log_red!(
         emu,
-        "user32!MsgWaitForMultipleObjectsEx n_count={n_count} ms={dw_milliseconds} mask=0x{dw_wake_mask:x} flags=0x{dw_flags:x}"
+        "user32!MsgWaitForMultipleObjectsEx count={count} handles={handles:#x} timeout={timeout} mask={mask:#x} flags={flags:#x}"
     );
-    call.set_return(emu, WAIT_TIMEOUT);
+    let result = wait_for_input(emu, count as u32, timeout as u32, mask as u32);
+    call.set_return(emu, result);
     call.cleanup_args(emu, 5);
 }

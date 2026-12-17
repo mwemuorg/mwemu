@@ -2,9 +2,11 @@
 
 use std::fs;
 
+use goblin::elf::Elf;
+use goblin::elf::header::{EI_CLASS, ELFCLASS64, EM_X86_64};
+
 use crate::emu64;
 use crate::tests::helpers;
-use goblin::elf::header::{EI_CLASS, ELFCLASS64, EM_X86_64, Header};
 
 /// Full end-to-end emulation of the host's real `/bin/ls` in `--libc` mode
 /// (execute the genuine ld.so + libc, intercepting only at `syscall`).
@@ -20,7 +22,7 @@ fn elf64lin_real_ls_full_emulation() {
     let ls = "/bin/ls";
 
     let bytes = fs::read(ls).expect("read the host /bin/ls");
-    let header = Header::parse(&bytes).expect("parse the host ELF header");
+    let header = Elf::parse_header(&bytes).expect("parse the host ELF header");
     assert_eq!(header.e_machine, EM_X86_64);
     assert_eq!(header.e_ident[EI_CLASS], ELFCLASS64);
 

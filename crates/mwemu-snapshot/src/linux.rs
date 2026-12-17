@@ -75,6 +75,9 @@ fn parse_proc_maps(pid: i32) -> io::Result<Vec<MapRegion>> {
     Ok(out)
 }
 
+/// Bulk-copy `len` bytes at `start` out of the target's address space in one
+/// syscall (`process_vm_readv`), instead of `PTRACE_PEEKDATA` word by word.
+///
 /// `[vvar]`/`[vvar_vclock]`/`[vdso]`/`[vsyscall]` are kernel-injected special
 /// mappings (VM_PFNMAP-style, no backing `struct page`) that `process_vm_readv`
 /// can't reach cross-process (EFAULT). A same-kernel substitute is tempting
@@ -90,9 +93,6 @@ fn parse_proc_maps(pid: i32) -> io::Result<Vec<MapRegion>> {
 /// wanted later, the safe place for it is the *replay* side inside mwemu
 /// itself (a sandboxed, catchable context) synthesizing its own page when it
 /// recognizes the access pattern -- not a live host-side read here.
-
-/// Bulk-copy `len` bytes at `start` out of the target's address space in one
-/// syscall (`process_vm_readv`), instead of `PTRACE_PEEKDATA` word by word.
 fn read_remote_memory(pid: i32, start: u64, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let mut local = [IoSliceMut::new(&mut buf)];
@@ -205,30 +205,29 @@ fn attach_and_capture(pid: i32) -> Result<Emu, String> {
     let real_maps = Maps::new(mem_slab, maps, name_map, true, false, tlb);
     let serializable_maps = SerializableMaps::new(real_maps);
 
-    let mut mwemu_regs = Regs64::default();
-    mwemu_regs.rax = regs.rax;
-    mwemu_regs.rbx = regs.rbx;
-    mwemu_regs.rcx = regs.rcx;
-    mwemu_regs.rdx = regs.rdx;
-    mwemu_regs.rsi = regs.rsi;
-    mwemu_regs.rdi = regs.rdi;
-    mwemu_regs.rbp = regs.rbp;
-    mwemu_regs.rsp = regs.rsp;
-    mwemu_regs.rip = regs.rip;
-    mwemu_regs.r8 = regs.r8;
-    mwemu_regs.r9 = regs.r9;
-    mwemu_regs.r10 = regs.r10;
-    mwemu_regs.r11 = regs.r11;
-    mwemu_regs.r12 = regs.r12;
-    mwemu_regs.r13 = regs.r13;
-    mwemu_regs.r14 = regs.r14;
-    mwemu_regs.r15 = regs.r15;
-    // Linux path in libmwemu's `fs:[disp]` decoding treats `regs.fs` as the
-    // real fs_base linear address (arch_prctl/ARCH_SET_FS), not a segment
-    // selector like on Windows — and `user_regs_struct` already carries the
-    // real fs_base/gs_base, no extra ARCH_PRCTL round-trip needed.
-    mwemu_regs.fs = regs.fs_base;
-    mwemu_regs.gs = regs.gs_base;
+    let mwemu_regs = Regs64 {
+        rax: regs.rax,
+        rbx: regs.rbx,
+        rcx: regs.rcx,
+        rdx: regs.rdx,
+        rsi: regs.rsi,
+        rdi: regs.rdi,
+        rbp: regs.rbp,
+        rsp: regs.rsp,
+        rip: regs.rip,
+        r8: regs.r8,
+        r9: regs.r9,
+        r10: regs.r10,
+        r11: regs.r11,
+        r12: regs.r12,
+        r13: regs.r13,
+        r14: regs.r14,
+        r15: regs.r15,
+        // Linux segment overrides use the linear bases from user_regs_struct.
+        fs: regs.fs_base,
+        gs: regs.gs_base,
+        ..Regs64::default()
+    };
 
     let mut flags = Flags::new();
     flags.load(regs.eflags as u32);
