@@ -142,6 +142,8 @@ pub(crate) struct NativeSnapshotUnstable {
     linux_files: Option<LinuxFiles>,
     default_fds: FileTable,
     linux_process: LinuxProcessState,
+    alarm_deadline: Option<Duration>,
+    macho_symbols: BTreeMap<u64, String>,
     state: NativeSnapshotV5,
     threads: Vec<ThreadState>,
     windows_handles: WindowsHandles,
@@ -189,6 +191,12 @@ impl From<&Emu> for NativeSnapshotUnstable {
             linux_files: emu.linux_files.clone(),
             default_fds: emu.processes.default_fds.clone(),
             linux_process: emu.processes.linux.clone(),
+            alarm_deadline: emu.processes.alarm_deadline,
+            macho_symbols: emu
+                .macho_symbols()
+                .iter()
+                .map(|(&addr, symbol)| (addr, symbol.clone()))
+                .collect(),
             state: NativeSnapshotV5::from(emu),
             threads: emu
                 .threads
@@ -270,6 +278,8 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.linux_files = snapshot.linux_files;
         emu.processes.default_fds = snapshot.default_fds;
         emu.processes.linux = snapshot.linux_process;
+        emu.processes.alarm_deadline = snapshot.alarm_deadline;
+        emu.unix_api.restored_macho_symbols = snapshot.macho_symbols.into_iter().collect();
         emu.advance_guest_time(Duration::from_nanos(snapshot.submillis_ns as u64));
         if let Some(files) = &mut emu.linux_files {
             files.restore_mappings(&emu.maps);

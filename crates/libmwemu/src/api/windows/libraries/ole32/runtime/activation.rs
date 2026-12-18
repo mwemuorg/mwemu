@@ -1,5 +1,7 @@
 //! Bounded activation with no registered COM classes or object factories.
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};

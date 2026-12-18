@@ -8,12 +8,15 @@
 
 use crate::api::abi::unix::UnixApi;
 use crate::api::dispatch_api;
-use crate::api::unix::api_try;
+use crate::api::unix::{api_try, memory};
 use crate::emu::Emu;
 use crate::kernel::heap::Region;
 use crate::kernel::{
     DeferredCall, HandlerRegistry, ignore_call, kernel_handlers, return_one, return_zero,
 };
+
+const WORK_FUNC_OFFSET: u64 = 0x18;
+const TIMER_FUNC_OFFSET: u64 = 0x18;
 
 pub fn dispatch(symbol: &str, emu: &mut Emu) -> bool {
     dispatch_api!(symbol, emu, registry handlers(),
@@ -27,8 +30,8 @@ pub const fn handlers() -> HandlerRegistry {
         // --- deferred work ----------------------------------------------------
         // struct work_struct { atomic_long_t data; struct list_head entry;
         //                      work_func_t func; }  -> func at offset 0x18
-        "queue_work_on" | "schedule_work" | "queue_work" => queue_work_on,
-        "queue_delayed_work_on" | "schedule_delayed_work" => queue_delayed_work_on,
+        "queue_work_on" | "schedule_work" | "queue_work" => queue_work,
+        "queue_delayed_work_on" | "schedule_delayed_work" => queue_work,
         "flush_work"
         | "cancel_work_sync"
         | "cancel_delayed_work"
@@ -120,32 +123,22 @@ pub fn has_handler(symbol: &str) -> bool {
     handlers().find(symbol).is_some()
 }
 
-fn queue_work_on(emu: &mut Emu, symbol: &str) {
+fn queue_work(emu: &mut Emu, symbol: &str) {
     let call = UnixApi;
-    let work = if symbol == "queue_work_on" {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        api_try!(emu, call.arg(emu, 0))
+    let index = match symbol {
+        "queue_work_on" | "queue_delayed_work_on" => 2,
+        "queue_work" => 1,
+        _ => 0,
     };
-    let func = emu.maps.read_qword(work + 0x18).unwrap_or(0);
-    emu.kernel_defer(DeferredCall {
-        kind: "work".to_string(),
-        func,
-        args: vec![work],
-    });
-    call.set_return(emu, 1);
-}
-
-fn queue_delayed_work_on(emu: &mut Emu, symbol: &str) {
-    let call = UnixApi;
-    let work = if symbol == "queue_delayed_work_on" {
-        api_try!(emu, call.arg(emu, 2))
+    let work = api_try!(emu, call.arg(emu, index));
+    let func = api_try!(emu, memory::read_u64(emu, work, WORK_FUNC_OFFSET));
+    let kind = if symbol.contains("delayed") {
+        "delayed_work"
     } else {
-        api_try!(emu, call.arg(emu, 0))
+        "work"
     };
-    let func = emu.maps.read_qword(work + 0x18).unwrap_or(0);
     emu.kernel_defer(DeferredCall {
-        kind: "delayed_work".to_string(),
+        kind: kind.to_string(),
         func,
         args: vec![work],
     });
@@ -169,7 +162,7 @@ fn workqueue_stub(emu: &mut Emu, symbol: &str) {
 fn mod_timer(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let timer = api_try!(emu, call.arg(emu, 0));
-    let func = emu.maps.read_qword(timer + 0x18).unwrap_or(0);
+    let func = api_try!(emu, memory::read_u64(emu, timer, TIMER_FUNC_OFFSET));
     emu.kernel_defer(DeferredCall {
         kind: "timer".to_string(),
         func,

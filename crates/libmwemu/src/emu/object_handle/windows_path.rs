@@ -1,6 +1,6 @@
 use std::collections::LinkedList;
-use std::convert::TryFrom;
 use std::hash::{Hash, Hasher};
+use std::ops;
 use std::path::{Path, PathBuf};
 use std::string::FromUtf16Error;
 
@@ -281,7 +281,7 @@ impl Hash for WindowsPath {
     }
 }
 
-impl std::ops::Div for &WindowsPath {
+impl ops::Div for &WindowsPath {
     type Output = WindowsPath;
 
     fn div(self, rhs: Self) -> Self::Output {
@@ -289,7 +289,7 @@ impl std::ops::Div for &WindowsPath {
     }
 }
 
-impl std::ops::DivAssign for WindowsPath {
+impl ops::DivAssign for WindowsPath {
     fn div_assign(&mut self, rhs: Self) {
         *self = self.join(&rhs);
     }
@@ -330,10 +330,10 @@ impl TryFrom<String> for WindowsPath {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::WindowsPath;
 
     #[test]
-    fn test_absolute_path() {
+    fn absolute_path() {
         let path = WindowsPath::from_string("C:\\Windows\\System32");
         assert!(path.is_absolute());
         assert_eq!(path.get_drive(), Some('c'));
@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn test_relative_path() {
+    fn relative_path() {
         let path = WindowsPath::from_string("Users\\John\\Documents");
         assert!(path.is_relative());
         assert_eq!(path.get_drive(), None);
@@ -350,13 +350,13 @@ mod tests {
     }
 
     #[test]
-    fn test_unc_path() {
+    fn unc_path() {
         let path = WindowsPath::from_string("C:\\Windows");
         assert_eq!(path.to_unc_path(), "\\\\?\\c:\\windows");
     }
 
     #[test]
-    fn test_join_paths() {
+    fn join_paths() {
         let path1 = WindowsPath::from_string("C:\\Windows");
         let path2 = WindowsPath::from_string("System32");
         let joined = path1.join(&path2);
@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parent() {
+    fn parent() {
         let path = WindowsPath::from_string("C:\\Windows\\System32");
         let parent = path.parent();
         assert_eq!(parent.to_string(), "c:\\windows");

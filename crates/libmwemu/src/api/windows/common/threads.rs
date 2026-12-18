@@ -1,25 +1,23 @@
 //! Windows thread creation and integer/control context operations.
-use crate::api::abi::windows::{
-    CallingConvention::{Cdecl, Stdcall},
-    WindowsAbi,
-    WindowsAbi::WinApi,
-    X64_SHADOW_SPACE,
-};
-use crate::context::{context32::Context32, context64::Context64};
+
+use crate::api::abi::windows::CallingConvention::{Cdecl, Stdcall};
+use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::{WindowsAbi, X64_SHADOW_SPACE};
+use crate::context::context32::Context32;
+use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE, align_up};
 use crate::threading::context::{ArchThreadState, ThreadContext};
-use crate::winapi::common::trace;
-use crate::winapi::common::{fls, handles, memory, process};
+use crate::winapi::common::{fls, handles, memory, process, trace};
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED};
-use crate::windows::structures::{TEB, TEB64};
+use crate::windows::structures::{Structure, TEB, TEB64};
 
 const FIRST_THREAD_ID: u64 = 0x1000;
 
@@ -66,19 +64,19 @@ fn stack_size(emu: &Emu, requested: u64, flags: u64) -> Option<u64> {
     align_up(size.max(PAGE_SIZE), ALLOCATION_GRANULARITY)
 }
 
-fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Result<u64, u64> {
-    let source = emu.windows_teb();
-    let template = source
-        .and_then(|base| emu.maps.get_mem_by_addr(base))
-        .map(|map| map.get_mem());
-    let minimum = if emu.cfg.arch.is_64bits() {
-        TEB64::map_size()
+fn allocate_teb(emu: &mut Emu, source: Option<u64>, size: u64) -> Result<u64, u64> {
+    let template = if let Some(address) = source {
+        let map = emu.maps.get_mem_by_addr(address).ok_or(ERROR_NOACCESS)?;
+        let length = (map.get_bottom() - address).min(size);
+        Some(
+            emu.maps
+                .try_read_bytes(address, length as usize)
+                .ok_or(ERROR_NOACCESS)?
+                .into_owned(),
+        )
     } else {
-        TEB::map_size()
+        None
     };
-    let size = template
-        .as_ref()
-        .map_or(minimum, |bytes| bytes.len().max(minimum)) as u64;
     let (base, _) = memory::allocate(emu, 0, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
     if let Some(bytes) = template
@@ -92,14 +90,23 @@ fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Resul
     emu.maps
         .memset(base + slots, 0, TLS_MINIMUM_AVAILABLE * width as usize);
     memory::write_pointer(emu, base + expansion, 0);
+    Ok(base)
+}
+
+fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Result<u64, u64> {
+    let source = emu.windows_teb();
     let pid = process::current_process_id(emu);
     let peb = emu
         .maps
         .get_map_by_name("peb")
         .map_or(0, |map| map.get_base());
-    if emu.cfg.arch.is_64bits() {
-        let mut teb =
-            source.map_or_else(|| TEB64::new(peb), |source| TEB64::load(source, &emu.maps));
+    // Read the parent before allocating the child. A new map could fill a gap in a short TEB.
+    let (base, saved) = if emu.cfg.arch.is_64bits() {
+        let mut teb = match source {
+            Some(address) => TEB64::load(address, &emu.maps).map_err(|_| ERROR_NOACCESS)?,
+            None => TEB64::new(peb),
+        };
+        let base = allocate_teb(emu, source, TEB64::map_size() as u64)?;
         teb.process_id = pid;
         teb.thread_id = id;
         teb.last_error_value = 0;
@@ -107,13 +114,13 @@ fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Resul
         teb.nt_tib.stack_base = stack_base + stack_size;
         teb.nt_tib.stack_limit = stack_base;
         teb.nt_tib.exception_list = 0;
-        let map = emu.maps.get_mem_by_addr_mut(base).ok_or(ERROR_NOACCESS)?;
-        teb.save(map);
+        (base, teb.save(base, &mut emu.maps).is_ok())
     } else {
-        let mut teb = source.map_or_else(
-            || TEB::new(peb as u32),
-            |source| TEB::load(source, &emu.maps),
-        );
+        let mut teb = match source {
+            Some(address) => TEB::load(address, &emu.maps).map_err(|_| ERROR_NOACCESS)?,
+            None => TEB::new(peb as u32),
+        };
+        let base = allocate_teb(emu, source, TEB::map_size() as u64)?;
         teb.process_id = pid as u32;
         teb.thread_id = id as u32;
         teb.last_error_value = 0;
@@ -121,9 +128,15 @@ fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Resul
         teb.nt_tib.stack_base = (stack_base + stack_size) as u32;
         teb.nt_tib.stack_limit = stack_base as u32;
         teb.nt_tib.exception_list = EXCEPTION_CHAIN_END;
-        let map = emu.maps.get_mem_by_addr_mut(base).ok_or(ERROR_NOACCESS)?;
-        teb.save(map);
-        map.write_dword(base + TEB::DEALLOCATION_STACK_OFFSET, stack_base as u32);
+        let saved = teb.save(base, &mut emu.maps).is_ok()
+            && emu
+                .maps
+                .write_dword(base + TEB::DEALLOCATION_STACK_OFFSET, stack_base as u32);
+        (base, saved)
+    };
+    if !saved {
+        let _ = emu.maps.release_memory(base);
+        return Err(ERROR_NOACCESS);
     }
     Ok(base)
 }

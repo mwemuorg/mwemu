@@ -1,6 +1,7 @@
 //! VFS nodes retain their logical length. Shared views cover whole guest pages.
 
 use std::collections::BTreeSet;
+use std::mem::take;
 
 use crate::maps::Maps;
 use crate::maps::virtual_memory::PAGE_SIZE;
@@ -127,7 +128,7 @@ impl LinuxFiles {
                     }
                 }
             }
-            if std::mem::take(&mut node.mapping_dirty) {
+            if take(&mut node.mapping_dirty) {
                 let tail_len = (store.len() - n).min(node.page_tail.len());
                 store.publish_file(&node.bytes[..n], &node.page_tail[..tail_len]);
             }

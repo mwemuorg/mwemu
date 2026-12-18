@@ -10,14 +10,17 @@
 //! cargo run -p libmwemu --features examples --example 04_load_binary -- test/exe64win_msgbox.bin 200000
 //! ```
 
+use std::env;
+use std::process;
+
 use libmwemu::emu64;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut args = env::args().skip(1);
 
     let Some(path) = args.next() else {
         eprintln!("usage: 04_load_binary <binary> [max_instructions]");
-        std::process::exit(1);
+        process::exit(1);
     };
 
     // Emulating an unbounded binary is an easy way to hang forever, so every

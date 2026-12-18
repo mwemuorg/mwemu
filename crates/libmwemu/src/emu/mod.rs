@@ -1,3 +1,4 @@
+use self::execution::{assert_aarch64_arch, assert_x86_arch};
 use crate::debug::crashlog::GuestException;
 use rand_chacha::ChaCha12Rng;
 use std::collections::BTreeMap;
@@ -226,7 +227,7 @@ pub struct Emu {
     pub(crate) crt_environments: [CrtEnvironment; 2],
     pub process_terminated: bool, // set by NtTerminateProcess; prevents run() from resetting is_running
     pub(crate) call_depth: u32,   // nesting depth of host-initiated calls
-    pub(crate) host_call_return: Option<u64>, // active x86 host-call return target, including unmapped sentinels
+    pub(crate) host_call_return: Option<u64>, // active host-call return target, including unmapped sentinels
     pub(crate) ldr_init_done: bool, // true after LdrInitializeThunk call64 completes; switches API dispatch to virtual stubs
     pub(crate) force_reload: bool,  // trigger instruction re-decode
     pub(crate) run_until_ret: bool, // step-over mode: run until next RET
@@ -419,6 +420,10 @@ impl Emu {
 impl Emu {
     /// Get the current x86 instruction (panics on aarch64).
     #[inline]
+    #[expect(
+        clippy::unreachable,
+        reason = "The typed accessor requires a decoded instruction of the named ISA"
+    )]
     pub fn x86_instruction(&self) -> Option<iced_x86::Instruction> {
         match &self.instruction_state.instruction {
             Some(DecodedInstruction::X86(ins)) => Some(*ins),
@@ -437,6 +442,10 @@ impl Emu {
 
     /// Get the current aarch64 instruction (panics on x86).
     #[inline]
+    #[expect(
+        clippy::unreachable,
+        reason = "The typed accessor requires a decoded instruction of the named ISA"
+    )]
     pub fn aarch64_instruction(&self) -> Option<yaxpeax_arm::armv8::a64::Instruction> {
         match &self.instruction_state.instruction {
             Some(DecodedInstruction::AArch64(ins)) => Some(*ins),
@@ -456,7 +465,7 @@ impl Emu {
     /// Get the x86 formatter (panics on aarch64).
     #[inline]
     pub fn x86_formatter(&mut self) -> &mut iced_x86::IntelFormatter {
-        self.assert_x86_inline("x86_formatter");
+        assert_x86_arch(self, "x86_formatter");
         &mut self.instruction_state.formatter
     }
 
@@ -487,21 +496,21 @@ impl Emu {
     /// Get the aarch64 instruction cache (panics on x86).
     #[inline]
     pub fn aarch64_instruction_cache(&mut self) -> &mut InstructionCache<DecodedInstruction> {
-        self.assert_aarch64_inline("aarch64_instruction_cache");
+        assert_aarch64_arch(self, "aarch64_instruction_cache");
         &mut self.instruction_state.instruction_cache
     }
 
     /// Get the aarch64 instruction cache immutably.
     #[inline]
     pub fn aarch64_instruction_cache_ref(&self) -> &InstructionCache<DecodedInstruction> {
-        self.assert_aarch64_inline("aarch64_instruction_cache_ref");
+        assert_aarch64_arch(self, "aarch64_instruction_cache_ref");
         &self.instruction_state.instruction_cache
     }
 
     /// Format an x86 instruction to a string using the Intel formatter.
     #[inline]
     pub fn x86_format_instruction(&mut self, ins: &iced_x86::Instruction) -> String {
-        self.assert_x86_inline("x86_format_instruction");
+        assert_x86_arch(self, "x86_format_instruction");
         let mut output = String::new();
         use iced_x86::Formatter as _;
         self.instruction_state.formatter.format(ins, &mut output);
@@ -516,26 +525,6 @@ impl Emu {
         match ins {
             DecodedInstruction::X86(x86_ins) => self.x86_format_instruction(x86_ins),
             DecodedInstruction::AArch64(aarch64_ins) => format!("{}", aarch64_ins),
-        }
-    }
-
-    #[inline(always)]
-    fn assert_x86_inline(&self, method: &'static str) {
-        if !self.cfg.arch.is_x86() {
-            panic!(
-                "{} called on non-x86 emulator (arch={:?})",
-                method, self.cfg.arch
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn assert_aarch64_inline(&self, method: &'static str) {
-        if !self.cfg.arch.is_aarch64() {
-            panic!(
-                "{} called on non-AArch64 emulator (arch={:?})",
-                method, self.cfg.arch
-            );
         }
     }
 }

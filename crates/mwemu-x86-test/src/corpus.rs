@@ -13,7 +13,10 @@
 //! Schema entries are comma-separated state keys; each maps positionally to a
 //! pooled value index. Pooled values are raw hex bytes in memory order.
 
+use std::error::Error;
 use std::fmt;
+
+use crate::keys::parse_u64;
 
 #[derive(Debug)]
 pub struct ParseError {
@@ -27,7 +30,7 @@ impl fmt::Display for ParseError {
     }
 }
 
-impl std::error::Error for ParseError {}
+impl Error for ParseError {}
 
 /// One (key, value-bytes) binding taken from the pool.
 pub type Binding = (String, Vec<u8>);
@@ -62,7 +65,7 @@ fn err<T>(line: usize, message: impl Into<String>) -> Result<T, ParseError> {
 
 fn parse_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     let hex = hex.trim();
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
@@ -150,7 +153,7 @@ fn parse_header(body: &str, line: usize) -> Result<Header, ParseError> {
     // is the row count; the assembly text may itself contain `;`, so rejoin the
     // middle span rather than assuming a fixed position.
     let n = parts.len();
-    let address = crate::keys::parse_u64(parts[0]).ok_or_else(|| ParseError {
+    let address = parse_u64(parts[0]).ok_or_else(|| ParseError {
         line,
         message: format!("bad address {:?}", parts[0]),
     })?;

@@ -1,17 +1,11 @@
-use crate::{emu::Emu, threading::context::ArchThreadState};
+use crate::emu::Emu;
 
 impl Emu {
     pub fn fls(&self) -> &Vec<u64> {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { fls, .. } => fls,
-            _ => unreachable!("fls() called on aarch64 emu"),
-        }
+        &self.current_thread().windows.fls
     }
 
     pub fn fls_mut(&mut self) -> &mut Vec<u64> {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { fls, .. } => fls,
-            _ => unreachable!("fls_mut() called on aarch64 emu"),
-        }
+        &mut self.current_thread_mut().windows.fls
     }
 }

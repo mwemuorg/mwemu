@@ -1,3 +1,5 @@
+use std::mem::replace;
+
 use crate::api::dispatch_api;
 use crate::winapi::libraries::unsupported::gdi32 as unsupported;
 mod context;
@@ -22,19 +24,16 @@ pub use text::{
     GetTextExtentPoint32W, GetTextMetricsA, GetTextMetricsW,
 };
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use serde::{Deserialize, Serialize};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
-use crate::winapi::common::trace;
-use crate::winapi::{
-    common::{
-        memory::{read_pointer, write_pointer},
-        strings,
-    },
-    policy::{self, api_try},
-};
+use crate::winapi::common::memory::{read_pointer, write_pointer};
+use crate::winapi::common::{strings, trace};
+use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::controls::DESKTOP_WINDOW;
 use crate::windows::constants::errors::ERROR_INVALID_HANDLE;
-use serde::{Deserialize, Serialize};
 
 const MM_TEXT: u32 = 1;
 const MM_ANISOTROPIC: u32 = 8;
@@ -315,7 +314,7 @@ fn attribute(emu: &mut Emu, api: &str, attribute: Attribute, setter: bool) {
         };
         match value {
             Some(v) if !attribute.accepts(v) => attribute.failure(),
-            Some(v) => std::mem::replace(slot, v),
+            Some(v) => replace(slot, v),
             None => *slot,
         }
     } else {
@@ -502,9 +501,11 @@ fn set_origin(emu: &mut Emu, api: &str, which: Origin) {
 pub fn MoveToEx(emu: &mut Emu) {
     set_origin(emu, "MoveToEx", Origin::Pen);
 }
+
 pub fn SetWindowOrgEx(emu: &mut Emu) {
     set_origin(emu, "SetWindowOrgEx", Origin::Window);
 }
+
 pub fn SetViewportOrgEx(emu: &mut Emu) {
     set_origin(emu, "SetViewportOrgEx", Origin::Viewport);
 }

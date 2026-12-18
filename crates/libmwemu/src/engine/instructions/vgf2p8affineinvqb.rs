@@ -1,15 +1,16 @@
+use iced_x86::Instruction;
+
 use crate::color;
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
-use crate::engine::instructions::avx;
-use iced_x86::Instruction;
+use crate::engine::instructions::{aes, avx};
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, _s: usize, _r: bool) -> bool {
     emu.show_instruction(color!("Green"), &DecodedInstruction::X86(*ins));
     avx::binop_imm(emu, ins, |a, b, imm| {
         let mut r = 0u128;
         for j in 0..16u32 {
-            let x = crate::engine::instructions::aes::gf_inv(((a >> (j * 8)) & 0xff) as u8);
+            let x = aes::gf_inv(((a >> (j * 8)) & 0xff) as u8);
             let blk = j / 8;
             let mut o = 0u8;
             for i in 0..8u32 {

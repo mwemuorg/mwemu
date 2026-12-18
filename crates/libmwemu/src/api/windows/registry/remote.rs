@@ -1,18 +1,17 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::delete_key::delete_subkey;
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::{pointer_size, read_pointer, writable_pointer, write_pointer};
 use crate::winapi::common::ntdll::read_unicode_string;
 use crate::winapi::common::trace;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
-use crate::winapi::registry_store::join;
 use crate::winapi::registry_store::{
-    HKEY_LOCAL_MACHINE, HKEY_PERFORMANCE_DATA, HKEY_USERS, predefined_path,
+    HKEY_LOCAL_MACHINE, HKEY_PERFORMANCE_DATA, HKEY_USERS, join, predefined_path,
 };
 use crate::windows::constants::errors::*;
 use crate::windows::constants::security::{KEY_WOW64_32KEY, KEY_WOW64_64KEY};
-
-use super::delete_key::delete_subkey;
 
 // RPC_HKEY identifies an open key. The guest registry stands in for the RPC server.
 fn open_path(emu: &Emu, hkey: u64) -> Result<&str, u64> {
@@ -206,6 +205,7 @@ fn connect_registry(emu: &mut Emu, api: &str, encoding: Encoding) {
 pub fn RegConnectRegistryA(emu: &mut Emu) {
     connect_registry(emu, "RegConnectRegistryA", Encoding::Ansi);
 }
+
 pub fn RegConnectRegistryW(emu: &mut Emu) {
     connect_registry(emu, "RegConnectRegistryW", Encoding::Wide);
 }

@@ -11,6 +11,7 @@ use crate::ApiMode;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{Allocation, MemoryKind, PAGE_SIZE, PageState};
+use crate::windows::structures::Structure;
 
 use crate::tests::helpers::{
     self, WINAPI_MODULE_BASE, call_winapi_export as call, prepare_winapi as prepare,
@@ -68,8 +69,8 @@ fn assert_x64_loader_order(emu: &Emu) {
     let peb_addr = peb_map.get_base();
     let ldr_map = emu.maps.get_mem("ldr");
     let ldr_addr = ldr_map.get_base();
-    let peb = structures::Peb64::load(peb_addr, &emu.maps);
-    let ldr = structures::PebLdrData64::load(ldr_addr, &emu.maps);
+    let peb = structures::Peb64::load(peb_addr, &emu.maps).unwrap();
+    let ldr = structures::PebLdrData64::load(ldr_addr, &emu.maps).unwrap();
 
     assert_eq!(peb.ldr, ldr_addr, "PEB.Ldr must point to the LDR map");
     assert_ne!(ldr.initializated, 0, "PEB_LDR_DATA must be initialized");
@@ -87,7 +88,7 @@ fn assert_x64_loader_order(emu: &Emu) {
             "x64 LDR list exceeded the traversal guard"
         );
 
-        let entry = structures::LdrDataTableEntry64::load(current, &emu.maps);
+        let entry = structures::LdrDataTableEntry64::load(current, &emu.maps).unwrap();
         let name = emu.maps.read_wide_string(entry.base_dll_name.buffer);
         assert_eq!(
             entry.in_memory_order_links.flink,
@@ -140,8 +141,8 @@ fn assert_x86_loader_order(emu: &Emu) {
     let peb_addr = peb_map.get_base();
     let ldr_map = emu.maps.get_mem("ldr");
     let ldr_addr = ldr_map.get_base();
-    let peb = structures::Peb::load(peb_addr, &emu.maps);
-    let ldr = structures::PebLdrData::load(ldr_addr, &emu.maps);
+    let peb = structures::Peb::load(peb_addr, &emu.maps).unwrap();
+    let ldr = structures::PebLdrData::load(ldr_addr, &emu.maps).unwrap();
 
     assert_eq!(
         peb.ldr as u64, ldr_addr,
@@ -170,7 +171,7 @@ fn assert_x86_loader_order(emu: &Emu) {
             "x86 LDR list exceeded the traversal guard"
         );
 
-        let entry = structures::LdrDataTableEntry::load(current, &emu.maps);
+        let entry = structures::LdrDataTableEntry::load(current, &emu.maps).unwrap();
         last_entry = current;
         let name = emu.maps.read_wide_string(entry.base_dll_name.buffer as u64);
         assert_eq!(
@@ -238,7 +239,8 @@ fn loader_exe_peb_module_order_x86() {
         loader.display()
     );
 
-    emu.load_code(loader.to_str().expect("loader path must be UTF-8"));
+    emu.load_code(loader.to_str().expect("loader path must be UTF-8"))
+        .unwrap();
     assert_x86_loader_order(&emu);
 }
 
@@ -256,7 +258,8 @@ fn loader_exe_peb_module_order_x64() {
         loader.display()
     );
 
-    emu.load_code(loader.to_str().expect("loader path must be UTF-8"));
+    emu.load_code(loader.to_str().expect("loader path must be UTF-8"))
+        .unwrap();
     assert_x64_loader_order(&emu);
 }
 
@@ -427,16 +430,19 @@ fn get_module_handle_64() {
     // "kernel32.dll"
     let name_addr = 0x20000;
     emu.maps
-        .create_map("data", name_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("data", name_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(name_addr, "kernel32.dll");
 
     // Create the expected module map "kernel32.pe"
-    emu.maps.create_map(
-        "kernel32.pe",
-        0x7FF10000000,
-        0x10000,
-        Permission::READ_EXECUTE,
-    );
+    emu.maps
+        .create_map(
+            "kernel32.pe",
+            0x7FF10000000,
+            0x10000,
+            Permission::READ_EXECUTE,
+        )
+        .unwrap();
 
     let h_mod =
         helpers::call_winapi_export(&mut emu, "kernelbase.dll", "GetModuleHandleA", &[name_addr]);
@@ -453,15 +459,18 @@ fn get_module_handle_32() {
 
     let name_addr = 0x20000u64;
     emu.maps
-        .create_map("data", name_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("data", name_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_string(name_addr, "kernel32.dll");
 
-    emu.maps.create_map(
-        "kernel32.dll",
-        0x70000000,
-        0x10000,
-        Permission::READ_EXECUTE,
-    );
+    emu.maps
+        .create_map(
+            "kernel32.dll",
+            0x70000000,
+            0x10000,
+            Permission::READ_EXECUTE,
+        )
+        .unwrap();
 
     let h_mod =
         helpers::call_winapi_export(&mut emu, "kernelbase.dll", "GetModuleHandleA", &[name_addr]);
@@ -560,9 +569,9 @@ fn guest_dll_image(is64: bool, preferred: u64, accept_attach: bool) -> Vec<u8> {
 fn guest_dll_caller(is64: bool) -> (Emu, u64, u64) {
     let (mut emu, data) = prepare(is64);
     if is64 {
-        peb64::init_peb(&mut emu);
+        peb64::init_peb(&mut emu).unwrap();
     } else {
-        peb32::init_peb(&mut emu);
+        peb32::init_peb(&mut emu).unwrap();
     }
     emu.maps
         .create_map(

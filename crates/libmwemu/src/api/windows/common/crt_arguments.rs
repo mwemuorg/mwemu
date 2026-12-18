@@ -1,14 +1,15 @@
 //! Lazy, unexpanded CRT startup arguments. Guest maps retain the pointer cells in snapshots.
-use crate::api::abi::windows::{
-    CallingConvention::{Cdecl, Stdcall},
-    WindowsAbi::WinApi,
-};
+
+use std::iter::repeat_n;
+
+use crate::api::abi::windows::CallingConvention::{Cdecl, Stdcall};
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
-use crate::winapi::common::crt::{self, Runtime};
-use crate::winapi::common::crt_environment;
+use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::memory::{pointer_size, read_array, read_pointer, write_pointer};
+use crate::winapi::common::{crt, crt_environment};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::*;
@@ -41,7 +42,7 @@ fn parse_arguments(text: &str) -> Vec<Vec<u16>> {
             }
             let slashes = index - start;
             if input.get(index) == Some(&(b'"' as u16)) {
-                argument.extend(std::iter::repeat_n(b'\\' as u16, slashes / 2));
+                argument.extend(repeat_n(b'\\' as u16, slashes / 2));
                 if !slashes.is_multiple_of(2) {
                     argument.push(b'"' as u16);
                 } else if quoted && input.get(index + 1) == Some(&(b'"' as u16)) {
@@ -52,7 +53,7 @@ fn parse_arguments(text: &str) -> Vec<Vec<u16>> {
                 }
                 index += 1;
             } else {
-                argument.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+                argument.extend(repeat_n(b'\\' as u16, slashes));
                 if index < input.len() && (quoted || !matches!(input[index], TAB | SPACE)) {
                     argument.push(input[index]);
                     index += 1;
@@ -239,7 +240,7 @@ pub(crate) fn dispatch(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
 }
 
 pub(crate) fn command_string(emu: &mut Emu, wide: bool) -> Option<u64> {
-    let guest_wide = if emu.cfg.is_x64() {
+    let guest_wide = if emu.cfg.arch.is_64bits() {
         peb64::current_parameters(&emu.maps)
             .and_then(|params| {
                 params.checked_add(
@@ -291,9 +292,11 @@ pub(crate) fn command_string(emu: &mut Emu, wide: bool) -> Option<u64> {
 pub fn GetCommandLineA(emu: &mut Emu) {
     get_command_line(emu, false);
 }
+
 pub fn GetCommandLineW(emu: &mut Emu) {
     get_command_line(emu, true);
 }
+
 fn get_command_line(emu: &mut Emu, wide: bool) {
     let call = WinApi(Stdcall);
     log_red!(emu, "GetCommandLine{}", if wide { "W" } else { "A" });

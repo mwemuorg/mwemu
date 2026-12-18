@@ -1,15 +1,18 @@
 //! Floating-point compares and conditional select.
-use crate::emu::Emu;
+
+use std::cmp;
+
 use yaxpeax_arm::armv8::a64::{Instruction, Operand};
 
 use super::super::helpers::*;
+use crate::emu::Emu;
 
 /// NZCV result of an IEEE compare: lt=1000, eq=0110, gt=0010, unordered=0011.
 fn compare_flags(a: f64, b: f64) -> u64 {
     match a.partial_cmp(&b) {
-        Some(std::cmp::Ordering::Less) => 0b1000,
-        Some(std::cmp::Ordering::Equal) => 0b0110,
-        Some(std::cmp::Ordering::Greater) => 0b0010,
+        Some(cmp::Ordering::Less) => 0b1000,
+        Some(cmp::Ordering::Equal) => 0b0110,
+        Some(cmp::Ordering::Greater) => 0b0010,
         None => 0b0011,
     }
 }

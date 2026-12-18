@@ -30,6 +30,9 @@ pub mod rtl;
 pub mod structs;
 pub mod sync;
 
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
 use crate::maps::mem64::Permission;
 pub use crate::windows::constants::errors::{
     STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
@@ -41,8 +44,12 @@ pub use crate::windows::constants::errors::{
 };
 use std::collections::HashMap;
 
+use crate::api::windows::common::ntdll;
 use crate::emu::Emu;
+use crate::exception::types::ExceptionType;
 use crate::kernel::heap::Region;
+use crate::maps::virtual_memory::{PAGE_SIZE, align_up};
+use crate::windows::structures::{Structure, UnicodeString64};
 
 /// A device object the driver created through `IoCreateDevice`.
 #[derive(Debug, Clone)]
@@ -126,32 +133,45 @@ pub fn tag_name(tag: u64) -> String {
 }
 
 /// Read a `UNICODE_STRING` (`Length`, `MaximumLength`, `Buffer`).
-pub fn read_unicode_string(emu: &Emu, us: u64) -> String {
-    if us == 0 {
-        return String::new();
+fn counted_bytes(emu: &Emu, descriptor: u64) -> Option<Vec<u8>> {
+    let name = UnicodeString64::load(descriptor, &emu.maps).ok()?;
+    if name.length > name.maximum_length || (name.length != 0 && name.buffer == 0) {
+        return None;
     }
-    let len = emu.maps.read_word(us).unwrap_or(0) as usize;
-    let buf = emu.maps.read_qword(us + 8).unwrap_or(0);
-    if buf == 0 || len == 0 {
-        return String::new();
-    }
-    emu.maps.read_wide_string_n(buf, len / 2)
+    Some(
+        emu.maps
+            .try_read_bytes(name.buffer, name.length as usize)?
+            .into_owned(),
+    )
 }
 
-/// Read an `ANSI_STRING`.
+fn try_read_unicode_string(emu: &Emu, descriptor: u64) -> Option<String> {
+    ntdll::read_unicode_string(emu, descriptor).ok()
+}
+
+fn try_read_ansi_string(emu: &Emu, descriptor: u64) -> Option<String> {
+    let bytes = counted_bytes(emu, descriptor)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Best-effort formatting for diagnostics. Handlers use the checked reader.
+pub fn read_unicode_string(emu: &Emu, us: u64) -> String {
+    try_read_unicode_string(emu, us).unwrap_or_default()
+}
+
 pub fn read_ansi_string(emu: &Emu, s: u64) -> String {
-    if s == 0 {
-        return String::new();
+    try_read_ansi_string(emu, s).unwrap_or_default()
+}
+
+fn view_size(emu: &Emu, base_out: u64, size_ptr: u64) -> Option<u64> {
+    for output in [base_out, size_ptr] {
+        emu.maps
+            .validate_write_range(output, size_of::<u64>() as u64)
+            .then_some(())?;
     }
-    let len = emu.maps.read_word(s).unwrap_or(0) as usize;
-    let buf = emu.maps.read_qword(s + 8).unwrap_or(0);
-    if buf == 0 || len == 0 {
-        return String::new();
-    }
-    let bytes: Vec<u8> = (0..len)
-        .map(|i| emu.maps.read_byte(buf + i as u64).unwrap_or(0))
-        .collect();
-    String::from_utf8_lossy(&bytes).to_string()
+    emu.maps
+        .read_qword(size_ptr)
+        .map(|size| size.max(PAGE_SIZE))
 }
 
 /// Write a `UNICODE_STRING` header at `us` describing the wide string at
@@ -205,11 +225,36 @@ pub fn write_out_dword(emu: &mut Emu, ptr: u64, value: u32) {
 /// Host wall time as a Windows `FILETIME` (100 ns ticks since 1601).
 pub fn system_time_now() -> u64 {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     (now.as_secs() + EPOCH_DIFF_SECS) * 10_000_000 + (now.subsec_nanos() as u64) / 100
 }
+
+fn memory_fault(emu: &mut Emu) {
+    emu.exception(ExceptionType::BadAddressDereferencing);
+}
+
+// Kernel routines that dereference driver memory fault before returning a value.
+// Keep APIs that return a status for invalid input on their own error paths.
+macro_rules! memory_try {
+    ($emu:expr, $value:expr $(,)?) => {
+        match $value {
+            Some(value) => value,
+            None => return $crate::kernel::windows::memory_fault($emu),
+        }
+    };
+    ($emu:expr, $read:ident, $base:expr, $offset:expr $(,)?) => {
+        memory_try!(
+            $emu,
+            ($base)
+                .checked_add($offset)
+                .and_then(|address| $emu.maps.$read(address))
+        )
+    };
+}
+
+pub(super) use memory_try;
 
 /// Route one kernel API call. Returns false when nothing implements it.
 pub fn gateway(symbol: &str, emu: &mut Emu) -> bool {
@@ -399,7 +444,9 @@ pub fn bootstrap(emu: &mut Emu) {
 /// buffer would be. Drivers that validate against `MmUserProbeAddress` or
 /// call `ProbeForRead` only accept addresses from here.
 pub fn alloc_user_buffer(emu: &mut Emu, size: u64, label: &str) -> u64 {
-    let size = size.max(1).next_multiple_of(0x1000);
+    let Some(size) = align_up(size.max(1), PAGE_SIZE) else {
+        return 0;
+    };
     let Some(k) = emu.kernel.as_mut() else {
         return 0;
     };
@@ -408,14 +455,19 @@ pub fn alloc_user_buffer(emu: &mut Emu, size: u64, label: &str) -> u64 {
     }
     let addr = k.win.user_next;
     // A guard page between buffers so an overrun faults instead of bleeding.
-    k.win.user_next += size + 0x1000;
+    let Some(next) = addr
+        .checked_add(size)
+        .and_then(|end| end.checked_add(PAGE_SIZE))
+    else {
+        return 0;
+    };
     let name = format!("user.{}.{:x}", label, addr);
     match emu
         .maps
         .create_map(&name, addr, size, Permission::READ_WRITE)
     {
-        Ok(m) => {
-            m.write_bytes(addr, &vec![0u8; size as usize]);
+        Ok(_) => {
+            k.win.user_next = next;
             addr
         }
         Err(e) => {

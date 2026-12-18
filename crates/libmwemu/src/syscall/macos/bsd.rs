@@ -1,13 +1,12 @@
-use crate::api::unix::errno_address;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::threading::process::INITIAL_PID;
 
-const DARWIN_UID: u32 = 501;
+pub(crate) const DARWIN_UID: u32 = 501;
 const DARWIN_GID: u32 = 20;
 const EBADF: u32 = 9;
-const ENOMEM: u32 = 12;
+pub(crate) const ENOMEM: u32 = 12;
 const EFAULT: u32 = 14;
 const EINVAL: u32 = 22;
 const ENOTTY: u32 = 25;
@@ -88,15 +87,6 @@ impl Operation {
             },
         }
     }
-}
-
-pub(crate) fn libc_result(emu: &mut Emu, result: BsdResult) -> u64 {
-    result.unwrap_or_else(|error| {
-        if let Some(cell) = errno_address(emu) {
-            emu.maps.write_dword(cell, error);
-        }
-        u64::MAX
-    })
 }
 
 fn write(emu: &mut Emu, fd: i32, address: u64, count: u64) -> BsdResult {

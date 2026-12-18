@@ -1,5 +1,9 @@
 use crate::{eflags::Eflags, emu::Emu, flags::Flags, threading::context::ArchThreadState};
 
+#[expect(
+    clippy::unreachable,
+    reason = "The x86 state accessors require an x86 thread"
+)]
 impl Emu {
     pub fn pre_op_flags(&self) -> &Flags {
         &self.threads[self.current_thread_id]

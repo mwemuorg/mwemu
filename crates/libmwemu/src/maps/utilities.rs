@@ -3,25 +3,16 @@ use crate::maps::mem64::Permission;
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
-use std::sync::LazyLock;
 
-// Shared zero buffer for failed reads in [`Maps::read_bytes`]. The previous
-// implementation `Box::leak`-ed a fresh allocation on every failure, which
-// turned a noisy AArch64 PLT walk (decode fails against unmapped stubs in a
-// loop) into unbounded allocator pressure and stalled the suite for 60s+.
-// One file-static `Vec` sliced down with `&buf[..sz]` is enough: the largest
-// known call site requests `BLOCK_LEN` bytes (see
-// `windows/constants.rs::BLOCK_LEN`); coupling `maps/` to `windows/` for the
-// symbolic constant is undesirable, so the literal is duplicated here. If a
-// caller ever requests more than `MAX_READ_BYTES` zero bytes, that is a bug
-// and we panic — it must not leak or silently truncate.
+// Keep failed fixed-size reads allocation-free, including repeated PLT probes.
 const MAX_READ_BYTES: usize = 0x300; // matches constants::BLOCK_LEN
-static ZERO_BUF: LazyLock<Vec<u8>> = LazyLock::new(|| vec![0u8; MAX_READ_BYTES]);
+static ZERO_BUF: [u8; MAX_READ_BYTES] = [0; MAX_READ_BYTES];
 
+#[allow(
+    clippy::disallowed_macros,
+    reason = "Legacy fixed-length reads have a bounded zero fallback. Use try_read_bytes for guest sizes"
+)]
 fn zero_slice(sz: usize) -> &'static [u8] {
-    if sz == 0 {
-        return &[];
-    }
     assert!(
         sz <= MAX_READ_BYTES,
         "read_bytes failure path: requested {sz} > MAX_READ_BYTES ({MAX_READ_BYTES}); \
@@ -202,15 +193,11 @@ impl Maps {
         Some(Cow::Owned(bytes))
     }
 
-    /// Reads `sz` bytes from mapped readable memory. Length is always `sz` (for `sz > 0`), so
-    /// callers can use `.try_into()` into fixed arrays like before.
+    /// Legacy fixed-width read. Returns zeroes for inaccessible memory.
+    /// Use `try_read_bytes` when the caller must distinguish a fault from zero.
     ///
-    /// If the range is not readable, logs a warning and returns `sz` zeroed bytes from a
-    /// shared static buffer (`ZERO_BUF`). The buffer is sized to
-    /// `constants::BLOCK_LEN`, which is the largest known call site; requests larger than
-    /// that panic rather than leak. This used to `Box::leak` a fresh allocation on every
-    /// failed read, which turned unmapped-but-targeted AArch64 PLT walks into an
-    /// unbounded allocator pressure that stalled the test suite for 60s+.
+    /// # Panics
+    /// An inaccessible range larger than the fixed 768-byte fallback is a caller error.
     pub fn read_bytes(&self, addr: u64, sz: usize) -> Cow<'_, [u8]> {
         match self.try_read_bytes(addr, sz) {
             Some(s) => s,

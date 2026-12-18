@@ -1,5 +1,10 @@
 //! Atomic creation of sparse PE images and their complete address-space owner.
 
+use std::mem::offset_of;
+
+use goblin::pe::header::{PE_POINTER_OFFSET, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
+use goblin::pe::optional_header::{SIZEOF_STANDARD_FIELDS_32, WindowsFields32};
+
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{Allocation, MemoryKind, PageState, protection_for};
@@ -12,7 +17,22 @@ pub(crate) struct ImageRegion<'a> {
     pub data: &'a [u8],
 }
 
+// SizeOfImage has the same offset relative to the NT signature in PE32 and PE32+.
+const OPTIONAL_HEADER: usize = SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
+const IMAGE_SIZE_OFFSET: usize =
+    OPTIONAL_HEADER + SIZEOF_STANDARD_FIELDS_32 + offset_of!(WindowsFields32, size_of_image);
+
 impl Maps {
+    pub(crate) fn pe_image_size(&self, base: u64) -> Option<u32> {
+        let nt_offset = self.read_dword(base.checked_add(PE_POINTER_OFFSET as u64)?)?;
+        if nt_offset == 0 {
+            return None;
+        }
+        let nt = base.checked_add(nt_offset as u64)?;
+        self.read_dword(nt.checked_add(IMAGE_SIZE_OFFSET as u64)?)
+            .filter(|&size| size != 0)
+    }
+
     /// No recursive loader work occurs here: publish ownership only after every
     /// backing region succeeds, before the caller binds imports or runs guest code.
     pub(crate) fn map_image(

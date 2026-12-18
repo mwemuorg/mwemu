@@ -1,5 +1,5 @@
 use crate::api::windows::common::modules;
-use crate::api::windows::export_index::IndexedExport;
+use crate::api::windows::export_index::{IndexedExport, ModuleExportIndex};
 use crate::emu;
 use crate::windows::peb::peb64;
 
@@ -386,16 +386,12 @@ pub fn guess_api_name(emu: &mut emu::Emu, addr: u64) -> String {
 /// Iterate `(name, ordinal_index)` pairs for a module in registration-stable
 /// order. The runtime struct stores display names privately; this helper
 /// exposes them for `dump_module_iat` and `search_api_name`.
-fn module_display_names(
-    module: &crate::api::windows::export_index::ModuleExportIndex,
-) -> Vec<(String, u32)> {
+fn module_display_names(module: &ModuleExportIndex) -> Vec<(String, u32)> {
     module.display_names_for_iter()
 }
 
 /// Iterate `(display_name, resolved_va_or_zero)` pairs for a module so
 /// `dump_module_iat` can log address+name without depending on private state.
-fn index_module_named_list(
-    module: &crate::api::windows::export_index::ModuleExportIndex,
-) -> Vec<(String, u64)> {
+fn index_module_named_list(module: &ModuleExportIndex) -> Vec<(String, u64)> {
     module.iter_for_dump()
 }

@@ -1,6 +1,8 @@
-use crate::api::abi::windows::{
-    ArgumentError, CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi,
-};
+use serde::{Deserialize, Serialize};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::{ArgumentError, WindowsAbi};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::{completion, memory, nt_api};
@@ -16,7 +18,6 @@ use crate::windows::constants::system::{
 };
 use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
 use crate::windows::time::guest_file_time;
-use serde::{Deserialize, Serialize};
 
 mod apc;
 mod pending;
@@ -145,6 +146,7 @@ impl State {
         }
     }
 }
+
 fn arguments(call: WindowsAbi, emu: &Emu, slots: usize) -> Result<Vec<u64>, ArgumentError> {
     (0..slots).map(|i| call.arg(emu, i)).collect()
 }
@@ -551,6 +553,7 @@ fn handles(emu: &Emu, count: u32, pointer: u64) -> Result<Vec<u64>, u64> {
     }
     Ok(items)
 }
+
 fn win_wait(emu: &mut Emu, library: &str, api: &str, multiple: bool, extended: bool) {
     let call = WinApi(Stdcall);
     let base = if multiple { 4 } else { 2 };

@@ -1,3 +1,4 @@
+use super::super::assert_aarch64_arch;
 use crate::debug::console::Console;
 use crate::emu::Emu;
 use crate::engine;
@@ -13,7 +14,7 @@ pub(crate) fn ensure_instruction_cache_populated_aarch64(
     pc: u64,
     block: &mut Vec<u8>,
 ) -> Result<(), MwemuError> {
-    super::super::assert_aarch64_arch(emu, "ensure_instruction_cache_populated_aarch64");
+    assert_aarch64_arch(emu, "ensure_instruction_cache_populated_aarch64");
 
     // Self-modifying code: any write into executable memory since the last
     // block fill invalidates every cached lookup (page-granular tracking is
@@ -70,7 +71,7 @@ pub(crate) fn decode_and_execute_aarch64(emu: &mut Emu) -> (usize, bool) {
     if emu.execution_stopped() {
         return (0, false);
     }
-    super::super::assert_aarch64_arch(emu, "decode_and_execute_aarch64");
+    assert_aarch64_arch(emu, "decode_and_execute_aarch64");
     let pc = emu.pc();
 
     // Fetch code
@@ -139,7 +140,7 @@ pub(crate) fn advance_pc_aarch64(emu: &mut Emu, sz: usize) {
     if emu.execution_stopped() {
         return;
     }
-    super::super::assert_aarch64_arch(emu, "advance_pc_aarch64");
+    assert_aarch64_arch(emu, "advance_pc_aarch64");
     if emu.force_reload {
         emu.force_reload = false;
     } else {

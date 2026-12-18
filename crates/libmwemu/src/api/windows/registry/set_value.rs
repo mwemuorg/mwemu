@@ -1,8 +1,6 @@
-use super::data_in;
-use super::finish;
-use super::key_path;
-use super::read_name;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::{data_in, finish, key_path, read_name};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::api_try;
@@ -99,15 +97,19 @@ fn set_subkey_value(emu: &mut emu::Emu, api: &str, wide: bool, legacy: bool) {
         result.err().unwrap_or(ERROR_SUCCESS),
     );
 }
+
 pub fn RegSetValueA(emu: &mut emu::Emu) {
     set_subkey_value(emu, "RegSetValueA", false, true);
 }
+
 pub fn RegSetValueW(emu: &mut emu::Emu) {
     set_subkey_value(emu, "RegSetValueW", true, true);
 }
+
 pub fn RegSetKeyValueA(emu: &mut emu::Emu) {
     set_subkey_value(emu, "RegSetKeyValueA", false, false);
 }
+
 pub fn RegSetKeyValueW(emu: &mut emu::Emu) {
     set_subkey_value(emu, "RegSetKeyValueW", true, false);
 }

@@ -1,38 +1,27 @@
-use crate::{
-    emu::Emu, regs_aarch64::RegsAarch64, regs64::Regs64, threading::context::ArchThreadState,
-};
+use crate::emu::Emu;
+use crate::regs_aarch64::RegsAarch64;
+use crate::regs64::Regs64;
+use crate::threading::context::{AArch64TraceSnapshot, ArchThreadState, X86TraceSnapshot};
 
 impl Emu {
     /// x86/x64 register file of the current thread.
     pub fn regs(&self) -> &Regs64 {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { regs, .. } => regs,
-            _ => unreachable!("regs() called on aarch64 emu"),
-        }
+        self.current_thread().regs_x86()
     }
 
     /// Mutable x86/x64 register file of the current thread.
     pub fn regs_mut(&mut self) -> &mut Regs64 {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { regs, .. } => regs,
-            _ => unreachable!("regs_mut() called on aarch64 emu"),
-        }
+        self.current_thread_mut().regs_x86_mut()
     }
 
     /// AArch64 register file of the current thread.
     pub fn regs_aarch64(&self) -> &RegsAarch64 {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::AArch64 { regs, .. } => regs,
-            _ => unreachable!("regs_aarch64 called on non-aarch64 emu"),
-        }
+        self.current_thread().regs_aarch64()
     }
 
     /// Mutable AArch64 register file of the current thread.
     pub fn regs_aarch64_mut(&mut self) -> &mut RegsAarch64 {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::AArch64 { regs, .. } => regs,
-            _ => unreachable!("regs_aarch64_mut called on non-aarch64 emu"),
-        }
+        self.current_thread_mut().regs_aarch64_mut()
     }
 
     /// Current program counter (rip on x86, pc on AArch64).
@@ -94,6 +83,7 @@ impl Emu {
     pub fn pre_op_regs_aarch64(&self) -> &RegsAarch64 {
         &self.trace_ref_aarch64().pre_regs
     }
+
     pub fn pre_op_regs_aarch64_mut(&mut self) -> &mut RegsAarch64 {
         &mut self.trace_mut_aarch64().pre_regs
     }
@@ -107,41 +97,21 @@ impl Emu {
     }
 
     #[inline(always)]
-    fn trace_ref_x86(&self) -> &crate::threading::context::X86TraceSnapshot {
-        match &self.threads[self.current_thread_id].arch {
-            crate::threading::context::ArchThreadState::X86 { .. } => {}
-            _ => unreachable!("x86 trace snapshot requested on aarch64 thread"),
-        }
-        self.threads[self.current_thread_id].arch.x86_trace_ref()
+    fn trace_ref_x86(&self) -> &X86TraceSnapshot {
+        self.current_thread().arch.x86_trace_ref()
     }
 
-    fn trace_mut_x86(&mut self) -> &mut crate::threading::context::X86TraceSnapshot {
-        match &mut self.threads[self.current_thread_id].arch {
-            crate::threading::context::ArchThreadState::X86 { .. } => {}
-            _ => unreachable!("x86 trace snapshot requested on aarch64 thread"),
-        }
-        self.threads[self.current_thread_id].arch.x86_trace_mut()
+    fn trace_mut_x86(&mut self) -> &mut X86TraceSnapshot {
+        self.current_thread_mut().arch.x86_trace_mut()
     }
 
     #[inline(always)]
-    fn trace_mut_aarch64(&mut self) -> &mut crate::threading::context::AArch64TraceSnapshot {
-        match &mut self.threads[self.current_thread_id].arch {
-            crate::threading::context::ArchThreadState::AArch64 { .. } => {}
-            _ => unreachable!("aarch64 trace snapshot requested on x86 thread"),
-        }
-        self.threads[self.current_thread_id]
-            .arch
-            .aarch64_trace_mut()
+    fn trace_mut_aarch64(&mut self) -> &mut AArch64TraceSnapshot {
+        self.current_thread_mut().arch.aarch64_trace_mut()
     }
 
     #[inline(always)]
-    fn trace_ref_aarch64(&self) -> &crate::threading::context::AArch64TraceSnapshot {
-        match &self.threads[self.current_thread_id].arch {
-            crate::threading::context::ArchThreadState::AArch64 { .. } => {}
-            _ => unreachable!("aarch64 trace snapshot requested on x86 thread"),
-        }
-        self.threads[self.current_thread_id]
-            .arch
-            .aarch64_trace_ref()
+    fn trace_ref_aarch64(&self) -> &AArch64TraceSnapshot {
+        self.current_thread().arch.aarch64_trace_ref()
     }
 }

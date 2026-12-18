@@ -8,8 +8,9 @@
 //! Silicon Mac with `scripts/rosetta-difftest/gen_vectors.py`.
 
 use super::cpu_vectors::VECTORS;
+use crate::emu::Emu;
+use crate::emu64;
 use crate::maps::mem64::Permission;
-use crate::*;
 
 pub(super) struct Vector {
     pub family: &'static str,
@@ -103,7 +104,7 @@ fn get_reg(emu: &Emu, idx: usize) -> u64 {
 /// Run one vector and describe every divergence from the CPU.
 fn replay(v: &Vector) -> Result<(), String> {
     let mut emu = emu64();
-    emu.load_code_bytes(&unhex(v.code));
+    emu.load_code_bytes(&unhex(v.code)).unwrap();
     if !v.mem_in.is_empty() {
         emu.maps
             .create_map("vec", BASE, 0x10000, Permission::READ_WRITE)

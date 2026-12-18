@@ -1,16 +1,21 @@
-use iced_x86::Register;
-use itertools::iproduct;
 use std::sync::atomic::Ordering;
 use std::thread;
 
+use iced_x86::Register;
+use itertools::iproduct;
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers::{call_winapi_export, prepare_winapi, register_export_module, setup};
+use crate::tests::helpers::{
+    call_winapi_export, call_winapi32, prepare_winapi, register_export_module, setup,
+};
 use crate::winapi::{winapi32, winapi64};
-use crate::windows::constants::errors::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
-use crate::{emu32, emu64};
+use crate::windows::constants::errors::{
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
+};
+use crate::windows::constants::nls::CP_ACP;
+use crate::{ApiMode, emu32, emu64};
 
 const MODULE64: u64 = 0x170000000;
 const MODULE32: u64 = 0x70000000;
@@ -357,7 +362,7 @@ fn kernelbase_preserves_the_unimplemented_api_result() {
 fn winapi_stdcall_discards_sdk_dword_slots() {
     setup();
     let (mut emu, _) = prepare_winapi(false);
-    emu.set_api_mode(crate::ApiMode::SimulateFail);
+    emu.set_api_mode(ApiMode::SimulateFail);
     // Exercise both handlers and known fallback signatures. COORD takes one x86 slot, CY and TRACEHANDLE take two.
     let cases = [
         ("advapi32.dll", "AbortSystemShutdownA", 1),
@@ -430,7 +435,7 @@ fn winapi_output_writes_respect_argument_positions_and_types() {
         call_winapi_export(&mut emu, library, api, &arguments);
         assert_eq!(emu.maps.read_qword(data + 8), Some(SENTINEL), "{api}");
     }
-    emu.set_api_mode(crate::ApiMode::SimulateFail);
+    emu.set_api_mode(ApiMode::SimulateFail);
     for (library, api, arguments) in [
         ("advapi32.dll", "EventAccessQuery", vec![0, 0, data]),
         ("ws2_32.dll", "WSCEnumProtocols32", vec![0, 0, data, 0]),
@@ -473,4 +478,43 @@ fn winapi_qword_results_replace_both_halves_on_x86() {
         let mask = (emu.regs().get_edx() << u32::BITS) | emu.regs().get_eax();
         assert_eq!(mask, HIGH_MASK | (VER_GREATER_EQUAL << 3));
     }
+}
+
+#[test]
+fn wide_char_conversion_checks_both_buffers_before_writing() {
+    setup();
+    let mut emu = emu32();
+    const SOURCE: u32 = 0x3000_0000;
+    const TARGET: u32 = 0x3100_0000;
+    for (name, base, size) in [("wide", SOURCE, 4), ("narrow", TARGET, 2)] {
+        emu.maps
+            .create_map(name, base as u64, size, Permission::READ_WRITE)
+            .unwrap();
+    }
+    assert!(emu.maps.write_bytes(SOURCE as u64, b"A\0B\0"));
+    assert!(emu.maps.write_bytes(TARGET as u64, b"??"));
+
+    let convert = |emu: &mut Emu, count, capacity| {
+        call_winapi32(
+            emu,
+            winapi32::kernel32::WideCharToMultiByte,
+            &[CP_ACP, 0, SOURCE, count, TARGET, capacity, 0, 0],
+        )
+    };
+    for (count, capacity, error) in [
+        (3, 3, ERROR_NOACCESS),
+        (u32::MAX, 0, ERROR_NOACCESS),
+        (2, 1, ERROR_INSUFFICIENT_BUFFER),
+    ] {
+        assert_eq!(convert(&mut emu, count, capacity), 0);
+        assert_eq!(emu.get_last_error(), error);
+        assert_eq!(emu.maps.read_bytes(TARGET as u64, 2).as_ref(), b"??");
+    }
+    assert_eq!(convert(&mut emu, 2, 0), 2);
+    assert_eq!(convert(&mut emu, 2, 2), 2);
+    assert_eq!(emu.maps.read_bytes(TARGET as u64, 2).as_ref(), b"AB");
+
+    assert!(emu.maps.write_word(SOURCE as u64 + 2, 0));
+    assert_eq!(convert(&mut emu, u32::MAX, 2), 2);
+    assert_eq!(emu.maps.read_bytes(TARGET as u64, 2).as_ref(), b"A\0");
 }

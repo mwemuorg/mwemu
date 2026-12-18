@@ -2,6 +2,7 @@
 mod exe32win_minecraft;
 #[cfg(feature = "asset-tests")]
 mod exe64win_msgbox;
+#[cfg(feature = "asset-tests")]
 mod hello_world;
 #[cfg(feature = "asset-tests")]
 mod mingw_tests;

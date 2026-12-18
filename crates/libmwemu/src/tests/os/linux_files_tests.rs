@@ -272,7 +272,7 @@ fn child_redirection_shares_open_offsets_without_replacing_parent_descriptors() 
             .unwrap();
         assert_eq!(
             files.mount_executable("/bin/example", b"\x7fELFtest"),
-            Err(crate::syscall::linux::constants::errors::EEXIST)
+            Err(EEXIST)
         );
         emu.maps.write_bytes(DATA, b"result\0");
         let fd = invoke(&mut emu, Operation::Memfd, [DATA, 0, 0]) as u64;

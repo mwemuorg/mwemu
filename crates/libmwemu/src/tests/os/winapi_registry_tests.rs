@@ -1,15 +1,28 @@
 use crate::api::windows::registry_store::HKEY_LOCAL_MACHINE;
 use crate::emu::Emu;
+use crate::emu::object_handle::HandleManagement;
 use crate::maps::mem64::Permission;
 use crate::syscall::windows::syscall64;
-use crate::tests::helpers;
+use crate::tests::helpers::{
+    self, call_winapi_export as call, invoke_winapi_export, prepare_winapi,
+};
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::common::security::{process_user_sid, sid_string};
+use crate::winapi::registry_store::{
+    HKEY_CURRENT_USER, REG_DWORD, REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC, REG_SZ, dword,
+};
 use crate::windows::constants::errors::*;
+use crate::windows::constants::process::NT_CURRENT_PROCESS;
 use crate::windows::constants::security::*;
+use crate::windows::constants::syscalls::*;
+use crate::windows::constants::system::{
+    FEATURE_CONFIGURATION_CHANGE_STAMP, WIN11_ETW_WNF_EVENT_MASK,
+    WNF_CMFC_FEATURE_CONFIGURATION_CHANGED,
+};
+use crate::windows::structures::{Peb, Peb64};
 
 #[test]
 fn registry_handles_share_values_within_one_guest_and_keep_pointer_width() {
-    use crate::winapi::common::memory::read_pointer;
-    use crate::winapi::registry_store::REG_DWORD;
     use helpers::call_winapi_export as call;
     const VALUE: u32 = 0x0123_4567;
     for is64 in [false, true] {
@@ -147,8 +160,6 @@ fn registry_handles_share_values_within_one_guest_and_keep_pointer_width() {
 
 #[test]
 fn checked_arguments_preserve_outputs_before_late_registry_read_failure() {
-    use crate::tests::helpers::{invoke_winapi_export, prepare_winapi};
-
     let (mut emu, data) = prepare_winapi(true);
     let stack = data + 0x10000;
     emu.maps
@@ -180,8 +191,6 @@ fn checked_arguments_preserve_outputs_before_late_registry_read_failure() {
 
 #[test]
 fn user_token_sid_key_path_and_current_key_agree() {
-    use crate::winapi::common::memory::read_pointer;
-    use crate::windows::constants::process::NT_CURRENT_PROCESS;
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -282,10 +291,6 @@ fn user_token_sid_key_path_and_current_key_agree() {
 
 #[test]
 fn native_registry_reads_the_guest_store_through_handles_and_syscalls() {
-    use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-    use crate::winapi::common::security::{process_user_sid, sid_string};
-    use crate::winapi::registry_store::{HKEY_CURRENT_USER, REG_DWORD};
-    use crate::windows::constants::syscalls::*;
     use helpers::call_winapi_export as call;
 
     fn string(emu: &mut Emu, desc: u64, text: &str) {
@@ -487,9 +492,6 @@ fn native_registry_reads_the_guest_store_through_handles_and_syscalls() {
 
 #[test]
 fn kernel_security_buffers_use_sid_length_and_guest_descriptor_layout() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::read_pointer;
-    use crate::windows::constants::errors::ERROR_INSUFFICIENT_BUFFER;
     for is64 in [false, true] {
         let (mut emu, sd) = prepare_winapi(is64);
         let (sid, authority, copy, out, defaulted) =
@@ -561,8 +563,6 @@ fn kernel_security_buffers_use_sid_length_and_guest_descriptor_layout() {
 
 #[test]
 fn remote_registry_delete_keeps_the_parent_open_until_close() {
-    use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-    use crate::winapi::registry_store::dword;
     use helpers::call_winapi_export as call;
 
     let dll = "advapi32.dll";
@@ -679,9 +679,6 @@ fn remote_registry_delete_keeps_the_parent_open_until_close() {
 
 #[test]
 fn subkey_value_operations_agree_with_ordinary_queries() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::read_pointer;
-    use crate::winapi::registry_store::{REG_DWORD, REG_SZ};
     for is64 in [false, true] {
         let (mut emu, base) = prepare_winapi(is64);
         let (name, value, data, key, size) =
@@ -795,7 +792,6 @@ fn subkey_value_operations_agree_with_ordinary_queries() {
 
 #[test]
 fn desktop_token_queries_report_session_and_security_flags_on_both_windows_abis() {
-    use crate::windows::structures::{Peb, Peb64};
     use helpers::call_winapi_export as call;
 
     for is64 in [false, true] {
@@ -870,7 +866,6 @@ fn desktop_token_queries_report_session_and_security_flags_on_both_windows_abis(
 
 #[test]
 fn native_membership_check_distinguishes_the_call_status_from_the_access_decision() {
-    use crate::winapi::common::memory::write_pointer;
     use helpers::call_winapi_export as call;
 
     for is64 in [false, true] {
@@ -956,10 +951,6 @@ fn syscall(emu: &mut Emu, nr: u64, args: &[u64]) -> u64 {
 
 #[test]
 fn typed_feature_notice_reports_the_guest_stamp_and_required_capacity() {
-    use crate::windows::constants::syscalls::WIN64_NTQUERYWNFSTATEDATA;
-    use crate::windows::constants::system::{
-        FEATURE_CONFIGURATION_CHANGE_STAMP, WNF_CMFC_FEATURE_CONFIGURATION_CHANGED,
-    };
     let (mut emu, data) = helpers::prepare_winapi(true);
     let (type_id, stamp, output, size) = (data + 8, data + 32, data + 40, data + 56);
     emu.maps
@@ -1002,12 +993,6 @@ fn typed_feature_notice_reports_the_guest_stamp_and_required_capacity() {
 
 #[test]
 fn feature_notice_subscriptions_are_stable_until_the_guest_unsubscribes() {
-    use crate::windows::constants::syscalls::{
-        WIN64_NTSUBSCRIBEWNFSTATECHANGE, WIN64_NTUNSUBSCRIBEWNFSTATECHANGE,
-    };
-    use crate::windows::constants::system::{
-        WIN11_ETW_WNF_EVENT_MASK, WNF_CMFC_FEATURE_CONFIGURATION_CHANGED,
-    };
     let (mut emu, state) = helpers::prepare_winapi(true);
     let out = state + 8;
     emu.maps
@@ -1054,9 +1039,6 @@ fn feature_notice_subscriptions_are_stable_until_the_guest_unsubscribes() {
 
 #[test]
 fn local_registry_handles_leave_provider_tags_free_across_snapshot_and_reuse() {
-    use crate::emu::object_handle::HandleManagement;
-    use crate::windows::constants::security::KEY_QUERY_VALUE;
-
     let mut handles = HandleManagement::new();
     let other = handles.insert_ipc_handle() as u64;
     let first = handles.open_registry_key("first".into()) as u64;
@@ -1092,12 +1074,6 @@ fn local_registry_handles_leave_provider_tags_free_across_snapshot_and_reuse() {
 
 #[test]
 fn registry_name_notifications_signal_once_on_change_or_close() {
-    use crate::winapi::registry_store::{REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC};
-    use crate::windows::constants::syscalls::{
-        WIN64_NTCLOSE, WIN64_NTCREATEEVENT, WIN64_NTNOTIFYCHANGEKEY, WIN64_NTRESETEVENT,
-        WIN64_NTWAITFORSINGLEOBJECT,
-    };
-
     let (mut emu, data) = helpers::prepare_winapi(true);
     let (name, output, timeout, iosb) = (data, data + 0x100, data + 0x110, data + 0x120);
     let access = SYNCHRONIZE | EVENT_MODIFY_STATE;

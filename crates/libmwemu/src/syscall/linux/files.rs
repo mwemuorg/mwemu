@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::str::from_utf8;
 
 use serde::{Deserialize, Serialize};
 
@@ -361,7 +362,7 @@ impl LinuxFiles {
             if node.mode & S_IFMT != S_IFLNK {
                 return Ok(id);
             }
-            let target = std::str::from_utf8(&node.bytes).map_err(|_| EINVAL)?;
+            let target = from_utf8(&node.bytes).map_err(|_| EINVAL)?;
             let parent = path.rsplit_once('/').map_or("/", |(parent, _)| parent);
             path = if target.starts_with('/') {
                 self.path(AT_FDCWD, target)?
@@ -404,7 +405,7 @@ impl LinuxFiles {
         let id = self.lookup_raw(path)?;
         let node = self.nodes.get(&id).ok_or(ENOENT)?;
         if node.mode & S_IFMT == S_IFLNK {
-            return std::str::from_utf8(&node.bytes)
+            return from_utf8(&node.bytes)
                 .map(Cow::Borrowed)
                 .map_err(|_| EINVAL);
         }

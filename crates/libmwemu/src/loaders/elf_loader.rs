@@ -20,7 +20,7 @@ impl ElfLoader for Maps {
             Err(_) => {
                 // Overlap (or otherwise unmappable) at the requested address —
                 // relocate the region elsewhere, mirroring the old loader.
-                let relocated = self.alloc(size + 10)?;
+                let relocated = self.alloc(size)?;
                 self.create_map(name, relocated, size, permission).ok()?;
                 Some(relocated)
             }

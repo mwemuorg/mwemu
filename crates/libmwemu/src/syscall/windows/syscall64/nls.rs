@@ -11,6 +11,8 @@
 //! files placed in `cfg.maps_folder` (`locale.nls`, `C_1252.NLS`, etc.) and
 //! mapping them at the addresses ntdll expects.
 
+use std::fs;
+
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
@@ -40,7 +42,7 @@ pub fn nt_initialize_nls_files(emu: &mut Emu) {
     }
 
     let path = emu.cfg.get_maps_folder("locale.nls");
-    let bytes = match std::fs::read(&path) {
+    let bytes = match fs::read(&path) {
         Ok(b) => b,
         Err(_) => {
             log::warn!(
@@ -104,7 +106,7 @@ pub fn nt_get_nls_section_ptr(emu: &mut Emu) {
     let section_data = section_data as u32;
     let file_name = format!("C_{}.NLS", section_data);
     let path = emu.cfg.get_maps_folder(&file_name);
-    let bytes = match std::fs::read(&path) {
+    let bytes = match fs::read(&path) {
         Ok(b) => b,
         Err(_) => {
             log::warn!("NtGetNlsSectionPtr: missing {}", path);

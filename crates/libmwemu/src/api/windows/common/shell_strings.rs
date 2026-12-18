@@ -1,11 +1,13 @@
 use std::cmp::Ordering;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
-use crate::windows::constants::{errors::*, nls::*};
+use crate::windows::constants::errors::*;
+use crate::windows::constants::nls::*;
 
 fn folded(unit: u16, ignore_case: bool) -> u16 {
     if !ignore_case {
@@ -261,7 +263,7 @@ pub(crate) fn char_case(emu: &mut Emu, api: &str) {
         None
     };
     let result = (|| {
-        if !counted && ptr <= u64::from(u16::MAX) {
+        if !counted && ptr <= u16::MAX as u64 {
             let unit = if wide {
                 ptr as u16
             } else {
@@ -337,6 +339,7 @@ fn wide_slice(emu: &Emu, ptr: u64, length: i32) -> Result<Vec<u16>, u64> {
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect())
 }
+
 pub(crate) fn find_ordinal(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let flags = api_try!(emu, call.arg_u32(emu, 0));

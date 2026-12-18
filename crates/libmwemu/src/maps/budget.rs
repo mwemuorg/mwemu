@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
 
@@ -20,7 +21,7 @@ impl fmt::Display for GuestMemoryLimitExceeded {
     }
 }
 
-impl std::error::Error for GuestMemoryLimitExceeded {}
+impl Error for GuestMemoryLimitExceeded {}
 
 #[derive(Default)]
 struct Account {

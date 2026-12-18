@@ -1,22 +1,20 @@
-use crate::debug::{crashlog, gdb::GdbServer, radare2};
-use crate::emu::Emu;
-use crate::serialization::Serialization;
-use crate::winapi::winapi32;
-use crate::winapi::winapi64;
-use crate::windows::peb::peb32;
-use crate::windows::peb::peb64;
-use crate::windows::structures;
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
 use std::num::ParseIntError;
 use std::path::Path;
 use std::sync::atomic;
 
-use crate::maps::mem64::Permission;
 use rustyline::error::ReadlineError;
-use std::io;
+
+use crate::debug::gdb::GdbServer;
+use crate::debug::{crashlog, display_structure, radare2};
+use crate::emu::Emu;
+use crate::maps::mem64::Permission;
+use crate::serialization::Serialization;
+use crate::winapi::{winapi32, winapi64};
+use crate::windows::peb::{peb32, peb64};
 
 pub struct Console {
-    editor: rustyline::DefaultEditor,
+    editor: Option<rustyline::DefaultEditor>,
 }
 
 impl Default for Console {
@@ -31,11 +29,10 @@ impl Console {
         let config = rustyline::Config::builder()
             .behavior(rustyline::Behavior::PreferTerm)
             .build();
-        let editor = rustyline::DefaultEditor::with_config(config).unwrap_or_else(|e| {
-            log::error!("rustyline init failed: {e}, falling back to defaults");
-            rustyline::DefaultEditor::with_config(rustyline::Config::builder().build())
-                .unwrap_or_else(|_| unreachable!())
-        });
+        let editor = rustyline::DefaultEditor::with_config(config)
+            .or_else(|_| rustyline::DefaultEditor::new())
+            .map_err(|error| log::warn!("line editing unavailable: {error}"))
+            .ok();
         Console { editor }
     }
 
@@ -63,10 +60,17 @@ impl Console {
 
     fn prompt(&mut self) -> Option<String> {
         log::logger().flush();
-        match self.editor.readline("=>") {
+        let Some(editor) = &mut self.editor else {
+            self.print("=>");
+            return Self::read_line(io::stdin().lock()).unwrap_or_else(|error| {
+                log::error!("console input: {error}");
+                None
+            });
+        };
+        match editor.readline("=>") {
             Ok(line) => {
                 if !line.trim().is_empty() {
-                    let _ = self.editor.add_history_entry(&line);
+                    let _ = editor.add_history_entry(&line);
                 }
                 Some(line)
             }
@@ -1030,71 +1034,8 @@ impl Console {
                         }
                     };
 
-                    match struc.as_str() {
-                        "peb" => {
-                            let s = structures::Peb::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "teb" => {
-                            let s = structures::TEB::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "peb_ldr_data" => {
-                            let s = structures::PebLdrData::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "ldr_data_table_entry" => {
-                            let s = structures::LdrDataTableEntry::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "list_entry" => {
-                            let s = structures::ListEntry::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "peb64" => {
-                            let s = structures::Peb64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "teb64" => {
-                            let s = structures::TEB64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "peb_ldr_data64" => {
-                            let s = structures::PebLdrData64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "ldr_data_table_entry64" => {
-                            let s = structures::LdrDataTableEntry64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "list_entry64" => {
-                            let s = structures::ListEntry64::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "cppeh_record" => {
-                            let s = structures::CppEhRecord::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "exception_pointers" => {
-                            let s = structures::ExceptionPointers::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "eh3_exception_registgration" => {
-                            let s = structures::Eh3ExceptionRegistration::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "memory_basic_information" => {
-                            let s = structures::MemoryBasicInformation::load(addr, &emu.maps);
-                            s.print();
-                        }
-                        "image_export_directory" => {
-                            let s = structures::ImageExportDirectory::load(addr, &emu.maps);
-                            s.print();
-                        }
-
-                        _ => log::trace!("unrecognized structure."),
-                    }
-                } // end dt command
+                    display_structure(&struc, addr, &emu.maps);
+                }
 
                 _ => {
                     // Handle "r <regname>" for aarch64 registers dynamically

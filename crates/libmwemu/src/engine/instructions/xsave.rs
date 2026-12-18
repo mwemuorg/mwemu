@@ -1,3 +1,5 @@
+use std::array;
+
 use iced_x86::{Instruction, Mnemonic, Register};
 
 use crate::arch::x86::{
@@ -60,7 +62,7 @@ fn restore_x87(fpu: &mut FPU, bytes: &[u8; XMM as usize], wide: bool) {
         fpu.operand_ptr = u32::from_le_bytes(field(bytes, 16)) as u64;
         fpu.data_segment = u16::from_le_bytes(field(bytes, 20));
     }
-    let regs = std::array::from_fn(|i| {
+    let regs = array::from_fn(|i| {
         let mut bits = [0; SLOT];
         let offset = X87_SLOTS + SLOT * i;
         bits[..X87_REGISTER_BYTES].copy_from_slice(&bytes[offset..offset + X87_REGISTER_BYTES]);

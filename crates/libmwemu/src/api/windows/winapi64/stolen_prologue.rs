@@ -22,6 +22,7 @@
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
+use super::kernel32;
 use crate::api::windows::prologue::{
     MAX_PREFIX_BYTES, direct_entry_before, instructions, resumed_nt_service,
 };
@@ -121,7 +122,7 @@ fn export_entry_before(emu: &emu::Emu, addr: u64, direct: Option<u64>) -> Option
 }
 
 fn argument_count(emu: &mut emu::Emu, entry: u64) -> usize {
-    let name = super::kernel32::guess_api_name(emu, entry);
+    let name = kernel32::guess_api_name(emu, entry);
     let name = name.rsplit('!').next().unwrap_or(&name);
     API_ARGUMENT_COUNT
         .iter()
@@ -314,7 +315,8 @@ fn is_callee_saved(reg: Register) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Prologue, decode_prologue, is_immediate};
+    use iced_x86::{OpKind, Register};
 
     /// kernelbase!CloseHandle (Windows 11 26100): push rbx; sub rsp,20h;
     /// mov rbx,rcx; cmp ecx,-0Ch. Obsidium's trampoline runs these and jumps

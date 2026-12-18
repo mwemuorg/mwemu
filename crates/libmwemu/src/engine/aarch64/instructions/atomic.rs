@@ -1,9 +1,10 @@
 //! ARMv8.1 LSE atomics: LD<op>, SWP, CAS and CASP. The acquire/release
 //! variants (the u8 payload of the opcode) need no extra work on one core.
-use crate::emu::Emu;
+
 use yaxpeax_arm::armv8::a64::{Instruction, Operand};
 
 use super::super::helpers::*;
+use crate::emu::Emu;
 
 #[derive(Clone, Copy)]
 pub enum RmwOp {

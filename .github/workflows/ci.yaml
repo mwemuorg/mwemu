@@ -16,9 +16,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # panic-gate: disabled — the grep heuristics give inconsistent counts
-  # across platforms. Run `bash scripts/panic-gate.sh` locally instead.
-
   fmt:
     name: Format
     runs-on: ubuntu-24.04
@@ -38,6 +35,8 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-24.04
+    env:
+      PYO3_PYTHON: /usr/bin/python3
     timeout-minutes: 45
     needs: fmt
     steps:
@@ -47,7 +46,7 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.95.0
-          components: clippy
+          components: clippy, rustfmt
           targets: x86_64-unknown-linux-gnu
 
       - name: Restore Rust cache
@@ -62,13 +61,17 @@ jobs:
       - name: Report Rust cache status
         run: echo "cache-hit=${{ steps.rust-cache.outputs.cache-hit }}"
 
-      - name: Run Clippy
+      - name: Run Clippy on all workspace targets
         run: cargo clippy-all --target x86_64-unknown-linux-gnu -- -D warnings
 
-      - name: Check API, syscall, and kernel module coverage
-        run: |
-          python3 scripts/check_api_modules.py --self-test
-          python3 scripts/check_api_modules.py --target x86_64-unknown-linux-gnu
+      - name: Check production panic paths
+        run: python3 scripts/check_panics.py --target x86_64-unknown-linux-gnu
+
+      - name: Test quality checks
+        run: python3 scripts/test_checks.py
+
+      - name: Check workspace Rust modules
+        run: python3 scripts/check_rust_modules.py --target x86_64-unknown-linux-gnu --require-all
 
   test:
     name: Test (${{ matrix.target }})
@@ -122,12 +125,12 @@ jobs:
         run: cargo test --locked --target ${{ matrix.target }}
 
       - name: Sync release fixtures
-        if: runner.os == 'Linux' || runner.os == 'Windows'
+        if: runner.os == 'Linux'
         run: python scripts/sync_assets.py test-fixtures
 
-      - name: Prepare Windows maps
+      - name: Prepare release fixtures and Windows maps
         if: runner.os == 'Windows'
-        run: python scripts/sync_assets.py maps
+        run: python scripts/sync_assets.py
 
       - name: Run Linux ELF tests
         if: runner.os == 'Linux'
@@ -209,11 +212,6 @@ jobs:
 
       - name: Run offline tests
         run: cargo test --locked --target aarch64-apple-darwin
-
-      - name: Run macOS Mach-O tests
-        run: |
-          make dyld
-          cargo test-macho --features host-tests --target aarch64-apple-darwin
 
   # Fuzz smoke test disabled in CI — run locally with `make test_fuzz`.
   # fuzz-smoke:

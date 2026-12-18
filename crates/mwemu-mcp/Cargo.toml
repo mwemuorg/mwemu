@@ -10,6 +10,9 @@ description = "Model Context Protocol (MCP) server for the mwemu x86/x64/arm64 e
 keywords = ["mcp", "emulator", "x86", "malware", "reverse-engineering"]
 categories = ["development-tools", "emulators"]
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "mwemu-mcp"
 path = "src/main.rs"

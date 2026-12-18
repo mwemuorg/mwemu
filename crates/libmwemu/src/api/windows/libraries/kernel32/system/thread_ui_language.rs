@@ -1,7 +1,7 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
-use crate::winapi::policy;
-use crate::winapi::policy::api_try;
+use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::nls::EN_US_LOCALE;
 
 pub fn GetThreadUILanguage(emu: &mut Emu) {
@@ -9,6 +9,7 @@ pub fn GetThreadUILanguage(emu: &mut Emu) {
     log_red!(emu, "GetThreadUILanguage=0x{:x}", EN_US_LOCALE);
     call.set_return(emu, u64::from(EN_US_LOCALE));
 }
+
 pub fn SetThreadUILanguage(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let requested = api_try!(emu, call.arg_u16(emu, 0));

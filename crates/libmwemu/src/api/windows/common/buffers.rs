@@ -1,4 +1,5 @@
 //! Tracks the returned pointer separately from its backing allocation.
+
 use crate::emu::Emu;
 use crate::maps::buffers::{BufferAllocation, BufferKind};
 use crate::maps::mem64::Permission;

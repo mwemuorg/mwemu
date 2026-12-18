@@ -1,14 +1,18 @@
 //! CRT environments are runtime-owned copies of the process environment.
-use crate::winapi::common::trace::input_string;
+
+use std::mem::take;
+
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Cdecl;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
-use crate::winapi::common::buffers;
-use crate::winapi::common::crt::{self, Runtime};
+use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::memory::{pointer_size, write_pointer};
+use crate::winapi::common::trace::input_string;
+use crate::winapi::common::{buffers, crt};
 use crate::winapi::environment_store::{self, Encoding, Environment};
 use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::*;
@@ -66,7 +70,7 @@ fn with_environment<T>(
         Runtime::Msvcrt => 0,
         Runtime::Ucrt => 1,
     };
-    let mut state = std::mem::take(&mut emu.crt_environments[index]);
+    let mut state = take(&mut emu.crt_environments[index]);
     if state.variables.is_none() {
         state.initial = environment_store::process(emu).clone();
         state.variables = Some(state.initial.clone());

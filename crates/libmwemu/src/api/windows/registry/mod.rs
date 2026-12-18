@@ -1,5 +1,7 @@
 //! Guest registry operations shared by Windows library gateways.
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
 use crate::emu;
 use crate::winapi::environment_store::Encoding;

@@ -3,13 +3,10 @@ use std::sync::LazyLock;
 
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::api::windows::common::{handles, ntdll, wait};
-use crate::api::windows::policy;
+use crate::api::windows::policy::{self, api_try};
 use crate::emu::Emu;
 use crate::emu::object_handle::NativeObject;
 use crate::syscall::windows;
-use crate::syscall::windows::syscall64::memory::{
-    read_object_attributes_name, read_object_attributes_root_directory,
-};
 use crate::syscall::windows::syscall64::sync::next_handle;
 use crate::winapi::registry::native;
 use crate::windows::constants::errors::*;
@@ -91,6 +88,95 @@ pub fn gateway(emu: &mut Emu) {
     });
 }
 
+fn query_system_information_ex(emu: &mut Emu) {
+    const SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION: u32 = 0x6b;
+    const RELATION_GROUP: u32 = 4;
+    const SIZE: usize = 0x50;
+    const SIZE_OFFSET: usize = 4;
+    const MAX_GROUPS: usize = 8;
+    const ACTIVE_GROUPS: usize = 10;
+    const MAX_PROCESSORS: usize = 0x20;
+    const ACTIVE_PROCESSORS: usize = 0x21;
+    const ACTIVE_MASK: usize = 0x48;
+
+    let call = WinSyscall;
+    let class = api_try!(emu, call.arg_u32(emu, 0));
+    let input = api_try!(emu, call.arg(emu, 1));
+    let output = api_try!(emu, call.arg(emu, 3));
+    let length = api_try!(emu, call.arg_u32(emu, 4));
+    let returned = api_try!(emu, call.arg(emu, 5));
+    log_orange!(
+        emu,
+        "NtQuerySystemInformationEx class={class:#x} input={input:#x} output={output:#x} length={length}"
+    );
+    let group = if class == SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION && input != 0 {
+        let Some(relationship) = emu.maps.read_dword(input) else {
+            call.set_return(emu, STATUS_ACCESS_VIOLATION);
+            return;
+        };
+        relationship == RELATION_GROUP
+    } else {
+        false
+    };
+    let required = if group { SIZE as u32 } else { 0 };
+    if returned != 0 && !emu.maps.write_dword(returned, required) {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return;
+    }
+    if !group {
+        // Other loader probes expect an empty answer. Leave the caller's buffer intact.
+        call.set_return(emu, STATUS_SUCCESS);
+        return;
+    }
+    if output == 0 || length < required {
+        call.set_return(emu, STATUS_INFO_LENGTH_MISMATCH);
+        return;
+    }
+
+    // One active processor in a single group.
+    let mut info = [0; SIZE];
+    info[..SIZE_OFFSET].copy_from_slice(&RELATION_GROUP.to_le_bytes());
+    info[SIZE_OFFSET..MAX_GROUPS].copy_from_slice(&required.to_le_bytes());
+    for offset in [
+        MAX_GROUPS,
+        ACTIVE_GROUPS,
+        MAX_PROCESSORS,
+        ACTIVE_PROCESSORS,
+        ACTIVE_MASK,
+    ] {
+        info[offset] = 1;
+    }
+    let status = if emu.maps.write_bytes(output, &info) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_ACCESS_VIOLATION
+    };
+    call.set_return(emu, status);
+}
+
+fn device_io_control_file(emu: &mut Emu) {
+    let call = WinSyscall;
+    let handle = api_try!(emu, call.arg(emu, 0));
+    let io_status = api_try!(emu, call.arg(emu, 4));
+    let code = api_try!(emu, call.arg_u32(emu, 5));
+    let output = api_try!(emu, call.arg(emu, 8));
+    let length = api_try!(emu, call.arg_u32(emu, 9));
+    log_orange!(
+        emu,
+        "NtDeviceIoControlFile handle={handle:#x} code={code:#x} output={output:#x} length={length}"
+    );
+
+    // ConDrv startup only needs a successful completion with no output bytes.
+    let status = if !emu.handle_management.is_console_device(handle) {
+        STATUS_NOT_IMPLEMENTED
+    } else if io_status != 0 && !emu.maps.write_bytes(io_status, &[0; 2 * size_of::<u64>()]) {
+        STATUS_ACCESS_VIOLATION
+    } else {
+        STATUS_SUCCESS
+    };
+    call.set_return(emu, status);
+}
+
 fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
     match nr {
         WIN64_NTMANAGEHOTPATCH => ntdll::manage_hot_patch(emu, WinSyscall),
@@ -151,7 +237,10 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
         WIN64_NTQUERYATTRIBUTESFILE => {
             let obj_attr = emu.regs().rcx;
             let file_info_ptr = emu.regs().rdx;
-            let nt_name = read_object_attributes_name(emu, obj_attr);
+            let (_, nt_name) = match memory::file_attributes(emu, obj_attr) {
+                Ok(value) => value,
+                Err(status) => return WinSyscall.set_return(emu, status),
+            };
             // Extract the filename (last path segment) from the NT path.
             let basename = nt_name
                 .rsplit(['\\', '/'])
@@ -237,81 +326,7 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
             );
             emu.regs_mut().rax = STATUS_SUCCESS;
         }
-        // `NtQuerySystemInformationEx`: newer ntdll uses this during
-        // `LdrpInitializeProcess`. Returning STATUS_SUCCESS with `ReturnLength=0`
-        // is enough to keep init going — the caller treats "no data" as "no
-        // extra info". We do NOT zero the output buffer: callers sometimes
-        // pass wildly inflated `out_len` values and a bulk memset overruns
-        // the destination map, corrupting adjacent regions.
-        WIN64_NTQUERYSYSTEMINFORMATIONEX => {
-            let rsp = emu.regs().rsp;
-            let info_class = emu.regs().rcx;
-            let in_buf = emu.regs().rdx;
-            let sysinfo = emu.regs().r9;
-            let sysinfo_len = emu.maps.read_qword(rsp + 0x28).unwrap_or(0) as u32;
-            let ret_len_ptr = emu.maps.read_qword(rsp + 0x30).unwrap_or(0);
-
-            // class 0x6b = SystemLogicalProcessorAndGroupInformation. ntdll's
-            // parallel loader queries this (RelationGroup) very early: it calls
-            // once with a NULL/short buffer expecting STATUS_INFO_LENGTH_MISMATCH
-            // plus the required size, allocates, and retries. Answering SUCCESS
-            // the first time breaks that pattern and ntdll dereferences a NULL
-            // result buffer. We model one processor group with one active core.
-            let relationship = if in_buf != 0 {
-                emu.maps.read_dword(in_buf).unwrap_or(0xffff_ffff)
-            } else {
-                0xffff_ffff
-            };
-            if info_class == 0x6b && relationship == 4 {
-                // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX (RelationGroup): a
-                // 0x20-byte header + one 0x30-byte PROCESSOR_GROUP_INFO = 0x50.
-                const NEED: u32 = 0x50;
-                if ret_len_ptr != 0 && emu.maps.is_mapped(ret_len_ptr) {
-                    let _ = emu.maps.write_dword(ret_len_ptr, NEED);
-                }
-                if sysinfo == 0 || sysinfo_len < NEED || !emu.maps.is_mapped(sysinfo) {
-                    log_orange!(
-                        emu,
-                        "syscall 0x{:x}: NtQuerySystemInformationEx SystemLogicalProcessorAndGroupInformation (need 0x{:x}, got 0x{:x}) → STATUS_INFO_LENGTH_MISMATCH",
-                        nr,
-                        NEED,
-                        sysinfo_len,
-                    );
-                    emu.regs_mut().rax = STATUS_INFO_LENGTH_MISMATCH;
-                } else {
-                    for off in 0..NEED as u64 {
-                        let _ = emu.maps.write_byte(sysinfo + off, 0);
-                    }
-                    let _ = emu.maps.write_dword(sysinfo, 4); // Relationship = RelationGroup
-                    let _ = emu.maps.write_dword(sysinfo + 0x04, NEED); // Size
-                    let _ = emu.maps.write_word(sysinfo + 0x08, 1); // MaximumGroupCount
-                    let _ = emu.maps.write_word(sysinfo + 0x0a, 1); // ActiveGroupCount
-                    let _ = emu.maps.write_byte(sysinfo + 0x20, 1); // GroupInfo[0].MaximumProcessorCount
-                    let _ = emu.maps.write_byte(sysinfo + 0x21, 1); // GroupInfo[0].ActiveProcessorCount
-                    let _ = emu.maps.write_qword(sysinfo + 0x48, 1); // GroupInfo[0].ActiveProcessorMask
-                    log_orange!(
-                        emu,
-                        "syscall 0x{:x}: NtQuerySystemInformationEx SystemLogicalProcessorAndGroupInformation → 1 group/1 cpu",
-                        nr,
-                    );
-                    emu.regs_mut().rax = STATUS_SUCCESS;
-                }
-            } else {
-                // Generic fallback: SUCCESS with ReturnLength=0. We do NOT zero the
-                // output buffer — callers sometimes pass wildly inflated `out_len`
-                // and a bulk memset would overrun the destination map.
-                if ret_len_ptr != 0 && emu.maps.is_mapped(ret_len_ptr) {
-                    let _ = emu.maps.write_dword(ret_len_ptr, 0);
-                }
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtQuerySystemInformationEx class=0x{:x} (stub → SUCCESS, len=0)",
-                    nr,
-                    info_class,
-                );
-                emu.regs_mut().rax = STATUS_SUCCESS;
-            }
-        }
+        WIN64_NTQUERYSYSTEMINFORMATIONEX => query_system_information_ex(emu),
         // `NtQueryQuotaInformationFile`: kernelbase's TLS-callback /
         // process-init path queries this for each loaded module. Returning
         // STATUS_NOT_IMPLEMENTED here causes ntdll to retry indefinitely
@@ -336,7 +351,10 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
             let file_handle_out = emu.regs().rcx;
             let obj_attr = emu.regs().r8;
             let io_status_block = emu.regs().r9;
-            let nt_name = read_object_attributes_name(emu, obj_attr);
+            let (_, nt_name) = match memory::file_attributes(emu, obj_attr) {
+                Ok(value) => value,
+                Err(status) => return WinSyscall.set_return(emu, status),
+            };
             let basename = nt_name
                 .rsplit(['\\', '/'])
                 .next()
@@ -393,14 +411,16 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
             let file_handle_out = emu.regs().rcx;
             let obj_attr = emu.regs().r8;
             let io_status_block = emu.regs().r9;
-            let nt_name = read_object_attributes_name(emu, obj_attr);
+            let (root_dir, nt_name) = match memory::file_attributes(emu, obj_attr) {
+                Ok(value) => value,
+                Err(status) => return WinSyscall.set_return(emu, status),
+            };
             let basename = nt_name
                 .rsplit(['\\', '/'])
                 .next()
                 .unwrap_or("")
                 .to_lowercase();
             // ConDrv opens Input and Output relative to an existing console device handle.
-            let root_dir = read_object_attributes_root_directory(emu, obj_attr);
             let components = nt_name.trim_start_matches('\\');
             let is_console = (root_dir == 0
                 && components
@@ -489,43 +509,7 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
         // success with an empty (zeroed) output so the client treats the console
         // as connected and continues. Non-console handles keep the previous
         // unimplemented behaviour.
-        WIN64_NTDEVICEIOCONTROLFILE => {
-            let file_handle = emu.regs().rcx;
-            let rsp = emu.regs().rsp;
-            let io_status_block = emu.maps.read_qword(rsp + 0x28).unwrap_or(0);
-            let io_control_code = emu.maps.read_qword(rsp + 0x30).unwrap_or(0) as u32;
-            let output_buffer = emu.maps.read_qword(rsp + 0x48).unwrap_or(0);
-            let output_len = emu.maps.read_qword(rsp + 0x50).unwrap_or(0) as u32;
-            if emu.handle_management.is_console_device(file_handle) {
-                if io_status_block != 0 && emu.maps.is_mapped(io_status_block) {
-                    // IO_STATUS_BLOCK: Status (4) + pad(4) + Information (8).
-                    // Report 0 bytes transferred — we don't synthesize a CONDRV
-                    // reply payload, and writing into the (possibly stack-based)
-                    // output buffer risks clobbering live locals / stack cookies.
-                    let _ = emu.maps.write_dword(io_status_block, STATUS_SUCCESS as u32);
-                    let _ = emu.maps.write_qword(io_status_block + 0x08, 0u64);
-                }
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtDeviceIoControlFile console handle 0x{:x} ioctl 0x{:x} out_buf 0x{:x} out_len 0x{:x} (stub → SUCCESS)",
-                    nr,
-                    file_handle,
-                    io_control_code,
-                    output_buffer,
-                    output_len,
-                );
-                emu.regs_mut().rax = STATUS_SUCCESS;
-            } else {
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtDeviceIoControlFile handle 0x{:x} ioctl 0x{:x} (unimplemented)",
-                    nr,
-                    file_handle,
-                    io_control_code,
-                );
-                emu.regs_mut().rax = STATUS_NOT_IMPLEMENTED;
-            }
-        }
+        WIN64_NTDEVICEIOCONTROLFILE => device_io_control_file(emu),
         WIN64_NTCREATEWORKERFACTORY => {
             let handle_out = emu.regs().rcx;
             if handle_out == 0 || !emu.maps.is_mapped(handle_out) {

@@ -16,15 +16,17 @@
 //! breakpoints, or drive an ioctl handler directly without ever running init.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 use rs_header::elf::elf64::{EM_AARCH64, EM_X86_64, Elf64};
 
+use super::format::{FormatLoader, LoadInput, enter_kernel_init};
+use super::sys::is_kernel_driver;
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::err::MwemuError;
-use crate::kernel::KernelOs;
-
-use super::format::{FormatLoader, LoadInput, enter_kernel_init};
+use crate::kernel::{KernelOs, ModuleImage};
 
 /// Offset of `name[]` inside `struct module` on 64-bit: `state` (4 + 4 pad)
 /// followed by `struct list_head list` (16).
@@ -36,11 +38,11 @@ impl Emu {
     /// Returns the module's base address. The module's init function is *not*
     /// executed; call [`Emu::run_module_init`] for that.
     pub fn load_kernel_module(&mut self, filename: &str) -> Result<u64, MwemuError> {
-        let raw = std::fs::read(filename)
+        let raw = fs::read(filename)
             .map_err(|e| MwemuError::new(&format!("cannot read {}: {}", filename, e)))?;
 
         // A Windows driver takes the PE path; everything below is ET_REL.
-        if super::sys::is_kernel_driver(&raw) {
+        if is_kernel_driver(&raw) {
             return self.load_sys_driver(filename);
         }
 
@@ -107,7 +109,7 @@ impl Emu {
             .ok_or_else(|| MwemuError::new("kernel env not present for .ko loading"))?
             .layout
             .module_base;
-        let stem = std::path::Path::new(filename)
+        let stem = Path::new(filename)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "module".to_string());
@@ -168,7 +170,7 @@ impl Emu {
             );
         }
 
-        let module = crate::kernel::ModuleImage {
+        let module = ModuleImage {
             name,
             base: obj.base,
             size: obj.size,

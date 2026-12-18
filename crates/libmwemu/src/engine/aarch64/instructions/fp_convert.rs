@@ -1,8 +1,9 @@
 //! Conversions between integer and floating-point registers, and rounding.
-use crate::emu::Emu;
+
 use yaxpeax_arm::armv8::a64::{Instruction, Operand};
 
 use super::super::helpers::*;
+use crate::emu::Emu;
 
 #[derive(Clone, Copy)]
 pub enum Rounding {

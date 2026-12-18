@@ -1,8 +1,3 @@
-use crate::windows::constants::errors::*;
-use crate::windows::constants::nls::*;
-use crate::windows::constants::system::{
-    FORMAT_MESSAGE_ALLOCATE_BUFFER, FORMAT_MESSAGE_FROM_STRING, FORMAT_MESSAGE_FROM_SYSTEM,
-};
 use itertools::iproduct;
 
 use crate::emu::Emu;
@@ -13,6 +8,11 @@ use crate::tests::helpers::{
     self, call_winapi_export as call, prepare_winapi as prepare, roundtrip_snapshot,
 };
 use crate::winapi::winapi32;
+use crate::windows::constants::errors::*;
+use crate::windows::constants::nls::*;
+use crate::windows::constants::system::{
+    FORMAT_MESSAGE_ALLOCATE_BUFFER, FORMAT_MESSAGE_FROM_STRING, FORMAT_MESSAGE_FROM_SYSTEM,
+};
 
 const MARKER: u32 = 0xcccc_cccc;
 
@@ -303,7 +303,8 @@ fn lstrcmpiw_32() {
     let a = 0x40000u64;
     let b = 0x40100u64;
     emu.maps
-        .create_map("s", 0x40000, 0x1000, Permission::READ_WRITE);
+        .create_map("s", 0x40000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     emu.maps.write_wide_string(a, "HELLO");
     emu.maps.write_wide_string(b, "hello");
 
@@ -332,7 +333,8 @@ fn get_locale_info_a_32() {
     let mut emu = emu32();
     let buf = 0x40000u64;
     emu.maps
-        .create_map("lc", buf, 0x1000, Permission::READ_WRITE);
+        .create_map("lc", buf, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     // Keep the query ID independent of the emulator table for this SDK regression.
     const CALENDAR_TYPE_LCTYPE: u64 = 0x1009;
     for (lctype, expected) in [(LOCALE_SMONTHNAME1, "January"), (CALENDAR_TYPE_LCTYPE, "1")] {
@@ -1039,7 +1041,6 @@ fn counted_string_initializers_cap_lengths_and_report_extended_overflow() {
 
 #[test]
 fn kernel_atoms_share_names_and_keep_table_references_across_snapshots() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, text) = helpers::prepare_winapi(is64);
         let out = text + 64;
@@ -1088,7 +1089,6 @@ fn kernel_atoms_share_names_and_keep_table_references_across_snapshots() {
 
 #[test]
 fn kernel_text_exports_return_guest_offsets_and_count_embedded_nuls() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, text) = helpers::prepare_winapi(is64);
         let needle = text + 64;
@@ -1116,8 +1116,6 @@ fn kernel_text_exports_return_guest_offsets_and_count_embedded_nuls() {
 
 #[test]
 fn kernel_ordinal_and_case_mapping_use_counted_utf16() {
-    use crate::windows::constants::nls::{FIND_FROMEND, LCMAP_UPPERCASE};
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, text) = helpers::prepare_winapi(is64);
         let needle = text + 64;
@@ -1171,8 +1169,6 @@ fn kernel_ordinal_and_case_mapping_use_counted_utf16() {
 
 #[test]
 fn ctype1_classifies_extended_windows_1252_characters() {
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
-    use crate::windows::constants::nls::*;
     let input = "€\u{81}Šž²ª\u{a0}\u{ad}";
     let categories = [
         0,
@@ -1185,10 +1181,10 @@ fn ctype1_classifies_extended_windows_1252_characters() {
         C1_PUNCT | C1_CNTRL,
     ];
     for is64 in [false, true] {
-        let (mut emu, src) = prepare_winapi(is64);
+        let (mut emu, src) = prepare(is64);
         let out = src + 0x100;
         emu.maps.write_wide_string(src, input);
-        let result = call_winapi_export(
+        let result = helpers::call_winapi_export(
             &mut emu,
             "kernel32.dll",
             "GetStringTypeW",
@@ -1227,7 +1223,7 @@ fn counted_nls_exports_preserve_terminators_and_result_boundaries() {
                 CP_UTF8,
                 u64::from(MB_ERR_INVALID_CHARS),
                 src,
-                u64::from(u32::MAX),
+                u32::MAX as u64,
                 out,
                 2,
             ];
@@ -1289,11 +1285,9 @@ fn counted_nls_exports_preserve_terminators_and_result_boundaries() {
 
 #[test]
 fn account_queries_write_the_declared_width_and_roundtrip_privileges() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::errors::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_SUCH_PRIVILEGE};
     let dll = "advapi32.dll";
     for is64 in [false, true] {
-        let (mut emu, base) = prepare_winapi(is64);
+        let (mut emu, base) = prepare(is64);
         let size = base + 128;
         let luid = base + 144;
         emu.cfg.user_name = "A\u{1f600}".to_owned();

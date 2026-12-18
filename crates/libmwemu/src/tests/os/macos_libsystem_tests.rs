@@ -1,10 +1,19 @@
-//! macOS libSystem stubs, called directly through the libsystem gateway.
-use super::unix_api_helpers::{aarch64_env, put_str, ret, set_args, stdout_text};
+//! macOS libSystem handlers called through the guest ABI.
+
+use std::fs;
+use std::time::Duration;
+
+use tempfile::tempdir;
+
+use super::unix_api_helpers::{aarch64_env, put_str, ret, set_args, stdout_text, unix_env};
 use crate::api::abi::ArgumentFault;
 use crate::api::macos;
 use crate::api::macos::libsystem::gateway;
 use crate::api::unix::ApiStopReason;
+use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
+use crate::serialization::Serialization;
+use crate::threading::process::signal_status;
 
 /// Apple AArch64 ABI: variadic arguments always live on the stack.
 fn push_varargs(emu: &mut Emu, args: &[u64]) {
@@ -191,11 +200,40 @@ fn rand_is_deterministic_per_seed() {
 }
 
 #[test]
-fn filesystem_mutations_never_touch_the_host() {
+fn filesystem_hooks_use_the_guest_root_and_preserve_host_files() {
     let (mut emu, d) = aarch64_env();
-    let path = std::env::temp_dir().join("mwemu_unlink_guard.txt");
-    std::fs::write(&path, b"keep me").unwrap();
-    let p = put_str(&mut emu, d, path.to_str().unwrap());
+    let root = tempdir().unwrap();
+    let path = root.path().join("guest.txt");
+    fs::write(&path, b"keep me").unwrap();
+    let host = put_str(&mut emu, d, path.to_str().unwrap());
+    let stat = d + 0x800;
+    for (symbol, arg) in [("_stat", stat), ("_lstat", stat), ("_access", 0)] {
+        set_args(&mut emu, &[host, arg]);
+        gateway(symbol, &mut emu);
+        assert_eq!(ret(&emu) as i64, -1, "{symbol} without a guest root");
+    }
+
+    emu.cfg.set_rootfs(root.path());
+    let p = put_str(&mut emu, d, "/guest.txt");
+    for symbol in ["_stat", "_lstat"] {
+        set_args(&mut emu, &[p, stat]);
+        gateway(symbol, &mut emu);
+        assert_eq!(ret(&emu), 0, "{symbol}");
+    }
+
+    let paths = d + 0x400;
+    assert!(emu.maps.write_qword(paths, p));
+    assert!(emu.maps.write_qword(paths + size_of::<u64>() as u64, 0));
+    set_args(&mut emu, &[paths, 0, 0]);
+    gateway("_fts_open", &mut emu);
+    let handle = ret(&emu);
+    assert_ne!(handle, 0);
+    set_args(&mut emu, &[handle]);
+    gateway("_fts_read", &mut emu);
+    assert_ne!(ret(&emu), 0);
+    set_args(&mut emu, &[handle]);
+    gateway("_fts_close", &mut emu);
+    assert_eq!(ret(&emu), 0);
 
     set_args(&mut emu, &[p]);
     gateway("_unlink", &mut emu);
@@ -205,7 +243,7 @@ fn filesystem_mutations_never_touch_the_host() {
     set_args(&mut emu, &[p, 0]);
     gateway("_access", &mut emu);
     assert_eq!(ret(&emu), 0);
-    std::fs::remove_file(&path).unwrap();
+    fs::remove_file(&path).unwrap();
 
     let missing = put_str(&mut emu, d + 0x400, "/nonexistent/mwemu/path");
     set_args(&mut emu, &[missing, 0]);
@@ -223,7 +261,7 @@ fn pthread_once_runs_init_exactly_once() {
     // init: ldr x9,[x10] ; add x9,x9,#1 ; str x9,[x10] ; ret
     let code: [u32; 4] = [0xf9400149, 0x91000529, 0xf9000149, 0xd65f03c0];
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
-    emu.load_code_bytes(&bytes);
+    emu.load_code_bytes(&bytes).unwrap();
     let init = emu.cfg.code_base_addr;
     let counter = d + 0x800;
     let once = d + 0x900;
@@ -301,4 +339,162 @@ fn case_conversion_aliases_preserve_eof_and_non_ascii_bytes() {
             assert_eq!(ret(&emu) as u32, expected as u32, "{name}");
         }
     }
+}
+
+#[test]
+fn invalid_lock_arguments_do_not_park_or_wake_threads() {
+    for symbol in [
+        "_pthread_mutex_lock",
+        "_pthread_mutex_trylock",
+        "_os_unfair_lock_trylock",
+    ] {
+        let (mut emu, _) = aarch64_env();
+        let missing = 0x1234;
+        set_args(&mut emu, &[missing]);
+        gateway(symbol, &mut emu);
+        assert!(emu.unix_api.memory_fault.is_some(), "{symbol}");
+        assert_eq!(ret(&emu), missing, "{symbol}");
+        assert_eq!(emu.current_thread().blocked_on_lock, None);
+    }
+}
+
+#[test]
+fn required_libsystem_inputs_must_be_readable() {
+    const MISSING: u64 = 0x1234;
+    for (symbol, args) in [
+        ("_bsearch", [MISSING, 0, 1, 8, 0]),
+        ("_getopt_long", [2, MISSING, 0, 0, 0]),
+        ("_mbrtowc", [0, MISSING, 1, 0, 0]),
+        ("_sysctl", [MISSING, 2, 0, 0, 0]),
+        ("___swbuf", [b'X' as u64, MISSING, 0, 0, 0]),
+        ("_fts_open", [MISSING, 0, 0, 0, 0]),
+    ] {
+        let (mut emu, _) = aarch64_env();
+        set_args(&mut emu, &args);
+        gateway(symbol, &mut emu);
+        assert!(emu.unix_api.memory_fault.is_some(), "{symbol}");
+        assert_eq!(ret(&emu), args[0], "{symbol}");
+        assert!(emu.emulated_stdout.is_empty());
+    }
+}
+
+#[test]
+fn sysctl_validates_capacity_before_writing_process_data() {
+    let (mut emu, name) = aarch64_env();
+    let len = name + 16;
+    let out = name + 32;
+    // CTL_KERN, KERN_PROC
+    assert!(emu.maps.write_dword(name, 1));
+    assert!(emu.maps.write_dword(name + 4, 14));
+    set_args(&mut emu, &[name, 2, 0, len]);
+    gateway("_sysctl", &mut emu);
+    assert_eq!(ret(&emu), 0);
+    assert_eq!(emu.maps.read_qword(len), Some(3 * 648));
+
+    assert!(emu.maps.write_qword(out, u64::MAX));
+    set_args(&mut emu, &[name, 2, out, 0x1234]);
+    gateway("_sysctl", &mut emu);
+    assert!(emu.unix_api.memory_fault.is_some());
+    assert_eq!(emu.maps.read_qword(out), Some(u64::MAX));
+}
+
+#[test]
+fn mbrtowc_distinguishes_empty_input_from_a_nul_byte() {
+    let (mut emu, text) = aarch64_env();
+    let output = text + 16;
+    assert!(emu.maps.write_byte(text, 0));
+    assert!(emu.maps.write_dword(output, 99));
+    set_args(&mut emu, &[output, text, 0]);
+    gateway("_mbrtowc", &mut emu);
+    assert_eq!(ret(&emu), (-2i64) as u64);
+    assert_eq!(emu.maps.read_dword(output), Some(99));
+    set_args(&mut emu, &[output, text, 1]);
+    gateway("_mbrtowc", &mut emu);
+    assert_eq!(ret(&emu), 0);
+    assert_eq!(emu.maps.read_dword(output), Some(0));
+}
+
+#[test]
+fn vprintf_family_reads_darwin_lists_and_bounds_the_output() {
+    const SLOT: u64 = size_of::<u64>() as u64;
+    const LAST_GP: u64 = 5 * SLOT;
+
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let (mut emu, data) = unix_env(arch, OperatingSystem::MacOS);
+        let fmt = put_str(&mut emu, data, "%s:%d");
+        let text = put_str(&mut emu, data + 0x40, "test");
+        let list = data + 0x80;
+        let out = data + 0x100;
+        if arch.is_aarch64() {
+            assert!(emu.maps.write_qword(list, text));
+            assert!(emu.maps.write_qword(list + SLOT, 42));
+        } else {
+            // Consume the last saved integer register, then the first stack argument.
+            let registers = data + 0x180;
+            let stack = data + 0x200;
+            assert!(emu.maps.write_dword(list, LAST_GP as u32));
+            assert!(emu.maps.write_qword(list + SLOT, stack));
+            assert!(emu.maps.write_qword(list + 2 * SLOT, registers));
+            assert!(emu.maps.write_qword(registers + LAST_GP, text));
+            assert!(emu.maps.write_qword(stack, 42));
+        }
+
+        for (symbol, args, expected) in [
+            ("_vprintf", vec![fmt, list], "test:42"),
+            ("vfprintf", vec![data, fmt, list], "test:42"),
+            ("_vsprintf", vec![out, fmt, list], "test:42"),
+            ("_vsnprintf", vec![out, 5, fmt, list], "test"),
+        ] {
+            emu.emulated_stdout.clear();
+            set_args(&mut emu, &args);
+            gateway(symbol, &mut emu);
+            assert!(!emu.unix_api.stopped(), "{arch:?} {symbol}");
+            assert_eq!(ret(&emu), 7);
+            if args[0] == out {
+                assert_eq!(emu.maps.read_string(out), expected);
+                assert!(emu.emulated_stdout.is_empty());
+            } else {
+                assert_eq!(stdout_text(&emu), expected);
+            }
+        }
+        set_args(&mut emu, &[0, 0, fmt, list]);
+        gateway("_vsnprintf", &mut emu);
+        assert_eq!(ret(&emu), 7);
+        assert!(!emu.unix_api.stopped());
+
+        set_args(&mut emu, &[out, 32, fmt, u64::MAX]);
+        gateway("_vsnprintf", &mut emu);
+        assert!(emu.unix_api.memory_fault.is_some());
+        assert_eq!(emu.maps.read_string(out), "test");
+    }
+}
+
+fn alarm(emu: &mut Emu, seconds: u64) -> u64 {
+    set_args(emu, &[seconds]);
+    gateway("_alarm", emu);
+    ret(emu)
+}
+
+#[test]
+fn alarm_follows_guest_time_and_belongs_to_the_calling_process() {
+    const SIGALRM: u64 = 14;
+    let (mut emu, _) = unix_env(Arch::Aarch64, OperatingSystem::MacOS);
+    assert_eq!(alarm(&mut emu, 3), 0);
+    emu.advance_guest_time(Duration::from_millis(1200));
+    assert_eq!(alarm(&mut emu, 4), 2);
+    assert_eq!(alarm(&mut emu, 0), 4);
+    assert_eq!(alarm(&mut emu, 2), 0);
+
+    emu.fork_begin().unwrap();
+    assert_eq!(alarm(&mut emu, 1), 0);
+    emu.advance_guest_time(Duration::from_secs(1));
+    assert!(emu.step());
+    assert!(!emu.processes.in_child());
+    assert_eq!(alarm(&mut emu, 1), 1);
+
+    let snapshot = Serialization::serialize(&emu).unwrap();
+    let mut restored = Serialization::deserialize(&snapshot).unwrap();
+    restored.advance_guest_time(Duration::from_secs(1));
+    assert!(!restored.step());
+    assert_eq!(restored.processes.exit_status, Some(signal_status(SIGALRM)));
 }

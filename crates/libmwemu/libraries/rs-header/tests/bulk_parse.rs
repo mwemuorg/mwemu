@@ -20,6 +20,7 @@
 #![allow(clippy::doc_lazy_continuation)]
 #![allow(clippy::unusual_byte_groupings)]
 
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -226,7 +227,6 @@ fn collect_files(cfg: &Config) -> (Vec<PathBuf>, Counts) {
 }
 
 fn read_prefix(path: &Path, len: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
     let mut buf = vec![0u8; len];
     let mut total = 0usize;

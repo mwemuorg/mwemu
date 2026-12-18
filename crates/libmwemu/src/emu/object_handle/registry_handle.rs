@@ -1,10 +1,12 @@
-use crate::emu::object_handle::hive_parser::{
-    HiveError, HiveKey, HiveParser, KeyBlock, RegistryValue,
-};
-use ahash::AHashMap;
-use byteorder::ReadBytesExt;
 use std::io::{Read, Seek};
 use std::path::Path;
+
+use ahash::AHashMap;
+use byteorder::{LE, ReadBytesExt};
+
+use crate::emu::object_handle::hive_parser::{
+    HiveError, HiveKey, HiveParser, KeyBlock, Offsets, RegistryValue,
+};
 
 #[derive(Debug)]
 pub struct RegistryHandle {
@@ -203,16 +205,13 @@ impl<'a, R: Read + Seek> HiveKey<'a, R> {
     /// Get a subkey by name
     pub fn get_subkey_by_name(&mut self, name: &str) -> Result<Option<HiveKey<'_, R>>, HiveError> {
         let offsets_offset = self.base_offset + self.key_block.subkeys_offset as u64;
-        let offsets = crate::emu::object_handle::hive_parser::Offsets::read_from_file(
-            self.reader,
-            offsets_offset,
-        )?;
+        let offsets = Offsets::read_from_file(self.reader, offsets_offset)?;
 
         for i in 0..self.key_block.subkey_count {
             let offset_entry_offset = offsets_offset + 16 + (i as u64 * 8);
             self.reader
                 .seek(std::io::SeekFrom::Start(offset_entry_offset))?;
-            let subkey_offset = self.reader.read_i32::<byteorder::LittleEndian>()? as u64;
+            let subkey_offset = self.reader.read_i32::<LE>()? as u64;
 
             if subkey_offset == 0 {
                 continue;

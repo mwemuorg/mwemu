@@ -13,11 +13,12 @@ pub fn execute(emu: &mut Emu, ins: &Instruction) -> bool {
             SIMDSizeCode::Q => 16,
             SIMDSizeCode::D => 8,
             SIMDSizeCode::S => 4,
-            _ => 16,
+            _ => return false,
         };
         guard_mem(emu, addr, (reg_bytes * 2) as u32, false);
-        let v1 = read_simd_from_mem(emu, addr, reg_bytes);
-        let v2 = read_simd_from_mem(emu, addr + reg_bytes, reg_bytes);
+        let Some((v1, v2)) = read_pair(emu, addr, reg_bytes) else {
+            return false;
+        };
         emu.regs_aarch64_mut().v[r1 as usize] = v1;
         emu.regs_aarch64_mut().v[r2 as usize] = v2;
         do_writeback(emu, wb);
@@ -30,39 +31,17 @@ pub fn execute(emu: &mut Emu, ins: &Instruction) -> bool {
     let (addr, wb) = resolve_mem_addr(emu, &ins.operands[2]);
     guard_mem(emu, addr, (sz * 2) as u32, false);
 
-    let v1 = if is64 {
-        match emu.maps.read_qword(addr) {
-            Some(v) => v,
-            None => return false,
-        }
-    } else {
-        match emu.maps.read_dword(addr) {
-            Some(v) => v as u64,
-            None => return false,
-        }
+    let Some((v1, v2)) = read_pair(emu, addr, sz) else {
+        return false;
     };
-    let v2 = if is64 {
-        match emu.maps.read_qword(addr + sz) {
-            Some(v) => v,
-            None => return false,
-        }
-    } else {
-        match emu.maps.read_dword(addr + sz) {
-            Some(v) => v as u64,
-            None => return false,
-        }
-    };
-
-    write_reg(emu, &ins.operands[0], v1);
-    write_reg(emu, &ins.operands[1], v2);
+    write_reg(emu, &ins.operands[0], v1 as u64);
+    write_reg(emu, &ins.operands[1], v2 as u64);
     do_writeback(emu, wb);
     true
 }
 
-fn read_simd_from_mem(emu: &Emu, addr: u64, bytes: u64) -> u128 {
-    let mut raw = [0u8; 16];
-    for (i, byte) in raw.iter_mut().enumerate().take(bytes as usize) {
-        *byte = emu.maps.read_byte(addr + i as u64).unwrap_or(0);
-    }
-    u128::from_le_bytes(raw)
+fn read_pair(emu: &Emu, addr: u64, bytes: u64) -> Option<(u128, u128)> {
+    let first = read_lane(emu, addr, bytes)?;
+    let second = read_lane(emu, addr.checked_add(bytes)?, bytes)?;
+    Some((first, second))
 }

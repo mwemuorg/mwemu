@@ -10,6 +10,7 @@
 //! members when the SList is empty, so pointing them at interceptable stubs is
 //! what makes the inline code work unmodified.
 
+use super::{memory_fault, memory_try};
 use crate::api::abi::windows::ArgumentError;
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::api::dispatch_api;
@@ -25,90 +26,116 @@ use crate::kernel::heap::Region;
 /// `HeaderType:1 | Reserved:3 | NextEntry:60` where the entry address is
 /// `NextEntry << 4`. Drivers built with modern compilers manipulate this
 /// inline with `cmpxchg16b`, so the imported helpers must keep the same layout.
-fn slist_first(emu: &Emu, head: u64) -> u64 {
-    let hi = emu.maps.read_qword(head + 8).unwrap_or(0);
-    (hi >> 4) << 4
+const LINK_SIZE: u64 = size_of::<u64>() as u64;
+const SLIST_HEADER_SIZE: u64 = LINK_SIZE * 2;
+const SLIST_POINTER_MASK: u64 = !0xf;
+const SLIST_SEQUENCE_SHIFT: u32 = u16::BITS;
+
+fn slist_first(emu: &Emu, head: u64) -> Option<u64> {
+    Some(emu.maps.read_qword(head.checked_add(LINK_SIZE)?)? & SLIST_POINTER_MASK)
 }
 
-fn slist_depth(emu: &Emu, head: u64) -> u16 {
-    emu.maps.read_word(head).unwrap_or(0)
+fn slist_depth(emu: &Emu, head: u64) -> Option<u16> {
+    emu.maps.read_word(head)
 }
 
-fn slist_set(emu: &mut Emu, head: u64, first: u64, depth: u16) {
-    let lo = emu.maps.read_qword(head).unwrap_or(0);
-    let seq = (lo >> 16).wrapping_add(1);
-    emu.maps.write_qword(head, (seq << 16) | depth as u64);
-    // HeaderType = 1 marks the 16-byte form.
-    emu.maps.write_qword(head + 8, (first & !0xf) | 1);
+fn slist_set(emu: &mut Emu, head: u64, first: u64, depth: u16) -> Option<()> {
+    let lo = emu.maps.read_qword(head)?;
+    let seq = (lo >> SLIST_SEQUENCE_SHIFT).wrapping_add(1);
+    emu.maps
+        .validate_write_range(head, SLIST_HEADER_SIZE)
+        .then_some(())?;
+    emu.maps
+        .write_qword(head, (seq << SLIST_SEQUENCE_SHIFT) | depth as u64);
+    emu.maps
+        .write_qword(head + LINK_SIZE, (first & SLIST_POINTER_MASK) | 1);
+    Some(())
 }
 
-pub fn slist_push(emu: &mut Emu, head: u64, entry: u64) -> u64 {
-    let first = slist_first(emu, head);
-    let depth = slist_depth(emu, head);
+pub fn slist_push(emu: &mut Emu, head: u64, entry: u64) -> Option<u64> {
+    let first = slist_first(emu, head)?;
+    let depth = slist_depth(emu, head)?;
+    emu.maps
+        .validate_write_range(entry, LINK_SIZE)
+        .then_some(())?;
+    slist_set(emu, head, entry, depth.wrapping_add(1))?;
     emu.maps.write_qword(entry, first);
-    slist_set(emu, head, entry, depth.wrapping_add(1));
-    first
+    Some(first)
 }
 
-pub fn slist_pop(emu: &mut Emu, head: u64) -> u64 {
-    let first = slist_first(emu, head);
-    if first == 0 {
-        return 0;
+pub fn slist_pop(emu: &mut Emu, head: u64) -> Option<u64> {
+    let first = slist_first(emu, head)?;
+    if first != 0 {
+        let depth = slist_depth(emu, head)?;
+        emu.kernel_guard_access(emu.pc(), first, LINK_SIZE as u32, false);
+        let next = emu.maps.read_qword(first)?;
+        slist_set(emu, head, next, depth.saturating_sub(1))?;
     }
-    let depth = slist_depth(emu, head);
-    let rip = emu.pc();
-    emu.kernel_guard_access(rip, first, 8, false);
-    let next = emu.maps.read_qword(first).unwrap_or(0);
-    slist_set(emu, head, next, depth.saturating_sub(1));
-    first
+    Some(first)
 }
 
-/// `InsertTailList`: link `entry` before `head`.
-pub fn list_insert_tail(emu: &mut Emu, head: u64, entry: u64) -> u64 {
-    let blink = emu.maps.read_qword(head + 8).unwrap_or(head);
-    emu.maps.write_qword(entry, head); // Flink
-    emu.maps.write_qword(entry + 8, blink); // Blink
-    emu.maps.write_qword(blink, entry);
-    emu.maps.write_qword(head + 8, entry);
-    if blink == head { 0 } else { blink }
+fn write_links(emu: &mut Emu, links: &[(u64, u64)]) -> Option<()> {
+    for &(address, _) in links {
+        emu.maps
+            .validate_write_range(address, LINK_SIZE)
+            .then_some(())?;
+    }
+    for &(address, link) in links {
+        emu.maps.write_qword(address, link).then_some(())?;
+    }
+    Some(())
 }
 
-/// `InsertHeadList`: link `entry` right after `head`.
-pub fn list_insert_head(emu: &mut Emu, head: u64, entry: u64) -> u64 {
-    let flink = emu.maps.read_qword(head).unwrap_or(head);
-    emu.maps.write_qword(entry, flink);
-    emu.maps.write_qword(entry + 8, head);
-    emu.maps.write_qword(flink + 8, entry);
-    emu.maps.write_qword(head, entry);
-    if flink == head { 0 } else { flink }
+pub fn list_insert_tail(emu: &mut Emu, head: u64, entry: u64) -> Option<u64> {
+    let tail = head.checked_add(LINK_SIZE)?;
+    let blink = emu.maps.read_qword(tail)?;
+    write_links(
+        emu,
+        &[
+            (entry, head),
+            (entry.checked_add(LINK_SIZE)?, blink),
+            (blink, entry),
+            (tail, entry),
+        ],
+    )?;
+    Some(if blink == head { 0 } else { blink })
 }
 
-/// `RemoveHeadList`: unlink and return the first entry, 0 when empty.
-pub fn list_remove_head(emu: &mut Emu, head: u64) -> u64 {
-    let first = emu.maps.read_qword(head).unwrap_or(head);
+pub fn list_insert_head(emu: &mut Emu, head: u64, entry: u64) -> Option<u64> {
+    let flink = emu.maps.read_qword(head)?;
+    write_links(
+        emu,
+        &[
+            (entry, flink),
+            (entry.checked_add(LINK_SIZE)?, head),
+            (flink.checked_add(LINK_SIZE)?, entry),
+            (head, entry),
+        ],
+    )?;
+    Some(if flink == head { 0 } else { flink })
+}
+
+pub fn list_remove_head(emu: &mut Emu, head: u64) -> Option<u64> {
+    let first = emu.maps.read_qword(head)?;
     if first == head || first == 0 {
-        return 0;
+        return Some(0);
     }
-    let rip = emu.pc();
-    emu.kernel_guard_access(rip, first, 16, false);
-    let next = emu.maps.read_qword(first).unwrap_or(head);
-    emu.maps.write_qword(head, next);
-    emu.maps.write_qword(next + 8, head);
-    first
+    emu.kernel_guard_access(emu.pc(), first, (2 * LINK_SIZE) as u32, false);
+    let next = emu.maps.read_qword(first)?;
+    write_links(emu, &[(head, next), (next.checked_add(LINK_SIZE)?, head)])?;
+    Some(first)
 }
 
-/// `RemoveTailList`.
-pub fn list_remove_tail(emu: &mut Emu, head: u64) -> u64 {
-    let last = emu.maps.read_qword(head + 8).unwrap_or(head);
+pub fn list_remove_tail(emu: &mut Emu, head: u64) -> Option<u64> {
+    let tail = head.checked_add(LINK_SIZE)?;
+    let last = emu.maps.read_qword(tail)?;
     if last == head || last == 0 {
-        return 0;
+        return Some(0);
     }
-    let rip = emu.pc();
-    emu.kernel_guard_access(rip, last, 16, false);
-    let prev = emu.maps.read_qword(last + 8).unwrap_or(head);
-    emu.maps.write_qword(head + 8, prev);
-    emu.maps.write_qword(prev, head);
-    last
+    emu.kernel_guard_access(emu.pc(), last, (2 * LINK_SIZE) as u32, false);
+    let prev = emu.maps.read_qword(last.checked_add(LINK_SIZE)?)?;
+    write_links(emu, &[(tail, prev), (prev, head)])?;
+    Some(last)
 }
 
 fn init_lookaside(emu: &mut Emu, symbol: &str, paged: bool) -> Result<(), ArgumentError> {
@@ -364,7 +391,7 @@ fn ExDeleteNPagedLookasideList(emu: &mut Emu, symbol: &str) {
     // Entries parked on the SList are returned to the pool.
     let l = api_try!(emu, call.arg(emu, 0));
     loop {
-        let e = slist_pop(emu, l + LOOKASIDE_LIST_HEAD);
+        let e = memory_try!(emu, slist_pop(emu, l + LOOKASIDE_LIST_HEAD));
         if e == 0 {
             break;
         }
@@ -376,10 +403,10 @@ fn ExDeleteNPagedLookasideList(emu: &mut Emu, symbol: &str) {
 fn ExAllocateFromNPagedLookasideList(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let l = api_try!(emu, call.arg(emu, 0));
-    let mut e = slist_pop(emu, l + LOOKASIDE_LIST_HEAD);
+    let mut e = memory_try!(emu, slist_pop(emu, l + LOOKASIDE_LIST_HEAD));
     if e == 0 {
-        let size = emu.maps.read_dword(l + LOOKASIDE_SIZE_FIELD).unwrap_or(0) as u64;
-        let tag = emu.maps.read_dword(l + LOOKASIDE_TAG).unwrap_or(0) as u64;
+        let size = memory_try!(emu, read_dword, l, LOOKASIDE_SIZE_FIELD) as u64;
+        let tag = memory_try!(emu, read_dword, l, LOOKASIDE_TAG) as u64;
         e = emu.kernel_alloc(Region::Slab, size, &tag_name(tag), symbol, false);
     }
     call.set_return(emu, e);
@@ -389,10 +416,10 @@ fn ExFreeToNPagedLookasideList(emu: &mut Emu, symbol: &str) {
     let call = WinApi(Stdcall);
     let l = api_try!(emu, call.arg(emu, 0));
     let e = api_try!(emu, call.arg(emu, 1));
-    let depth = slist_depth(emu, l + LOOKASIDE_LIST_HEAD);
-    let max = emu.maps.read_word(l + LOOKASIDE_DEPTH).unwrap_or(4);
+    let depth = memory_try!(emu, slist_depth(emu, l + LOOKASIDE_LIST_HEAD));
+    let max = memory_try!(emu, read_word, l, LOOKASIDE_DEPTH);
     if depth < max {
-        slist_push(emu, l + LOOKASIDE_LIST_HEAD, e);
+        memory_try!(emu, slist_push(emu, l + LOOKASIDE_LIST_HEAD, e));
     } else {
         emu.kernel_free(e, symbol);
     }
@@ -403,29 +430,29 @@ fn ExpInterlockedPushEntrySList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
     let entry = api_try!(emu, call.arg(emu, 1));
-    let old = slist_push(emu, head, entry);
+    let old = memory_try!(emu, slist_push(emu, head, entry));
     call.set_return(emu, old);
 }
 
 fn ExpInterlockedPopEntrySList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
-    let e = slist_pop(emu, head);
+    let e = memory_try!(emu, slist_pop(emu, head));
     call.set_return(emu, e);
 }
 
 fn ExpInterlockedFlushSList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
-    let first = slist_first(emu, head);
-    slist_set(emu, head, 0, 0);
+    let first = memory_try!(emu, slist_first(emu, head));
+    memory_try!(emu, slist_set(emu, head, 0, 0));
     call.set_return(emu, first);
 }
 
 fn ExQueryDepthSList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
-    let d = slist_depth(emu, head);
+    let d = memory_try!(emu, slist_depth(emu, head));
     call.set_return(emu, d as u64);
 }
 
@@ -441,7 +468,7 @@ fn ExInterlockedInsertTailList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
     let entry = api_try!(emu, call.arg(emu, 1));
-    let old = list_insert_tail(emu, head, entry);
+    let old = memory_try!(emu, list_insert_tail(emu, head, entry));
     call.set_return(emu, old);
 }
 
@@ -449,21 +476,21 @@ fn ExInterlockedInsertHeadList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
     let entry = api_try!(emu, call.arg(emu, 1));
-    let old = list_insert_head(emu, head, entry);
+    let old = memory_try!(emu, list_insert_head(emu, head, entry));
     call.set_return(emu, old);
 }
 
 fn ExInterlockedRemoveHeadList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
-    let e = list_remove_head(emu, head);
+    let e = memory_try!(emu, list_remove_head(emu, head));
     call.set_return(emu, e);
 }
 
 fn ExInterlockedRemoveTailList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
-    let e = list_remove_tail(emu, head);
+    let e = memory_try!(emu, list_remove_tail(emu, head));
     call.set_return(emu, e);
 }
 
@@ -471,21 +498,22 @@ fn ExInterlockedPushEntryList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
     let entry = api_try!(emu, call.arg(emu, 1));
-    let old = emu.maps.read_qword(head).unwrap_or(0);
-    emu.maps.write_qword(entry, old);
-    emu.maps.write_qword(head, entry);
+    let old = memory_try!(emu, emu.maps.read_qword(head));
+    memory_try!(emu, write_links(emu, &[(entry, old), (head, entry)]));
     call.set_return(emu, old);
 }
 
 fn ExInterlockedPopEntryList(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let head = api_try!(emu, call.arg(emu, 0));
-    let first = emu.maps.read_qword(head).unwrap_or(0);
+    let first = memory_try!(emu, emu.maps.read_qword(head));
     if first != 0 {
         let rip = emu.pc();
         emu.kernel_guard_access(rip, first, 8, false);
-        let next = emu.maps.read_qword(first).unwrap_or(0);
-        emu.maps.write_qword(head, next);
+        let next = memory_try!(emu, emu.maps.read_qword(first));
+        if !emu.maps.write_qword(head, next) {
+            return memory_fault(emu);
+        }
     }
     call.set_return(emu, first);
 }
@@ -494,8 +522,10 @@ fn ExInterlockedAddLargeInteger(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let addend = api_try!(emu, call.arg(emu, 0));
     let inc = api_try!(emu, call.arg(emu, 1));
-    let old = emu.maps.read_qword(addend).unwrap_or(0);
-    emu.maps.write_qword(addend, old.wrapping_add(inc));
+    let old = memory_try!(emu, emu.maps.read_qword(addend));
+    if !emu.maps.write_qword(addend, old.wrapping_add(inc)) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old);
 }
 
@@ -503,24 +533,30 @@ fn ExInterlockedAddUlong(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let addend = api_try!(emu, call.arg(emu, 0));
     let inc = api_try!(emu, call.arg_u32(emu, 1));
-    let old = emu.maps.read_dword(addend).unwrap_or(0);
-    emu.maps.write_dword(addend, old.wrapping_add(inc));
+    let old = memory_try!(emu, emu.maps.read_dword(addend));
+    if !emu.maps.write_dword(addend, old.wrapping_add(inc)) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old as u64);
 }
 
 fn InterlockedIncrement(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let p = api_try!(emu, call.arg(emu, 0));
-    let v = emu.maps.read_dword(p).unwrap_or(0).wrapping_add(1);
-    emu.maps.write_dword(p, v);
+    let v = memory_try!(emu, emu.maps.read_dword(p)).wrapping_add(1);
+    if !emu.maps.write_dword(p, v) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, v as u64);
 }
 
 fn InterlockedDecrement(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let p = api_try!(emu, call.arg(emu, 0));
-    let v = emu.maps.read_dword(p).unwrap_or(0).wrapping_sub(1);
-    emu.maps.write_dword(p, v);
+    let v = memory_try!(emu, emu.maps.read_dword(p)).wrapping_sub(1);
+    if !emu.maps.write_dword(p, v) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, v as u64);
 }
 
@@ -528,8 +564,10 @@ fn InterlockedExchange(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let p = api_try!(emu, call.arg(emu, 0));
     let v = api_try!(emu, call.arg_u32(emu, 1));
-    let old = emu.maps.read_dword(p).unwrap_or(0);
-    emu.maps.write_dword(p, v);
+    let old = memory_try!(emu, emu.maps.read_dword(p));
+    if !emu.maps.write_dword(p, v) {
+        return memory_fault(emu);
+    }
     call.set_return(emu, old as u64);
 }
 
@@ -538,9 +576,9 @@ fn InterlockedCompareExchange(emu: &mut Emu, _symbol: &str) {
     let p = api_try!(emu, call.arg(emu, 0));
     let v = api_try!(emu, call.arg_u32(emu, 1));
     let cmp = api_try!(emu, call.arg_u32(emu, 2));
-    let old = emu.maps.read_dword(p).unwrap_or(0);
-    if old == cmp {
-        emu.maps.write_dword(p, v);
+    let old = memory_try!(emu, emu.maps.read_dword(p));
+    if old == cmp && !emu.maps.write_dword(p, v) {
+        return memory_fault(emu);
     }
     call.set_return(emu, old as u64);
 }

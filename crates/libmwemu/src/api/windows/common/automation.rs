@@ -1,10 +1,13 @@
 //! Shared OLE Automation floating-point calls. x86 uses DWORD stack slots;
 //! x64 uses positional XMM registers, while output pointers stay in GPR slots.
+
 use std::cmp::Ordering;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 
-use crate::api::abi::windows::{ArgumentError, CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::ArgumentError;
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::policy::{self, api_try};

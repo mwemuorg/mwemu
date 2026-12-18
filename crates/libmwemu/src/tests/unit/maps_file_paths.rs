@@ -64,9 +64,9 @@ fn common_controls_exports_resolve_without_a_dll_file() {
         emu.cfg.maps_folder = empty.path().to_string_lossy().into_owned();
         emu.cfg.winver = None;
         if is_x64 {
-            peb64::init_peb(&mut emu);
+            peb64::init_peb(&mut emu).unwrap();
         } else {
-            peb32::init_peb(&mut emu);
+            peb32::init_peb(&mut emu).unwrap();
         }
 
         let base = emu.link_library("comctl32.dll");
@@ -128,9 +128,9 @@ fn offline_winver_checks_startup_and_late_dlls_in_the_selected_cache() {
         assert_eq!(emu.cfg.winver.as_deref(), Some(build.as_str()));
         assert_eq!(Path::new(&emu.cfg.maps_folder), folder);
         if is_x64 {
-            peb64::init_peb(&mut emu);
+            peb64::init_peb(&mut emu).unwrap();
         } else {
-            peb32::init_peb(&mut emu);
+            peb32::init_peb(&mut emu).unwrap();
         }
         assert_eq!(emu.link_library("probe.dll"), 0);
         assert!(!folder.join("probe.dll").exists());
@@ -169,9 +169,9 @@ fn maps_file_paths_load_new_dlls_on_both_architectures() {
         emu.cfg.winver = None;
         emu.cfg.maps_folder = folder.clone();
         if is_x64 {
-            peb64::init_peb(&mut emu);
+            peb64::init_peb(&mut emu).unwrap();
         } else {
-            peb32::init_peb(&mut emu);
+            peb32::init_peb(&mut emu).unwrap();
         }
         assert!(emu.maps.get_map_by_name("probe.pe").is_none());
         let base = emu.link_library(name);

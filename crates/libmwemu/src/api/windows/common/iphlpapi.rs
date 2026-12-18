@@ -1,5 +1,8 @@
 //! Minimal IP Helper queries for an environment without configured interfaces.
-use crate::api::abi::windows::{ArgumentError, CallingConvention::Stdcall, WindowsAbi::WinApi};
+
+use crate::api::abi::windows::ArgumentError;
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::trace;

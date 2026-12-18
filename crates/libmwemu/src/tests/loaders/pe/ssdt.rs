@@ -1,16 +1,19 @@
+use std::cell::Cell;
+use std::fs;
+use std::rc::Rc;
+
+use goblin::pe::PE;
+
 use crate::context::context64::Context64;
+use crate::emu::Emu;
+use crate::emu64;
 use crate::tests::helpers;
 use crate::winapi::policy::ApiMode;
 use crate::windows::constants::process::PROCESS_TLS_INFORMATION;
 use crate::windows::constants::syscalls::{WIN64_NTCONTINUE, WIN64_NTSETINFORMATIONPROCESS};
 use crate::windows::constants::system::IDOK;
 use crate::windows::peb::peb64;
-use crate::windows::structures::{RtlUserProcessParameters64, TEB64, UnicodeString64};
-use crate::*;
-use goblin::pe::PE;
-use std::cell::Cell;
-use std::fs;
-use std::rc::Rc;
+use crate::windows::structures::{RtlUserProcessParameters64, Structure, TEB64, UnicodeString64};
 
 fn ssdt_emu(mode: ApiMode) -> Emu {
     let mut emu = emu64();
@@ -36,7 +39,8 @@ fn win11_loader_reads_the_relocated_executable_path_in_strict_mode() {
                 let path = UnicodeString64::load(
                     current + RtlUserProcessParameters64::IMAGE_PATH_NAME_OFFSET,
                     &emu.maps,
-                );
+                )
+                .unwrap();
                 if emu
                     .maps
                     .read_wide_string(path.buffer)

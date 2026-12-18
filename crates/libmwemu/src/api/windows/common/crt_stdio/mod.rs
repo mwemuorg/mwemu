@@ -161,6 +161,7 @@ pub(crate) fn gateway(api: &str, emu: &mut emu::Emu, runtime: Runtime) -> bool {
         "feof" => stream_flag(emu, runtime, api, |s| s.eof),
         "ferror" => stream_flag(emu, runtime, api, |s| s.error),
         "clearerr" => clearerr(emu, runtime),
+        "setvbuf" => stream_objects::setvbuf(emu, runtime),
         "fflush" => fflush(emu, runtime),
         "_fileno" => fileno(emu, runtime),
         "_filelength" => filelength(emu, runtime, api, true),

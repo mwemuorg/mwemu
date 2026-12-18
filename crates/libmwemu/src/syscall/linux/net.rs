@@ -95,7 +95,10 @@ fn socket_op(
 ) -> Result<u64, u64> {
     let [first, second, third, _, ..] = args;
     if operation == SYS_SOCKET {
-        log_red!(emu, "linux socket domain={first} type={second} protocol={third}");
+        log_red!(
+            emu,
+            "linux socket domain={first} type={second} protocol={third}"
+        );
         return Ok(emu.linux_fds_mut().open_socket(second as u32));
     }
     if operation == SYS_SOCKETPAIR {

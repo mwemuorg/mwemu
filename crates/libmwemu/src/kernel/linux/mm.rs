@@ -211,11 +211,19 @@ fn krealloc(emu: &mut Emu, symbol: &str) {
         call.set_return(emu, 0);
         return;
     }
-    let copy_len = emu
-        .kernel
-        .as_ref()
-        .and_then(|k| k.heap.chunk_at(old).map(|c| c.req_size.min(new_size)))
-        .unwrap_or(0);
+    let copy_len = if old == 0 {
+        0
+    } else {
+        let allocation = emu.kernel.as_ref().and_then(|kernel| {
+            let index = kernel.heap.index_of_base(old)?;
+            Some(kernel.heap.get(index))
+        });
+        let Some(chunk) = allocation.filter(|chunk| !chunk.is_freed()) else {
+            call.set_return(emu, 0);
+            return;
+        };
+        chunk.req_size.min(new_size)
+    };
     let new_ptr = slab_alloc(emu, new_size, flags, symbol);
     if new_ptr != 0 && old != 0 {
         if guarded_copy(emu, new_ptr, old, copy_len).is_err() {

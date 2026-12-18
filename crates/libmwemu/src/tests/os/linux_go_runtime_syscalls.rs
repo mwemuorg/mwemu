@@ -3,6 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use goblin::elf::Elf;
+use goblin::elf::program_header::{PT_INTERP, PT_LOAD, PT_NULL};
+
 use crate::arch::OperatingSystem;
 use crate::emu::Emu;
 use crate::emu64;
@@ -366,9 +369,6 @@ fn vfork_execve_is_logged_child_retired_parent_waits() {
 
 #[test]
 fn vfork_guest_exec_preserves_parent_and_reports_the_child_status() {
-    use goblin::elf::Elf;
-    use goblin::elf::program_header::{PT_INTERP, PT_LOAD, PT_NULL};
-
     const EXECUTED: u8 = 23;
     const EXEC_FAILED: u8 = 7; // VFORK_EXEC exits with this status if execve returns.
     let template = include_bytes!("../fixtures/elf64_x86_64_linux_hello.bin");

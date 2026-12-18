@@ -1,16 +1,16 @@
 //! AArch64 AAPCS64 calling-convention helper.
 
+use crate::api::abi::ARM64_REGISTER_ARGS;
 use crate::emu::Emu;
 use crate::err::MwemuError;
 
-/// Maximum nesting depth for emulator-driven AArch64 `aarch64_call64`
-/// invocations. Only host-side calls (loader bootstrap, TLS callbacks, etc.)
-/// increment this counter; ordinary emulated `bl` instructions do not.
-const MAX_CALL_DEPTH: u32 = 32;
+const STACK_ALIGNMENT: u64 = 16;
+const LINK_REGISTER: usize = 30;
 
 /// Call a 64-bit function using AArch64 AAPCS64 calling convention.
 /// Args in x0-x7, return value in x0, LR = return address.
 pub fn aarch64_call64(emu: &mut Emu, addr: u64, args: &[u64]) -> Result<u64, MwemuError> {
+    emu.check_host_call()?;
     let current_pc = emu.pc();
     if addr == current_pc {
         if addr == 0 {
@@ -23,38 +23,24 @@ pub fn aarch64_call64(emu: &mut Emu, addr: u64, args: &[u64]) -> Result<u64, Mwe
     }
 
     // Load args into x0-x7
-    let n = args.len().min(8);
+    let n = args.len().min(ARM64_REGISTER_ARGS);
     emu.regs_aarch64_mut().x[..n].copy_from_slice(&args[..n]);
-    if args.len() > 8 {
-        log::warn!("aarch64_call64: more than 8 args not yet supported");
+    if args.len() > ARM64_REGISTER_ARGS {
+        log::warn!("aarch64_call64: more than {ARM64_REGISTER_ARGS} args not yet supported");
     }
 
-    // Save SP
-    let orig_sp = emu.regs_aarch64().sp;
-
-    // 16-byte align SP
-    let sp = emu.regs_aarch64().sp;
-    let aligned_sp = sp & !0xF;
-    emu.regs_aarch64_mut().sp = aligned_sp;
-
-    // Set return address in LR (x30)
+    // A nested guest callback borrows the caller's stack and link register.
+    let orig_sp = emu.sp();
+    let orig_lr = emu.regs_aarch64().x[LINK_REGISTER];
     let ret_addr = emu.pc();
-    emu.regs_aarch64_mut().x[30] = ret_addr;
-
-    // Jump to target
+    emu.regs_aarch64_mut().sp = orig_sp & !(STACK_ALIGNMENT - 1);
+    emu.regs_aarch64_mut().x[LINK_REGISTER] = ret_addr;
     emu.set_pc(addr);
 
-    // Emulate the function until return address is reached
-    if emu.call_depth >= MAX_CALL_DEPTH {
-        return Err(MwemuError::new("call depth limit reached"));
-    }
-    emu.call_depth += 1;
-    let result = emu.run(Some(ret_addr));
-    emu.call_depth -= 1;
-    result?;
-
-    // Restore SP and return x0
+    let result = emu.run_host_call(ret_addr);
     emu.regs_aarch64_mut().sp = orig_sp;
+    emu.regs_aarch64_mut().x[LINK_REGISTER] = orig_lr;
+    result?;
     Ok(emu.regs_aarch64().x[0])
 }
 

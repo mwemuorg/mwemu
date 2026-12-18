@@ -1,6 +1,7 @@
 //! Integer, exclusive/acquire-release and LSE atomic instructions that
 //! clang/gcc emit routinely. Encodings come from `clang -target arm64` +
 //! `objdump -d`; the mnemonic is next to each word.
+
 use super::{data_map, emu_with, step_ok};
 
 #[test]

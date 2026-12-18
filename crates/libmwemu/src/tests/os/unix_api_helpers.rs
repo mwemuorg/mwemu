@@ -1,7 +1,10 @@
-//! Helpers to call Linux/macOS API stubs directly, the way the engine does
-//! after intercepting a call into a stub library.
+//! Helpers for calling Linux and macOS API handlers after the gateway consumes the return address.
+
+use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::tests::helpers;
+use crate::{emu_aarch64, emu32, emu64};
 
 /// Map a zeroed RW scratch region of `size` bytes and return its base.
 pub fn scratch(emu: &mut Emu, name: &str, size: u64) -> u64 {
@@ -14,11 +17,31 @@ pub fn scratch(emu: &mut Emu, name: &str, size: u64) -> u64 {
 
 /// AArch64 emulator with a mapped stack (sp in the middle) and data area.
 pub fn aarch64_env() -> (Emu, u64) {
-    crate::tests::helpers::setup();
-    let mut emu = crate::emu_aarch64();
+    helpers::setup();
+    let mut emu = emu_aarch64();
     let stack = scratch(&mut emu, "api_stack", 0x10000);
     emu.regs_aarch64_mut().sp = stack + 0x8000;
     let data = scratch(&mut emu, "api_data", 0x10000);
+    (emu, data)
+}
+
+pub const LINUX_ARCHES: [Arch; 3] = [Arch::X86, Arch::X86_64, Arch::Aarch64];
+
+pub fn linux_env(arch: Arch) -> (Emu, u64) {
+    unix_env(arch, OperatingSystem::Linux)
+}
+
+pub fn unix_env(arch: Arch, os: OperatingSystem) -> (Emu, u64) {
+    helpers::setup();
+    let mut emu = match arch {
+        Arch::X86 => emu32(),
+        Arch::X86_64 => emu64(),
+        Arch::Aarch64 => emu_aarch64(),
+    };
+    emu.os = os;
+    let stack = scratch(&mut emu, "api_stack", 0x1000);
+    emu.set_sp(stack);
+    let data = scratch(&mut emu, "api_data", 0x1000);
     (emu, data)
 }
 
@@ -29,15 +52,50 @@ pub fn put_str(emu: &mut Emu, addr: u64, s: &str) -> u64 {
     addr
 }
 
-/// Place integer arguments in x0..x7 and return nothing.
+/// Place native words where a function hook sees them after consuming its return address.
 pub fn set_args(emu: &mut Emu, args: &[u64]) {
-    for (i, a) in args.iter().enumerate() {
-        emu.regs_aarch64_mut().x[i] = *a;
+    let count = match emu.cfg.arch {
+        Arch::X86 => 0,
+        Arch::X86_64 => {
+            let regs = emu.regs_mut();
+            let registers = [
+                &mut regs.rdi,
+                &mut regs.rsi,
+                &mut regs.rdx,
+                &mut regs.rcx,
+                &mut regs.r8,
+                &mut regs.r9,
+            ];
+            let count = args.len().min(registers.len());
+            for (reg, value) in registers.into_iter().zip(args) {
+                *reg = *value;
+            }
+            count
+        }
+        Arch::Aarch64 => {
+            let count = args.len().min(8);
+            emu.regs_aarch64_mut().x[..count].copy_from_slice(&args[..count]);
+            count
+        }
+    };
+    let mut address = emu.sp();
+    for &value in &args[count..] {
+        if emu.cfg.arch == Arch::X86 {
+            assert!(emu.maps.write_dword(address, value as u32));
+            address += size_of::<u32>() as u64;
+        } else {
+            assert!(emu.maps.write_qword(address, value));
+            address += size_of::<u64>() as u64;
+        }
     }
 }
 
 pub fn ret(emu: &Emu) -> u64 {
-    emu.regs_aarch64().x[0]
+    match emu.cfg.arch {
+        Arch::X86 => emu.regs().get_eax(),
+        Arch::X86_64 => emu.regs().rax,
+        Arch::Aarch64 => emu.regs_aarch64().x[0],
+    }
 }
 
 pub fn stdout_text(emu: &Emu) -> String {

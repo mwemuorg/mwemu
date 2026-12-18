@@ -9,29 +9,32 @@ mod volume;
 pub(crate) use information::native_query_file;
 pub(crate) use volume::drive_number_type;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
-use crate::winapi::common::guest_files::{self, GuestFileRead};
-use crate::winapi::common::memory::read_pointer;
-use crate::winapi::common::memory::{pointer_size, read_array, read_guest_bytes, write_pointer};
-use crate::winapi::common::{completion, file_names, heap, ipc, ntdll};
+use std::fs::Metadata;
+use std::io::{self, SeekFrom};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use goblin::pe::header::COFF_MACHINE_X86;
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::{self, WinApi};
+use crate::emu::Emu;
+use crate::emu::object_handle::FileHandle;
+use crate::maps::mem64::Permission;
+use crate::winapi::common::guest_files::GuestFileRead;
+use crate::winapi::common::memory::{
+    pointer_size, read_array, read_guest_bytes, read_pointer, write_pointer,
+};
+use crate::winapi::common::{completion, file_names, guest_files, heap, ipc, ntdll};
 use crate::winapi::environment_store;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::GENERIC_READ;
-use goblin::pe::header::COFF_MACHINE_X86;
-use std::io::{self, SeekFrom};
-
-use crate::emu::Emu;
-use crate::emu::object_handle::FileHandle;
-use crate::maps::mem64::Permission;
 use crate::windows::constants::time::{
     FILETIME_TICKS_PER_SECOND, NANOSECONDS_PER_FILETIME_TICK, UNIX_EPOCH_AS_FILETIME,
 };
 use crate::windows::time::filetime_ticks;
-use std::fs::Metadata;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Preserve the public DLL entry points for direct callers and use the same
 // implementation or unsupported-API policy as the library gateway.
@@ -1111,6 +1114,7 @@ pub(crate) fn native_path(emu: &mut Emu) {
     call.set_return(emu, u64::from(result.is_some()));
     call.cleanup_args(emu, 4);
 }
+
 pub(crate) fn native_open_file(emu: &mut Emu, api: &str) {
     let call = WinApi(Stdcall);
     let open = api == "NtOpenFile";

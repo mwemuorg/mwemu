@@ -97,9 +97,7 @@ impl FlagsNZCV {
             0b1011 => self.n != self.v,              // LT
             0b1100 => !self.z && (self.n == self.v), // GT
             0b1101 => self.z || (self.n != self.v),  // LE
-            0b1110 => true,                          // AL
-            0b1111 => true,                          // AL (NV treated as AL)
-            _ => unreachable!(),
+            _ => true, // Masking leaves only AL and NV, both unconditional.
         }
     }
 

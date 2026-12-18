@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::winapi::common::{bstr, buffers, memory};
@@ -33,6 +34,7 @@ fn clear(emu: &mut Emu, value: u64, ty: u16) -> Result<(), u64> {
     emu.maps.write_word(value, 0);
     Ok(())
 }
+
 pub fn VariantInit(emu: &mut Emu) {
     let call = WinApi(Stdcall);
     let pointer = api_try!(emu, call.arg(emu, 0));
@@ -41,6 +43,7 @@ pub fn VariantInit(emu: &mut Emu) {
     emu.maps.fill_range(pointer, 0, length);
     call.cleanup_args(emu, 1);
 }
+
 fn clear_api(emu: &mut Emu, dll: &str, name: &str) {
     let call = WinApi(Stdcall);
     let value = api_try!(emu, call.arg(emu, 0));
@@ -56,9 +59,11 @@ fn clear_api(emu: &mut Emu, dll: &str, name: &str) {
     call.set_return(emu, status);
     call.cleanup_args(emu, 1);
 }
+
 pub fn VariantClear(emu: &mut Emu) {
     clear_api(emu, "oleaut32", "VariantClear");
 }
+
 pub fn PropVariantClear(emu: &mut Emu) {
     clear_api(emu, "ole32", "PropVariantClear");
 }
@@ -128,18 +133,23 @@ fn copy(emu: &mut Emu, dll: &str, name: &str, words: usize, indirect: bool, chan
     call.set_return(emu, status);
     call.cleanup_args(emu, words);
 }
+
 pub fn VariantCopy(emu: &mut Emu) {
     copy(emu, "oleaut32", "VariantCopy", 2, false, false);
 }
+
 pub fn PropVariantCopy(emu: &mut Emu) {
     copy(emu, "ole32", "PropVariantCopy", 2, false, false);
 }
+
 pub fn VariantCopyInd(emu: &mut Emu) {
     copy(emu, "oleaut32", "VariantCopyInd", 2, true, false);
 }
+
 pub fn VariantChangeType(emu: &mut Emu) {
     copy(emu, "oleaut32", "VariantChangeType", 4, true, true);
 }
+
 pub fn VariantChangeTypeEx(emu: &mut Emu) {
     copy(emu, "oleaut32", "VariantChangeTypeEx", 5, true, true);
 }

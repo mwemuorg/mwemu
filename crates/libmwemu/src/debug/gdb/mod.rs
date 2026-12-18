@@ -8,11 +8,12 @@ mod registers;
 mod target;
 mod target_xml;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-use std::io;
+use std::error::Error;
 use std::marker::PhantomData;
 use std::net::{TcpListener, TcpStream};
+use std::{fmt, io, mem};
 
 use gdbstub::common::Signal;
 use gdbstub::conn::ConnectionExt;
@@ -32,8 +33,8 @@ pub enum GdbServerError {
     Protocol(String),
 }
 
-impl std::fmt::Display for GdbServerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for GdbServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GdbServerError::Io(e) => write!(f, "IO error: {}", e),
             GdbServerError::Connection(s) => write!(f, "Connection error: {}", s),
@@ -42,7 +43,7 @@ impl std::fmt::Display for GdbServerError {
     }
 }
 
-impl std::error::Error for GdbServerError {}
+impl Error for GdbServerError {}
 
 impl From<io::Error> for GdbServerError {
     fn from(e: io::Error) -> Self {
@@ -79,8 +80,8 @@ impl GdbServer {
     /// client explicitly steps or continues it. Console settings are restored
     /// when the session ends, including on protocol errors.
     pub fn serve_connection(&self, emu: &mut Emu, stream: TcpStream) -> Result<(), GdbServerError> {
-        let console_enabled = std::mem::replace(&mut emu.cfg.console_enabled, false);
-        let saved_verbose = std::mem::replace(&mut emu.cfg.verbose, 0);
+        let console_enabled = mem::replace(&mut emu.cfg.console_enabled, false);
+        let saved_verbose = mem::replace(&mut emu.cfg.verbose, 0);
         let log_level = log::max_level();
         log::set_max_level(log::LevelFilter::Error);
         let result = match self.arch {
@@ -216,7 +217,7 @@ impl<'a> BlockingEventLoop for MwemuEventLoop64<'a> {
                 return Ok(Event::TargetStopped(SingleThreadStopReason::SwBreak(())));
             }
 
-            let single_step = std::mem::take(&mut target.single_step);
+            let single_step = mem::take(&mut target.single_step);
             let result = target.emu.step();
             if !result {
                 // Emulation ended
@@ -297,7 +298,7 @@ impl<'a> BlockingEventLoop for MwemuEventLoopAarch64<'a> {
                 return Ok(Event::TargetStopped(SingleThreadStopReason::SwBreak(())));
             }
 
-            let single_step = std::mem::take(&mut target.single_step);
+            let single_step = mem::take(&mut target.single_step);
             let result = target.emu.step();
             if !result {
                 return Ok(Event::TargetStopped(SingleThreadStopReason::Terminated(
@@ -377,7 +378,7 @@ impl<'a> BlockingEventLoop for MwemuEventLoop32<'a> {
                 return Ok(Event::TargetStopped(SingleThreadStopReason::SwBreak(())));
             }
 
-            let single_step = std::mem::take(&mut target.single_step);
+            let single_step = mem::take(&mut target.single_step);
             let result = target.emu.step();
             if !result {
                 // Emulation ended

@@ -61,8 +61,7 @@ pub struct HttpTransport {
 #[cfg(feature = "http")]
 impl HttpTransport {
     pub fn bind(addr: &str) -> io::Result<Self> {
-        let server = tiny_http::Server::http(addr)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let server = tiny_http::Server::http(addr).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(Self { server })
     }
 }
@@ -78,6 +77,8 @@ fn host_is_local(host: &str) -> bool {
 #[cfg(feature = "http")]
 impl Transport for HttpTransport {
     fn serve(&mut self, handler: &mut dyn FnMut(&str) -> Option<String>) -> io::Result<()> {
+        let header = tiny_http::Header::from_bytes(b"Content-Type", b"application/json")
+            .map_err(|_| io::Error::other("invalid JSON response header"))?;
         for mut req in self.server.incoming_requests() {
             // DNS-rebinding guard: only serve requests whose Host is loopback.
             let host_ok = req
@@ -105,10 +106,8 @@ impl Transport for HttpTransport {
                 continue;
             }
             let reply = handler(body.trim()).unwrap_or_default();
-            let header =
-                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                    .unwrap();
-            let _ = req.respond(tiny_http::Response::from_string(reply).with_header(header));
+            let _ =
+                req.respond(tiny_http::Response::from_string(reply).with_header(header.clone()));
         }
         Ok(())
     }

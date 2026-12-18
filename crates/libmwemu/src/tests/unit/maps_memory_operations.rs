@@ -1,6 +1,6 @@
+use crate::emu64;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
 // test memory management operations

@@ -1,37 +1,36 @@
 use serde::{Deserialize, Serialize};
 
-pub const MIN_I8: i8 = -128;
-pub const MAX_I8: i8 = 0x7f;
-pub const MIN_U8: u8 = 0;
-pub const MAX_U8: u8 = 0xff;
+pub const MIN_I8: i8 = i8::MIN;
+pub const MAX_I8: i8 = i8::MAX;
+pub const MIN_U8: u8 = u8::MIN;
+pub const MAX_U8: u8 = u8::MAX;
 
-pub const MIN_I16: i16 = -32768;
-pub const MAX_I16: i16 = 0x7fff;
-pub const MIN_U16: u16 = 0;
-pub const MAX_U16: u16 = 0xffff;
+pub const MIN_I16: i16 = i16::MIN;
+pub const MAX_I16: i16 = i16::MAX;
+pub const MIN_U16: u16 = u16::MIN;
+pub const MAX_U16: u16 = u16::MAX;
 
-pub const MIN_I32: i32 = -2147483648;
-pub const MAX_I32: i32 = 0x7fffffff;
-pub const MIN_U32: u32 = 0;
-pub const MAX_U32: u32 = 0xffffffff;
+pub const MIN_I32: i32 = i32::MIN;
+pub const MAX_I32: i32 = i32::MAX;
+pub const MIN_U32: u32 = u32::MIN;
+pub const MAX_U32: u32 = u32::MAX;
 
-pub const MIN_I64: i64 = -9223372036854775808;
-pub const MAX_I64: i64 = 0x7fffffffffffffff;
-pub const MIN_U64: u64 = 0;
-pub const MAX_U64: u64 = 0xffffffffffffffff;
+pub const MIN_I64: i64 = i64::MIN;
+pub const MAX_I64: i64 = i64::MAX;
+pub const MIN_U64: u64 = u64::MIN;
+pub const MAX_U64: u64 = u64::MAX;
 
-// instead of table we generate the table at compile time to make sure it is correct
-// the parity table calculate true if the number of zero-bit in the lsb 8-bit is even and false otherwise.
 const fn build_parity_table() -> [bool; 256] {
     let mut table = [false; 256];
     let mut i = 0;
-    while i < 256 {
+    while i < table.len() {
         table[i] = i.count_ones() % 2 == 0;
         i += 1;
     }
     table
 }
 
+/// x86 PF is set when the low byte contains an even number of one bits.
 pub const PARITY_LOOKUP_TABLE: [bool; 256] = build_parity_table();
 
 macro_rules! get_bit {

@@ -1,6 +1,10 @@
+use std::borrow::Cow;
+
 use crate::api::abi::unix::UnixApi;
 use crate::api::unix::{MemoryAccess, MemoryError, api_try};
+use crate::api::{HandlerRegistry, api_handlers};
 use crate::emu::Emu;
+use crate::maps::Maps;
 use crate::maps::mem64::Permission;
 
 const COPY_CHUNK_BYTES: usize = 4096;
@@ -47,6 +51,54 @@ fn byte(emu: &Emu, address: u64) -> Result<u8, MemoryError> {
 
 pub(crate) fn byte_at(emu: &Emu, address: u64, index: u64) -> Result<u8, MemoryError> {
     byte(emu, offset(address, index, MemoryAccess::Read)?)
+}
+
+pub(crate) fn bytes(maps: &Maps, address: u64, size: u64) -> Result<Cow<'_, [u8]>, MemoryError> {
+    let error = MemoryError {
+        address,
+        size,
+        access: MemoryAccess::Read,
+    };
+    let len = usize::try_from(size).map_err(|_| error)?;
+    maps.try_read_bytes(address, len).ok_or(error)
+}
+
+pub(crate) fn read_u32(emu: &Emu, base: u64, field: u64) -> Result<u32, MemoryError> {
+    let access = MemoryAccess::Read;
+    let address = offset(base, field, access)?;
+    let size = size_of::<u32>() as u64;
+    range(emu, address, size, access)?;
+    emu.maps.read_dword(address).ok_or(MemoryError {
+        address,
+        size,
+        access,
+    })
+}
+
+pub(crate) fn read_u64(emu: &Emu, base: u64, field: u64) -> Result<u64, MemoryError> {
+    let access = MemoryAccess::Read;
+    let address = offset(base, field, access)?;
+    let size = size_of::<u64>() as u64;
+    range(emu, address, size, access)?;
+    emu.maps.read_qword(address).ok_or(MemoryError {
+        address,
+        size,
+        access,
+    })
+}
+
+pub(crate) fn write_word(emu: &mut Emu, address: u64, value: u64) -> Result<(), MemoryError> {
+    let call = UnixApi;
+    write(emu, address, &value.to_le_bytes()[..call.word_size(emu)])
+}
+
+pub(crate) fn write_field(
+    emu: &mut Emu,
+    base: u64,
+    field: u64,
+    bytes: &[u8],
+) -> Result<(), MemoryError> {
+    write(emu, offset(base, field, MemoryAccess::Write)?, bytes)
 }
 
 pub(crate) fn write(emu: &mut Emu, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
@@ -149,67 +201,49 @@ fn object_bounds(destination: u64, count: u64, capacity: u64) -> Result<(), Memo
     }
 }
 
-pub(crate) fn dispatch(emu: &mut Emu, symbol: &str, darwin: bool) -> bool {
-    let name = if darwin && (!symbol.starts_with("__") || symbol.starts_with("___")) {
-        symbol.strip_prefix('_').unwrap_or(symbol)
-    } else {
-        symbol
-    };
-    let (name, checked) = match name
-        .strip_prefix("__")
-        .and_then(|name| name.strip_suffix("_chk"))
-    {
-        Some(name) => (name, true),
-        None => (name, false),
-    };
-    if checked
-        && !matches!(
-            name,
-            "memcpy"
-                | "memmove"
-                | "memset"
-                | "strcpy"
-                | "strncpy"
-                | "strcat"
-                | "strncat"
-                | "strlcpy"
-                | "strlcat"
-        )
-    {
+pub(crate) const HANDLERS: HandlerRegistry = api_handlers!(|emu, _symbol| {
+    "memcpy" | "memmove" => memcpy(emu, false),
+    "__memcpy_chk" | "__memmove_chk" => memcpy(emu, true),
+    "memset" => memset(emu, false),
+    "__memset_chk" => memset(emu, true),
+    "bzero" => bzero(emu, false),
+    "memcmp" => memcmp(emu, false),
+    "memchr" => memchr(emu, false),
+    "strlen" => strlen(emu, false),
+    "strnlen" => strnlen(emu, false),
+    "strcasecmp" => strcasecmp(emu, false),
+    "strncasecmp" => strncasecmp(emu, false),
+    "strcmp" => strcmp(emu, false),
+    "strncmp" => strncmp(emu, false),
+    "strcpy" => strcpy(emu, false),
+    "__strcpy_chk" => strcpy(emu, true),
+    "strncpy" => strncpy(emu, false),
+    "__strncpy_chk" => strncpy(emu, true),
+    "strcat" => strcat(emu, false),
+    "__strcat_chk" => strcat(emu, true),
+    "strncat" => strncat(emu, false),
+    "__strncat_chk" => strncat(emu, true),
+    "strlcpy" => strlcpy(emu, false),
+    "__strlcpy_chk" => strlcpy(emu, true),
+    "strlcat" => strlcat(emu, false),
+    "__strlcat_chk" => strlcat(emu, true),
+    "strchr" => strchr(emu, false),
+    "strrchr" => strrchr(emu, false),
+    "strstr" => strstr(emu, false),
+});
+
+pub(crate) fn dispatch(emu: &mut Emu, name: &str) -> bool {
+    let Some(handler) = HANDLERS.find(name) else {
         return false;
-    }
-    let handler: fn(&mut Emu, bool) = match name {
-        "memcpy" | "memmove" => memcpy,
-        "memset" => memset,
-        "bzero" => bzero,
-        "memcmp" => memcmp,
-        "memchr" => memchr,
-        "strlen" => strlen,
-        "strnlen" => strnlen,
-        "strcasecmp" => strcasecmp,
-        "strncasecmp" => strncasecmp,
-        "strcmp" => strcmp,
-        "strncmp" => strncmp,
-        "strcpy" => strcpy,
-        "strncpy" => strncpy,
-        "strcat" => strcat,
-        "strncat" => strncat,
-        "strlcpy" => strlcpy,
-        "strlcat" => strlcat,
-        "strchr" => strchr,
-        "strrchr" => strrchr,
-        "strstr" => strstr,
-        _ => return false,
     };
     log::info!(
-        "{}** {} {} API {} {}",
+        "{}** {} Linux API {} {}",
         emu.colors.light_red,
         emu.pos,
-        if darwin { "macOS" } else { "Linux" },
-        symbol,
+        name,
         emu.colors.nc
     );
-    handler(emu, checked);
+    handler(emu, name);
     true
 }
 

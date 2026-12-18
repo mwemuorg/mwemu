@@ -93,7 +93,7 @@ impl TraceRecord {
     /// Serialize the record to its fixed 152-byte little-endian-on-x86 layout.
     /// Returns an owned array (built field by field) so no `unsafe` byte cast is
     /// needed; the 19 register-sized fields map 1:1 to 8-byte little-endian slots.
-    pub fn to_bytes(&self) -> [u8; std::mem::size_of::<Self>()] {
+    pub fn to_bytes(&self) -> [u8; size_of::<Self>()] {
         let fields = [
             self.instruction_count,
             self.rip,
@@ -115,7 +115,7 @@ impl TraceRecord {
             self.r14,
             self.r15,
         ];
-        let mut out = [0u8; std::mem::size_of::<Self>()];
+        let mut out = [0u8; size_of::<Self>()];
         for (i, f) in fields.iter().enumerate() {
             out[i * 8..i * 8 + 8].copy_from_slice(&f.to_ne_bytes());
         }

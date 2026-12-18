@@ -2,6 +2,7 @@
 //! exchanges and effective addresses.
 
 use super::shellcode_helpers::run;
+
 const SHL_CL_ZERO_KEEPS_FLAGS: &[u8] = &[
     0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x80, // movabs rax, -0x8000000000000000

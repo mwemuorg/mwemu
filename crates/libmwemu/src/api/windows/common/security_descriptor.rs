@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::{
     pointer_size, read_array, read_pointer, writable_pointer, write_pointer,
@@ -11,9 +12,11 @@ use crate::windows::constants::security::*;
 fn address(base: u64, offset: u64) -> Result<u64, u64> {
     base.checked_add(offset).ok_or(ERROR_NOACCESS)
 }
+
 fn writable(emu: &Emu, ptr: u64, size: u64) -> bool {
     ptr != 0 && emu.maps.validate_write_range(ptr, size)
 }
+
 fn control(emu: &Emu, sd: u64) -> Result<u16, u64> {
     let head = read_array::<4>(emu, sd).ok_or(ERROR_NOACCESS)?;
     if head[0] != SECURITY_DESCRIPTOR_REVISION {
@@ -37,6 +40,7 @@ impl Field {
             Self::Dacl => 3,
         }
     }
+
     fn defaulted(self) -> u16 {
         match self {
             Self::Owner => SE_OWNER_DEFAULTED,
@@ -45,6 +49,7 @@ impl Field {
             Self::Dacl => SE_DACL_DEFAULTED,
         }
     }
+
     fn present(self) -> u16 {
         match self {
             Self::Sacl => SE_SACL_PRESENT,
@@ -52,10 +57,12 @@ impl Field {
             _ => 0,
         }
     }
+
     fn slot(self, emu: &Emu, sd: u64, relative: bool) -> Result<u64, u64> {
         let width = if relative { 4 } else { pointer_size(emu) };
         address(sd, (self.index() + 1) * width)
     }
+
     fn read(self, emu: &Emu, sd: u64, flags: u16) -> Result<u64, u64> {
         let relative = flags & SE_SELF_RELATIVE != 0;
         let at = self.slot(emu, sd, relative)?;

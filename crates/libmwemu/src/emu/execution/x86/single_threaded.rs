@@ -216,6 +216,9 @@ impl Emu {
                 let mut inner_running = self.instruction_cache_can_decode();
 
                 while inner_running {
+                    if self.deliver_macos_alarm() {
+                        break;
+                    }
                     // Self-modifying code: apply every write that hit executable
                     // memory before decoding the next cached instruction. If one
                     // touched the block being executed, refetch from the PC.
@@ -329,7 +332,11 @@ impl Emu {
                         let shims = self.shim_table();
                         if shims.lla != 0 && pc == shims.lla {
                             kernel32::LoadLibraryA(self);
-                            let ret_addr = self.stack_pop64(false).unwrap_or(0);
+                            let ret_addr = self.stack_pop64(false).ok_or_else(|| {
+                                MwemuError::new(
+                                    "cannot read the return address of a Windows API shim",
+                                )
+                            })?;
                             if self.cfg.verbose >= 1 {
                                 log::trace!(
                                     "** {} kernelbase!LoadLibraryA shim → rax=0x{:x} ret=0x{:x}",
@@ -360,7 +367,11 @@ impl Emu {
                                     pc,
                                 );
                             }
-                            let ret_addr = self.stack_pop64(false).unwrap_or(0);
+                            let ret_addr = self.stack_pop64(false).ok_or_else(|| {
+                                MwemuError::new(
+                                    "cannot read the return address of a Windows API shim",
+                                )
+                            })?;
                             self.regs_mut().rip = ret_addr;
                             self.pos += 1;
                             inner_running = false;
@@ -392,7 +403,11 @@ impl Emu {
                             // shellcode reached its payload.
                             println!("MessageBoxA: [{}] {}", caption, text);
                             self.regs_mut().rax = 1; // IDOK
-                            let ret_addr = self.stack_pop64(false).unwrap_or(0);
+                            let ret_addr = self.stack_pop64(false).ok_or_else(|| {
+                                MwemuError::new(
+                                    "cannot read the return address of a Windows API shim",
+                                )
+                            })?;
                             self.regs_mut().rip = ret_addr;
                             self.pos += 1;
                             inner_running = false;

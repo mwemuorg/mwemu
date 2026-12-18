@@ -73,6 +73,10 @@ impl DecodedInstruction {
 
     /// Unwrap as an x86 instruction.  Panics on aarch64.
     #[inline]
+    #[expect(
+        clippy::unreachable,
+        reason = "The conversion requires the matching instruction variant"
+    )]
     pub fn as_x86(&self) -> &iced_x86::Instruction {
         match self {
             DecodedInstruction::X86(ins) => ins,
@@ -84,6 +88,10 @@ impl DecodedInstruction {
 
     /// Unwrap as an aarch64 instruction.  Panics on x86.
     #[inline]
+    #[expect(
+        clippy::unreachable,
+        reason = "The conversion requires the matching instruction variant"
+    )]
     pub fn as_aarch64(&self) -> &yaxpeax_arm::armv8::a64::Instruction {
         match self {
             DecodedInstruction::AArch64(ins) => ins,

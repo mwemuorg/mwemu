@@ -1,10 +1,10 @@
 use crate::api::windows::common::fallback;
 use crate::emu;
 use crate::maps::buffers::BufferKind;
-use crate::winapi::common::buffers;
-use crate::winapi::common::crt::{self, Runtime::Msvcrt};
-use crate::winapi::common::crt_stdio;
+use crate::winapi::common::crt::Runtime::Msvcrt;
+use crate::winapi::common::{buffers, crt, crt_stdio};
 use crate::winapi::winapi32::kernel32;
+
 //use crate::endpoint;
 
 mod io;
@@ -20,11 +20,11 @@ pub use runtime::*;
 pub use strings::*;
 
 mod str_cmp_ca;
-use crate::api::windows::libraries::msvcrt::memory::free;
-use crate::api::windows::libraries::msvcrt::memory::malloc;
-use crate::api::windows::libraries::msvcrt::memory::realloc;
-use crate::api::windows::libraries::msvcrt::runtime::_lock;
 use str_cmp_ca::StrCmpCA;
+
+use crate::api::windows::libraries::msvcrt::memory::{free, malloc, realloc};
+use crate::api::windows::libraries::msvcrt::runtime::_lock;
+
 /// Allocates from the O1Heap arena for small sizes, maps a dedicated
 /// region otherwise (same threshold as kernel32!HeapAlloc).
 fn allocate_memory(emu: &mut emu::Emu, size: u64) -> Option<u64> {

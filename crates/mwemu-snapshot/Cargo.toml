@@ -10,6 +10,9 @@ description = "Clone a live Linux process into mwemu: ptrace-attach, copy its re
 keywords = ["ptrace", "emulator", "forensics", "reverse-engineering", "linux"]
 categories = ["development-tools", "emulators"]
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "mwemu-snapshot"
 path = "src/main.rs"

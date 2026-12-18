@@ -1,6 +1,8 @@
+use iced_x86::Instruction;
+
 use crate::color;
 use crate::emu::Emu;
-use iced_x86::Instruction;
+use crate::emu::decoded_instruction::DecodedInstruction;
 
 /// `rdmsr`: edx:eax = MSR[ecx].
 ///
@@ -8,10 +10,7 @@ use iced_x86::Instruction;
 /// privileged operation); in user mode only the one MSR shellcode probes is
 /// answered, as before.
 pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(
-        color!("Red"),
-        &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-    );
+    emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
 
     let index = emu.regs().rcx as u32;
     if emu.kernel.as_ref().is_some_and(|k| !k.ledger_only) {

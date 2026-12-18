@@ -1,3 +1,4 @@
+use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -8,7 +9,7 @@ const INSTRUCTIONS: u64 = 20_000_000;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = std::env::var_os("MWEMU_TEST_DIR")
+    let dir = env::var_os("MWEMU_TEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("test"));
     let image = root.join(dir).join("exe64win_enigma.bin");

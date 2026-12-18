@@ -9,21 +9,21 @@
 
 use crate::api::abi::unix::UnixApi;
 use crate::api::dispatch_api;
-use crate::api::unix::api_try;
+use crate::api::unix::{MemoryError, api_try, memory};
 use crate::emu::Emu;
 use crate::kernel::{HandlerRegistry, kernel_handlers, return_one, return_zero};
 
 /// Read a `refcount_t` / `atomic_t` (a 32-bit counter behind a pointer).
-fn read_counter(emu: &mut Emu, ptr: u64) -> i32 {
+fn read_counter(emu: &mut Emu, ptr: u64) -> Result<i32, MemoryError> {
     let rip = emu.pc();
     emu.kernel_guard_access(rip, ptr, 4, false);
-    emu.maps.read_dword(ptr).unwrap_or(0) as i32
+    Ok(memory::read_u32(emu, ptr, 0)? as i32)
 }
 
-fn write_counter(emu: &mut Emu, ptr: u64, value: i32) {
+fn write_counter(emu: &mut Emu, ptr: u64, value: i32) -> Result<(), MemoryError> {
     let rip = emu.pc();
     emu.kernel_guard_access(rip, ptr, 4, true);
-    emu.maps.write_dword(ptr, value as u32);
+    memory::write(emu, ptr, &value.to_le_bytes())
 }
 
 pub fn dispatch(symbol: &str, emu: &mut Emu) -> bool {
@@ -134,8 +134,8 @@ pub fn has_handler(symbol: &str) -> bool {
 fn refcount_inc(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let p = api_try!(emu, call.arg(emu, 0));
-    let v = read_counter(emu, p);
-    write_counter(emu, p, v.wrapping_add(1));
+    let v = api_try!(emu, read_counter(emu, p));
+    api_try!(emu, write_counter(emu, p, v.wrapping_add(1)));
     call.set_return(emu, 0);
 }
 
@@ -143,24 +143,24 @@ fn refcount_add(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let n = api_try!(emu, call.arg_i32(emu, 0));
     let p = api_try!(emu, call.arg(emu, 1));
-    let v = read_counter(emu, p);
-    write_counter(emu, p, v.wrapping_add(n));
+    let v = api_try!(emu, read_counter(emu, p));
+    api_try!(emu, write_counter(emu, p, v.wrapping_add(n)));
     call.set_return(emu, 0);
 }
 
 fn refcount_dec(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let p = api_try!(emu, call.arg(emu, 0));
-    let v = read_counter(emu, p);
-    write_counter(emu, p, v.wrapping_sub(1));
+    let v = api_try!(emu, read_counter(emu, p));
+    api_try!(emu, write_counter(emu, p, v.wrapping_sub(1)));
     call.set_return(emu, 0);
 }
 
 fn refcount_dec_and_test(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let p = api_try!(emu, call.arg(emu, 0));
-    let v = read_counter(emu, p).wrapping_sub(1);
-    write_counter(emu, p, v);
+    let v = api_try!(emu, read_counter(emu, p)).wrapping_sub(1);
+    api_try!(emu, write_counter(emu, p, v));
     call.set_return(emu, (v == 0) as u64);
 }
 
@@ -168,19 +168,19 @@ fn refcount_sub_and_test(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let n = api_try!(emu, call.arg_i32(emu, 0));
     let p = api_try!(emu, call.arg(emu, 1));
-    let v = read_counter(emu, p).wrapping_sub(n);
-    write_counter(emu, p, v);
+    let v = api_try!(emu, read_counter(emu, p)).wrapping_sub(n);
+    api_try!(emu, write_counter(emu, p, v));
     call.set_return(emu, (v == 0) as u64);
 }
 
 fn refcount_inc_not_zero(emu: &mut Emu, _symbol: &str) {
     let call = UnixApi;
     let p = api_try!(emu, call.arg(emu, 0));
-    let v = read_counter(emu, p);
+    let v = api_try!(emu, read_counter(emu, p));
     if v == 0 {
         call.set_return(emu, 0);
     } else {
-        write_counter(emu, p, v.wrapping_add(1));
+        api_try!(emu, write_counter(emu, p, v.wrapping_add(1)));
         call.set_return(emu, 1);
     }
 }
@@ -196,8 +196,8 @@ fn kref_put(emu: &mut Emu, _symbol: &str) {
     // kref_put(kref, release): drop the count, call release at zero.
     let kref = api_try!(emu, call.arg(emu, 0));
     let release = api_try!(emu, call.arg(emu, 1));
-    let v = read_counter(emu, kref).wrapping_sub(1);
-    write_counter(emu, kref, v);
+    let v = api_try!(emu, read_counter(emu, kref)).wrapping_sub(1);
+    api_try!(emu, write_counter(emu, kref, v));
     if v == 0 && release != 0 {
         let _ = emu.kernel_call(release, &[kref]);
     }

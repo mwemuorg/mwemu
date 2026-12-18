@@ -1,4 +1,5 @@
 //! Per-emulator process environment. Names use one-to-one Unicode uppercase matching.
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -202,6 +203,7 @@ impl Encoding {
     pub(crate) fn from_wide(wide: bool) -> Self {
         if wide { Self::Wide } else { Self::Ansi }
     }
+
     pub(crate) fn width(self) -> usize {
         if matches!(self, Self::Wide) { 2 } else { 1 }
     }

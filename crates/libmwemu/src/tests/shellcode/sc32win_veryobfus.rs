@@ -1,4 +1,5 @@
-use crate::{tests::helpers, *};
+use crate::emu32;
+use crate::tests::helpers;
 
 #[test]
 // this tests the arithmetics of an obfuscated windos 32bits shellcode.
@@ -10,8 +11,8 @@ pub fn sc32win_veryobfus() {
     emu.cfg.maps_folder = helpers::fixture_maps32();
 
     let sample = sample!("sc32win_veryobfus.bin");
-    emu.load_code(&sample);
-    emu.run(Some(0x3cfaa5));
+    emu.load_code(&sample).unwrap();
+    assert_eq!(emu.run(Some(0x3cfaa5)).unwrap(), 0x3cfaa5);
 
     let ptr_ntdll_str = emu.regs().get_edi();
     let ntdll_str = emu.maps.read_string(ptr_ntdll_str);

@@ -5,12 +5,12 @@
 //! without churn. C consumers can use the committed header without a Rust build.
 
 fn main() {
-    let crate_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-    let out = std::path::PathBuf::from(&crate_dir)
+    let crate_dir = env!("CARGO_MANIFEST_DIR");
+    let out = std::path::PathBuf::from(crate_dir)
         .join("include")
         .join("mwemu.h");
 
-    match cbindgen::generate(&crate_dir) {
+    match cbindgen::generate(crate_dir) {
         Ok(bindings) => {
             bindings.write_to_file(&out);
         }

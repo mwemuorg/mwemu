@@ -1,6 +1,8 @@
 use crate::arch::OperatingSystem;
+use crate::emu32;
+use crate::maps::mem64::Permission;
 use crate::tests::helpers;
-use crate::*;
+use crate::windows::constants::exceptions::WOW64_USER_CODE_SELECTOR;
 
 #[test]
 // this tests the emu.call32()
@@ -15,7 +17,7 @@ pub fn call32() {
     ];
     emu.set_verbose(3);
     emu.os = OperatingSystem::Linux; // otherwise I would need to set map files.
-    emu.load_code_bytes(&opcodes);
+    emu.load_code_bytes(&opcodes).unwrap();
     emu.regs_mut().rax = 0;
     let eax = emu.call32(emu.regs().rip, &[]).unwrap();
     assert_eq!(emu.regs().get_eax() as u32, eax);
@@ -29,7 +31,7 @@ fn instruction_limit_is_not_a_successful_host_return() {
     let mut emu = emu32();
     emu.os = OperatingSystem::Linux;
     emu.cfg.console_enabled = false;
-    emu.load_code_bytes(&[0x90, 0xc3]); // nop; ret
+    emu.load_code_bytes(&[0x90, 0xc3]).unwrap(); // nop; ret
     emu.cfg.max_instructions = Some(1);
     let entry = emu.regs().rip;
     let original_sp = emu.regs().rsp;
@@ -44,9 +46,6 @@ fn instruction_limit_is_not_a_successful_host_return() {
 
 #[test]
 fn windows_i386_returns_within_the_active_code_segment() {
-    use crate::maps::mem64::Permission;
-    use crate::windows::constants::exceptions::WOW64_USER_CODE_SELECTOR;
-
     let base = 0x10000;
     for (opcode, discard) in [(&[0xcb][..], 0), (&[0xca, 3, 0][..], 3)] {
         let mut emu = emu32();
@@ -73,8 +72,6 @@ fn windows_i386_returns_within_the_active_code_segment() {
 
 #[test]
 fn windows_i386_far_return_preserves_esp_on_a_partial_frame() {
-    use crate::maps::mem64::Permission;
-
     let mut emu = emu32();
     emu.running_script = true;
     let code = 0x10000;

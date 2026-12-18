@@ -12,8 +12,7 @@ use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
 use crate::threading::context::CrtThreadState;
-use crate::winapi::common::memory::read_array;
-use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::common::memory::{pointer_size, read_array, read_pointer, write_pointer};
 use crate::winapi::common::{
     buffers, crt_arguments, crt_callbacks, crt_environment, crt_signals, seh4,
 };
@@ -247,6 +246,14 @@ pub(crate) fn is_universal_library(library: &str) -> bool {
     library == "ucrtbase" || library == "ucrtbase.dll" || library.starts_with("api-ms-win-crt-")
 }
 
+pub(crate) fn is_universal_section(library: &str, map: &str) -> bool {
+    is_universal_library(library)
+        && matches!(
+            map.strip_prefix(library),
+            Some(".text" | ".rdata" | "fothk")
+        )
+}
+
 pub(crate) fn storage(emu: &mut Emu, name: &str, width: u64) -> Option<u64> {
     if let Some(map) = emu.maps.get_map_by_name(name) {
         return Some(map.get_base());
@@ -345,7 +352,10 @@ pub(crate) fn record_errno(emu: &mut Emu, runtime: Runtime, value: i32) -> bool 
 
 fn errno(emu: &mut Emu, runtime: Runtime) {
     let call = WinApi(Cdecl);
-    let address = errno_address(emu, runtime).unwrap_or(0);
+    let Some(address) = errno_address(emu, runtime) else {
+        emu.exception(ExceptionType::BadAddressDereferencing);
+        return;
+    };
     log_red!(emu, "{}!_errno => {address:#x}", runtime.library());
     call.set_return(emu, address);
 }
@@ -417,6 +427,13 @@ fn srand(emu: &mut Emu, runtime: Runtime) {
     let seed = api_try!(emu, call.arg_u32(emu, 0));
     runtime.state(emu).random_seed = Some(seed);
     log_red!(emu, "{}!srand seed={seed}", runtime.library());
+}
+
+fn arm64_fpreset(emu: &mut Emu, runtime: Runtime) {
+    log_red!(emu, "{}!_fpreset", runtime.library());
+    let regs = emu.regs_aarch64_mut();
+    regs.fpcr = 0;
+    regs.fpsr = 0;
 }
 
 fn controlfp_s(emu: &mut Emu, runtime: Runtime) {
@@ -529,7 +546,6 @@ pub(crate) fn dispatch_runtime(api: &str, emu: &mut Emu, runtime: Runtime) -> bo
         | "__stdio_common_vsprintf_s"
         | "__stdio_common_vsscanf"
         | "_sprintf_l"
-        | "setvbuf"
         | "_setmode"
         | "wcsftime"
         | "localtime"
@@ -538,6 +554,7 @@ pub(crate) fn dispatch_runtime(api: &str, emu: &mut Emu, runtime: Runtime) -> bo
             policy::unsupported_with_abi(emu, runtime.library(), api, emu.pc(), WinApi(Cdecl));
             return true;
         }
+        "_fpreset" if emu.cfg.is_aarch64() => arm64_fpreset,
         "_controlfp_s" => controlfp_s,
         "_errno" => errno,
         "_get_errno" => get_errno,

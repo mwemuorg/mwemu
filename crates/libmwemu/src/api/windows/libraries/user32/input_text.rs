@@ -1,9 +1,8 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
-use crate::winapi::common::{
-    memory::{read_array, read_guest_bytes},
-    strings,
-};
+use crate::winapi::common::memory::{read_array, read_guest_bytes};
+use crate::winapi::common::strings;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::ERROR_NOACCESS;
@@ -43,7 +42,7 @@ fn change_case(emu: &mut Emu, api: &str, wide: bool, upper: bool, counted: bool)
         policy::unsupported(emu, "user32", api, emu.pc());
         return;
     }
-    let result = if !counted && input <= u64::from(u16::MAX) {
+    let result = if !counted && input <= u16::MAX as u64 {
         let unit = if wide {
             input as u16
         } else {
@@ -155,6 +154,7 @@ fn keyboard_text(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
     call.set_return(emu, amount);
     call.cleanup_args(emu, 5 + usize::from(wide) + usize::from(extended));
 }
+
 pub fn CharLowerA(emu: &mut Emu) {
     change_case(emu, "CharLowerA", false, false, false);
 }

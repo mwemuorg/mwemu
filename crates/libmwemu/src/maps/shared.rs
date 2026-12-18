@@ -1,12 +1,15 @@
 //! Shared backing storage for mapped views. Private maps retain their Vec fast path.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use crate::maps::Maps;
 use crate::maps::budget::{BackingCharge, GuestMemoryLimitExceeded, MemoryBudget};
 use crate::maps::mem64::{Mem64, Permission};
 use crate::maps::writes::{BackingLocation, Journal, WriteData, WriteOrigin, WriteSource};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::rc::{Rc, Weak};
 
 #[derive(Default)]
 struct SharedWrites {

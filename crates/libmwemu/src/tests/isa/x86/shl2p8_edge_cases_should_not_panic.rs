@@ -1,4 +1,4 @@
-use crate::*;
+use crate::emu64;
 
 #[test]
 pub fn shl2p8_edge_cases_should_not_panic() {

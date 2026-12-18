@@ -1,8 +1,9 @@
 use crate::arch::Arch;
 use crate::config::Config;
+use crate::{emu32, emu64};
 
 #[test]
-fn test_config_default_values() {
+fn config_default_values() {
     let cfg = Config::new();
 
     // Test default values
@@ -11,7 +12,7 @@ fn test_config_default_values() {
 }
 
 #[test]
-fn test_config_64bit_mode() {
+fn config_64bit_mode() {
     let mut cfg = Config::new();
     cfg.arch = Arch::X86_64;
 
@@ -19,7 +20,7 @@ fn test_config_64bit_mode() {
 }
 
 #[test]
-fn test_config_32bit_mode() {
+fn config_32bit_mode() {
     let mut cfg = Config::new();
     cfg.arch = Arch::X86;
 
@@ -27,7 +28,7 @@ fn test_config_32bit_mode() {
 }
 
 #[test]
-fn test_config_verbose_levels() {
+fn config_verbose_levels() {
     let mut cfg = Config::new();
 
     // Test different verbose levels
@@ -45,7 +46,7 @@ fn test_config_verbose_levels() {
 }
 
 #[test]
-fn test_config_console_default() {
+fn config_console_default() {
     let cfg = Config::new();
 
     // Check default console state (whatever it is)
@@ -53,7 +54,7 @@ fn test_config_console_default() {
 }
 
 #[test]
-fn test_config_console_toggle() {
+fn config_console_toggle() {
     let mut cfg = Config::new();
 
     cfg.console_enabled = false;
@@ -64,7 +65,7 @@ fn test_config_console_toggle() {
 }
 
 #[test]
-fn test_config_threading_disabled_by_default() {
+fn config_threading_disabled_by_default() {
     let cfg = Config::new();
 
     assert!(
@@ -74,7 +75,7 @@ fn test_config_threading_disabled_by_default() {
 }
 
 #[test]
-fn test_config_threading_enable() {
+fn config_threading_enable() {
     let mut cfg = Config::new();
 
     cfg.enable_threading = true;
@@ -82,7 +83,7 @@ fn test_config_threading_enable() {
 }
 
 #[test]
-fn test_config_multiple_settings() {
+fn config_multiple_settings() {
     let mut cfg = Config::new();
 
     // Set multiple configuration options
@@ -99,21 +100,21 @@ fn test_config_multiple_settings() {
 }
 
 #[test]
-fn test_emu64_default_config() {
-    let emu = crate::emu64();
+fn emu64_default_config() {
+    let emu = emu64();
 
     assert!(emu.cfg.is_x64(), "emu64() should create 64-bit emulator");
 }
 
 #[test]
-fn test_emu32_default_config() {
-    let emu = crate::emu32();
+fn emu32_default_config() {
+    let emu = emu32();
 
     assert!(!emu.cfg.is_x64(), "emu32() should create 32-bit emulator");
 }
 
 #[test]
-fn test_config_independence() {
+fn config_independence() {
     let cfg1 = Config::new();
     let mut cfg2 = Config::new();
 
@@ -125,8 +126,8 @@ fn test_config_independence() {
 }
 
 #[test]
-fn test_set_config() {
-    let mut emu = crate::emu64();
+fn set_config() {
+    let mut emu = emu64();
 
     let mut custom_cfg = Config::new();
     custom_cfg.verbose = 3;
@@ -139,7 +140,7 @@ fn test_set_config() {
 }
 
 #[test]
-fn test_config_verbose_range() {
+fn config_verbose_range() {
     let mut cfg = Config::new();
 
     // Test edge cases

@@ -1,12 +1,20 @@
+use std::mem::offset_of;
+use std::time::Duration;
+
+use itertools::iproduct;
+
 use crate::api::windows::policy::ApiMode;
 use crate::emu64;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers;
+use crate::syscall::windows::syscall64;
+use crate::tests::helpers::{self, call_winapi_export, prepare_winapi};
 use crate::winapi::winapi64;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
+use crate::windows::constants::syscalls::WIN64_NTDELAYEXECUTION;
 use crate::windows::constants::system::{TIME_ZONE_ID_INVALID, TIME_ZONE_ID_UNKNOWN};
-use itertools::iproduct;
+use crate::windows::constants::time::SYSTEM_TIME_INCREMENT;
+use crate::windows::kuser_shared::{KsystemTime, KuserSharedData, init_kuser_shared_data};
 
 const PERFORMANCE_COUNTER_FREQUENCY: u64 = 10_000_000;
 const HUNDRED_NS_PER_MILLISECOND: i64 = 10_000;
@@ -27,7 +35,8 @@ fn query_performance_frequency_64() {
 
     let freq_addr = 0x100000u64;
     emu.maps
-        .create_map("freq", freq_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("freq", freq_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let ret = helpers::call_winapi64(
         &mut emu,
@@ -100,7 +109,8 @@ fn query_performance_frequency() {
 
     let out_addr = 0x100000u64;
     emu.maps
-        .create_map("qpf", out_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("qpf", out_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let ret = helpers::call_winapi64(
         &mut emu,
@@ -117,12 +127,6 @@ fn query_performance_frequency() {
 
 #[test]
 fn shared_clock_matches_winapi_across_a_counter_rollover() {
-    use std::mem::offset_of;
-
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
-    use crate::windows::constants::time::SYSTEM_TIME_INCREMENT;
-    use crate::windows::kuser_shared::{KsystemTime, KuserSharedData, init_kuser_shared_data};
-
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let base = init_kuser_shared_data(&mut emu).unwrap();
@@ -160,16 +164,13 @@ fn shared_clock_matches_winapi_across_a_counter_rollover() {
 
 #[test]
 fn nt_delay_execution() {
-    use crate::syscall::windows::syscall64;
-    use crate::windows::constants::syscalls::WIN64_NTDELAYEXECUTION;
-    use std::time::Duration;
-
     helpers::setup();
     let mut emu = emu64();
 
     let interval_addr = 0x100000u64;
     emu.maps
-        .create_map("delay", interval_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("delay", interval_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     let start_tick = emu.tick;
 

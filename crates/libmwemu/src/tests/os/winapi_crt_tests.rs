@@ -1,10 +1,13 @@
+use std::cell::Cell;
 use std::fs;
+use std::rc::Rc;
 
 use itertools::iproduct;
 
 use crate::ApiMode;
 use crate::emu::Emu;
-
+use crate::emu_aarch64;
+use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::threading::scheduler::ThreadScheduler;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
@@ -12,6 +15,10 @@ use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::ApiDisposition;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::crt::*;
+use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
+use crate::windows::constants::exceptions::{
+    EXCEPTION_CONTINUE_EXECUTION32, EXCEPTION_CONTINUE_SEARCH,
+};
 use crate::windows::peb::{peb32, peb64};
 
 const ERROR_MARKER: u64 = 0x1234;
@@ -21,6 +28,17 @@ struct MathCase {
     api: &'static str,
     arguments: &'static [f64],
     expected: f64,
+}
+
+#[test]
+fn arm64_fpreset_clears_control_and_status() {
+    let mut emu = emu_aarch64();
+    emu.regs_aarch64_mut().fpcr = u32::MAX as u64;
+    emu.regs_aarch64_mut().fpsr = u32::MAX as u64;
+    helpers::invoke_winapi_export(&mut emu, "ucrtbase.dll", "_fpreset");
+    assert!(!emu.api_stopped());
+    assert_eq!(emu.regs_aarch64().fpcr, 0);
+    assert_eq!(emu.regs_aarch64().fpsr, 0);
 }
 
 #[test]
@@ -1130,6 +1148,8 @@ fn standard_streams_share_descriptors_and_reopen_preserves_file_pointer() {
         let stdout = call_crt(&mut emu, library, "__acrt_iob_func", &[1]);
         assert_ne!(stdout, 0);
         assert_eq!(call_crt(&mut emu, library, "_fileno", &[stdout]), 1);
+        let unbuffered = [stdout, 0, _IONBF as u64, 0];
+        assert_eq!(call_crt(&mut emu, library, "setvbuf", &unbuffered), 0);
         assert_eq!(call_crt(&mut emu, library, "fflush", &[stdout]), 0);
         emu.maps.write_bytes(data, b"msg\xff\0");
         assert_ne!(call_crt(&mut emu, library, "fputs", &[data, stdout]), EOF);
@@ -1145,6 +1165,7 @@ fn standard_streams_share_descriptors_and_reopen_preserves_file_pointer() {
         assert_eq!(call_crt(&mut emu, library, "_fileno", &[stdout]), 1);
         assert_eq!(call_crt(&mut emu, library, "fputc", &[0x1ff, stdout]), 0xff);
         assert_eq!(call_crt(&mut emu, library, "fclose", &[stdout]), 0);
+        assert_eq!(call_crt(&mut emu, library, "setvbuf", &unbuffered), EOF);
         assert_eq!(fs::read(dir.join(filename)).unwrap(), [0xff]);
         assert_eq!(call_crt(&mut emu, library, "fputc", &[0, stdout]), EOF);
     }
@@ -1478,9 +1499,9 @@ fn command_line_pointers_agree_across_kernel_dlls_and_crt_accessors() {
         emu.cfg.arguments = "-v".into();
         if initialized {
             if is64 {
-                peb64::init_arguments(&mut emu);
+                peb64::init_arguments(&mut emu).unwrap();
             } else {
-                peb32::init_arguments(&mut emu);
+                peb32::init_arguments(&mut emu).unwrap();
             }
         }
         let expected = r#""C:\tést tool.exe" -v"#;
@@ -1538,7 +1559,6 @@ fn crt_integer_base_zero_and_token_state_use_guest_pointer_width() {
 
 #[test]
 fn crt_termination_runs_callbacks_in_reverse_order_and_keeps_the_runtimes_separate() {
-    use crate::maps::mem64::Permission;
     const CODE: u64 = 0x2800_0000;
     const COUNT: u32 = CODE as u32 + 0x100;
     for is64 in [false, true] {
@@ -1595,7 +1615,6 @@ fn crt_termination_runs_callbacks_in_reverse_order_and_keeps_the_runtimes_separa
 
 #[test]
 fn crt_locale_mode_uses_one_argument_and_float_controls_follow_policy() {
-    use crate::windows::constants::crt::{_DISABLE_PER_THREAD_LOCALE, _ENABLE_PER_THREAD_LOCALE};
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         for dll in ["msvcrt.dll", "ucrtbase.dll"] {
@@ -1715,8 +1734,6 @@ fn vcruntime_memory_exports_share_the_cdecl_handlers() {
 
 #[test]
 fn x86_crt_precision_changes_preserve_the_other_x87_control_bits() {
-    use crate::windows::constants::crt::{_MCW_PC, _PC_24, _PC_53, _PC_64};
-
     let (mut emu, _) = helpers::prepare_winapi(false);
     for dll in ["ucrtbase.dll", "msvcrt.dll"] {
         for (request, expected) in [(_PC_24, 0x0c7f), (_PC_53, 0x0e7f), (_PC_64, 0x0f7f)] {
@@ -1737,12 +1754,6 @@ fn x86_crt_precision_changes_preserve_the_other_x87_control_bits() {
 
 #[test]
 fn ucrt_access_violation_filter_observes_the_threads_signal_action() {
-    use crate::maps::mem64::Permission;
-    use crate::winapi::common::memory::{pointer_size, read_pointer};
-    use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
-    use crate::windows::constants::exceptions::{
-        EXCEPTION_CONTINUE_EXECUTION32, EXCEPTION_CONTINUE_SEARCH,
-    };
     const HANDLER: u64 = 0x0510_0000;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -1780,7 +1791,7 @@ fn ucrt_access_violation_filter_observes_the_threads_signal_action() {
         assert_eq!(reg(&mut emu, HANDLER), SIG_IGN);
         assert_eq!(reg(&mut emu, SIG_GET), HANDLER);
         let pointers = call_crt_route(&mut emu, "ucrtbase.dll", "__pxcptinfoptrs", &[], true);
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let calls = Rc::new(Cell::new(0));
         let observed = calls.clone();
         emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
             if pc == HANDLER {

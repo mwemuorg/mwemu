@@ -1,6 +1,6 @@
+use crate::emu64;
 #[cfg(feature = "asset-tests")]
 use crate::tests::helpers;
-use crate::*;
 
 #[cfg(feature = "asset-tests")]
 #[test]

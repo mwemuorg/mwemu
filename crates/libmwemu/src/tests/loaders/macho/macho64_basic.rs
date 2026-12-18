@@ -1,5 +1,8 @@
+use std::env;
+use std::fs;
+
+use crate::emu_aarch64;
 use crate::tests::helpers;
-use crate::*;
 
 /// Full Mach-O binary for: int main() { int a=2; int b=2; return a+b; }
 /// Compiled with: cc -arch arm64 -nostdlib -static -e _main -o test main.c
@@ -10,11 +13,11 @@ fn macho64_aarch64_load_and_execute() {
     helpers::setup();
 
     // Write the embedded binary to a temp file so load_code() can detect it
-    let tmp = std::env::temp_dir().join("mwemu_test_macho64_add.bin");
-    std::fs::write(&tmp, MACHO64_ADD).unwrap();
+    let tmp = env::temp_dir().join("mwemu_test_macho64_add.bin");
+    fs::write(&tmp, MACHO64_ADD).unwrap();
 
     let mut emu = emu_aarch64();
-    emu.load_code(tmp.to_str().unwrap());
+    emu.load_code(tmp.to_str().unwrap()).unwrap();
 
     // Verify architecture was detected
     assert!(emu.cfg.arch.is_aarch64());

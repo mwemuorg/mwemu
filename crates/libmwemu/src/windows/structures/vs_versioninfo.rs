@@ -1,5 +1,5 @@
+use super::layout;
 use super::vs_fixedfileinfo::VS_FIXEDFILEINFO;
-use crate::emu;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -23,18 +23,15 @@ impl Default for VS_VERSIONINFO {
 
 impl VS_VERSIONINFO {
     pub const KEY: &'static str = "VS_VERSION_INFO";
+
     pub fn new() -> Self {
-        let mut sz_key = [0u16; 16];
-        // "VS_VERSION_INFO\0" in UTF-16
-        let version_info = Self::KEY;
-        for (i, ch) in version_info.chars().enumerate() {
-            if i < 16 {
-                sz_key[i] = ch as u16;
-            }
+        let mut sz_key = [0; 16];
+        for (unit, ch) in sz_key.iter_mut().zip(Self::KEY.encode_utf16()) {
+            *unit = ch;
         }
 
         VS_VERSIONINFO {
-            w_length: 0,
+            w_length: Self::size() as u16,
             w_value_length: VS_FIXEDFILEINFO::size() as u16,
             w_type: 0,
             sz_key,
@@ -59,36 +56,20 @@ impl VS_VERSIONINFO {
         }
     }
 
-    pub fn size() -> usize {
-        6 + 32 + 2 + VS_FIXEDFILEINFO::size() + 2 + 2
+    pub const fn size() -> usize {
+        size_of::<Self>()
     }
+}
 
-    pub fn write(&self, emu: &mut emu::Emu, addr: u64) {
-        let mut offset = addr;
-
-        emu.maps.write_word(offset, self.w_length);
-        offset += 2;
-
-        emu.maps.write_word(offset, self.w_value_length);
-        offset += 2;
-
-        emu.maps.write_word(offset, self.w_type);
-        offset += 2;
-
-        for &word in &self.sz_key {
-            emu.maps.write_word(offset, word);
-            offset += 2;
-        }
-
-        emu.maps.write_word(offset, self.padding1);
-        offset += 2;
-
-        self.value.write(emu, offset);
-        offset += VS_FIXEDFILEINFO::size() as u64;
-
-        emu.maps.write_word(offset, self.padding2);
-        offset += 2;
-
-        emu.maps.write_word(offset, self.children);
+layout::fields! {
+    VS_VERSIONINFO {
+        w_length,
+        w_value_length,
+        w_type,
+        sz_key,
+        padding1,
+        value,
+        padding2,
+        children,
     }
 }

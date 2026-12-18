@@ -67,8 +67,8 @@ pub(crate) use messages::registered_message;
 pub use messages::{
     DefWindowProcA, DefWindowProcW, GetMessageA, GetMessageTime, GetMessageW,
     MsgWaitForMultipleObjects, MsgWaitForMultipleObjectsEx, PeekMessageA, PeekMessageW,
-    PostMessageA, PostMessageW, PostQuitMessage, RegisterWindowMessageA,
-    RegisterWindowMessageW, SendMessageA, SendMessageW, TranslateMessage, WaitMessage,
+    PostMessageA, PostMessageW, PostQuitMessage, RegisterWindowMessageA, RegisterWindowMessageW,
+    SendMessageA, SendMessageW, TranslateMessage, WaitMessage,
 };
 
 mod window_state;

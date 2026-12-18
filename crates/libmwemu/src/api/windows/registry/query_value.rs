@@ -1,9 +1,6 @@
-use super::data_out;
-use super::finish;
-use super::key_path;
-use super::read_name;
-use super::write_data;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::{data_out, finish, key_path, read_name, write_data};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu;
 use crate::winapi::policy::api_try;
 use crate::winapi::registry_store::{REG_SZ, join};
@@ -54,9 +51,11 @@ fn query_default(emu: &mut emu::Emu, api: &str, wide: bool) {
     })();
     finish(emu, 4, api, "", result.unwrap_or_else(|error| error));
 }
+
 pub fn RegQueryValueA(emu: &mut emu::Emu) {
     query_default(emu, "RegQueryValueA", false);
 }
+
 pub fn RegQueryValueW(emu: &mut emu::Emu) {
     query_default(emu, "RegQueryValueW", true);
 }

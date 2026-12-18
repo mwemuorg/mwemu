@@ -1,10 +1,10 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::objects::GraphicObject;
+use super::{Attribute, CLR_INVALID, attribute};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::system::HORZRES;
-
-use super::objects::GraphicObject;
-use super::{Attribute, CLR_INVALID, attribute};
 
 const DRIVERVERSION: u32 = 0;
 const TECHNOLOGY: u32 = 2;
@@ -38,18 +38,23 @@ const IDENTITY_TRANSFORM: [f32; 6] = [1., 0., 0., 1., 0., 0.];
 pub fn SetDCBrushColor(emu: &mut Emu) {
     attribute(emu, "SetDCBrushColor", Attribute::Brush, true);
 }
+
 pub fn SetDCPenColor(emu: &mut Emu) {
     attribute(emu, "SetDCPenColor", Attribute::Pen, true);
 }
+
 pub fn GetDCBrushColor(emu: &mut Emu) {
     attribute(emu, "GetDCBrushColor", Attribute::Brush, false);
 }
+
 pub fn GetDCPenColor(emu: &mut Emu) {
     attribute(emu, "GetDCPenColor", Attribute::Pen, false);
 }
+
 pub fn SetStretchBltMode(emu: &mut Emu) {
     attribute(emu, "SetStretchBltMode", Attribute::Stretch, true);
 }
+
 pub fn GetStretchBltMode(emu: &mut Emu) {
     attribute(emu, "GetStretchBltMode", Attribute::Stretch, false);
 }
@@ -225,6 +230,7 @@ fn clip_rect(emu: &mut Emu, api: &str, exclude: bool) {
 pub fn IntersectClipRect(emu: &mut Emu) {
     clip_rect(emu, "IntersectClipRect", false);
 }
+
 pub fn ExcludeClipRect(emu: &mut Emu) {
     clip_rect(emu, "ExcludeClipRect", true);
 }

@@ -24,9 +24,9 @@ Add guest state to the existing unstable layout and cover it with a round-trip t
 - [x] Refactor instruction/decode serialization so `ArchState::X86` and `ArchState::AArch64` can both be represented and restored.
 - [x] Make `SerializableEmu::from(&Emu)` stop using x86-only accessors on AArch64.
 - [x] Make `TryFrom<SerializableEmu> for Emu` restore AArch64 thread state and `arch_state` structurally.
-- [x] Investigate and fix the current stack overflow in `test_aarch64_native_serialization_fixture_roundtrip`.
+- [x] Investigate and fix the current stack overflow in `aarch64_native_serialization_fixture_roundtrip`.
 - [x] Replace the placeholder serialization smoke test with real native roundtrip coverage.
-- [x] Unignore `test_aarch64_native_serialization_fixture_roundtrip`.
+- [x] Unignore `aarch64_native_serialization_fixture_roundtrip`.
 
 ## Phase 2: AArch64 Minidump Import
 
@@ -36,7 +36,7 @@ Add guest state to the existing unstable layout and cover it with a round-trip t
 - [x] Preserve AArch64 `cfg.arch`, OS, memory maps, modules, and current thread state on import.
 - [x] Treat ARM64 PE modules as 64-bit when reconstructing imported module metadata.
 - [x] Add an ARM64 minidump import fixture test.
-- [x] Unignore `test_aarch64_minidump_fixture_roundtrip` once import/export are ready.
+- [x] Unignore `aarch64_minidump_fixture_roundtrip` once import/export are ready.
 
 ## Phase 3: AArch64 Minidump Export
 

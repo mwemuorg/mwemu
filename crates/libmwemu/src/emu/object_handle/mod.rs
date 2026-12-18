@@ -2,12 +2,17 @@ use crate::maps::mem64::Permission;
 use crate::winapi::common::completion::CompletionState;
 use crate::winapi::common::wait::WaitObject;
 use crate::winapi::libraries::gdi32::{DeviceContext, GraphicHandle};
+use crate::windows::constants::files::STD_INPUT_HANDLE;
+use crate::windows::constants::security::{
+    GENERIC_ALL, GENERIC_READ, KEY_QUERY_VALUE, MAXIMUM_ALLOWED,
+};
 pub(crate) use file_handle::FileHandle;
 pub(crate) use heap_handle::HeapHandle;
 pub(crate) use mapping_handle::MappingHandle;
+use std::collections::{BTreeMap, VecDeque};
+
 use serde::{Deserialize, Serialize};
 use slab::Slab;
-use std::collections::{BTreeMap, VecDeque};
 use toolhelp::ToolhelpSnapshot;
 
 pub mod file_handle;
@@ -340,9 +345,6 @@ impl HandleManagement {
     }
 
     pub(crate) fn registry_can_query(&self, handle: u64) -> bool {
-        use crate::windows::constants::security::{
-            GENERIC_ALL, GENERIC_READ, KEY_QUERY_VALUE, MAXIMUM_ALLOWED,
-        };
         self.registry_handle(handle).is_some_and(|key| {
             key.access.is_none_or(|mask| {
                 mask & (KEY_QUERY_VALUE | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
@@ -460,7 +462,6 @@ impl HandleManagement {
     }
 
     pub(crate) fn console_handle(&mut self, selector: u32, default_mode: u32) -> u64 {
-        use crate::windows::constants::files::STD_INPUT_HANDLE;
         let mut mode = default_mode;
         for (key, entry) in &self.handle_types {
             if let HandleType::Console(existing, flags) = entry {
@@ -485,7 +486,6 @@ impl HandleManagement {
     }
 
     pub(crate) fn set_console_mode(&mut self, selector: u32, mode: u32) {
-        use crate::windows::constants::files::STD_INPUT_HANDLE;
         for (_, entry) in &mut self.handle_types {
             if let HandleType::Console(existing, flags) = entry
                 && (*existing == STD_INPUT_HANDLE) == (selector == STD_INPUT_HANDLE)
@@ -613,12 +613,14 @@ impl HandleManagement {
         self.number_of_handle += 1;
         self.handle_types.insert(HandleType::DeviceContext(dc)) as u64
     }
+
     pub(crate) fn dc(&mut self, h: u64) -> Option<&mut DeviceContext> {
         match self.handle_types.get_mut(usize::try_from(h).ok()?)? {
             HandleType::DeviceContext(dc) => Some(dc),
             _ => None,
         }
     }
+
     pub(crate) fn release_dc(&mut self, h: u64, owner: Option<u64>) -> bool {
         if self.dc(h).is_none_or(|dc| dc.window != owner) {
             return false;
@@ -627,6 +629,7 @@ impl HandleManagement {
         self.number_of_handle -= 1;
         true
     }
+
     pub(crate) fn insert_ipc_handle(&mut self) -> u32 {
         self.number_of_handle += 1;
         self.handle_types.insert(HandleType::Ipc) as u32

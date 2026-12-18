@@ -14,7 +14,7 @@ use crate::err::MwemuError;
 use crate::winapi::winapi64;
 use crate::windows::constants::process::DLL_PROCESS_ATTACH;
 
-use super::format::{FormatLoader, LoadInput, apply_entry_point_override, set_maps_folder};
+use super::format::{FormatLoader, LoadInput, apply_entry_point_override, set_windows_maps_folder};
 
 /// Loader for a Windows PE32 (x86) process image or DLL.
 pub(crate) struct Pe32;
@@ -27,15 +27,15 @@ impl FormatLoader for Pe32 {
         );
         emu.cfg.arch = Arch::X86;
         emu.os = OperatingSystem::Windows;
-        set_maps_folder(emu, "windows", "x86", false);
+        set_windows_maps_folder(emu, "x86");
 
         let options = input.pe_options;
         emu.init_windows_environment(options.clear_registers, options.clear_flags)?;
         // Claim the image before the PEB, loader lists and command line choose addresses.
         let mapped = emu.map_pe32_image(input.path, true, 0)?;
-        emu.init_win32_process_maps();
+        emu.init_win32_process_maps()?;
         emu.check_guest_memory_limit()?;
-        let base = emu.bind_pe32_image(input.path, true, mapped).base as u32;
+        let base = emu.bind_pe32_image(input.path, true, mapped)?.base as u32;
         let image = emu
             .pe32
             .as_ref()
@@ -149,7 +149,7 @@ impl FormatLoader for Pe64X64 {
         );
         emu.cfg.arch = Arch::X86_64;
         emu.os = OperatingSystem::Windows;
-        set_maps_folder(emu, "windows", "x86_64", false);
+        set_windows_maps_folder(emu, "x86_64");
 
         let options = input.pe_options;
         emu.init_win32(options.clear_registers, options.clear_flags)?;
@@ -212,7 +212,7 @@ impl FormatLoader for Pe64Arm64 {
         emu.cfg.arch = Arch::Aarch64;
         emu.os = OperatingSystem::Windows;
         emu.maps.is_64bits = true;
-        set_maps_folder(emu, "windows", "aarch64", false);
+        set_windows_maps_folder(emu, "aarch64");
 
         emu.init_win32(false, false)?;
         let base = emu.load_pe64(input.path, true, 0)?.base;

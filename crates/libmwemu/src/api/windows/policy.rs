@@ -2,11 +2,13 @@ use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::abi::take_return_address;
 use crate::api::abi::windows::{
     ArgumentError,
     CallingConvention::{Stdcall, Thiscall},
     WindowsAbi,
     WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter},
+    call_guest,
 };
 use crate::api::windows::common::{nt_api, trace};
 use crate::api::windows::signatures;
@@ -122,6 +124,14 @@ impl Emu {
     }
 }
 
+/// PE map names concatenate the library and section. The fothk section has no leading dot.
+pub(crate) fn library_from_map(name: &str) -> &str {
+    if let Some((library, _)) = name.split_once('.') {
+        return library;
+    }
+    name.strip_suffix("fothk").unwrap_or(name)
+}
+
 pub(crate) fn begin_call(emu: &mut Emu, library: &str, name: &str, address: u64, route: ApiRoute) {
     let name = if name.is_empty() {
         emu.export_indexes
@@ -228,12 +238,7 @@ pub(crate) fn invoke_callback<const N: usize>(
 ) -> Option<u64> {
     let outer_entry = emu.api_policy.entry.take();
     let outer_return = emu.gateway_return;
-    let result = if emu.cfg.is_x64() {
-        emu.call64(callback, &args)
-    } else {
-        emu.call32(callback, &args.map(|arg| arg as u32))
-            .map(u64::from)
-    };
+    let result = call_guest(emu, callback, args);
     match result {
         Ok(value) => {
             emu.gateway_return = outer_return;
@@ -292,23 +297,7 @@ pub(crate) fn argument_fault(emu: &mut Emu, error: ArgumentError) {
 /// API interception consumes the return address before invoking old handlers.
 /// Validate it first and retain the original entry frame for controlled stops.
 pub(crate) fn consume_return(emu: &mut Emu) -> bool {
-    let return_address = if emu.cfg.arch.is_aarch64() {
-        Some((emu.regs_aarch64().x[30], emu.sp()))
-    } else if emu.cfg.arch.is_64bits() {
-        emu.maps
-            .read_qword(emu.sp())
-            .zip(emu.sp().checked_add(size_of::<u64>() as u64))
-    } else {
-        emu.maps.read_dword(emu.sp()).map(u64::from).zip(
-            emu.sp()
-                .checked_add(size_of::<u32>() as u64)
-                .filter(|sp| *sp <= u32::MAX as u64),
-        )
-    };
-    if let Some((address, sp)) = return_address {
-        emu.gateway_return = address;
-        emu.set_sp(sp);
-        emu.set_pc(address);
+    if take_return_address(emu) {
         true
     } else {
         let call = call_context(emu, "unknown", "unknown", 0);
@@ -1185,7 +1174,7 @@ impl Simulation {
             Self::KernelBoolean(value) => (u64::from(value), None),
             Self::Win32Failure => (FALSE, Some(ERROR_CALL_NOT_IMPLEMENTED)),
             Self::Win32Success => (TRUE, None),
-            Self::MessageUnavailable => (u64::from(u32::MAX), Some(ERROR_CALL_NOT_IMPLEMENTED)),
+            Self::MessageUnavailable => (u32::MAX as u64, Some(ERROR_CALL_NOT_IMPLEMENTED)),
             Self::HresultFailure => (E_NOTIMPL, None),
             Self::HresultSuccess => (S_OK, None),
             // Legacy best-effort return; output buffers and LastError stay unchanged.

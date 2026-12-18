@@ -17,12 +17,14 @@
 //! Nothing runs as a side effect of loading. `start` is invoked explicitly by
 //! [`Emu::run_module_init`], exactly as on the Linux side.
 
+use std::path::Path;
+
 use rs_header::elf::relocatable::RelSymbol;
 
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::err::MwemuError;
-use crate::kernel::KernelOs;
+use crate::kernel::{KernelOs, ModuleImage};
 use crate::loaders::macho::macho64::{Macho64, prot_to_permission};
 
 /// `kmod_info_t` field offsets on 64-bit (the struct is `#pragma pack(4)`):
@@ -138,7 +140,7 @@ impl Emu {
         let stop = self.maps.read_qword(kmod_addr + KMOD_STOP_OFFSET);
         let name = self.maps.read_string(kmod_addr + KMOD_NAME_OFFSET);
         let name = if name.is_empty() {
-            std::path::Path::new(filename)
+            Path::new(filename)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "kext".to_string())
@@ -155,7 +157,7 @@ impl Emu {
             stop.unwrap_or(0)
         );
 
-        let module = crate::kernel::ModuleImage {
+        let module = ModuleImage {
             name,
             base,
             size: image_end - base,

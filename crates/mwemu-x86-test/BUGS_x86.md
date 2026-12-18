@@ -1,19 +1,15 @@
 # x86 semantic bugs found by mwemu-x86-test
 
-Bugs in libmwemu instruction semantics surfaced by replaying hardware-oracle
-test vectors (x86Tester, generated on an Intel Core Ultra 7 265U) through the
-`mwemu-x86-test` harness and diffing the resulting CPU state against the silicon.
+Bugs in libmwemu instruction semantics surfaced by replaying hardware-oracle test vectors (x86Tester, generated on an Intel Core Ultra 7 265U) through the `mwemu-x86-test` harness and diffing the resulting CPU state against the silicon.
 
-Each was verified by hand against the oracle value and the documented x86
-semantics. Reproduce any of them with:
+Each was verified by hand against the oracle value and the documented x86 semantics. Reproduce any of them with:
 
 ```bash
 CORPUS=~/soft/remill-tester/testdata/x86tester-full/Intel_R_Core_TM_Ultra_7_265U_f6m181s0
 ./target/release/mwemu-x86-test $CORPUS/<mnemonic>.txt --stop-on-first-fail
 ```
 
-Regression tests for the main ones live in
-`crates/libmwemu/src/tests/isa/x64/x86tester_regressions.rs`.
+Regression tests for the main ones live in `crates/libmwemu/src/tests/isa/x64/x86tester_regressions.rs`.
 
 ## Fixed implementation bugs
 
@@ -38,15 +34,11 @@ All verified at 300 rows/mnemonic: 300 pass, 0 fail after the fix.
 
 ## Not bugs — undefined behavior
 
-`shld` / `shrd` were initially suspected, but their only divergences are the
-**undefined AF flag** and the result in the **count > operand-size region**
-(e.g. `shld ax, ax, 0x7F` → count masked to 31, which exceeds 16), both of which
-the architecture leaves undefined. No change needed.
+`shld` / `shrd` were initially suspected, but their only divergences are the **undefined AF flag** and the result in the **count > operand-size region** (e.g. `shld ax, ax, 0x7F` → count masked to 31, which exceeds 16), both of which the architecture leaves undefined. No change needed.
 
 ## Float NaN / special-value handling
 
-`addss` `subss` `mulps` `addps` `mulss` … diverged on the NaN/inf rows. Two
-causes, both fixed:
+`addss` `subss` `mulps` `addps` `mulss` … diverged on the NaN/inf rows. Two causes, both fixed:
 
 | # | Instruction | Bug | Fix | Status |
 |---|---|---|---|---|
@@ -55,25 +47,15 @@ causes, both fixed:
 | 12 | `pcmpgtw` | unsigned word compare | signed (i16) compare | ✅ FIXED |
 | 13 | `pcmpgtb` `pcmpgtw` (`mm` forms) | `assert!(size == 128)` aborted the process on the MMX encoding | 64-bit lane count for `mm` operands | ✅ FIXED |
 
-Still host-dependent: `rcp`/`rsqrt` (hardware approximation, not matchable),
-the FMA family and `cvt*`/`round*` NaN corners (not yet routed through `fp`).
+Still host-dependent: `rcp`/`rsqrt` (hardware approximation, not matchable), the FMA family and `cvt*`/`round*` NaN corners (not yet routed through `fp`).
 
 ## Not bugs — undefined-flag divergence
 
-Fail only on flags the architecture leaves **undefined**, silenced once the
-comparator masks per-instruction undefined flags via `iced-x86`'s
-`rflags_undefined()`: `imul`/`mul` (SF/ZF/AF/PF), `bsf`/`bsr` (all but ZF),
-`sar`/`shr`/`shl` (OF when count ≠ 1), `bzhi`/`blsmsk` (AF/PF),
-`rcr`/`rcl`/`rol`/`ror` (OF except count 1).
+Fail only on flags the architecture leaves **undefined**, silenced once the comparator masks per-instruction undefined flags via `iced-x86`'s `rflags_undefined()`: `imul`/`mul` (SF/ZF/AF/PF), `bsf`/`bsr` (all but ZF), `sar`/`shr`/`shl` (OF when count ≠ 1), `bzhi`/`blsmsk` (AF/PF), `rcr`/`rcl`/`rol`/`ror` (OF except count 1).
 
 ## Found by the Rosetta differential harness
 
-`scripts/rosetta-difftest/run.sh` (macOS on Apple Silicon) runs random
-instruction instances on the real CPU through Rosetta and in pymwemu, covering
-register and memory forms, string instructions and the REP state machine, which
-the single-instruction `step()` corpus above cannot exercise. Regression tests:
-`crates/libmwemu/src/tests/isa/x64/rosetta_regressions.rs`; #25-#27 were found by the
-hand-crafted shellcode tests (`tests/isa/x64/shellcode_*.rs`, `tests/isa/x86/shellcode_x86.rs`).
+`scripts/rosetta-difftest/run.sh` (macOS on Apple Silicon) runs random instruction instances on the real CPU through Rosetta and in pymwemu, covering register and memory forms, string instructions and the REP state machine, which the single-instruction `step()` corpus above cannot exercise. Regression tests: `crates/libmwemu/src/tests/isa/x64/rosetta_regressions.rs`; #25-#27 were found by the hand-crafted shellcode tests (`tests/isa/x64/shellcode_*.rs`, `tests/isa/x86/shellcode_x86.rs`).
 
 | # | Instruction | Bug | Fix | Status |
 |---|---|---|---|---|
@@ -92,6 +74,4 @@ hand-crafted shellcode tests (`tests/isa/x64/shellcode_*.rs`, `tests/isa/x86/she
 | 26 | `rep` string ops with `rcx = -1` | fast path overflowed `count * size` / end address: debug panic, out-of-bounds index in release | checked arithmetic, overflow falls back to the per-element path | ✅ FIXED |
 | 27 | `das` | not implemented (#UD) | implemented; `daa` masks AL and both set SF/ZF/PF | ✅ FIXED |
 
-Oracle caveats: Rosetta derives the `cmpxchg` flags from `dest - acc` (the
-silicon and libmwemu use `acc - dest`, see #5) and lacks ADX, so `cmpxchg`,
-`adcx` and `adox` always show up in its reports.
+Oracle caveats: Rosetta derives the `cmpxchg` flags from `dest - acc` (the silicon and libmwemu use `acc - dest`, see #5) and lacks ADX, so `cmpxchg`, `adcx` and `adox` always show up in its reports.

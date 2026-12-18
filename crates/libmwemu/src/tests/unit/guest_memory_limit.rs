@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::api::windows::common::sections;
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
@@ -242,7 +244,7 @@ fn section_creation_refuses_backing_before_publishing_a_handle() {
 
 #[test]
 fn loaders_surface_the_first_refusal_on_each_guest_format() {
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
     for (arch, file) in [
         (Arch::X86, "hello_win_x86.exe"),
         (Arch::X86_64, "hello_win_x64.exe"),

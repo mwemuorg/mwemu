@@ -33,8 +33,10 @@ use rs_header::elf::relocatable::{RelSection, RelSymbol};
 
 use crate::api::abi::set_integer_return;
 use crate::api::abi::unix::UnixApi;
-use crate::api::unix;
+pub(crate) use crate::api::api_handlers as kernel_handlers;
+use crate::api::unix::{self, MemoryAccess, MemoryError, memory};
 use crate::api::windows::policy::{self, ApiRoute};
+pub use crate::api::{Handler, HandlerRegistry};
 use crate::arch::OperatingSystem;
 use crate::arch::x86::regs::Regs64;
 use crate::emu::Emu;
@@ -43,38 +45,6 @@ use crate::kernel::guard::Finding;
 use crate::kernel::heap::{KernelHeap, Region};
 use crate::kernel::layout::{KernelLayout, STUB_SLOT};
 use crate::maps::mem64::Permission;
-
-pub type Handler = fn(&mut Emu, &str);
-
-pub struct HandlerRegistry {
-    pub names: &'static [&'static str],
-    resolve: fn(&str) -> Option<Handler>,
-}
-
-impl HandlerRegistry {
-    pub fn find(&self, name: &str) -> Option<Handler> {
-        (self.resolve)(name)
-    }
-}
-
-// Keep exact names and guarded partial models in the same declaration as lookup.
-macro_rules! kernel_handlers {
-    (
-        $($($name:literal)|+ => $handler:path,)*
-        $(guarded { $($predicate:path => $guarded:path,)* })?
-    ) => {
-        $crate::kernel::HandlerRegistry {
-            names: &[$($($name,)+)*],
-            resolve: |name| match name {
-                $($($name)|+ => Some($handler),)*
-                $($(name if $predicate(name) => Some($guarded),)*)?
-                _ => None,
-            },
-        }
-    };
-}
-
-pub(crate) use kernel_handlers;
 
 fn return_zero(emu: &mut Emu, _symbol: &str) {
     set_integer_return(emu, 0);
@@ -1242,7 +1212,7 @@ impl Emu {
     /// stored register (default 0); an OUT transfer stores `buf` back, keeping
     /// write-then-read-back coherent. `size` is clamped to 8 bytes (a register
     /// is 1/2/4/8 wide). Returns the byte count so the caller can pass it as the
-    /// success return of `usb_control_msg`.
+    /// success return of `usb_control_msg`. An inaccessible buffer transfers no bytes.
     pub fn kernel_usb_register_xfer(
         &mut self,
         addr: u64,
@@ -1250,25 +1220,41 @@ impl Emu {
         size: u64,
         dir_in: bool,
     ) -> u64 {
-        let n = size.min(8);
-        if buf == 0 || n == 0 {
-            return n;
+        self.try_kernel_usb_register_xfer(addr, buf, size, dir_in)
+            .unwrap_or(0)
+    }
+
+    fn try_kernel_usb_register_xfer(
+        &mut self,
+        addr: u64,
+        buf: u64,
+        size: u64,
+        dir_in: bool,
+    ) -> Result<u64, MemoryError> {
+        let n = size.min(size_of::<u64>() as u64);
+        if n == 0 {
+            return Ok(0);
         }
         if dir_in {
             let val = self.kernel_get_register(addr);
-            let bytes = val.to_le_bytes();
-            self.maps.write_bytes(buf, &bytes[..n as usize]);
-            log::debug!("usb reg read  [{:#06x}] -> {:#x} ({} B)", addr, val, n);
+            memory::write(self, buf, &val.to_le_bytes()[..n as usize])?;
+            log::debug!("usb reg read  [{addr:#06x}] -> {val:#x} ({n} B)");
         } else {
-            let mut bytes = [0u8; 8];
-            for (i, b) in bytes.iter_mut().enumerate().take(n as usize) {
-                *b = self.maps.read_byte(buf + i as u64).unwrap_or(0);
-            }
+            let source = self
+                .maps
+                .try_read_bytes(buf, n as usize)
+                .ok_or(MemoryError {
+                    address: buf,
+                    size: n,
+                    access: MemoryAccess::Read,
+                })?;
+            let mut bytes = [0; size_of::<u64>()];
+            bytes[..n as usize].copy_from_slice(&source);
             let val = u64::from_le_bytes(bytes);
             self.kernel_set_register(addr, val);
-            log::debug!("usb reg write [{:#06x}] <- {:#x} ({} B)", addr, val, n);
+            log::debug!("usb reg write [{addr:#06x}] <- {val:#x} ({n} B)");
         }
-        n
+        Ok(n)
     }
 
     /// Driver ops structs captured during `init` (see [`kernel_register_driver`]).

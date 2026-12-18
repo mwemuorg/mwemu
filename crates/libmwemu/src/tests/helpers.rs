@@ -1,6 +1,10 @@
+use std::error::Error;
 use std::io::Write as _;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Once, mpsc};
+use std::time::{Duration, Instant};
+use std::{env, fmt, thread};
 #[cfg(feature = "asset-tests")]
 use std::{fs::File, io::Read};
 
@@ -38,12 +42,12 @@ pub fn setup() {
 /// Errors raised when a test body exceeds its wall-clock budget.
 #[derive(Debug)]
 pub struct TimeoutError {
-    pub elapsed: std::time::Duration,
-    pub budget: std::time::Duration,
+    pub elapsed: Duration,
+    pub budget: Duration,
 }
 
-impl std::fmt::Display for TimeoutError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "test exceeded wall-clock budget: {:?} >= {:?}",
@@ -52,7 +56,7 @@ impl std::fmt::Display for TimeoutError {
     }
 }
 
-impl std::error::Error for TimeoutError {}
+impl Error for TimeoutError {}
 
 /// Run `body` on a worker thread, returning `Err(TimeoutError)` if it does not
 /// finish within `budget`. Cooperative only — the body is responsible for
@@ -65,35 +69,38 @@ impl std::error::Error for TimeoutError {}
 /// process exits shortly after cargo reports the test result. Panics inside
 /// `body` propagate normally so test failures still surface as cargo's
 /// `FAILED` output.
-pub fn run_with_timeout<F>(
-    budget: std::time::Duration,
-    body: F,
-) -> Result<(), Box<dyn std::error::Error>>
+pub fn run_with_timeout<F>(budget: Duration, body: F) -> Result<(), Box<dyn Error>>
 where
     F: FnOnce() + Send + 'static,
 {
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let _handle = std::thread::Builder::new()
+    let (tx, rx) = mpsc::channel::<()>();
+    let handle = thread::Builder::new()
         .name("test-body".into())
         .spawn(move || {
             body();
             let _ = tx.send(());
         })?;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     match rx.recv_timeout(budget) {
         Ok(()) => Ok(()),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Box::new(TimeoutError {
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(Box::new(TimeoutError {
             elapsed: started.elapsed(),
             budget,
         })),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Box::new(TimeoutError {
-            elapsed: started.elapsed(),
-            budget,
-        })),
+        Err(mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+            Ok(()) => Ok(()),
+            Err(payload) => resume_unwind(payload),
+        },
     }
 }
 
-pub const TEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+#[test]
+#[should_panic(expected = "test worker failed")]
+fn timeout_preserves_worker_panic() {
+    run_with_timeout(TEST_BUDGET, || panic!("test worker failed")).unwrap();
+}
+
+pub const TEST_BUDGET: Duration = Duration::from_secs(8);
 
 /// Workspace root. `CARGO_MANIFEST_DIR` is `.../crates/libmwemu`, so go up two
 /// levels: the canonical `test/` and `maps/` data live at the repo root (shared
@@ -107,7 +114,7 @@ pub(super) fn repo_root() -> PathBuf {
 /// `rel` is a filename inside the repo top-level `test/` directory (e.g. `exe64win_msgbox.bin`).
 /// Resolve relative fixture directories against the workspace, including MWEMU_TEST_DIR.
 pub fn test_data_path(rel: &str) -> String {
-    let dir = std::env::var_os("MWEMU_TEST_DIR")
+    let dir = env::var_os("MWEMU_TEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("test"));
     repo_root()
@@ -152,9 +159,7 @@ pub fn set_winver_maps(emu: &mut Emu, version: &str) {
     emu.set_maps_from_winver(version)
         .expect("prepare the requested Windows version");
     assert!(
-        std::path::Path::new(&emu.cfg.maps_folder)
-            .join("locale.nls")
-            .is_file(),
+        Path::new(&emu.cfg.maps_folder).join("locale.nls").is_file(),
         "missing locale.nls in {}; seed the matching Windows NLS tables",
         emu.cfg.maps_folder
     );
@@ -431,13 +436,18 @@ fn fixture_maps(folder: String) -> String {
 
 #[cfg(feature = "asset-tests")]
 pub fn system_dlls64() -> String {
-    let folder = std::env::var_os("MWEMU_TEST_SYSTEM32").map(PathBuf::from);
+    let folder = env::var_os("MWEMU_TEST_SYSTEM32").map(PathBuf::from);
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let folder = folder.or_else(|| {
-        std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32"))
-    });
+    let folder = folder
+        .or_else(|| env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32")));
     let folder = folder.unwrap_or_else(|| PathBuf::from(win64_maps_folder()));
     fixture_maps(folder.to_string_lossy().into_owned())
+}
+
+#[cfg(feature = "asset-tests")]
+pub fn fixture_maps_arm64() {
+    let directory = repo_root().join("maps/windows/aarch64");
+    require_asset(&directory.join("ntdll.dll"), "maps --arch arm64");
 }
 
 #[cfg(feature = "asset-tests")]

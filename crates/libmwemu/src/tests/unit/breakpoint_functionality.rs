@@ -1,10 +1,12 @@
+use std::fs;
+
 use crate::arch::{Arch, OperatingSystem};
 use crate::debug::breakpoint::Breakpoint;
 use crate::debug::script::Script;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::threading::context::ThreadContext;
-use std::fs;
+use crate::windows::structures::{ExceptionPointers, Structure};
 
 const ENTRY: u64 = 0x1000;
 
@@ -34,6 +36,40 @@ fn replacing_or_clearing_breakpoints_removes_all_previous_triggers() {
     assert_eq!(emu.exp, u64::MAX);
 }
 
+#[test]
+fn debugger_reads_both_exception_pointers_at_guest_width() {
+    fn check<P: Copy + Into<u64>>(arch: Arch, record: P, context: P)
+    where
+        ExceptionPointers<P>: Structure,
+    {
+        let mut emu = Emu::new(arch);
+        let width = size_of::<P>() as u64;
+        emu.maps
+            .create_map("pointers", ENTRY, 2 * width, Permission::READ_WRITE)
+            .unwrap();
+        for (addr, pointer) in [(ENTRY, record), (ENTRY + width, context)] {
+            assert!(
+                emu.maps
+                    .write_bytes(addr, &pointer.into().to_le_bytes()[..width as usize])
+            );
+        }
+        let pointers = ExceptionPointers::<P>::load(ENTRY, &emu.maps).unwrap();
+        assert_eq!(pointers.exception_record.into(), record.into());
+        assert_eq!(pointers.context_record.into(), context.into());
+        let last = ENTRY + width;
+        assert!(ExceptionPointers::<P>::load(last, &emu.maps).is_err());
+        let partial = format!(
+            "{:?}",
+            ExceptionPointers::<P>::load_partial(last, &emu.maps)
+        );
+        assert!(partial.contains(&format!("exception_record: {}", context.into())));
+        assert!(partial.contains("context_record: <unreadable>"));
+    }
+
+    check(Arch::X86, 0x10u32, 0x20);
+    check(Arch::X86_64, 0x1_0000_0010u64, 0x2_0000_0020);
+}
+
 fn guest(arch: Arch, code: &[u8]) -> Emu {
     let mut emu = Emu::new(arch);
     emu.set_os(OperatingSystem::Linux);
@@ -48,6 +84,58 @@ fn guest(arch: Arch, code: &[u8]) -> Emu {
     assert!(emu.maps.write_bytes(ENTRY, code));
     emu.set_pc(ENTRY);
     emu
+}
+
+#[test]
+fn script_call_reports_invalid_arguments_and_unwritable_stack() {
+    const STACK: u64 = 0x3000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("call.mwemu");
+    for arch in [Arch::X86, Arch::X86_64] {
+        for (args, writable_stack) in [("invalid 7", true), ("7", false)] {
+            let mut emu = guest(arch, &[0x90, 0xc3]); // nop; ret
+            emu.set_sp(STACK);
+            emu.running_script = false;
+            let permissions = if writable_stack {
+                Permission::READ_WRITE
+            } else {
+                Permission::READ
+            };
+            emu.maps
+                .create_map("stack", STACK - 0x1000, 0x1000, permissions)
+                .unwrap();
+            fs::write(
+                &path,
+                format!("; check the line number\ncall {:#x} {args}\n", ENTRY + 1),
+            )
+            .unwrap();
+            let mut script = Script::new();
+            script.load(path.to_str().unwrap()).unwrap();
+            let error = script.run(&mut emu).unwrap_err();
+            assert!(error.contains("line 2"), "{error}");
+            assert_eq!(emu.sp(), STACK);
+            assert_eq!(emu.pc(), ENTRY);
+            assert!(!emu.running_script);
+        }
+    }
+}
+
+#[test]
+fn script_call_reports_guest_execution_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid-target.mwemu");
+    fs::write(&path, "call 0x9000\n").unwrap();
+    let mut emu = guest(Arch::X86_64, &[0x90]);
+    emu.maps
+        .create_map("stack", 0x2000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
+    emu.set_sp(0x3000);
+    emu.running_script = false;
+    let mut script = Script::new();
+    script.load(path.to_str().unwrap()).unwrap();
+    let error = script.run(&mut emu).unwrap_err();
+    assert!(error.contains("line 1"), "{error}");
+    assert!(!emu.running_script);
 }
 
 #[test]

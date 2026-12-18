@@ -1,5 +1,5 @@
+use super::layout;
 use super::{list_entry::ListEntry, unicode_string::UnicodeString};
-use crate::maps::Maps;
 
 #[derive(Debug)]
 pub struct LdrDataTableEntry {
@@ -60,55 +60,22 @@ impl LdrDataTableEntry {
             time_date_stamp: 0,
         }
     }
+}
 
-    pub fn load(addr: u64, maps: &Maps) -> LdrDataTableEntry {
-        LdrDataTableEntry {
-            in_load_order_links: ListEntry::load(addr, maps),
-            in_memory_order_links: ListEntry::load(addr + Self::IN_MEMORY_ORDER_LINKS_OFFSET, maps),
-            in_initialization_order_links: ListEntry::load(
-                addr + Self::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
-                maps,
-            ),
-            dll_base: maps.read_dword(addr + Self::DLL_BASE_OFFSET).unwrap_or(0),
-            entry_point: maps
-                .read_dword(addr + Self::ENTRY_POINT_OFFSET)
-                .unwrap_or(0),
-            size_of_image: maps
-                .read_dword(addr + Self::SIZE_OF_IMAGE_OFFSET)
-                .unwrap_or(0),
-            full_dll_name: UnicodeString::load(addr + Self::FULL_DLL_NAME_OFFSET, maps),
-            base_dll_name: UnicodeString::load(addr + Self::BASE_DLL_NAME_OFFSET, maps),
-            flags: maps.read_dword(addr + Self::FLAGS_OFFSET).unwrap_or(0),
-            load_count: maps.read_word(addr + Self::LOAD_COUNT_OFFSET).unwrap_or(0),
-            tls_index: maps.read_word(addr + Self::TLS_INDEX_OFFSET).unwrap_or(0),
-            hash_links: ListEntry::load(addr + Self::HASH_LINKS_OFFSET, maps),
-            time_date_stamp: maps
-                .read_dword(addr + Self::TIME_DATE_STAMP_OFFSET)
-                .unwrap_or(0),
-        }
-    }
-
-    pub fn save(&self, addr: u64, maps: &mut Maps) {
-        self.in_load_order_links.save(addr, maps);
-        self.in_memory_order_links
-            .save(addr + Self::IN_MEMORY_ORDER_LINKS_OFFSET, maps);
-        self.in_initialization_order_links
-            .save(addr + Self::IN_INITIALIZATION_ORDER_LINKS_OFFSET, maps);
-        maps.write_dword(addr + Self::DLL_BASE_OFFSET, self.dll_base);
-        maps.write_dword(addr + Self::ENTRY_POINT_OFFSET, self.entry_point);
-        maps.write_dword(addr + Self::SIZE_OF_IMAGE_OFFSET, self.size_of_image);
-        self.full_dll_name
-            .save(addr + Self::FULL_DLL_NAME_OFFSET, maps);
-        self.base_dll_name
-            .save(addr + Self::BASE_DLL_NAME_OFFSET, maps);
-        maps.write_dword(addr + Self::FLAGS_OFFSET, self.flags);
-        maps.write_word(addr + Self::LOAD_COUNT_OFFSET, self.load_count);
-        maps.write_word(addr + Self::TLS_INDEX_OFFSET, self.tls_index);
-        self.hash_links.save(addr + Self::HASH_LINKS_OFFSET, maps);
-        maps.write_dword(addr + Self::TIME_DATE_STAMP_OFFSET, self.time_date_stamp);
-    }
-
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
+layout::fields! {
+    LdrDataTableEntry {
+        in_load_order_links: 0,
+        in_memory_order_links: Self::IN_MEMORY_ORDER_LINKS_OFFSET,
+        in_initialization_order_links: Self::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
+        dll_base: Self::DLL_BASE_OFFSET,
+        entry_point: Self::ENTRY_POINT_OFFSET,
+        size_of_image: Self::SIZE_OF_IMAGE_OFFSET,
+        full_dll_name: Self::FULL_DLL_NAME_OFFSET,
+        base_dll_name: Self::BASE_DLL_NAME_OFFSET,
+        flags: Self::FLAGS_OFFSET,
+        load_count: Self::LOAD_COUNT_OFFSET,
+        tls_index: Self::TLS_INDEX_OFFSET,
+        hash_links: Self::HASH_LINKS_OFFSET,
+        time_date_stamp: Self::TIME_DATE_STAMP_OFFSET,
     }
 }

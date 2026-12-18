@@ -11,7 +11,8 @@ fn elf64lin_static_helloworld() -> Result<(), MwemuError> {
     helpers::setup();
     let mut emu = emu64();
     emu.cfg.max_instructions = Some(INSTRUCTION_LIMIT);
-    emu.load_code(&sample!("elf64lin_static_helloworld.bin"));
+    emu.load_code(&sample!("elf64lin_static_helloworld.bin"))
+        .unwrap();
     assert_eq!(emu.run(Some(TLS_LOAD))?, TLS_LOAD);
     assert_eq!(emu.regs().rcx, THREAD_LIST_HEAD);
 

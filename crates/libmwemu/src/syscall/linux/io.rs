@@ -506,6 +506,10 @@ pub(super) fn fcntl(emu: &mut Emu, call: LinuxSyscall) {
         .linux_fds_mut()
         .fcntl(fd, command as u32, argument)
         .unwrap_or_else(|e| e);
-    log_red!(emu, "syscall fcntl(fd:{fd} cmd:{command}) ={}", result as i64);
+    log_red!(
+        emu,
+        "syscall fcntl(fd:{fd} cmd:{command}) ={}",
+        result as i64
+    );
     call.set_return(emu, result);
 }

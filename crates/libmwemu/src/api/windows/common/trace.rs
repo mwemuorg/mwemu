@@ -1,12 +1,10 @@
 //! Guest-call diagnostics belong at the ABI boundary, outside the memory operations.
+
 use std::fmt::Write;
 
-use crate::api::abi::windows::{
-    ArgumentError,
-    CallingConvention::{Stdcall, Thiscall},
-    WindowsAbi,
-    WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter},
-};
+use crate::api::abi::windows::CallingConvention::{Stdcall, Thiscall};
+use crate::api::abi::windows::WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter};
+use crate::api::abi::windows::{ArgumentError, WindowsAbi};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::environment_store::Encoding;

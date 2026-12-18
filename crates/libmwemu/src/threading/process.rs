@@ -66,6 +66,7 @@ struct ForkFrame {
     guard_heap: Option<KernelHeap>, // --memory-guard allocation ledger
     emulated_stdout: Vec<u8>,
     getopt_char_index: usize,
+    alarm_deadline: Option<Duration>,
     atfork: Vec<AtFork>,
 }
 
@@ -95,7 +96,8 @@ pub struct ProcessTable {
     pub pid: u64,
     pub ppid: u64,
     pub exit_status: Option<u64>, // wait status of the root process once it has ended
-    pub atfork: Vec<AtFork>,      // pthread_atfork handlers, in registration order
+    pub(crate) alarm_deadline: Option<Duration>,
+    pub atfork: Vec<AtFork>, // pthread_atfork handlers, in registration order
     next_pid: u64,
     frames: Vec<ForkFrame>,
     zombies: Vec<Zombie>,
@@ -116,6 +118,7 @@ impl ProcessTable {
             pid: INITIAL_PID,
             ppid: INITIAL_PPID,
             exit_status: None,
+            alarm_deadline: None,
             atfork: Vec::new(),
             next_pid: INITIAL_PID + 1,
             frames: Vec::new(),
@@ -230,6 +233,7 @@ impl Emu {
         self.current_thread_id = 0;
 
         self.processes.ppid = self.processes.pid;
+        self.processes.alarm_deadline = None;
         self.processes.pid = child_pid;
         Ok(child_pid)
     }
@@ -255,6 +259,7 @@ impl Emu {
             guard_heap: self.kernel.as_ref().map(|k| k.heap.clone()),
             emulated_stdout: self.emulated_stdout.clone(),
             getopt_char_index: self.getopt_char_index,
+            alarm_deadline: self.processes.alarm_deadline,
             atfork: self.processes.atfork.clone(),
         }
     }
@@ -335,6 +340,10 @@ impl Emu {
         }
         mem::swap(&mut self.emulated_stdout, &mut frame.emulated_stdout);
         mem::swap(&mut self.getopt_char_index, &mut frame.getopt_char_index);
+        mem::swap(
+            &mut self.processes.alarm_deadline,
+            &mut frame.alarm_deadline,
+        );
         mem::swap(&mut self.processes.atfork, &mut frame.atfork);
         self.reset_active_instruction_cache();
     }

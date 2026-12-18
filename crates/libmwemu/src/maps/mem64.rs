@@ -1,13 +1,15 @@
 mod protection;
 mod storage;
 
+use std::mem::take;
+use std::ops;
+
 use crate::emu::emu_context;
 use crate::maps::budget::{BackingCharge, MemoryBudget};
 use crate::maps::scalar::{LittleEndianScalar, ScalarTrace, read_le};
 use crate::maps::shared::{SharedStorage, SharedView};
 use crate::maps::writes::{BackingLocation, WriteData, WriteSource};
 use bytemuck::cast_slice;
-use md5;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -109,7 +111,7 @@ impl Permission {
 }
 
 // Implement bitwise operations for Permission
-impl std::ops::BitOr for Permission {
+impl ops::BitOr for Permission {
     type Output = Self;
 
     fn bitor(self, rhs: Self) -> Self {
@@ -117,7 +119,7 @@ impl std::ops::BitOr for Permission {
     }
 }
 
-impl std::ops::BitAnd for Permission {
+impl ops::BitAnd for Permission {
     type Output = Self;
 
     fn bitand(self, rhs: Self) -> Self {
@@ -125,7 +127,7 @@ impl std::ops::BitAnd for Permission {
     }
 }
 
-impl std::ops::BitXor for Permission {
+impl ops::BitXor for Permission {
     type Output = Self;
 
     fn bitxor(self, rhs: Self) -> Self {
@@ -133,7 +135,7 @@ impl std::ops::BitXor for Permission {
     }
 }
 
-impl std::ops::Not for Permission {
+impl ops::Not for Permission {
     type Output = Self;
 
     fn not(self) -> Self {
@@ -427,7 +429,7 @@ impl Mem64 {
     #[inline(always)]
     pub fn update_base(&mut self, base_addr: u64) {
         let previous = self.base_addr;
-        self.permission_overrides = std::mem::take(&mut self.permission_overrides)
+        self.permission_overrides = take(&mut self.permission_overrides)
             .into_iter()
             .map(|(addr, permission)| (base_addr + (addr - previous), permission))
             .collect();

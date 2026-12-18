@@ -1,6 +1,7 @@
 //! Hand-crafted shellcode tests: integer arithmetic, flags and width handling.
 
 use super::shellcode_helpers::run;
+
 const ADD64_OVERFLOW: &[u8] = &[
     0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0x7f, // movabs rax, 0x7fffffffffffffff

@@ -2,7 +2,7 @@ mod helpers;
 
 #[cfg(feature = "asset-tests")]
 macro_rules! sample {
-    ($name:expr) => {{ crate::tests::helpers::required_sample($name) }};
+    ($name:expr) => {{ $crate::tests::helpers::required_sample($name) }};
 }
 
 mod isa;

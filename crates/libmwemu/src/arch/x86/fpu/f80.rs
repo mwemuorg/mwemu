@@ -486,6 +486,10 @@ impl F80 {
         bcd
     }
 
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "This conversion helper requires valid decimal digits"
+    )]
     pub fn from_bcd_packed(&mut self, bcd: &[u8; 10]) {
         let mut value: u128 = 0;
 

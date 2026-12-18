@@ -3,8 +3,7 @@ use crate::api::dispatch_api;
 use crate::emu;
 use crate::winapi::common::critical_section::critical_section;
 use crate::winapi::common::threads;
-use crate::winapi::policy;
-use crate::winapi::policy::api_try;
+use crate::winapi::policy::{self, api_try};
 
 pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
     dispatch_api!(api, {

@@ -1,11 +1,13 @@
 use super::{
     BYTES_PER_SECTOR, FREE_CLUSTERS, SECTORS_PER_CLUSTER, TOTAL_CLUSTERS, absolute_guest_path,
-    file_names,
+    file, file_names,
 };
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
+use crate::windows::constants::files::SYSTEM_VOLUME_DEVICE;
 
 const ROOT: &str = "C:\\";
 const DRIVE_FIXED: u64 = 3;
@@ -192,7 +194,7 @@ fn information(emu: &mut Emu, api: &str) {
     });
     let result = (|| {
         if api.ends_with("GetVolumeInformationByHandleW") {
-            super::file(emu, root)?;
+            file(emu, root)?;
         } else if !root_or_current(emu, root, wide)?.eq_ignore_ascii_case(ROOT) {
             return Err(ERROR_PATH_NOT_FOUND);
         }
@@ -232,7 +234,6 @@ fn information(emu: &mut Emu, api: &str) {
 }
 
 fn dos_device(emu: &mut Emu, api: &str) {
-    use crate::windows::constants::files::SYSTEM_VOLUME_DEVICE;
     let call = WinApi(Stdcall);
     let input = api_try!(emu, call.arg(emu, 0));
     let out = api_try!(emu, call.arg(emu, 1));

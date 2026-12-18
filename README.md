@@ -1,4 +1,5 @@
-# MWEmu 
+# MWEmu
+
 [![CI](https://github.com/mwemuorg/mwemu/actions/workflows/ci.yaml/badge.svg)](https://github.com/mwemuorg/mwemu/actions/workflows/ci.yaml)
 [![mwemu crates.io](https://img.shields.io/crates/v/mwemu.svg)](https://crates.io/crates/mwemu)
 [![libmwemu crates.io](https://img.shields.io/crates/v/libmwemu.svg)](https://crates.io/crates/libmwemu)
@@ -8,216 +9,124 @@
 [![MSRV](https://img.shields.io/badge/rustc-1.95+-orange.svg)](https://blog.rust-lang.org/)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/mwemu-github-io)
 
-## Official documentation
+Written in Rust, MWEmu emulates a CPU and simulates a guest process. It lets analysts inspect malware, including PE files and raw shellcode, one instruction at a time. It supports 32-bit and 64-bit x86 and AArch64. Windows has the broadest coverage. Linux and macOS support includes ELF and Mach-O loaders, system calls and libc shims.
 
-[mwemu.github.io](https://mwemu.github.io)
-
-## What is this?
-
-It's a hardware emulator + OS process simulator implemented in Rust.
-
-This approach is very useful for malware analysis, including PE files and shellcode.
-
-Supports x86 32/64-bit and AArch64 architectures. The primary target OS is Windows (process emulation with PEB/TEB/LDR, WinAPI and syscall interception), with growing support for Linux and macOS (syscalls, ELF/Mach-O loaders, libc shims).
-
+[Official documentation](https://mwemu.github.io) · [Build instructions](docs/COMPILATION.md) · [CLI options](docs/ARGUMENTS.md) · [Testing](TEST.md) · [Contributing](CONTRIBUTING.md)
 
 ![MWEMU Logo](./docs/pics/mwemu_logo.png)
 
+## Using MWEmu
 
-## Four ways of using the software
+| Interface | Entry point |
+| --- | --- |
+| Command line | [mwemu](https://github.com/mwemuorg/mwemu) |
+| Rust | [libmwemu](https://crates.io/crates/libmwemu) |
+| C | [cmwemu](https://github.com/mwemuorg/mwemu/tree/main/crates/cmwemu) |
+| Python | [pymwemu](https://pypi.org/project/pymwemu/) |
 
-- mwemu commandline https://github.com/mwemuorg/mwemu
-- libmwemu crate https://crates.io/crates/libmwemu
-- cmwemu C binding https://github.com/mwemuorg/mwemu/tree/main/crates/cmwemu
-- pymwemu https://pypi.org/project/pymwemu/
+The project was originally called scemu. The name changed because “scemu” has a negative meaning in Italian.
 
-
-## note about scemu
-
-The project was renamed from scemu to mwemu.
-
-## Some Videos
-
-[r2con2025](https://www.youtube.com/watch?v=-TFL-_-nIqA) using radare2 from mwemu for doing static analisys and visualization inside an emulation moment.
-
-[some demos](https://www.youtube.com/@JesusOlmos-wm8ch/videos)
+The [r2con 2025 talk](https://www.youtube.com/watch?v=-TFL-_-nIqA) shows how to use radare2 for static analysis and visualization at a specific point in an emulation. [More demos](https://www.youtube.com/@JesusOlmos-wm8ch/videos) are available on YouTube.
 
 ## Features
 
-- 📦 rust safety, good for emulating malware. 
-	- emulator core and x86 decoder written in Rust.
-- ⚡ very fast emulation
-    - [benchmarks](BENCHMARK.md)
-    - ~13,000,000 instructions/second (20M in 1.53s on an Apple M4, native arm64 build)
-    - test yourself: `make test_speed` (builds release and emulates 20M instructions of enigma, reporting elapsed time)
-    
-- powered by iced-x86 rust disassembler awesome library.
-- command-line tool, Rust library, and C and Python bindings.
-- iteration detector.
-- memory and register tracking.
-- colorized.
-- stop at specific moment and explore the state or modify it.
-- 850+ CPU instructions implemented (x86/x64, growing AArch64).
-- syscall emulation on Windows and Linux.
-- kernel-mode driver emulation (`.sys` and `.ko`) with `--ioctl`, pool ledger, BYOVD detection.
-- memory allocator.
-- react with int3.
-- non debugged cpuid.
-- 32bits and 64bits shellcode emulation.
-- loaders for ELF (Linux) and Mach-O (macOS) binaries.
-- full emulation of known payloads:
-	- metasploit shellcodes.
-	- metasploit encoders.
-	- cobalt strike.
-	- shellgen.
-    - mars stealer pe32.
-    - bumblebee.
-- partial emulation with complex malware functions:
-    - guloader
-    - xloader
-    - danabot
+- emulator core and [iced-x86](https://github.com/icedland/iced) decoder written in Rust, with more than 850 CPU instructions implemented across x86, x64 and AArch64
+- about 13 million instructions per second in the [Enigma benchmark](BENCHMARK.md) on an Apple M4 with a native arm64 build (20 million instructions in 1.53 seconds). Run `make test_speed` to measure a release build on your host
+- loop detection, memory allocation, register and memory tracking, colorized traces and interactive inspection or modification of CPU state
+- `INT3` handling and a `CPUID` model for a guest running outside a debugger
+- 32-bit and 64-bit shellcode, Linux ELF and macOS Mach-O loading, and system call emulation on Windows and Linux
+- [kernel-mode driver emulation](docs/KERNEL.md) for `.sys` and `.ko` files, including `--ioctl`, pool allocation tracking and BYOVD detection
+- full emulation of known payloads from Metasploit (shellcode and encoders), Cobalt Strike, Shellgen, Mars Stealer (PE32) and Bumblebee
+- partial emulation of complex functions in GuLoader, XLoader and DanaBot
 
 ### Windows PE emulation
 
-- x86 (PE32) and x64 (PE32+) executables and DLLs, including base relocations and ASLR.
-- dynamic linking, IAT binding, delay-load imports and startup TLS callbacks.
-- process and thread structures (PEB, TEB) and loader module lists.
-- emulation of Windows APIs on x86 and x64.
-- vectored exception handlers, x86 SEH chains and x64 stack unwinding.
+- x86 (PE32) and x64 (PE32+) executables and DLLs, including base relocations and ASLR
+- dynamic linking, IAT binding, delay-load imports and startup TLS callbacks
+- process and thread structures (PEB, TEB) and loader module lists
+- emulation of Windows APIs on x86 and x64
+- vectored exception handlers, x86 SEH chains and x64 stack unwinding
 
-## pymwemu vs malware
+### Malware analysis with pymwemu
 
-- raccoon, strings decryption
-- vidar, strings decryption
-- xloader, total decrypt, keygen, build url encryption.
-- lokibot, api deobfuscation
-- mars unpacking and getting ioc
-- shikata decoding and getting ioc
-- danabot strings decryption
-- zloader strings decryption
-- bumblebee unpacking after emulating  25,515,274,634 instructions.
-- enigma loader api deobuscation and drop decryption
-- bugsleep unpack
-- gozi bss decrypt and dga predictor.
-
-
-## Capture an emulation moment
-
-During the emulation you can see the number of cpu instructions emulated, that's a unique ID for an emulation moment.
-
-With -c flag you stop the emulation in a specific moment and inspect what is going on with the console.
+| Task | Examples |
+| --- | --- |
+| String decryption | Raccoon, Vidar, DanaBot and ZLoader |
+| Decryption and key recovery | XLoader decryption, key generation and URL encryption |
+| API analysis | LokiBot API deobfuscation and Enigma loader API deobfuscation and drop decryption |
+| Indicator extraction | Mars unpacking and Shikata decoding |
+| Unpacking | BugSleep and Bumblebee (25,515,274,634 instructions in the Bumblebee run) |
+| Prediction | Gozi BSS decryption and domain generation algorithm (DGA) prediction |
 
 ## Usage
 
-Selected options are shown below. Run `mwemu --help` for the full list.
+The instruction counter identifies a point in a run. Use `-c` to stop at that count and inspect the guest in the console. Run `mwemu --help` for the full list of options.
 
-```
-MWEMU emulator for malware
-@sha0coder
+| Task | Selected options |
+| --- | --- |
+| Input | `-f, --filename FILE` loads an executable or shellcode. `-d, --dump FILE` loads a dump. `-6, --64bits` selects x86-64. Pass guest arguments with `-A, --args '"aa" "bb"'`. |
+| Execution | `-b, --base ADDRESS` sets the code base. `-a, --entry ADDRESS` overrides the starting point. `-e, --exit POSITION` sets a stop position. `-t, --test` enables test mode. |
+| Windows libraries | `-M, --maps PATH` selects the maps directory. `--iso ISO` extracts System32 DLLs from a Windows ISO such as `$HOME/Downloads/win11.iso`. `--winver-offline` restricts `--winver` to cached DLLs. |
+| API policy | `--api-mode` accepts `strict`, `simulate-fail` or `simulate-success`. `--banzai` skips unimplemented instructions and enables fallback x86 stack cleanup. It selects `simulate-success` unless an explicit mode takes precedence. `--strict-api` forces strict mode. |
+| Console | `-c, --console NUMBER` stops at an instruction count. `-C, --console_addr ADDRESS` stops at an address. `-h, --handle` opens the console on Ctrl+C. `--cmd COMMAND` runs a console command. |
+| Scripts | `-x, --script SCRIPT` runs an emulation script. See the [example scripts](examples/README.md). |
+| Output | `-L, --log FILE` writes a log. `-n, --nocolors` removes color codes. `-v, --verbose` adds messages, `-vv` adds assembly and `-vvv` shows REP iterations. `-V, --verbose_at RANGE` selects a starting position or range. `-l, --loops` shows loop iterations and can slow execution. |
+| Memory | `-m, --trace_memory` logs reads and writes. `-i, --inspect 'dword ptr [ebp + 0x24]'` monitors an operand. `-s, --string ADDRESS` monitors a string. `-p, --stack_trace` logs pushes and pops. |
+| Registers | `-r, --trace_registers` shows registers at each step. `-R, --trace_register REGISTERS` selects registers and their contents. `--flags` displays flags in hex. `-F, --fpu` traces FPU state. |
+| Initial state | Set `--stack_address`, `--mxcsr`, `--rflags`, `--rax`, `--rbx`, `--rcx`, `--rdx`, `--rsi`, `--rdi`, `--rbp`, `--rsp`, `--r8`, `--r9`, `--r10`, `--r11`, `--r12`, `--r13`, `--r14` or `--r15`. |
+| CSV tracing | `-T, --trace_filename FILE` writes an instruction trace. `-S, --trace_start HEX` selects the first instruction to include. |
+| Information | `--help` lists options. `--version` prints the version. |
 
-USAGE:
-    mwemu [FLAGS] [OPTIONS]
+## Command-line examples
 
-FLAGS:
-    -6, --64bits         enable 64bits architecture emulation
-        --banzai         enable instruction skipping and fallback x86 stack cleanup.
-                         Defaults to simulate-success unless an API mode is specified.
-        --flags          trace the flags hex value in every instruction.
-    -F, --fpu            trace the fpu states.
-    -h, --handle         handle Ctrl+C to spawn console
-        --help           Prints help information
-    -l, --loops          show loop iterations, it is slow.
-    -m, --trace_memory   trace all the memory accesses read and write.
-    -n, --nocolors       print without colors for redirecting to a file >out
-    -r, --trace_registers  print the register values in every step.
-    -p, --stack_trace    trace stack on push/pop
-    -t, --test           test mode
-        --version        Prints version information
-    -v, --verbose        -vv for view the assembly, -v only messages, without verbose only see the api calls and goes
-                         faster
-
-OPTIONS:
-        --api-mode <MODE>              select strict, simulate-fail, or simulate-success
-    -A, --args <ARGS>                  provide arguments to the EXE like: --args '"aa" "bb"'
-        --cmd <COMMAND>                launch a console command
-    -b, --base <ADDRESS>               set base address for code
-    -c, --console <NUMBER>             select in which moment will spawn the console to inspect.
-    -C, --console_addr <ADDRESS>       spawn console on first eip = address
-    -d, --dump <FILE>                  load from dump.
-    -a, --entry <ADDRESS>              entry point of the shellcode, by default starts from the beginning.
-    -e, --exit <POSITION>              exit position of the shellcode
-    -f, --filename <FILE>              set the shellcode binary file.
-    -i, --inspect <DIRECTION>          monitor memory like: -i 'dword ptr [ebp + 0x24]
-        --iso <ISO>                    extract genuine system32 DLLs from a Windows ISO and use them as the maps folder, e.g. --iso ~/Downloads/win11.iso
-    -L, --log <LOG_FILENAME>           log output to file
-    -M, --maps <PATH>                  select the memory maps folder
-        --mxcsr <MXCSR>                set mxcsr register
-        --r10 <R10>                    set r10 register
-        --r11 <R11>                    set r11 register
-        --r12 <R12>                    set r12 register
-        --r13 <R13>                    set r13 register
-        --r14 <R14>                    set r14 register
-        --r15 <R15>                    set r15 register
-        --r8 <R8>                      set r8 register
-        --r9 <R9>                      set r9 register
-        --rax <RAX>                    set rax register
-        --rbp <RBP>                    set rbp register
-        --rbx <RBX>                    set rbx register
-        --rcx <RCX>                    set rcx register
-        --rdi <RDI>                    set rdi register
-        --rdx <RDX>                    set rdx register
-    -R, --trace_register <REGISTERS>   trace a specific register in every step, value and content
-        --rflags <RFLAGS>              set rflags register
-        --rsi <RSI>                    set rsi register
-        --rsp <RSP>                    set rsp register
-    -x, --script <SCRIPT>              launch an emulation script, see scripts_examples folder
-        --stack_address <ADDRESS>      set stack address
-    -s, --string <ADDRESS>             monitor string on a specific address
-    -T, --trace_filename <FILE>        write an instruction trace in CSV format
-    -S, --trace_start <TRACE_START>    first instruction number to include in the CSV trace (hex)
-    -V, --verbose_at <NUMBER>          start displaying assembly at specific position (is like -vv enabled in specific
-                                       moment)
-```
-
-## Command line examples
-
-Use -6 for raw x86-64 shellcode, -vv for viewing ASM, and -c for spawning console at specific moment:
+Use `-6` for raw x86-64 shellcode, `-vv` for assembly output and `-c` to open the console at a specific instruction count.
 
 ```bash
 cargo run --release -- -f /tmp/shellcode.bin -6 -vv -c 19291
-cargo run --release -- -f /bin/ls -6 -A '"-l"' -v 
+cargo run --release -- -f /bin/ls -6 -A '"-l"' -v
 cargo run --release -- -f calc.exe -6 --winver win11
 cargo run --release -- -f calc.exe -6 --winver win11 --syscall-mode
 cargo run --release -- -f driver.sys
 ```
 
-## Testing
+## Testing and contributing
 
 Run `cargo test --locked` for the offline suite. [TEST.md](TEST.md) covers guest fixtures, host-dependent regressions and benchmarks.
 
-## Some use cases
+Install [prek](https://prek.j178.dev/) and run `prek install` in this checkout to enable pre-commit checks. Run `prek run --all-files` to check the entire workspace. [CONTRIBUTING.md](CONTRIBUTING.md) covers Rust style, guest data layouts and the checks that also run in CI.
 
-mwemu emulates a simple shellcode detecting the execve() interrupt.
-note that I renamed this tool from scemu to mwemu (in italian scemu is a bad word)
+## Console walkthroughs
+
+### Inspecting shellcode
+
+The first trace shows a Linux `execve` call. Older screenshots use the original project name, scemu.
+
 ![exploring basic shellcode](docs/pics/basic_shellcode1.png)
 
-We select the line to stop and inspect the memory.
+Stop at the instruction count shown in the trace and inspect memory.
+
 ![inspecting basic shellcode](docs/pics/basic_shellcode2.png)
 
-After emulating near 2 million instructions of GuLoader win32 in linux, faking cpuid's and other tricks in the way, arrives to a sigtrap to confuse debuggers. 
+After nearly two million instructions of a 32-bit Windows GuLoader sample on Linux, the trace reaches a `SIGTRAP` after several `CPUID` checks.
+
 ![exception handlers](docs/pics/guloader1.png)
 
-Example of memory dump on the api loader.
+The console can dump memory while the API loader runs.
+
 ![exception handlers](docs/pics/memdump.png)
 
-There are several maps by default, and can be created more with apis like LoadLibraryA or manually from the console.
+The emulator starts with several memory maps. Calls such as `LoadLibraryA` can add more, and the console can create them manually.
 
 ![exception handlers](docs/pics/maps.png)
 
-Emulating basic windows shellcode based on LdrLoadDLl() that prints a message:
+This Windows example calls `LdrLoadDll` and displays a message box.
+
 ![msgbox](docs/pics/msgbox.png)
 
-The console allow to view an edit the current state of the cpu:
+### Console commands
+
+Use `h` to list commands for inspecting and editing CPU state. See the [console guide](docs/CONSOLE.md) for details.
+
 ```
 --- console ---
 =>h
@@ -247,14 +156,14 @@ pop .................... pop dword from stack
 fpu .................... fpu view
 md5 .................... check the md5 of a memory map
 seh .................... view SEH
-veh .................... view vectored execption pointer
+veh .................... view vectored exception pointer
 m ...................... memory maps
 ma ..................... memory allocs
 mc ..................... memory create map
 mn ..................... memory name of an address
 ml ..................... memory load file content to map
-mr ..................... memory read, speficy ie: dword ptr [esi]
-mw ..................... memory read, speficy ie: dword ptr [esi]  and then: 1af
+mr ..................... memory read, specify e.g. dword ptr [esi]
+mw ..................... memory read, specify e.g. dword ptr [esi]  and then: 1af
 md ..................... memory dump
 mrd .................... memory read dwords
 mds .................... memory dump string
@@ -266,27 +175,37 @@ sb ..................... search bytes
 sba .................... search bytes in all the maps
 ssa .................... search string in all the maps
 ll ..................... linked list walk
-d ...................... dissasemble
+d ...................... disassemble
 dt ..................... dump structure
 enter .................. step into
 ```
 
-The cobalt strike api loader is the same that metasploit, emulating it:
+### API and encoder traces
+
+These Cobalt Strike and Metasploit samples share an API loader.
+
 ![api loader](docs/pics/metasploit_api_loader.png)
 
-Cobalt Strike API called:
+The Cobalt Strike trace shows the resolved API call.
+
 ![cobalt strike](docs/pics/cobalt_strike.png)
 
-Metasploit rshell API called:
+The Metasploit reverse shell trace shows its API calls.
+
 ![msf rshell](docs/pics/metasploit_rshell.png)
 
-Metasploit SGN encoder using few fpu to hide the polymorfism:
+This Metasploit SGN trace includes the encoder’s FPU instructions.
+
 ![msf encoded](docs/pics/msf_encoded.png)
 
-Metasploit shikata-ga-nai encoder that also starts with fpu:
+This Shikata Ga Nai example also starts with FPU instructions.
+
 ![msf encoded](docs/pics/shikata.png)
 
-Displaying PEB structure:
+### Windows structures
+
+Use `dt` to inspect the process environment block (PEB).
+
 ```
 =>dt
 structure=>peb
@@ -320,7 +239,8 @@ PEB {
 ...
 ```
 
-Displaying `PEB_LDR_DATA` structure:
+Follow `ldr` to `PEB_LDR_DATA`.
+
 ```
 =>dt
 structure=>PEB_LDR_DATA
@@ -349,7 +269,8 @@ PebLdrData {
 =>
 ```
 
-Displaying `LDR_DATA_TABLE_ENTRY` and first module name
+Inspect `LDR_DATA_TABLE_ENTRY` and the first module name.
+
 ```
 =>dt
 structure=>LDR_DATA_TABLE_ENTRY
@@ -393,9 +314,9 @@ LdrDataTableEntry {
 =>
 ```
 
+### Exception handling
 
-
-A malware is hiding something in an exception
+This trace shows a sample installing an exception handler.
 ```
 3307726 0x4f9673: push  ebp
 3307727 0x4f9674: push  edx
@@ -411,7 +332,8 @@ Reading SEH 0x0
 =>
 ```
 
-Let's inspect exception structures:
+Inspect the exception record with `dt`.
+
 ```
 --- console ---
 =>r esp
@@ -434,11 +356,8 @@ CppEhRecord {
 =>
 ```
 
-And here we have the error routine 0x4f96f4 and the filter 0x51068c
+The record points to the handler at `0x4f96f4` and the filter at `0x51068c`.
 
-## Star History
+## Star history
 
 [![Star History Chart](https://star-history.dera.page/svg?repos=mwemuorg/mwemu&type=date&legend=top-left)](https://star-history.dera.page/#mwemuorg/mwemu&type=date&legend=top-left)
-
-
-

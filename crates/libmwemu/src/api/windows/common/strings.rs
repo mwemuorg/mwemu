@@ -1,3 +1,6 @@
+use std::cmp;
+use std::iter::repeat_n;
+
 use crate::api::abi::windows::{
     CallingConvention::{Cdecl, Stdcall},
     WindowsAbi::WinApi,
@@ -644,9 +647,9 @@ pub(crate) fn compare(emu: &mut Emu, api: &str, wide: bool, ignore_case: bool) {
         right = right.to_lowercase();
     }
     let result = match left.cmp(&right) {
-        std::cmp::Ordering::Less => -1i32,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
+        cmp::Ordering::Less => -1i32,
+        cmp::Ordering::Equal => 0,
+        cmp::Ordering::Greater => 1,
     };
     log_red!(emu, "{} '{}' '{}' => {}", api, left, right, result);
     call.set_return(emu, result as u32 as u64);
@@ -751,11 +754,11 @@ pub(crate) fn wsprintf(emu: &mut Emu, api: &str, wide: bool) {
                 result.push('-');
                 field.remove(0);
             }
-            result.extend(std::iter::repeat_n(fill, padding));
+            result.extend(repeat_n(fill, padding));
         }
         result.push_str(&field);
         if left_justify {
-            result.extend(std::iter::repeat_n(' ', padding));
+            result.extend(repeat_n(' ', padding));
         }
         if result.len() > BUFFER_CHARACTERS as usize * size_of::<u16>() {
             break;

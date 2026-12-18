@@ -541,8 +541,7 @@ run_until_apicall() -> [addr, api_name]
 
 ### hooks 
 
-libmwemu provide multipe hooks, but not pymwemu.
-one opion is synchronous way:
+libmwemu provide multipe hooks, but not pymwemu. one opion is synchronous way:
 
 ```python
 def GetUserNameA():
@@ -574,15 +573,10 @@ while True:
         emu.handle_winapi(addr)
 ```
 
-### building pymwemu
+### Building pymwemu
 
+```sh
 python3 -m venv .env
-bash
 source .env/bin/activate
 maturin develop
-
-
-
-
-
-
+```

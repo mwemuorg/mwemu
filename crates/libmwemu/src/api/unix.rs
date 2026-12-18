@@ -1,12 +1,16 @@
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::abi::take_return_address;
 use crate::api::abi::unix::{ArgumentError, UnixApi};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::serialization::Serialization;
+
+pub(crate) const HOOK_STRIDE: u64 = size_of::<u32>() as u64;
 
 pub(crate) mod memory;
 
@@ -75,6 +79,8 @@ pub struct ApiState {
     // Keep the published V5 layout. NativeSnapshot stores memory faults separately.
     #[serde(skip)]
     pub memory_fault: Option<MemoryFault>,
+    #[serde(skip)]
+    pub(crate) restored_macho_symbols: HashMap<u64, String>,
     #[serde(skip)]
     entry: Option<ApiCall>,
 }
@@ -195,17 +201,7 @@ pub(crate) fn fault(emu: &mut Emu, error: impl Into<ApiError>) {
 }
 
 pub(crate) fn consume_return(emu: &mut Emu) -> bool {
-    let result = if emu.cfg.arch.is_aarch64() {
-        Some((emu.regs_aarch64().x[30], emu.sp()))
-    } else {
-        emu.maps
-            .read_qword(emu.sp())
-            .zip(emu.sp().checked_add(size_of::<u64>() as u64))
-    };
-    if let Some((address, sp)) = result {
-        emu.gateway_return = address;
-        emu.set_sp(sp);
-        emu.set_pc(address);
+    if take_return_address(emu) {
         true
     } else {
         stop(emu, ApiStopReason::InvalidReturnAddress);
@@ -228,12 +224,16 @@ macro_rules! api_try {
 
 pub(crate) use api_try;
 
+/// Keep the capture available to library callers after the root process exits.
+pub(crate) fn print_stdout(emu: &Emu) {
+    if !emu.processes.in_child() && !emu.emulated_stdout.is_empty() {
+        print!("{}", String::from_utf8_lossy(&emu.emulated_stdout));
+    }
+}
+
 pub(crate) fn errno_location(emu: &mut Emu, name: &str) {
     let call = UnixApi;
-    let address = errno_address(emu).unwrap_or_else(|| {
-        log::error!("{name}: cannot allocate thread-local errno");
-        0
-    });
+    let address = api_try!(emu, errno_address(emu));
     log::info!(
         "{}** {} Unix API {name} => {address:#x} {}",
         emu.colors.light_red,
@@ -243,21 +243,44 @@ pub(crate) fn errno_location(emu: &mut Emu, name: &str) {
     call.set_return(emu, address);
 }
 
-pub(crate) fn errno_address(emu: &mut Emu) -> Option<u64> {
+pub(crate) fn errno_address(emu: &mut Emu) -> Result<u64, MemoryError> {
     let name = format!("unix_errno_{:x}", emu.current_thread().id);
     if let Some(map) = emu.maps.get_map_by_name(&name) {
-        return Some(map.get_base());
+        return Ok(map.get_base());
     }
     let size = size_of::<i32>() as u64;
-    let base = emu.maps.alloc(size)?;
+    let failure = |address| MemoryError {
+        address,
+        size,
+        access: MemoryAccess::Write,
+    };
+    let base = emu.maps.alloc(size).ok_or_else(|| failure(0))?;
     emu.maps
         .create_map(&name, base, size, Permission::READ_WRITE)
-        .ok()?;
-    if !emu.maps.write_bytes(base, &0i32.to_le_bytes()) {
+        .map_err(|_| failure(base))?;
+    if let Err(error) = memory::write(emu, base, &0i32.to_le_bytes()) {
         emu.maps.dealloc(base);
-        return None;
+        return Err(error);
     }
-    Some(base)
+    Ok(base)
+}
+
+pub(crate) fn set_errno(emu: &mut Emu, error: u32) -> Result<(), MemoryError> {
+    let address = errno_address(emu)?;
+    memory::write(emu, address, &error.to_le_bytes())
+}
+
+/// libc translates a syscall error into per-thread errno and a -1 result.
+pub(crate) fn set_libc_result(emu: &mut Emu, result: Result<u64, u32>) {
+    let call = UnixApi;
+    let value = match result {
+        Ok(value) => value,
+        Err(errno) => {
+            api_try!(emu, set_errno(emu, errno));
+            u64::MAX
+        }
+    };
+    call.set_return(emu, value);
 }
 
 pub(crate) fn getpid(emu: &mut Emu) {
@@ -290,9 +313,7 @@ pub(crate) fn sysconf(emu: &mut Emu) {
         (true, LINUX_SC_NGROUPS_MAX) => 65536,
         (false, DARWIN_SC_NGROUPS_MAX) => 16,
         _ => {
-            if let Some(address) = errno_address(emu) {
-                api_try!(emu, memory::write(emu, address, &EINVAL.to_le_bytes()));
-            }
+            api_try!(emu, set_errno(emu, EINVAL));
             u64::MAX
         }
     };

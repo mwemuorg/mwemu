@@ -1,194 +1,103 @@
-use crate::config::Config;
+use std::cell::RefCell;
+use std::fs;
+use std::rc::Rc;
+
+use itertools::iproduct;
+
+use crate::arch::OperatingSystem;
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::maps::mem64::Permission;
-use crate::{tests::helpers, *};
-use std::cell::RefCell;
-use std::rc::Rc;
+use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::tests::helpers;
+use crate::threading::context::ThreadContext;
+use crate::{emu_aarch64, emu32, emu64};
 
 #[test]
-pub fn test_unified_step_and_run_methods() {
-    helpers::setup();
+fn step_and_run_share_the_instruction_pointer_across_threading_modes() {
+    const ENTRY: u64 = 0x1000;
+    const NOP: u8 = 0x90;
 
-    // Test 1: Single-threaded mode (default)
-    let mut emu = emu64();
-    assert!(
-        !emu.is_threading_enabled(),
-        "Threading should be disabled by default"
-    );
+    for mut emu in [emu32(), emu64()] {
+        emu.maps
+            .create_map("code", ENTRY, PAGE_SIZE, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+        assert!(emu.maps.write_bytes(ENTRY, &[NOP; 3]));
+        emu.set_pc(ENTRY);
+        assert!(!emu.is_threading_enabled());
+        assert!(emu.step());
+        assert_eq!(emu.pc(), ENTRY + 1);
 
-    // Load some simple code - NOP instructions
-    let code = vec![0x90, 0x90, 0x90]; // 3 NOP instructions
-    emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps.write_bytes(0x1000, &code);
-    emu.regs_mut().rip = 0x1000;
+        emu.enable_threading(true);
+        assert!(emu.is_threading_enabled());
+        assert!(emu.step());
+        assert_eq!(emu.pc(), ENTRY + 2);
 
-    // Test step() in single-threaded mode
-    let result = emu.step();
-    assert!(result, "Step should succeed in single-threaded mode");
-    assert_eq!(emu.regs().rip, 0x1001, "RIP should advance after NOP");
-
-    // Test 2: Enable threading and verify it's set
-    emu.enable_threading(true);
-    assert!(emu.is_threading_enabled(), "Threading should be enabled");
-
-    // Step again with threading enabled (but still only 1 thread)
-    let result = emu.step();
-    assert!(result, "Step should succeed with threading enabled");
-    assert_eq!(
-        emu.regs().rip,
-        0x1002,
-        "RIP should advance after second NOP"
-    );
-
-    // Test 3: Verify run() method works
-    let mut emu2 = emu32();
-    emu2.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    let code32 = vec![0x90, 0x90, 0xC3]; // 2 NOPs and RET
-    emu2.maps.write_bytes(0x1000, &code32);
-    emu2.regs_mut().set_eip(0x1000);
-
-    // Create a minimal stack for the RET instruction
-    emu2.maps
-        .create_map("stack", 0x2000, 0x1000, Permission::READ_WRITE);
-    emu2.regs_mut().set_esp(0x2500);
-    emu2.maps.write_dword(0x2500, 0x3000); // Return address
-
-    // Run until RET
-    let result = emu2.run(Some(0x1002));
-    assert!(result.is_ok(), "Run should succeed");
-
-    // Test 4: Verify threading can be toggled
-    let mut cfg = Config::new();
-    cfg.enable_threading = false;
-    assert!(!cfg.enable_threading);
-    cfg.enable_threading = true;
-    assert!(cfg.enable_threading);
+        emu.enable_threading(false);
+        assert_eq!(emu.run(Some(ENTRY + 3)).unwrap(), ENTRY + 3);
+    }
 }
 
 #[test]
-pub fn test_run_until_ret_32_ret_imm_updates_ip_and_stack() {
-    helpers::setup();
+fn ret_imm_pops_the_return_address_and_skips_argument_bytes() {
+    const CODE: u64 = 0x1000;
+    const STACK: u64 = 0x2000;
+    const TARGET: u64 = 0x3000;
+    const RET_IMM16: u8 = 0xc2;
 
-    let mut emu = emu32();
-    emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps
-        .create_map("stack", 0x2000, 0x1000, Permission::READ_WRITE);
-    emu.maps
-        .create_map("target", 0x3000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps
-        .write_bytes(0x1000, &[0xc2, 0x0c, 0x00, 0xb8, 0xef, 0xbe, 0xad, 0xde]);
-    emu.maps.write_bytes(0x3000, &[0x90]);
-    emu.regs_mut().set_eip(0x1000);
-    emu.regs_mut().set_esp(0x2500);
-    emu.maps.write_dword(0x2500, 0x3000);
-    emu.maps.write_dword(0x2504, 0x1111_1111);
-    emu.maps.write_dword(0x2508, 0x2222_2222);
-    emu.maps.write_dword(0x250c, 0x3333_3333);
+    for (is64, threaded, single_step) in iproduct!([false, true], [false, true], [false, true]) {
+        let (mut emu, word, argument_bytes) = if is64 {
+            (emu64(), 8, 16u8)
+        } else {
+            (emu32(), 4, 12u8)
+        };
+        for (name, base, permission) in [
+            ("code", CODE, Permission::READ_WRITE_EXECUTE),
+            ("stack", STACK, Permission::READ_WRITE),
+            ("target", TARGET, Permission::READ_WRITE_EXECUTE),
+        ] {
+            emu.maps
+                .create_map(name, base, PAGE_SIZE, permission)
+                .unwrap();
+        }
+        assert!(emu.maps.write_bytes(CODE, &[RET_IMM16, argument_bytes, 0]));
+        assert!(emu.maps.write_byte(TARGET, 0x90));
 
-    let result = emu.run_until_ret();
-
-    assert_eq!(result.unwrap(), 0x3000);
-    assert_eq!(emu.regs().get_eip(), 0x3000);
-    assert_eq!(emu.regs().get_esp(), 0x2510);
-    assert_ne!(emu.regs().get_eax(), 0xdead_beef);
-    assert!(!emu.run_until_ret);
+        if threaded {
+            let mut suspended = ThreadContext::new(0x1001, emu.cfg.arch);
+            suspended.suspended = true;
+            emu.threads.push(suspended);
+            emu.enable_threading(true);
+        }
+        emu.set_pc(CODE);
+        emu.set_sp(STACK);
+        if is64 {
+            assert!(emu.maps.write_qword(STACK, TARGET));
+        } else {
+            assert!(emu.maps.write_dword(STACK, TARGET as u32));
+        }
+        if single_step {
+            assert!(emu.step());
+            assert!(!emu.force_reload);
+        } else {
+            assert_eq!(emu.run_until_ret().unwrap(), TARGET);
+            assert!(!emu.run_until_ret);
+        }
+        assert_eq!(emu.pc(), TARGET);
+        assert_eq!(emu.sp(), STACK + word + argument_bytes as u64);
+    }
 }
 
 #[test]
-pub fn test_run_until_ret_64_ret_imm_updates_ip_and_stack() {
-    helpers::setup();
-
-    let mut emu = emu64();
-    emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps
-        .create_map("stack", 0x4000, 0x1000, Permission::READ_WRITE);
-    emu.maps
-        .create_map("target", 0x6000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps
-        .write_bytes(0x1000, &[0xc2, 0x10, 0x00, 0xb8, 0xef, 0xbe, 0xad, 0xde]);
-    emu.maps.write_bytes(0x6000, &[0x90]);
-    emu.regs_mut().rip = 0x1000;
-    emu.regs_mut().rsp = 0x4500;
-    emu.maps.write_qword(0x4500, 0x6000);
-    emu.maps.write_qword(0x4508, 0x1111_1111_1111_1111);
-    emu.maps.write_qword(0x4510, 0x2222_2222_2222_2222);
-
-    let result = emu.run_until_ret();
-
-    assert_eq!(result.unwrap(), 0x6000);
-    assert_eq!(emu.regs().rip, 0x6000);
-    assert_eq!(emu.regs().rsp, 0x4518);
-    assert_ne!(emu.regs().rax, 0xdead_beef);
-    assert!(!emu.run_until_ret);
-}
-
-#[test]
-pub fn test_run_until_ret_multithreaded_ret_imm_updates_ip_and_stack() {
-    helpers::setup();
-
-    let mut emu = emu32();
-    emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps
-        .create_map("stack", 0x2000, 0x1000, Permission::READ_WRITE);
-    emu.maps
-        .create_map("target", 0x3000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps.write_bytes(0x1000, &[0xc2, 0x0c, 0x00]);
-    emu.maps.write_bytes(0x3000, &[0x90]);
-    emu.regs_mut().set_eip(0x1000);
-    emu.regs_mut().set_esp(0x2500);
-    emu.maps.write_dword(0x2500, 0x3000);
-
-    let mut second_thread = crate::threading::context::ThreadContext::new(0x1001, emu.cfg.arch);
-    second_thread.suspended = true;
-    emu.threads.push(second_thread);
-    emu.enable_threading(true);
-
-    let result = emu.run_until_ret();
-
-    assert_eq!(result.unwrap(), 0x3000);
-    assert_eq!(emu.regs().get_eip(), 0x3000);
-    assert_eq!(emu.regs().get_esp(), 0x2510);
-    assert!(!emu.run_until_ret);
-}
-
-#[test]
-pub fn test_step_32_ret_imm_updates_ip_and_stack() {
-    helpers::setup();
-
-    let mut emu = emu32();
-    emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps
-        .create_map("stack", 0x2000, 0x1000, Permission::READ_WRITE);
-    emu.maps
-        .create_map("target", 0x3000, 0x1000, Permission::READ_WRITE_EXECUTE);
-    emu.maps.write_bytes(0x1000, &[0xc2, 0x0c, 0x00]);
-    emu.maps.write_bytes(0x3000, &[0x90]);
-    emu.regs_mut().set_eip(0x1000);
-    emu.regs_mut().set_esp(0x2500);
-    emu.maps.write_dword(0x2500, 0x3000);
-
-    assert!(emu.step());
-    assert_eq!(emu.regs().get_eip(), 0x3000);
-    assert_eq!(emu.regs().get_esp(), 0x2510);
-    assert!(!emu.force_reload);
-}
-
-#[test]
-pub fn test_run_no_observer_leaves_last_decoded_empty() {
+fn run_no_observer_leaves_last_decoded_empty() {
     helpers::setup();
 
     let mut emu = emu64();
     let code_base = 0x1000;
     let code = vec![0x90, 0x90, 0x90];
     emu.maps
-        .create_map("code", code_base, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", code_base, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(code_base, &code);
     emu.regs_mut().rip = code_base;
     emu.cfg.verbose = 0;
@@ -204,14 +113,15 @@ pub fn test_run_no_observer_leaves_last_decoded_empty() {
 }
 
 #[test]
-pub fn test_run_hooks_receive_fresh_decoded_instruction() {
+fn run_hooks_receive_fresh_decoded_instruction() {
     helpers::setup();
 
     let mut emu = emu64();
     let code_base = 0x2000;
     let code = vec![0x90, 0x90, 0x90];
     emu.maps
-        .create_map("code", code_base, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", code_base, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(code_base, &code);
     emu.regs_mut().rip = code_base;
     emu.cfg.verbose = 0;
@@ -249,26 +159,23 @@ pub fn test_run_hooks_receive_fresh_decoded_instruction() {
 }
 
 #[test]
-pub fn test_run_trace_file_preserves_disassembly() {
+fn run_trace_file_preserves_disassembly() {
     helpers::setup();
 
     let mut emu = emu64();
     let code_base = 0x3000;
     let code = vec![0x90, 0x90];
     emu.maps
-        .create_map("code", code_base, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", code_base, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(code_base, &code);
     emu.regs_mut().rip = code_base;
     emu.cfg.verbose = 0;
     emu.cfg.trace_regs = true;
     emu.cfg.trace_start = 0;
 
-    let trace_path = std::env::temp_dir().join(format!(
-        "libmwemu-lazy-decoded-trace-{}-{}.csv",
-        std::process::id(),
-        code_base
-    ));
-    let _ = std::fs::remove_file(&trace_path);
+    let directory = tempfile::tempdir().unwrap();
+    let trace_path = directory.path().join("instructions.csv");
     emu.cfg.trace_filename = Some(trace_path.to_string_lossy().into_owned());
     emu.open_trace_file();
 
@@ -276,8 +183,7 @@ pub fn test_run_trace_file_preserves_disassembly() {
     drop(emu);
 
     assert!(result.is_ok(), "Run should succeed with trace file enabled");
-    let trace = std::fs::read_to_string(&trace_path).expect("trace file should be readable");
-    let _ = std::fs::remove_file(&trace_path);
+    let trace = fs::read_to_string(&trace_path).expect("trace file should be readable");
     let rows: Vec<&str> = trace.lines().collect();
     assert!(
         rows.len() > 1,
@@ -295,23 +201,15 @@ pub fn test_run_trace_file_preserves_disassembly() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// ISA-specific API tests
-// ---------------------------------------------------------------------------
-//
-// The following tests exercise the new `step_x86` / `step_aarch64` /
-// `run_x86` / `run_aarch64` public APIs and the mis-architecture guard
-// contract. They also confirm that the threaded scheduler dispatches
-// through the new ISA-specific paths.
-
 #[test]
-pub fn test_step_x86_advances_rip() {
+fn step_x86_advances_rip() {
     helpers::setup();
 
     let mut emu = emu64();
     let code = vec![0x90, 0x90, 0x90]; // 3 NOP instructions
     emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(0x1000, &code);
     emu.regs_mut().rip = 0x1000;
 
@@ -324,13 +222,14 @@ pub fn test_step_x86_advances_rip() {
 }
 
 #[test]
-pub fn test_run_x86_executes_until_end_addr() {
+fn run_x86_executes_until_end_addr() {
     helpers::setup();
 
     let mut emu = emu64();
     let code = vec![0x90, 0x90, 0x90, 0x90];
     emu.maps
-        .create_map("code", 0x2000, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", 0x2000, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(0x2000, &code);
     emu.regs_mut().rip = 0x2000;
 
@@ -340,7 +239,7 @@ pub fn test_run_x86_executes_until_end_addr() {
 }
 
 #[test]
-pub fn test_step_aarch64_advances_pc() {
+fn step_aarch64_advances_pc() {
     helpers::setup();
 
     // mov x0, #1; mov x1, #1; add x2, x0, x1
@@ -349,7 +248,7 @@ pub fn test_step_aarch64_advances_pc() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     let base = emu.regs_aarch64().pc;
     assert!(emu.step_aarch64());
@@ -366,7 +265,7 @@ pub fn test_step_aarch64_advances_pc() {
 }
 
 #[test]
-pub fn test_run_aarch64_executes_until_end_addr() {
+fn run_aarch64_executes_until_end_addr() {
     helpers::setup();
 
     let code: [u8; 16] = [
@@ -377,7 +276,7 @@ pub fn test_run_aarch64_executes_until_end_addr() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     let base = emu.regs_aarch64().pc;
 
     let result = emu.run_aarch64(Some(base + 12));
@@ -390,7 +289,7 @@ pub fn test_run_aarch64_executes_until_end_addr() {
 #[should_panic(
     expected = "step_x86 called on non-x86 emulator (arch=Aarch64); use the AArch64 API instead"
 )]
-pub fn test_step_x86_panics_on_aarch64() {
+fn step_x86_panics_on_aarch64() {
     helpers::setup();
 
     let mut emu = emu_aarch64();
@@ -401,7 +300,7 @@ pub fn test_step_x86_panics_on_aarch64() {
 #[should_panic(
     expected = "run_x86 called on non-x86 emulator (arch=Aarch64); use the AArch64 API instead"
 )]
-pub fn test_run_x86_panics_on_aarch64() {
+fn run_x86_panics_on_aarch64() {
     helpers::setup();
 
     let mut emu = emu_aarch64();
@@ -412,7 +311,7 @@ pub fn test_run_x86_panics_on_aarch64() {
 #[should_panic(
     expected = "step_aarch64 called on non-AArch64 emulator (arch=X86_64); use the x86 API instead"
 )]
-pub fn test_step_aarch64_panics_on_x86_64() {
+fn step_aarch64_panics_on_x86_64() {
     helpers::setup();
 
     let mut emu = emu64();
@@ -423,7 +322,7 @@ pub fn test_step_aarch64_panics_on_x86_64() {
 #[should_panic(
     expected = "run_aarch64 called on non-AArch64 emulator (arch=X86_64); use the x86 API instead"
 )]
-pub fn test_run_aarch64_panics_on_x86_64() {
+fn run_aarch64_panics_on_x86_64() {
     helpers::setup();
 
     let mut emu = emu64();
@@ -434,7 +333,7 @@ pub fn test_run_aarch64_panics_on_x86_64() {
 #[should_panic(
     expected = "decode_and_execute_x86 called on non-x86 emulator (arch=Aarch64); use the AArch64 API instead"
 )]
-pub fn test_decode_and_execute_x86_panics_on_aarch64() {
+fn decode_and_execute_x86_panics_on_aarch64() {
     helpers::setup();
 
     let mut emu = emu_aarch64();
@@ -445,7 +344,7 @@ pub fn test_decode_and_execute_x86_panics_on_aarch64() {
 #[should_panic(
     expected = "advance_pc_aarch64 called on non-AArch64 emulator (arch=X86_64); use the x86 API instead"
 )]
-pub fn test_advance_pc_aarch64_panics_on_x86_64() {
+fn advance_pc_aarch64_panics_on_x86_64() {
     helpers::setup();
 
     let mut emu = emu64();
@@ -457,7 +356,7 @@ pub fn test_advance_pc_aarch64_panics_on_x86_64() {
 /// ISA-specific `run_multi_threaded_aarch64` must execute two threads
 /// without touching x86-only register accessors.
 #[test]
-pub fn test_aarch64_multithreaded_runs_two_threads() {
+fn aarch64_multithreaded_runs_two_threads() {
     helpers::setup();
 
     // mov x0, #1; mov x1, #1; add x2, x0, x1; ret
@@ -467,10 +366,10 @@ pub fn test_aarch64_multithreaded_runs_two_threads() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     // Suspended second AArch64 thread parked at the same code base.
-    let mut second = crate::threading::context::ThreadContext::new(0x1001, emu.cfg.arch);
+    let mut second = ThreadContext::new(0x1001, emu.cfg.arch);
     second.suspended = true;
     emu.threads.push(second);
     emu.enable_threading(true);
@@ -488,7 +387,7 @@ pub fn test_aarch64_multithreaded_runs_two_threads() {
 /// path and once in `ThreadScheduler::execute_thread_instruction`). After
 /// the refactor each instruction delivered exactly one post hook.
 #[test]
-pub fn test_threaded_post_hook_fires_exactly_once_per_inst() {
+fn threaded_post_hook_fires_exactly_once_per_inst() {
     helpers::setup();
 
     let code: [u8; 12] = [
@@ -498,7 +397,7 @@ pub fn test_threaded_post_hook_fires_exactly_once_per_inst() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     let count = Rc::new(RefCell::new(0u32));
     let capture = Rc::clone(&count);
@@ -521,13 +420,14 @@ pub fn test_threaded_post_hook_fires_exactly_once_per_inst() {
 }
 
 #[test]
-pub fn test_x86_multithreaded_post_hook_fires_exactly_once_per_inst() {
+fn x86_multithreaded_post_hook_fires_exactly_once_per_inst() {
     helpers::setup();
 
     let mut emu = emu64();
     let code = vec![0x90, 0x90, 0x90];
     emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(0x1000, &code);
     emu.regs_mut().rip = 0x1000;
 
@@ -563,14 +463,15 @@ pub fn test_x86_multithreaded_post_hook_fires_exactly_once_per_inst() {
 // path after the refactor.
 
 #[test]
-pub fn test_decode_and_execute_x86_advances_rip_and_records_size() {
+fn decode_and_execute_x86_advances_rip_and_records_size() {
     helpers::setup();
 
     let mut emu = emu64();
     // mov eax, 1  (5 bytes: B8 01 00 00 00)
     let code = [0xB8, 0x01, 0x00, 0x00, 0x00];
     emu.maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(0x1000, &code);
     emu.regs_mut().rip = 0x1000;
 
@@ -591,14 +492,15 @@ pub fn test_decode_and_execute_x86_advances_rip_and_records_size() {
 }
 
 #[test]
-pub fn test_decode_and_execute_aarch64_advances_pc_and_records_size() {
+fn decode_and_execute_aarch64_advances_pc_and_records_size() {
     helpers::setup();
 
     let mut emu = emu_aarch64();
     // mov x0, #1  (MOVZ W0, #1: 20 00 80 D2)
     let code: [u8; 4] = [0x20, 0x00, 0x80, 0xD2];
     emu.maps
-        .create_map("code", 0x2000, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", 0x2000, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps.write_bytes(0x2000, &code);
     emu.regs_aarch64_mut().pc = 0x2000;
 
@@ -616,7 +518,7 @@ pub fn test_decode_and_execute_aarch64_advances_pc_and_records_size() {
 }
 
 #[test]
-pub fn test_generic_dispatch_matches_typed_x86_path() {
+fn generic_dispatch_matches_typed_x86_path() {
     helpers::setup();
 
     // Build a tiny x64 program: mov rax, 0x2A; ret
@@ -628,14 +530,16 @@ pub fn test_generic_dispatch_matches_typed_x86_path() {
     let ret_addr = 0x9000u64;
 
     let mut typed_emu = emu64();
-    typed_emu.os = crate::arch::OperatingSystem::Linux;
+    typed_emu.os = OperatingSystem::Linux;
     typed_emu
         .maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     typed_emu.maps.write_bytes(0x1000, &code);
     typed_emu
         .maps
-        .create_map("stack", stack_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("stack", stack_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     typed_emu.regs_mut().rip = 0x1000;
     typed_emu.regs_mut().rsp = stack_addr + 0x800;
     let typed_rsp = typed_emu.regs_mut().rsp;
@@ -650,14 +554,16 @@ pub fn test_generic_dispatch_matches_typed_x86_path() {
     assert_eq!(typed_rax, 0x2A, "typed run must compute 0x2A in rax");
 
     let mut generic_emu = emu64();
-    generic_emu.os = crate::arch::OperatingSystem::Linux;
+    generic_emu.os = OperatingSystem::Linux;
     generic_emu
         .maps
-        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", 0x1000, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     generic_emu.maps.write_bytes(0x1000, &code);
     generic_emu
         .maps
-        .create_map("stack", stack_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("stack", stack_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
     generic_emu.regs_mut().rip = 0x1000;
     generic_emu.regs_mut().rsp = stack_addr + 0x800;
     let generic_rsp = generic_emu.regs_mut().rsp;
@@ -681,7 +587,7 @@ pub fn test_generic_dispatch_matches_typed_x86_path() {
 }
 
 #[test]
-pub fn test_generic_dispatch_matches_typed_aarch64_path() {
+fn generic_dispatch_matches_typed_aarch64_path() {
     helpers::setup();
 
     // mov x0, #1; mov x1, #2; add x2, x0, x1
@@ -693,7 +599,7 @@ pub fn test_generic_dispatch_matches_typed_aarch64_path() {
     ];
 
     let mut typed_emu = emu_aarch64();
-    typed_emu.load_code_bytes(&code);
+    typed_emu.load_code_bytes(&code).unwrap();
     let typed_result = typed_emu.run_aarch64(Some(typed_emu.regs_aarch64().pc + 12));
     let typed_x2 = typed_emu.regs_aarch64().x[2];
     let typed_pc = typed_emu.regs_aarch64().pc;
@@ -704,7 +610,7 @@ pub fn test_generic_dispatch_matches_typed_aarch64_path() {
     assert_eq!(typed_x2, 3, "typed run must produce x2 = 1 + 2");
 
     let mut generic_emu = emu_aarch64();
-    generic_emu.load_code_bytes(&code);
+    generic_emu.load_code_bytes(&code).unwrap();
     let generic_result = generic_emu.run(Some(generic_emu.regs_aarch64().pc + 12));
     let generic_x2 = generic_emu.regs_aarch64().x[2];
     let generic_pc = generic_emu.regs_aarch64().pc;

@@ -1,9 +1,8 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
-use crate::winapi::common::{
-    security::{process_user_sid, read_sid},
-    trace,
-};
+use crate::winapi::common::security::{process_user_sid, read_sid};
+use crate::winapi::common::trace;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
@@ -49,6 +48,7 @@ fn get_user_name(emu: &mut Emu, name: &str, encoding: Encoding) {
 pub fn GetUserNameA(emu: &mut Emu) {
     get_user_name(emu, "GetUserNameA", Encoding::Ansi);
 }
+
 pub fn GetUserNameW(emu: &mut Emu) {
     get_user_name(emu, "GetUserNameW", Encoding::Wide);
 }
@@ -153,15 +153,19 @@ fn privilege(emu: &mut Emu, api: &str, encoding: Encoding, by_name: bool) {
     })();
     finish_query(emu, result, if by_name { 3 } else { 4 });
 }
+
 pub fn LookupPrivilegeValueA(emu: &mut Emu) {
     privilege(emu, "LookupPrivilegeValueA", Encoding::Ansi, true);
 }
+
 pub fn LookupPrivilegeValueW(emu: &mut Emu) {
     privilege(emu, "LookupPrivilegeValueW", Encoding::Wide, true);
 }
+
 pub fn LookupPrivilegeNameA(emu: &mut Emu) {
     privilege(emu, "LookupPrivilegeNameA", Encoding::Ansi, false);
 }
+
 pub fn LookupPrivilegeNameW(emu: &mut Emu) {
     privilege(emu, "LookupPrivilegeNameW", Encoding::Wide, false);
 }
@@ -240,9 +244,11 @@ fn lookup_account(emu: &mut Emu, api: &str, encoding: Encoding) {
     })();
     finish_query(emu, result, 7);
 }
+
 pub fn LookupAccountNameA(emu: &mut Emu) {
     lookup_account(emu, "LookupAccountNameA", Encoding::Ansi);
 }
+
 pub fn LookupAccountNameW(emu: &mut Emu) {
     lookup_account(emu, "LookupAccountNameW", Encoding::Wide);
 }
@@ -302,9 +308,11 @@ fn lookup_account_sid(emu: &mut Emu, api: &str, encoding: Encoding) {
     });
     finish_query(emu, result, 7);
 }
+
 pub fn LookupAccountSidA(emu: &mut Emu) {
     lookup_account_sid(emu, "LookupAccountSidA", Encoding::Ansi);
 }
+
 pub fn LookupAccountSidW(emu: &mut Emu) {
     lookup_account_sid(emu, "LookupAccountSidW", Encoding::Wide);
 }

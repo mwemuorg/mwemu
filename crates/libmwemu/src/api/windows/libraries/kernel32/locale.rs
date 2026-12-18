@@ -9,7 +9,7 @@ use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
-use crate::windows::structures::CpInfo;
+use crate::windows::structures::{CpInfo, Structure};
 use std::{cmp::Ordering, str::from_utf8};
 
 pub(crate) fn locale(emu: &mut Emu, library: &str, api: &str) {
@@ -522,7 +522,7 @@ pub(crate) fn code_page_info(emu: &mut Emu, library: &str, api: &str) {
         if !supported || output == 0 {
             emu.set_last_error(ERROR_INVALID_PARAMETER);
             success = false;
-        } else if !info.save_fields(output, &mut emu.maps) {
+        } else if info.save(output, &mut emu.maps).is_err() {
             emu.set_last_error(ERROR_NOACCESS);
             success = false;
         }

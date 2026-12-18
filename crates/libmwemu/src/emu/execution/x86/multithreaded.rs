@@ -41,6 +41,9 @@ impl Emu {
                 if !self.select_runnable_thread() {
                     return Err(MwemuError::new("all emulated threads blocked or suspended"));
                 }
+                if self.deliver_macos_alarm() {
+                    continue;
+                }
                 let rip = self.regs().rip;
 
                 if let Some(pc) = self.reached_outer_run_limit(rip, end_addr) {

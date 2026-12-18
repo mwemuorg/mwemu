@@ -23,6 +23,8 @@ mod transport;
 mod util;
 
 use std::process::ExitCode;
+#[cfg(unix)]
+use std::{fs::File, io, os::fd::AsFd};
 
 use server::Server;
 use transport::{StdioTransport, Transport};
@@ -126,16 +128,10 @@ fn is_loopback_addr(addr: &str) -> bool {
 /// returned File is the original stdout, used by the stdio transport for
 /// protocol output.
 #[cfg(unix)]
-fn redirect_stdout_to_stderr() -> std::fs::File {
-    use std::os::fd::AsFd;
-    // Keep a private dup of the original stdout for the protocol, then point
-    // fd 1 at stderr. Both are safe std/rustix wrappers over dup/dup2.
-    let saved = std::io::stdout()
-        .as_fd()
-        .try_clone_to_owned()
-        .expect("dup(stdout)");
-    rustix::stdio::dup2_stdout(std::io::stderr().as_fd()).expect("dup2(stderr, stdout)");
-    std::fs::File::from(saved)
+fn redirect_stdout_to_stderr() -> io::Result<File> {
+    let saved = io::stdout().as_fd().try_clone_to_owned()?;
+    rustix::stdio::dup2_stdout(io::stderr().as_fd())?;
+    Ok(File::from(saved))
 }
 
 fn main() -> ExitCode {
@@ -164,6 +160,14 @@ fn main() -> ExitCode {
         !using_http
     };
 
+    #[cfg(unix)]
+    let out = match redirect_stdout_to_stderr() {
+        Ok(stdout) => stdout,
+        Err(error) => {
+            eprintln!("error: cannot redirect emulator output: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut srv = Server::new(allow_disk, opts.maps);
 
     if let Some(addr) = opts.http {
@@ -176,9 +180,6 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "http")]
         {
-            // Keep libmwemu noise off the real stdout; HTTP carries the protocol.
-            #[cfg(unix)]
-            let _saved = redirect_stdout_to_stderr();
             eprintln!(
                 "mwemu-mcp: serving MCP over http://{addr} (loopback, sandbox={})",
                 if allow_disk { "off" } else { "on" }
@@ -208,8 +209,6 @@ fn main() -> ExitCode {
     }
 
     // Default: stdio transport.
-    #[cfg(unix)]
-    let out = redirect_stdout_to_stderr();
     #[cfg(not(unix))]
     let out = std::io::stdout();
 

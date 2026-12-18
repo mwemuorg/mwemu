@@ -1,19 +1,20 @@
 //! ELF32 (Linux x86) loading.
 
-use crate::syscall::linux::constants::elf::ELF32_DYN_BASE;
-use crate::syscall::linux::constants::errors::{E2BIG, ENOEXEC, ENOMEM};
 use goblin::elf::{
     Elf,
     header::{EM_386, ET_DYN, ET_EXEC},
     program_header::{PT_INTERP, PT_LOAD},
-    reloc::R_386_RELATIVE,
+    reloc::{R_386_GLOB_DAT, R_386_JMP_SLOT, R_386_RELATIVE},
 };
 use rs_header::elf::elf32::Elf32 as Elf32Image;
 
+use crate::api::linux::libc;
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
+use crate::syscall::linux::constants::elf::ELF32_DYN_BASE;
+use crate::syscall::linux::constants::errors::{E2BIG, ENOEXEC, ENOMEM};
 
 use super::elf::{MAX_EXEC_BYTES, exec_layout};
 use super::format::{FormatLoader, LoadInput, apply_entry_point_override, self_relocating_pie};
@@ -44,6 +45,7 @@ impl Elf32 {
     fn map_main(emu: &mut Emu, bytes: &[u8]) -> Result<Elf32Image, MwemuError> {
         emu.os = OperatingSystem::Linux;
         emu.cfg.arch = Arch::X86;
+        emu.maps.is_64bits = false;
 
         log::trace!("elf32 detected.");
         let mut elf32 = match Elf32Image::parse_linux(bytes) {
@@ -56,28 +58,60 @@ impl Elf32 {
         elf32.load(&mut emu.maps);
         emu.check_guest_memory_limit()?;
 
-        // REL stores its addend in the guest slot. A local relative relocation
-        // needs no symbol provider, including for a library loaded on its own.
-        if elf32.base() != 0 && elf32.is_dynamic() {
+        if elf32.is_dynamic() {
             let parsed = Elf::parse(bytes)
                 .map_err(|err| MwemuError::new(&format!("ELF32 dynamic table: {err}")))?;
             if !self_relocating_pie(&parsed) {
-                for rel in &parsed.dynrels {
-                    if rel.r_type != R_386_RELATIVE {
-                        continue;
-                    }
-                    let slot = elf32.base() + rel.r_offset;
-                    let value = emu
-                        .maps
-                        .read_dword(slot)
-                        .ok_or_else(|| MwemuError::new("unmapped ELF32 relative relocation"))?;
-                    if let Some(map) = emu.maps.get_mem_by_addr_mut(slot) {
-                        map.force_write_dword(slot, value.wrapping_add(elf32.base() as u32));
-                    }
-                }
+                Self::relocate(emu, &parsed, elf32.base())?;
             }
         }
         Ok(elf32)
+    }
+
+    fn relocate(emu: &mut Emu, elf: &Elf<'_>, bias: u64) -> Result<(), MwemuError> {
+        let exports = if elf.libraries.iter().any(|name| libc::models_library(name)) {
+            Some(emu.map_linux_libc()?)
+        } else {
+            None
+        };
+        for rel in elf.dynrels.iter().chain(elf.pltrelocs.iter()) {
+            let slot = bias + rel.r_offset;
+            let value = match rel.r_type {
+                // REL carries its addend in the guest slot.
+                R_386_RELATIVE if bias != 0 => {
+                    let addend = emu
+                        .maps
+                        .read_dword(slot)
+                        .ok_or_else(|| MwemuError::new("unmapped ELF32 relative relocation"))?;
+                    addend.wrapping_add(bias as u32)
+                }
+                R_386_JMP_SLOT | R_386_GLOB_DAT => {
+                    let Some(exports) = &exports else { continue };
+                    let Some(symbol) = elf.dynsyms.get(rel.r_sym) else {
+                        continue;
+                    };
+                    if !symbol.is_import() || !symbol.is_function() {
+                        continue;
+                    }
+                    let Some(name) = elf.dynstrtab.get_at(symbol.st_name) else {
+                        continue;
+                    };
+                    let Some(&address) = exports.get(name) else {
+                        continue;
+                    };
+                    u32::try_from(address)
+                        .map_err(|_| MwemuError::new("ELF32 hook is outside the address space"))?
+                }
+                _ => continue,
+            };
+            let map = emu
+                .maps
+                .get_mem_by_addr_mut(slot)
+                .filter(|map| map.get_bottom() - slot >= size_of::<u32>() as u64)
+                .ok_or_else(|| MwemuError::new("unmapped ELF32 relocation target"))?;
+            map.force_write_dword(slot, value);
+        }
+        Ok(())
     }
 
     fn allocate_stack(emu: &mut Emu, size: u64) -> Result<u64, MwemuError> {

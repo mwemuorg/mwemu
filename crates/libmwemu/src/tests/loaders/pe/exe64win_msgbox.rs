@@ -1,6 +1,6 @@
+use crate::emu64;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
 // this test a windows 64bits executable that calculates apis like shellcodes and does basic api calls.
@@ -12,7 +12,7 @@ pub fn exe64win_msgbox() {
     emu.cfg.maps_folder = helpers::fixture_maps64();
 
     let sample = sample!("exe64win_msgbox.bin");
-    emu.load_code(&sample);
+    emu.load_code(&sample).unwrap();
     emu.run(Some(emu.base + helpers::MSGBOX64_CALL_RVA))
         .expect("reach the sample's MessageBoxA call");
 

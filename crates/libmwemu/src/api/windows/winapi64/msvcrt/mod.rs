@@ -1,9 +1,8 @@
 use crate::api::windows::common::fallback;
 use crate::emu;
 use crate::maps::buffers::BufferKind;
-use crate::winapi::common::buffers;
-use crate::winapi::common::crt::{self, Runtime::Msvcrt};
-use crate::winapi::common::crt_stdio;
+use crate::winapi::common::crt::Runtime::Msvcrt;
+use crate::winapi::common::{buffers, crt, crt_stdio};
 use crate::winapi::winapi64::kernel32;
 
 mod io;
@@ -86,7 +85,7 @@ pub fn gateway_by_name(api: &str, emu: &mut emu::Emu) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::is_native_section;
 
     #[test]
     fn native_sections_match_exact_loader_names() {

@@ -1,9 +1,11 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use std::fmt::Write;
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::{self, WinApi};
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::winapi::common::security_descriptor::{descriptor, membership_sid};
-use crate::winapi::common::trace;
-use crate::winapi::common::{buffers, heap, memory, process};
+use crate::winapi::common::{buffers, heap, memory, process, trace};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::libraries::advapi32::add_access_ace;
 use crate::winapi::policy::{self, api_try};
@@ -13,7 +15,6 @@ use crate::windows::constants::process::{
 };
 use crate::windows::constants::security::*;
 use crate::windows::structures::{Peb, Peb64};
-use std::fmt::Write;
 
 const SID_REVISION: u8 = 1;
 const SID_MAX_SUB_AUTHORITIES: u8 = 15;
@@ -73,6 +74,7 @@ pub(crate) fn sid_string(sid: &[u8]) -> String {
 pub fn ConvertSidToStringSidA(emu: &mut Emu) {
     convert_sid_to_string(emu, false);
 }
+
 pub fn ConvertSidToStringSidW(emu: &mut Emu) {
     convert_sid_to_string(emu, true);
 }
@@ -854,18 +856,23 @@ fn convert_string_to_sid(emu: &mut Emu, api: &str, encoding: Encoding) {
     call.set_return(emu, u64::from(result.is_ok()));
     call.cleanup_args(emu, 2);
 }
+
 pub fn ConvertStringSidToSidA(emu: &mut Emu) {
     convert_string_to_sid(emu, "ConvertStringSidToSidA", Encoding::Ansi);
 }
+
 pub fn ConvertStringSidToSidW(emu: &mut Emu) {
     convert_string_to_sid(emu, "ConvertStringSidToSidW", Encoding::Wide);
 }
+
 pub fn AllocateAndInitializeSid(emu: &mut Emu) {
     sid_storage(emu, "AllocateAndInitializeSid");
 }
+
 pub fn CreateWellKnownSid(emu: &mut Emu) {
     well_known(emu, "advapi32", "CreateWellKnownSid");
 }
+
 pub fn InitializeSecurityDescriptor(emu: &mut Emu) {
     descriptor(emu, "InitializeSecurityDescriptor");
 }

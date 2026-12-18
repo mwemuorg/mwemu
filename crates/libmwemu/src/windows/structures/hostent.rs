@@ -1,47 +1,29 @@
-use crate::maps::Maps;
+use super::layout;
 
-pub struct Hostent {
-    pub hname: u64,
-    pub alias_list: u64,
+#[derive(Debug)]
+pub(crate) struct Hostent<Pointer> {
+    pub hname: Pointer,
+    pub alias_list: Pointer,
     pub addr_type: u16,
     pub length: u16,
-    pub addr_list: u64,
+    pub addr_list: Pointer,
 }
 
-impl Default for Hostent {
-    fn default() -> Self {
-        Self::new()
-    }
+impl<Pointer> Hostent<Pointer> {
+    const WIDTH: u64 = size_of::<Pointer>() as u64;
+    const ADDRESS_TYPE: u64 = 2 * Self::WIDTH;
+    const LENGTH: u64 = Self::ADDRESS_TYPE + size_of::<u16>() as u64;
+    // The address list is pointer-aligned, including on 32-bit hosts running x64 guests.
+    const ADDRESS_LIST: u64 = 3 * Self::WIDTH;
+    pub const SIZE: u64 = Self::ADDRESS_LIST + Self::WIDTH;
 }
 
-impl Hostent {
-    pub fn new() -> Hostent {
-        Hostent {
-            hname: 0,
-            alias_list: 0,
-            addr_type: 0,
-            length: 4,
-            addr_list: 0,
-        }
-    }
-
-    pub fn save(&self, addr: u64, maps: &mut Maps) {
-        if maps.is_64bits {
-            maps.write_qword(addr, self.hname);
-            maps.write_qword(addr + 8, self.alias_list);
-            maps.write_word(addr + 16, self.addr_type);
-            maps.write_word(addr + 18, self.length);
-            maps.write_qword(addr + 24, self.addr_list);
-        } else {
-            maps.write_dword(addr, self.hname as u32);
-            maps.write_dword(addr + 4, self.alias_list as u32);
-            maps.write_word(addr + 8, self.addr_type);
-            maps.write_word(addr + 10, self.length);
-            maps.write_dword(addr + 12, self.addr_list as u32);
-        }
-    }
-
-    pub fn size() -> usize {
-        32
+layout::fields! {
+    Hostent<Pointer> {
+        hname: 0,
+        alias_list: Self::WIDTH,
+        addr_type: Self::ADDRESS_TYPE,
+        length: Self::LENGTH,
+        addr_list: Self::ADDRESS_LIST,
     }
 }

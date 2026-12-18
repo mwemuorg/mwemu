@@ -1,27 +1,30 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::fs;
+
+use goblin::elf::Elf;
+use goblin::elf::header::{EI_CLASS, ELFCLASS64, EM_X86_64};
+
+use crate::emu64;
+use crate::tests::helpers;
+
 /// Full end-to-end emulation of the host's real `/bin/ls` in `--libc` mode
 /// (execute the genuine ld.so + libc, intercepting only at `syscall`).
 ///
 /// Requires the host x86-64 ELF and its matching system libraries.
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[ignore = "environment-dependent: emulates the host's real /bin/ls over its real glibc, so \
             success hinges on the exact glibc/coreutils build. Reliable on a tuned host (Arch), \
             but the CI runners' glibc diverges. Run on demand with --ignored."]
 fn elf64lin_real_ls_full_emulation() {
-    use crate::tests::helpers;
-    use crate::*;
     helpers::setup();
 
     let ls = "/bin/ls";
 
-    // Make sure the on-disk binary is a 64-bit x86 ELF (ELF magic + EI_CLASS=2
-    // + e_machine=EM_X86_64).
-    let head = std::fs::read(ls).expect("read the host /bin/ls");
-    let is_elf64_x64 = head.len() > 18
-        && &head[0..4] == b"\x7fELF"
-        && head[4] == 2 // ELFCLASS64
-        && head[18] == 0x3e; // EM_X86_64
-    assert!(is_elf64_x64, "the host /bin/ls must be an x86-64 ELF");
+    let bytes = fs::read(ls).expect("read the host /bin/ls");
+    let header = Elf::parse_header(&bytes).expect("parse the host ELF header");
+    assert_eq!(header.e_machine, EM_X86_64);
+    assert_eq!(header.e_ident[EI_CLASS], ELFCLASS64);
 
     let mut emu = emu64();
     emu.set_linux_host_files(true);

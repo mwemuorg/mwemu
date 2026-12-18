@@ -1,4 +1,4 @@
-use crate::maps::Maps;
+use super::layout;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -23,39 +23,11 @@ impl CpInfo {
         }
     }
 
-    pub fn load(addr: u64, maps: &Maps) -> CpInfo {
-        let mut info = CpInfo::new();
-        info.max_char_size = maps.read_dword(addr).unwrap_or(0);
-
-        for (i, byte) in info.default_char.iter_mut().enumerate() {
-            *byte = maps.read_byte(addr + 4 + i as u64).unwrap_or(0);
-        }
-
-        for (i, byte) in info.lead_byte.iter_mut().enumerate() {
-            *byte = maps.read_byte(addr + 6 + i as u64).unwrap_or(0);
-        }
-
-        info
-    }
-
-    pub fn save(&self, addr: u64, maps: &mut Maps) {
-        self.save_fields(addr, maps);
-    }
-
-    pub(crate) fn save_fields(&self, addr: u64, maps: &mut Maps) -> bool {
-        // GetCPInfo writes the 18 data bytes. The trailing alignment bytes are unspecified.
-        let mut bytes = [0; 18];
-        bytes[..4].copy_from_slice(&self.max_char_size.to_le_bytes());
-        bytes[4..6].copy_from_slice(&self.default_char);
-        bytes[6..].copy_from_slice(&self.lead_byte);
-        maps.validate_write_range(addr, bytes.len() as u64) && maps.write_bytes(addr, &bytes)
-    }
-
     pub fn size() -> usize {
         size_of::<Self>()
     }
+}
 
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
-    }
+layout::fields! {
+    CpInfo { max_char_size, default_char, lead_byte }
 }

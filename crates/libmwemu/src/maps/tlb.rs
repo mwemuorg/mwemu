@@ -4,15 +4,13 @@ use serde::de::{Error, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-// Helper constants and functions
-const TLB_GLOBAL_PAGE: u32 = 0x80000000; // Example value
-const TLB_SIZE: usize = 2048;
-pub fn LPF_OF(addr: u64) -> u64 {
-    // Implementation of LPF_OF macro/function
-    addr & 0xfffffffffffff000
-}
+use crate::maps::virtual_memory::{PAGE_SIZE, page_base};
 
-pub const INVALID_TLB_ENTRY: u64 = 0xffffffffffffffff;
+pub use crate::maps::virtual_memory::page_base as LPF_OF;
+
+pub const INVALID_TLB_ENTRY: u64 = u64::MAX;
+
+const TLB_SIZE: usize = 2048;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TLBEntry {
@@ -48,6 +46,7 @@ impl TLBEntry {
         self.mem64
     }
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TLB {
     #[serde(
@@ -111,8 +110,6 @@ impl TLB {
         }
     }
 
-    // call flush everytime the memory is free
-    // This is an extremely overhead but most of the time malware don't use VirtualFree a lot
     #[inline]
     pub fn flush(&mut self) {
         for entry in &mut self.entry {
@@ -122,26 +119,26 @@ impl TLB {
 
     #[inline]
     pub fn get_index_of(&self, lpf: u64, len: u64) -> usize {
-        const TLB_MASK: u32 = ((TLB_SIZE - 1) << 12) as u32;
-        (((lpf + len) & (TLB_MASK as u64)) >> 12) as usize
+        (lpf.wrapping_add(len) / PAGE_SIZE) as usize & (TLB_SIZE - 1)
     }
 
     #[inline]
     pub fn get_entry_of(&self, addr: u64, len: u64) -> &TLBEntry {
-        let lpf = LPF_OF(addr);
+        let lpf = page_base(addr);
         let idx = self.get_index_of(lpf, len);
         &self.entry[idx]
     }
 
     #[inline]
     pub fn get_entry_of_mut(&mut self, addr: u64, len: u64) -> &mut TLBEntry {
-        let lpf = LPF_OF(addr);
+        let lpf = page_base(addr);
         let idx = self.get_index_of(lpf, len);
         &mut self.entry[idx]
     }
+
     pub fn invlpg(&mut self, laddr: u64) {
         let tlb_entry = self.get_entry_of_mut(laddr, 0);
-        if LPF_OF(tlb_entry.lpf) == LPF_OF(laddr) {
+        if page_base(tlb_entry.lpf) == page_base(laddr) {
             tlb_entry.invalidate();
         }
     }

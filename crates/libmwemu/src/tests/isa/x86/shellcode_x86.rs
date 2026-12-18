@@ -1,15 +1,17 @@
 //! Hand-crafted 32-bit shellcode tests: no sample binaries, each test runs a
 //! small program to `hlt` under `emu32()` and checks the architectural state.
 
+use crate::arch::OperatingSystem;
+use crate::emu::Emu;
+use crate::emu32;
 use crate::maps::mem64::Permission;
-use crate::*;
 
 const BUF: u64 = 0x3000_0000;
 
 fn prepare(code: &[u8], setup: impl FnOnce(&mut Emu)) -> Emu {
     let mut emu = emu32();
-    emu.os = crate::arch::OperatingSystem::Linux; // no Windows maps needed
-    emu.load_code_bytes(code);
+    emu.os = OperatingSystem::Linux; // no Windows maps needed
+    emu.load_code_bytes(code).unwrap();
     setup(&mut emu);
     emu
 }
@@ -156,6 +158,60 @@ fn call_and_ret() {
     e.run(None).unwrap();
     assert_eq!((e.regs().get_eax(), e.regs().get_ebx()), (1, 2));
     assert_eq!(e.regs().get_esp(), esp);
+}
+
+#[test]
+fn ascii_adjust_propagates_carry_and_borrow_through_ax() {
+    const AAA: u8 = 0x37;
+    const AAS: u8 = 0x3f;
+    const UPPER: u64 = 0xabcd_0000;
+    for (opcode, ax, auxiliary, expected, adjusted) in [
+        (AAA, 0x12fa, false, 0x1400, true),
+        (AAA, 0xfffa, false, 0x0100, true),
+        (AAS, 0x1202, true, 0x100c, true),
+        (AAS, 0x0002, true, 0xfe0c, true),
+        (AAA, 0x12f9, false, 0x1209, false),
+        (AAS, 0x12f9, false, 0x1209, false),
+    ] {
+        let mut emu = prepare(&[opcode], |emu| {
+            emu.regs_mut().rax = UPPER | ax;
+            emu.flags_mut().f_af = auxiliary;
+            emu.flags_mut().f_cf = !adjusted;
+        });
+        assert!(emu.step());
+        assert_eq!(
+            emu.regs().rax,
+            UPPER | expected,
+            "opcode={opcode:#x} ax={ax:#x}"
+        );
+        assert_eq!(emu.flag_af(), adjusted);
+        assert_eq!(emu.flag_cf(), adjusted);
+    }
+}
+
+#[test]
+fn packed_decimal_adjust_uses_the_original_al_and_carry() {
+    const DAA: u8 = 0x27;
+    const DAS: u8 = 0x2f;
+    for (opcode, al, auxiliary, carry, result, af, cf) in [
+        (DAA, 0xfa, false, false, 0x60, true, true),
+        (DAA, 0x99, false, false, 0x99, false, false),
+        (DAA, 0x00, false, true, 0x60, false, true),
+        (DAS, 0x02, true, false, 0xfc, true, true),
+        (DAS, 0x0a, false, false, 0x04, true, false),
+        (DAS, 0x60, false, true, 0x00, false, true),
+    ] {
+        let mut emu = prepare(&[opcode], |emu| {
+            emu.regs_mut().set_al(al);
+            emu.flags_mut().f_af = auxiliary;
+            emu.flags_mut().f_cf = carry;
+        });
+        assert!(emu.step());
+        assert_eq!(emu.regs().get_al(), result);
+        assert_eq!(emu.flag_af(), af);
+        assert_eq!(emu.flag_cf(), cf);
+        assert_eq!(emu.flag_zf(), result == 0);
+    }
 }
 
 #[test]

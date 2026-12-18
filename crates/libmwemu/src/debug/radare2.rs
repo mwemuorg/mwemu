@@ -3,8 +3,10 @@
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use super::crashlog::write_live_annotations;
 use crate::arch::Arch;
 use crate::debug::gdb::GdbServer;
 use crate::emu::Emu;
@@ -24,7 +26,7 @@ fn run(emu: &mut Emu, address: u64, command: &mut Command) -> io::Result<()> {
         Arch::Aarch64 => ("arm", "64"),
     };
     let mut annotations = tempfile::NamedTempFile::new()?;
-    super::crashlog::write_live_annotations(emu, annotations.as_file_mut())?;
+    write_live_annotations(emu, annotations.as_file_mut())?;
     write_binary_symbols(emu, annotations.as_file_mut())?;
     annotations.as_file_mut().flush()?;
     let mut child = command
@@ -93,7 +95,7 @@ fn accept_child(listener: &TcpListener, child: &mut Child) -> io::Result<TcpStre
                 "radare2 did not connect within 30 seconds",
             ));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -190,12 +192,21 @@ fn write_binary_symbols_inner(emu: &Emu, out: &mut dyn Write) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::error::Error;
+    use std::io::{self, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use super::{accept_child, run, write_binary_symbols};
+    use crate::arch::Arch;
+    use crate::debug::{crashlog::write_live_annotations, gdb::GdbServer};
     use crate::maps::mem64::Permission;
+    use crate::{emu_aarch64, emu32, emu64};
 
     #[test]
     fn missing_radare2_returns_an_error() {
-        let mut emu = crate::emu64();
+        let mut emu = emu64();
         let mut command = Command::new("/nonexistent/mwemu-test-radare2");
         let result = run(&mut emu, 0x1000, &mut command);
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
@@ -204,23 +215,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn child_exit_before_connect_does_not_hang() {
-        let mut emu = crate::emu64();
+        let mut emu = emu64();
         let result = run(&mut emu, 0x1000, &mut Command::new("true"));
         assert!(matches!(result, Err(error) if error.to_string().contains("before connecting")));
     }
 
     #[test]
     #[ignore = "requires radare2 and the driver fixture"]
-    fn radare2_finds_driver_functions_via_gdb() -> Result<(), Box<dyn std::error::Error>> {
+    fn radare2_finds_driver_functions_via_gdb() -> Result<(), Box<dyn Error>> {
         let driver = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../drivers/windows/tlm/tlm.sys"
         );
-        if !std::path::Path::new(driver).exists() {
-            eprintln!("skip: {driver} not found");
-            return Ok(());
-        }
-        let mut emu = crate::emu64();
+        assert!(
+            Path::new(driver).is_file(),
+            "missing {driver}, run make windows-driver"
+        );
+        let mut emu = emu64();
         emu.load_sys_driver(driver)?;
         emu.enable_console();
 
@@ -229,18 +240,18 @@ mod tests {
         command.args(["-q", "-c", script]);
 
         // Capture r2 stdout
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
 
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let (arch_name, bits) = ("x86", "64");
         let pc = emu.pc();
 
         let mut annotations = tempfile::NamedTempFile::new()?;
-        super::super::crashlog::write_live_annotations(&emu, annotations.as_file_mut())?;
-        super::write_binary_symbols(&emu, annotations.as_file_mut())?;
+        write_live_annotations(&emu, annotations.as_file_mut())?;
+        write_binary_symbols(&emu, annotations.as_file_mut())?;
         annotations.as_file_mut().flush()?;
 
         let mut child = command
@@ -265,10 +276,10 @@ mod tests {
             .spawn()?;
 
         // Accept and serve GDB connection
-        let connection = super::accept_child(&listener, &mut child);
+        let connection = accept_child(&listener, &mut child);
         drop(listener);
         let _ = connection.and_then(|stream| {
-            crate::debug::gdb::GdbServer::new(port, emu.cfg.arch)
+            GdbServer::new(port, emu.cfg.arch)
                 .serve_connection(&mut emu, stream)
                 .map_err(io::Error::other)
         });
@@ -314,13 +325,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires an installed radare2 with the GDB plugin; no downloads"]
-    fn installed_radare2_edits_live_memory_and_registers() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn installed_radare2_edits_live_memory_and_registers() -> Result<(), Box<dyn Error>> {
         for arch in [Arch::X86, Arch::X86_64, Arch::Aarch64] {
             let mut emu = match arch {
-                Arch::X86 => crate::emu32(),
-                Arch::X86_64 => crate::emu64(),
-                Arch::Aarch64 => crate::emu_aarch64(),
+                Arch::X86 => emu32(),
+                Arch::X86_64 => emu64(),
+                Arch::Aarch64 => emu_aarch64(),
             };
             for (name, address) in [("code", 0x1000), ("data", 0x2000)] {
                 emu.maps

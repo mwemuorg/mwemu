@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::mem::replace;
+use std::mem::take;
 
 use crate::syscall::linux::constants::errors::{
     EACCES, EEXIST, EINVAL, ENOENT, ENOEXEC, ENOSPC, ENOTDIR,
@@ -137,8 +139,8 @@ impl LinuxFiles {
     }
 
     pub fn restore_parent(&mut self, saved: LinuxFileContext) {
-        let old_image = std::mem::replace(&mut self.executable_inode, saved.executable_inode);
-        let old_mappings = std::mem::replace(&mut self.mapping_stores, saved.mappings.clone());
+        let old_image = replace(&mut self.executable_inode, saved.executable_inode);
+        let old_mappings = replace(&mut self.mapping_stores, saved.mappings.clone());
         self.unpin_context(&saved);
         self.release(old_image);
         for &inode in old_mappings.keys() {
@@ -175,10 +177,10 @@ impl LinuxFiles {
         self.executable.clone_from(&node.name);
         self.env = request.envp;
         self.args = request.argv.into_iter().skip(1).collect();
-        let old_image = std::mem::replace(&mut self.executable_inode, request.inode);
+        let old_image = replace(&mut self.executable_inode, request.inode);
         self.record_exec(request.inode);
         self.release(old_image);
-        for (inode, _) in std::mem::take(&mut self.mapping_stores) {
+        for (inode, _) in take(&mut self.mapping_stores) {
             self.release(inode);
         }
         for fd in self.open.exec_fds() {

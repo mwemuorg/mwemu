@@ -49,7 +49,7 @@ fn collect_inputs(files: Vec<PathBuf>, dir: Option<&str>) -> Vec<PathBuf> {
 
 fn run_file(
     path: &Path,
-    mnemonics: &Option<HashSet<String>>,
+    mnemonics: Option<&HashSet<String>>,
     limit: Option<usize>,
     opts: &Options,
     stop_on_first_fail: bool,
@@ -72,17 +72,13 @@ fn run_file(
     };
 
     for case in &cases {
-        if let Some(set) = mnemonics {
-            if !set.contains(&case.mnemonic) {
-                continue;
-            }
+        if mnemonics.is_some_and(|set| !set.contains(&case.mnemonic)) {
+            continue;
         }
         tally.cases += 1;
         for (i, row) in case.rows.iter().enumerate() {
-            if let Some(n) = limit {
-                if tally.rows >= n {
-                    return true;
-                }
+            if limit.is_some_and(|n| tally.rows >= n) {
+                return true;
             }
             tally.rows += 1;
             match driver::run_row(case, row, opts) {
@@ -202,7 +198,7 @@ fn main() {
     for path in &inputs {
         let keep_going = run_file(
             path,
-            &mnemonics,
+            mnemonics.as_ref(),
             limit,
             &opts,
             stop_on_first_fail,

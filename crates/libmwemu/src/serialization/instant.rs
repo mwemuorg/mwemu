@@ -1,3 +1,4 @@
+use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -34,6 +35,6 @@ impl SerializableInstant {
             - system_now
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .saturating_sub(std::time::Duration::from_secs(self.timestamp))
+                .saturating_sub(Duration::from_secs(self.timestamp))
     }
 }

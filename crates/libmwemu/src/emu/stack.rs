@@ -246,40 +246,6 @@ impl Emu {
             self.maps.dump_dwords(self.regs().get_esp(), 5);
         }
 
-        /*
-        let stack = self.maps.get_mem("stack");
-        if stack.inside(self.regs().get_esp()) {
-            //let value = stack.read_dword(self.regs().get_esp());
-            let value = match self.maps.read_dword(self.regs().get_esp()) {
-                Some(v) => v,
-                None => {
-                    log::trace!("esp out of stack");
-                    return None;
-                }
-            };
-            if self.cfg.verbose >= 1
-                && pop_instruction
-                && self.maps.get_mem("code").inside(value.into())
-            {
-                log::trace!("/!\\ poping a code address 0x{:x}", value);
-            }
-            let esp = self.regs().get_esp() + 4;
-            self.regs_mut().set_esp(esp);
-            return Some(value);
-        }
-
-        let mem = match self.maps.get_mem_by_addr(self.regs().get_esp()) {
-            Some(m) => m,
-            None => {
-                log::trace!(
-                    "poping stack outside map  esp: 0x{:x}",
-                    self.regs().get_esp() as u32
-                );
-                Console::spawn_console(self);
-                return None;
-            }
-        };*/
-
         let value = match self.maps.read_dword(self.regs().get_esp()) {
             Some(v) => v,
             None => {
@@ -287,15 +253,6 @@ impl Emu {
                 return None;
             }
         };
-
-        /*  walking mems in very pop is slow, and now we are not using "code" map
-        if self.cfg.verbose >= 1
-            && pop_instruction
-            && self.maps.get_mem("code").inside(value.into())
-        {
-            log::trace!("/!\\ poping a code address 0x{:x}", value);
-        }
-        */
 
         if self.cfg.trace_mem {
             // Record the read from stack memory

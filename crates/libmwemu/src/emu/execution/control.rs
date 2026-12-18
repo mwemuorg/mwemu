@@ -1,12 +1,51 @@
 use std::sync::{Arc, atomic};
+use std::{hint, mem};
 
 use ahash::AHashMap;
 
+use super::Emu;
+use crate::emu::emu_context::set_mem_trace;
+use crate::emu::trace::InstructionTrace;
 use crate::err::MwemuError;
 
-use super::Emu;
-
 impl Emu {
+    /// Bound host recursion from callbacks and loader entry points.
+    pub(crate) fn check_host_call(&self) -> Result<(), MwemuError> {
+        const MAX_CALL_DEPTH: u32 = 32;
+        self.check_execution_stop()?;
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(MwemuError::new("call depth limit reached"));
+        }
+        Ok(())
+    }
+
+    /// Keep a nested run independent of the caller's pending branch. A limit or
+    /// stop inside the callee must not turn its result register into a return value.
+    pub(crate) fn run_host_call(&mut self, ret_addr: u64) -> Result<(), MwemuError> {
+        let force_reload = mem::take(&mut self.force_reload);
+        let force_break = mem::take(&mut self.force_break);
+        let previous_return = self.host_call_return.replace(ret_addr);
+        self.call_depth += 1;
+        let result = self.run(Some(ret_addr));
+        self.call_depth -= 1;
+        self.force_reload = force_reload;
+        self.force_break = force_break;
+        self.host_call_return = previous_return;
+
+        let pc = result?;
+        self.check_execution_stop()?;
+        if self.process_terminated
+            || self.is_running.load(atomic::Ordering::Relaxed) == 0
+            || pc != ret_addr
+            || self.pc() != ret_addr
+        {
+            return Err(MwemuError::new(&format!(
+                "host call stopped at 0x{pc:x} before completing return to 0x{ret_addr:x}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Report a guest backing allocation refused during the current operation.
     pub fn check_guest_memory_limit(&self) -> Result<(), MwemuError> {
         match self.maps.guest_memory_limit_exceeded() {
@@ -62,7 +101,7 @@ impl Emu {
         if self.max_pos.is_some_and(|limit| self.pos >= limit) {
             return Some(pc);
         }
-        std::hint::select_unpredictable(
+        hint::select_unpredictable(
             end_addr.is_some_and(|end_addr| pc == end_addr),
             end_addr,
             None,
@@ -112,10 +151,10 @@ impl Emu {
         pos: u64,
         address: u64,
         size: usize,
-    ) -> Option<crate::emu::trace::InstructionTrace> {
+    ) -> Option<InstructionTrace> {
         let trace = self.trace_file_enabled_at(pos).then(|| {
             self.capture_pre_op();
-            crate::emu::trace::InstructionTrace::capture(self, pos, address, size)
+            InstructionTrace::capture(self, pos, address, size)
         });
 
         if self.cfg.trace_reg {
@@ -169,7 +208,7 @@ impl Emu {
             self.cfg.verbose = 3;
             self.cfg.trace_mem = true;
             self.cfg.trace_regs = true;
-            crate::emu::emu_context::set_mem_trace(true);
+            set_mem_trace(true);
         }
     }
 

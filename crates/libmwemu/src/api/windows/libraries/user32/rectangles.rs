@@ -1,4 +1,7 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use std::array;
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::policy::api_try;
@@ -29,7 +32,7 @@ impl Rect {
         }
         let bytes = read_array::<{ Self::BYTE_LEN }>(emu, addr)?;
         let (words, _) = bytes.as_chunks::<4>();
-        let [left, top, right, bottom] = std::array::from_fn(|i| i32::from_le_bytes(words[i]));
+        let [left, top, right, bottom] = array::from_fn(|i| i32::from_le_bytes(words[i]));
         Some(Self::new(left, top, right, bottom))
     }
 
@@ -190,6 +193,7 @@ fn adjust(emu: &mut Emu, name: &str, inflate: bool) {
 pub fn InflateRect(emu: &mut Emu) {
     adjust(emu, "InflateRect", true);
 }
+
 pub fn OffsetRect(emu: &mut Emu) {
     adjust(emu, "OffsetRect", false);
 }
@@ -214,9 +218,11 @@ fn combine(emu: &mut Emu, name: &str, operation: fn(Rect, Rect) -> Rect) {
 pub fn IntersectRect(emu: &mut Emu) {
     combine(emu, "IntersectRect", Rect::intersection);
 }
+
 pub fn UnionRect(emu: &mut Emu) {
     combine(emu, "UnionRect", Rect::union);
 }
+
 pub fn SubtractRect(emu: &mut Emu) {
     combine(emu, "SubtractRect", Rect::subtract);
 }

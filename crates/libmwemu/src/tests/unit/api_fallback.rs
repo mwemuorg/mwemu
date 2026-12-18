@@ -1,4 +1,6 @@
 use csv::ReaderBuilder;
+use goblin::pe::header::{DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET};
+use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 
 use crate::api::abi::ArgumentFault;
@@ -13,14 +15,16 @@ use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
-
 use crate::syscall::linux::constants::errors::ENOSYS;
+use crate::syscall::linux::constants::syscalls::*;
 use crate::syscall::windows::{index_syscall_names, syscall64};
 use crate::tests::helpers::{
-    call_winapi32, call_winapi64, invoke_winapi_export, prepare_winapi, register_export_module,
-    roundtrip_snapshot, setup, win32_maps_folder,
+    call_winapi_export as call, call_winapi32, call_winapi64, invoke_winapi_export, prepare_winapi,
+    register_export_module, roundtrip_snapshot, setup, win32_maps_folder,
 };
 use crate::winapi::environment_store::Encoding;
+use crate::winapi::libraries::gdi32;
+use crate::winapi::libraries::mscoree::clr_header;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::{LIBS64_MIN, MEM_COMMIT, MEM_RESERVE};
@@ -29,6 +33,7 @@ use crate::windows::constants::syscalls::{
     WIN64_NTACCESSCHECK, WIN64_NTAREMAPPEDFILESTHESAME, WIN64_NTCLOSE, WIN64_NTQUERYIOCOMPLETION,
 };
 use crate::windows::constants::system::{FALSE, TRUE};
+use crate::windows::structures::{Peb64, Structure, TEB64, UnicodeString64};
 use crate::{emu_aarch64, emu32, emu64};
 
 const CODE: u64 = 0x400000;
@@ -1643,10 +1648,6 @@ fn loaded_service_numbers_resolve_even_when_the_windows_build_renumbers_a_call()
 
 #[test]
 fn win32u_service_numbers_use_the_loaded_gui_table() {
-    use crate::tests::helpers::call_winapi64;
-    use crate::winapi::libraries::gdi32;
-    use crate::windows::structures::{Peb64, TEB64};
-
     // Renumber the GUI stub so its low bits coincide with an existing ntdll service.
     const GUI_SERVICE: u32 = 0x1000 | WIN64_NTCLOSE as u32;
     const DC_BRUSH: u64 = 18;
@@ -1692,10 +1693,6 @@ fn win32u_service_numbers_use_the_loaded_gui_table() {
 
 #[test]
 fn registered_window_messages_use_the_same_user_atoms_at_both_entry_points() {
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
-    use crate::windows::constants::errors::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA};
-    use crate::windows::structures::UnicodeString64;
-
     const GUI_SERVICE: u32 = 0x1032;
     for is64 in [false, true] {
         let (mut emu, data) = if is64 {
@@ -1709,15 +1706,15 @@ fn registered_window_messages_use_the_same_user_atoms_at_both_entry_points() {
         emu.set_api_mode(ApiMode::Strict);
         let text = data + 64;
         emu.maps.write_string(text, "MwEmu.Message");
-        let id = call_winapi_export(&mut emu, "user32.dll", "RegisterWindowMessageA", &[text]);
+        let id = call(&mut emu, "user32.dll", "RegisterWindowMessageA", &[text]);
         assert!((0xc000..=0xffff).contains(&id));
         emu.maps.write_wide_string(text, "mwemu.message");
         assert_eq!(
-            call_winapi_export(&mut emu, "user32.dll", "RegisterWindowMessageW", &[text]),
+            call(&mut emu, "user32.dll", "RegisterWindowMessageW", &[text]),
             id
         );
         assert_eq!(
-            call_winapi_export(&mut emu, "kernel32.dll", "GlobalFindAtomW", &[text]),
+            call(&mut emu, "kernel32.dll", "GlobalFindAtomW", &[text]),
             0
         );
         if is64 {
@@ -1736,7 +1733,8 @@ fn registered_window_messages_use_the_same_user_atoms_at_both_entry_points() {
                 buffer: text,
                 ..Default::default()
             }
-            .save(DATA, &mut emu.maps);
+            .save(DATA, &mut emu.maps)
+            .unwrap();
             assert_eq!(native(&mut emu), id);
             emu.maps.write_word(DATA, 3);
             assert_eq!(native(&mut emu), 0);
@@ -1746,14 +1744,14 @@ fn registered_window_messages_use_the_same_user_atoms_at_both_entry_points() {
             emu.maps.write_wide_string(text, name);
             emu.set_last_error(17);
             assert_eq!(
-                call_winapi_export(&mut emu, "user32.dll", "RegisterWindowMessageW", &[text]),
+                call(&mut emu, "user32.dll", "RegisterWindowMessageW", &[text]),
                 expected
             );
             assert_eq!(emu.get_last_error(), 17);
         }
         emu.maps.write_wide_string(text, &"A".repeat(256));
         assert_eq!(
-            call_winapi_export(&mut emu, "user32.dll", "RegisterWindowMessageW", &[text]),
+            call(&mut emu, "user32.dll", "RegisterWindowMessageW", &[text]),
             0
         );
         assert_eq!(emu.get_last_error(), ERROR_MORE_DATA);
@@ -1762,8 +1760,6 @@ fn registered_window_messages_use_the_same_user_atoms_at_both_entry_points() {
 
 #[test]
 fn gui_thread_initialization_publishes_a_thread_local_token() {
-    use crate::windows::structures::TEB64;
-
     const GUI_SERVICE: u32 = 0x1001;
     const THREADSTATE_GETTHREADINFO: u64 = 14;
     let mut emu = emulator(true, "win32u", "NtUserGetThreadState");
@@ -1844,8 +1840,6 @@ fn sysenter_simulation_returns_through_the_guest_stub() {
 
 #[test]
 fn linux_unknown_and_trace_only_syscalls_return_enosys() {
-    use crate::syscall::linux::constants::syscalls::*;
-
     const UNKNOWN_SYSCALL: u64 = 1_000_000;
     const FIRST_ARGUMENT: u64 = 0x1234;
     for (arch, instruction) in [
@@ -2328,9 +2322,6 @@ fn managed_entry_checks_the_guest_directory_and_requires_a_runtime() {
     for is64 in [false, true] {
         let (mut emu, base) = prepare_winapi(is64);
 
-        use crate::winapi::libraries::mscoree::clr_header;
-        use goblin::pe::header::{DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET};
-        use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
         emu.base = base;
         let optional = base + 0x80 + 24;
         let table = if is64 { 112 } else { 96 };
@@ -2366,9 +2357,7 @@ fn managed_entry_checks_the_guest_directory_and_requires_a_runtime() {
 
 #[test]
 fn unsupported_exports_obey_policy_without_writing_unused_arguments() {
-    use crate::tests::helpers::{call_winapi_export as call, invoke_winapi_export, prepare_winapi};
     use crate::winapi::policy::ApiMode;
-    use crate::windows::constants::errors::{E_NOTIMPL, ERROR_CALL_NOT_IMPLEMENTED, S_OK};
     for is64 in [false, true] {
         for library in ["kernel32.dll", "kernelbase.dll"] {
             let (mut emu, data) = prepare_winapi(is64);

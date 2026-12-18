@@ -1,23 +1,11 @@
 use crate::api::dispatch_api;
 use crate::emu::Emu;
-pub use crate::winapi::libraries::msvcrt::runtime::{
-    __CppXcptFilter, __set_app_type, _CxxThrowException, _EH_prolog, _EH_prolog3, _XcptFilter,
-    _except_handler3, _except_handler4, _set_app_type, _set_error_mode, _set_fmode,
-    _set_invalid_parameter_handler, _set_se_translator,
-    _set_thread_local_invalid_parameter_handler, ptr,
-};
 use crate::winapi::winapi32::msvcrt;
 
 pub use crate::api::windows::libraries::msvcrt::runtime::*;
 
 mod strftime;
 pub use strftime::strftime;
-
-mod __1type_info__uae_xz;
-pub use __1type_info__uae_xz::__1type_info__UAE_XZ;
-
-mod __0exception__qae_abv0__z;
-pub use __0exception__qae_abv0__z::__0exception__QAE_ABV0__Z;
 
 mod abort;
 pub use abort::abort;

@@ -1,16 +1,15 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::winapi::winapi64;
-use crate::windows::constants::errors::*;
-use crate::windows::constants::memory::*;
-use crate::windows::constants::process::*;
-
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{MemoryKind, PAGE_SIZE};
-
 use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
-use crate::winapi::common::memory;
-use crate::winapi::common::{sections, virtual_protect};
+use crate::winapi::common::{memory, sections, virtual_protect};
+use crate::winapi::winapi64;
+use crate::windows::constants::errors::*;
+use crate::windows::constants::files::FILE_MAP_WRITE;
+use crate::windows::constants::memory::*;
+use crate::windows::constants::process::*;
 use crate::{emu32, emu64};
 
 const DATA: u64 = 0x3000_0000;
@@ -213,7 +212,8 @@ fn section_lifecycle_64() {
     let view_sz_ptr = 0x100020u64;
     let max_sz_ptr = 0x100030u64;
     emu.maps
-        .create_map("section_io", 0x100000, 0x1000, Permission::READ_WRITE);
+        .create_map("section_io", 0x100000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     emu.maps.write_qword(max_sz_ptr, 0x10000);
     emu.maps.write_qword(view_sz_ptr, 0x10000);
@@ -290,7 +290,8 @@ fn nt_section_lifecycle() {
     let max_size_ptr = 0x100020u64;
     let view_size_ptr = 0x100030u64;
     emu.maps
-        .create_map("section_ptrs", handle_ptr, 0x1000, Permission::READ_WRITE);
+        .create_map("section_ptrs", handle_ptr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     // Write max size
     emu.maps.write_qword(max_size_ptr, 0x10000);
@@ -365,23 +366,26 @@ fn nt_section_lifecycle() {
 
 #[test]
 fn app_file_views_share_storage_and_unmap_in_the_current_process() {
-    use crate::windows::constants::files::FILE_MAP_WRITE;
     for is64 in [false, true] {
         for dll in ["kernel32.dll", "kernelbase.dll"] {
             let (mut emu, _) = helpers::prepare_winapi(is64);
-            let current = if is64 { u64::MAX } else { u64::from(u32::MAX) };
-            let mut create = vec![current, 0, PAGE_READWRITE as u64, 4096];
+            let anonymous = if is64 {
+                INVALID_HANDLE_VALUE_64
+            } else {
+                INVALID_HANDLE_VALUE_32
+            };
+            let mut create = vec![anonymous, 0, PAGE_READWRITE as u64, PAGE_SIZE];
             if !is64 {
                 create.push(0);
             }
             create.push(0);
             let h = helpers::call_winapi_export(&mut emu, dll, "CreateFileMappingFromApp", &create);
             assert_ne!(h, 0);
-            let mut args = vec![h, u64::from(FILE_MAP_WRITE), 0];
+            let mut args = vec![h, FILE_MAP_WRITE as u64, 0];
             if !is64 {
                 args.push(0);
             }
-            args.push(4096);
+            args.push(PAGE_SIZE);
             let a = helpers::call_winapi_export(&mut emu, dll, "MapViewOfFileFromApp", &args);
             let b = helpers::call_winapi_export(&mut emu, dll, "MapViewOfFileFromApp", &args);
             assert!(a != 0 && b != 0 && a != b);
@@ -393,7 +397,7 @@ fn app_file_views_share_storage_and_unmap_in_the_current_process() {
                         &mut emu,
                         dll,
                         "UnmapViewOfFile2",
-                        &[current, base, 0]
+                        &[NT_CURRENT_PROCESS, base, 0]
                     ),
                     1
                 );

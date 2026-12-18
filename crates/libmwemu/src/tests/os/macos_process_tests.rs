@@ -1,8 +1,13 @@
 //! macOS fork/wait/pthread APIs, called directly through the libsystem gateway.
+
 use super::unix_api_helpers::{aarch64_env, ret, set_args};
 use crate::api::macos::libsystem::gateway;
 use crate::emu::Emu;
+use crate::maps::mem64::Permission;
+use crate::syscall::macos::{syscall_aarch64, syscall_x86_64};
+use crate::threading::context::ThreadContext;
 use crate::threading::process::INITIAL_PID;
+use crate::{emu_aarch64, emu64};
 
 #[test]
 fn fork_runs_child_then_resumes_parent_with_child_pid() {
@@ -98,8 +103,6 @@ fn pthread_self_is_main_thread_id() {
 
 // --- thread synchronisation ------------------------------------------------
 
-use crate::threading::context::ThreadContext;
-
 /// Add a second thread and return its index.
 fn second_thread(emu: &mut Emu) -> usize {
     let t = ThreadContext::new(0x1001, emu.cfg.arch);
@@ -188,8 +191,6 @@ fn atfork_child_handler_list_survives_fork() {
 
 #[test]
 fn raw_fork_exit_restores_the_parent_and_reports_the_child_status() {
-    use crate::syscall::macos::{syscall_aarch64, syscall_x86_64};
-    use crate::{emu_aarch64, emu64};
     for mut emu in [emu64(), emu_aarch64()] {
         let syscall = |emu: &mut Emu, nr, arg| {
             if emu.cfg.arch.is_aarch64() {
@@ -223,9 +224,6 @@ fn raw_fork_exit_restores_the_parent_and_reports_the_child_status() {
 
 #[test]
 fn raw_bsd_calls_return_errno_in_carry_and_write_counted_bytes() {
-    use crate::maps::mem64::Permission;
-    use crate::syscall::macos::{syscall_aarch64, syscall_x86_64};
-    use crate::{emu_aarch64, emu64};
     const DATA: u64 = 0x10000;
     for mut emu in [emu64(), emu_aarch64()] {
         emu.maps
@@ -261,4 +259,20 @@ fn raw_bsd_calls_return_errno_in_carry_and_write_counted_bytes() {
         assert_eq!(call(&mut emu, 73, [map, 4096, 0, 0, 0, 0]), (0, false));
         assert!(emu.maps.get_mem_by_addr(map).is_none());
     }
+}
+
+#[test]
+fn invalid_deadline_keeps_mutex_ownership_and_waiters() {
+    let (mut emu, mutex) = aarch64_env();
+    let waiter = second_thread(&mut emu);
+    set_args(&mut emu, &[mutex]);
+    gateway("_pthread_mutex_lock", &mut emu);
+    emu.threads[waiter].blocked_on_lock = Some(mutex);
+    let condition = mutex + 0x100;
+    let missing = 0x1234;
+    set_args(&mut emu, &[condition, mutex, missing]);
+    gateway("_pthread_cond_timedwait", &mut emu);
+    assert!(emu.unix_api.memory_fault.is_some());
+    assert_eq!(emu.threads[waiter].blocked_on_lock, Some(mutex));
+    assert_eq!(emu.current_thread().blocked_on_lock, None);
 }

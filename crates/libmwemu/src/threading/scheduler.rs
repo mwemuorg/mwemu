@@ -2,7 +2,6 @@ use crate::emu::Emu;
 use crate::serialization::Serialization;
 use crate::threading::context::ArchThreadState;
 use crate::winapi::common::wait;
-use log;
 use std::io::Write;
 
 /// Thread scheduling and management functions for the emulator

@@ -35,8 +35,7 @@ fn main() {
     emu.init_logger();
 ```
 
-Load your shellcode or PE binary and run the emulator.
-None parameter means emulate for-ever.
+Load your shellcode or PE binary and run the emulator. None parameter means emulate for-ever.
 
 ```rust
 emu.load_code("shellcodes32/shikata.bin");

@@ -1,7 +1,9 @@
 //! Numeric parsing for emulated C runtimes.
 
+use std::str::from_utf8;
+
 use crate::api::abi::unix::UnixApi;
-use crate::api::unix::{api_try, errno_address, memory};
+use crate::api::unix::{api_try, memory, set_errno};
 use crate::arch::OperatingSystem;
 use crate::emu::Emu;
 
@@ -93,20 +95,27 @@ pub(crate) fn integer(emu: &mut Emu, name: &str) {
     };
     let valid_base = base == 0 || (2..=36).contains(&base);
     let unsigned = matches!(name, "strtoul" | "strtoull" | "strtouq" | "strtoumax");
+    let wide = matches!(
+        name,
+        "atoll" | "strtoll" | "strtoull" | "strtoq" | "strtouq" | "strtoimax" | "strtoumax"
+    );
+    let limit = if wide { u64::MAX } else { call.size_max(emu) };
     let number = if valid_base {
         api_try!(
             emu,
-            parse_integer(|index| memory::byte_at(emu, source, index), base, unsigned)
+            parse_integer_with_limit(
+                |index| memory::byte_at(emu, source, index),
+                base,
+                unsigned,
+                limit
+            )
         )
     } else {
         Integer::default()
     };
     let darwin = emu.os == OperatingSystem::MacOS;
     if end != 0 && (valid_base || darwin) {
-        api_try!(
-            emu,
-            memory::write(emu, end, &(source + number.consumed).to_le_bytes())
-        );
+        api_try!(emu, memory::write_word(emu, end, source + number.consumed));
     }
     let errno = if !valid_base || (darwin && !simple && number.consumed == 0) {
         Some(EINVAL)
@@ -116,11 +125,7 @@ pub(crate) fn integer(emu: &mut Emu, name: &str) {
         None
     };
     if let Some(error) = errno {
-        if let Some(address) = errno_address(emu) {
-            api_try!(emu, memory::write(emu, address, &error.to_le_bytes()));
-        } else {
-            log::error!("{name}: cannot allocate thread-local errno");
-        }
+        api_try!(emu, set_errno(emu, error));
     }
     let result = if name == "atoi" {
         number.bits as u32 as u64
@@ -128,7 +133,11 @@ pub(crate) fn integer(emu: &mut Emu, name: &str) {
         number.bits
     };
     log::info!("{} Unix API {name}({source:#x}) => {result:#x}", emu.pos);
-    call.set_return(emu, result);
+    if wide {
+        call.set_u64_return(emu, result);
+    } else {
+        call.set_return(emu, result);
+    }
 }
 
 /// strtod-style parse of a decimal float. Returns (value, bytes consumed);
@@ -158,7 +167,7 @@ pub fn parse_c_float(s: &[u8]) -> (f64, usize) {
             end = exponent + length;
         }
     }
-    let value = std::str::from_utf8(&s[start..end])
+    let value = from_utf8(&s[start..end])
         .ok()
         .and_then(|text| text.parse().ok());
     value.map_or((0.0, 0), |number| (number, end))
@@ -166,7 +175,7 @@ pub fn parse_c_float(s: &[u8]) -> (f64, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::parse_c_float;
 
     #[test]
     fn parse_c_float_prefix() {

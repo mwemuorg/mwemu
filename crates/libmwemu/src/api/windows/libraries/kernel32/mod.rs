@@ -69,7 +69,7 @@ pub(crate) fn dispatch_shared(api: &str, library: &str, emu: &mut Emu) -> bool {
         "SetHandleCount" => handles::set_handle_count(emu, library),
         "DeviceIoControl" => files::device_io_control(emu, library),
         "GetVersion" => ntdll::packed_version(emu, library),
-        "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" if emu.cfg.arch.is_aarch64() => {
+        "UnhandledExceptionFilter" if emu.cfg.arch.is_aarch64() => {
             policy::unsupported(emu, library, api, emu.pc())
         }
         "SetUnhandledExceptionFilter" => process::set_unhandled_exception_filter(emu, library),

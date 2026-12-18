@@ -4,6 +4,7 @@
 //! allocator files; keep the single source of truth here.
 
 use crate::windows::constants::memory::*;
+
 /// Decode a page-protection mask into `(can_read, can_write, can_execute)`.
 pub(crate) fn permissions(prot: u32) -> (bool, bool, bool) {
     let can_read = (prot

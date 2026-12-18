@@ -81,7 +81,7 @@ pub fn gateway(addr: u64, name: &str, emu: &mut emu::Emu) {
     if emu.api_policy.stopped() {
         return;
     }
-    let library = name.split('.').next().unwrap_or(name);
+    let library = policy::library_from_map(name);
     policy::enter_gateway(emu, library, "", addr, ApiRoute::Gateway);
     if !emu.cfg.arch.is_aarch64() {
         emu.regs_mut().sanitize64();
@@ -112,7 +112,7 @@ pub fn gateway(addr: u64, name: &str, emu: &mut emu::Emu) {
         "crypt32.text" => crypt32::gateway(addr, emu),
         "vcruntime140.text" | "vcruntime140fothk" => libraries::gateway("vcruntime140", addr, emu),
         "msvcrt.text" | "msvcrtfothk" | msvcrt::SYNTHETIC_TEXT => msvcrt::gateway(addr, emu),
-        section if crt::is_universal_library(library) && (section.ends_with(".text") || section.ends_with(".rdata")) => wincrt::gateway(addr, emu),
+        section if crt::is_universal_section(library, section) => wincrt::gateway(addr, emu),
         "not_loaded" => unloaded_import(addr, emu),
     },
         handled(result) => result,

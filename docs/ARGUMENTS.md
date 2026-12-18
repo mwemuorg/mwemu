@@ -15,7 +15,9 @@ But it will try to locate the maps files in "maps/" if the maps are not there se
 
 ## Memory maps
 
-Use `-M` or `--maps` to select a local folder instead of the bundled maps.
+Use `-M` or `--maps` to select a local folder.
+
+Mach-O guests use built-in libSystem handlers by default. To load local dylibs, put the files for the guest architecture in one directory and pass it with `--maps`. On Apple Silicon, `make dyld` extracts libraries from the local shared cache into `maps/macos/aarch64/`. Use `--maps maps/macos/aarch64` to select them. See [Linux and macOS hooks](API.md#linux-and-macos-hooks) for how imports resolve.
 
 `--winver win11` selects a Windows build and downloads missing DLLs on demand. Add `--winver-offline` to use only `maps/winver/<build>/<arch>/`. The loader checks `ntdll.dll`, `kernel32.dll` and `kernelbase.dll` at startup. Later DLL requests also stay offline. A missing DLL follows the usual guest loading rules.
 
@@ -160,13 +162,9 @@ dword ptr [esi] (0x775b333a): 0x63416775 1665230709 'ugActiveProcess' {75 67 41 
 
 If your purpose is to log to file the output, is better disable the colorized mode with option `-n`
 
-## Endpoint
+## Exit position
 
-Use this option only if you know what you are doing.
-The option `-e` or `--endpoint` perform communications with the command & controls to retrieve data useful to continue the emulation.
-Use VPN or Tor to protect your IP if the endpoing is not trusted.
-
-The endpoint mode is like a Man In The Middle proxy between the API calls and the C&C, it support socket communications in windows and linux and also wininet.
+Use `-e POSITION` or `--exit POSITION` to stop emulation at the specified instruction count.
 
 ## Entry Point and Base address
 

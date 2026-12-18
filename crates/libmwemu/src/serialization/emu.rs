@@ -1,9 +1,9 @@
-use rand_chacha::ChaCha12Rng;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, atomic};
 
 use iced_x86::Instruction;
+use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::api::banzai::Banzai;
@@ -35,6 +35,7 @@ use crate::winapi::common::crt_stdio::CrtIoState;
 use crate::winapi::common::winsock::sockets::SocketState;
 use crate::windows::structures::MemoryOperation;
 use crate::{emu_aarch64, emu32, emu64};
+
 #[derive(Serialize, Deserialize)]
 pub enum SerializableInstructionState {
     X86 {
@@ -166,11 +167,9 @@ impl<'a> From<&'a Emu> for SerializableEmu {
                 fpu,
                 seh,
                 veh,
-                uef,
                 eh_ctx,
                 tls32,
                 tls64,
-                fls,
                 fs,
                 call_stack,
                 x86_trace,
@@ -190,11 +189,11 @@ impl<'a> From<&'a Emu> for SerializableEmu {
                     fpu: fpu.clone().into(),
                     seh: *seh,
                     veh: veh.clone(),
-                    uef: *uef,
+                    uef: emu.current_thread().windows.top_level_filter,
                     eh_ctx: *eh_ctx,
                     tls32: tls32.clone(),
                     tls64: tls64.clone(),
-                    fls: fls.clone(),
+                    fls: emu.current_thread().windows.fls.clone(),
                     fs: fs.clone(),
                     call_stack: call_stack.clone(),
                 }
@@ -519,6 +518,12 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                     fs,
                     call_stack,
                 } => {
+                    // V1–V5 stored values per thread and had no process allocation bitmap.
+                    if emu.windows_fls_slots.len() < fls.len() {
+                        emu.windows_fls_slots.resize(fls.len(), Some(0));
+                    }
+                    thread.windows.fls = fls;
+                    thread.windows.top_level_filter = uef;
                     let snapshot = Box::new(X86TraceSnapshot {
                         pre_regs: pre_op_regs,
                         post_regs: post_op_regs,
@@ -533,11 +538,9 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                             fpu: thread_fpu,
                             seh: thread_seh,
                             veh: thread_veh,
-                            uef: thread_uef,
                             eh_ctx: thread_eh_ctx,
                             tls32: thread_tls32,
                             tls64: thread_tls64,
-                            fls: thread_fls,
                             fs: thread_fs,
                             call_stack: thread_call_stack,
                             x86_trace,
@@ -548,15 +551,9 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                             *thread_fpu = fpu.into();
                             *thread_seh = seh;
                             *thread_veh = veh;
-                            *thread_uef = uef;
                             *thread_eh_ctx = eh_ctx;
                             *thread_tls32 = tls32;
                             *thread_tls64 = tls64;
-                            // V1–V5 stored values per thread and had no process allocation bitmap.
-                            if emu.windows_fls_slots.len() < fls.len() {
-                                emu.windows_fls_slots.resize(fls.len(), Some(0));
-                            }
-                            *thread_fls = fls;
                             *thread_fs = fs;
                             *thread_call_stack = call_stack;
                             *x86_trace = Some(snapshot);
@@ -569,11 +566,9 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                                 fpu: fpu.into(),
                                 seh,
                                 veh,
-                                uef,
                                 eh_ctx,
                                 tls32,
                                 tls64,
-                                fls,
                                 fs,
                                 call_stack,
                                 x86_trace: Some(snapshot),
@@ -625,6 +620,10 @@ impl Default for SerializableEmu {
 }
 
 impl SerializableEmu {
+    #[expect(
+        clippy::unreachable,
+        reason = "The serialized register set must match the thread architecture"
+    )]
     pub fn set_regs(&mut self, regs: Regs64) {
         match &mut self.current_thread {
             SerializableCurrentThreadState::X86 {
@@ -636,6 +635,10 @@ impl SerializableEmu {
         }
     }
 
+    #[expect(
+        clippy::unreachable,
+        reason = "The serialized register set must match the thread architecture"
+    )]
     pub fn set_flags(&mut self, flags: Flags) {
         match &mut self.current_thread {
             SerializableCurrentThreadState::X86 {
@@ -666,6 +669,10 @@ impl SerializableEmu {
         self.pe64 = pe64;
     }
 
+    #[expect(
+        clippy::unreachable,
+        reason = "The serialized register set must match the thread architecture"
+    )]
     pub fn set_regs_aarch64(&mut self, regs: RegsAarch64) {
         match &mut self.current_thread {
             SerializableCurrentThreadState::AArch64 {

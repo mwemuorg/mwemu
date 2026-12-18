@@ -1,15 +1,22 @@
+use std::cmp;
+use std::fs;
+use std::path::Path;
+
 use super::{libc_extra, process, pthread, sync};
-use crate::api::abi::unix::{ArgumentError, UnixApi, VariadicConvention::Darwin};
+use crate::api::abi::unix::{UnixApi, VariadicConvention::Darwin};
+use crate::api::macos::globals::{FILE_BUFFER, FILE_CAPACITY, FILE_CURRENT, FILE_WRITE_SPACE};
 use crate::api::macos::libc_extra::change_case;
-use crate::api::unix::{self, api_try, memory};
-use crate::api::{dispatch_api, printf};
+use crate::api::unix::{self, MemoryAccess, MemoryError, api_try, memory};
+use crate::api::{Handler, HandlerRegistry, api_handlers, printf};
 use crate::emu::Emu;
 use crate::kernel::heap::Region;
 use crate::maps::mem64::Permission;
+use crate::sandbox::translate_unix;
 use crate::syscall::macos::bsd::{self, Operation};
 use crate::threading::process::{exit_status, signal_status};
 
 const SIGABRT: u64 = 6;
+const SIGALRM: u64 = 14;
 
 const LARGE_ALLOC_THRESHOLD: u64 = 0x8000;
 
@@ -70,228 +77,212 @@ fn release(emu: &mut Emu, addr: u64) {
     }
 }
 
+pub(crate) const HOOK_MAP: &str = "libSystem.B.mwemu";
+
+const HANDLERS: HandlerRegistry = api_handlers!(|emu, _name| {
+    "printf" | "vprintf" => api_printf(emu, _name, PrintTarget::Stdout),
+    "fprintf" | "vfprintf" => api_printf(emu, _name, PrintTarget::Stream),
+    "sprintf" | "vsprintf" => api_printf(emu, _name, PrintTarget::Buffer),
+    "snprintf" | "vsnprintf" => api_printf(emu, _name, PrintTarget::SizedBuffer),
+    "asprintf" => api_asprintf(emu),
+    "devname" => api_devname(emu),
+    "fmtcheck" => api_fmtcheck(emu),
+    "strvis" => api_strvis(emu),
+    "ttyname" => api_ttyname(emu),
+    "puts" => api_puts(emu),
+    "putchar" => api_putchar(emu),
+    "exit" | "_exit" => api_exit(emu),
+    "abort" => api_abort(emu),
+    "malloc" | "malloc_type_malloc" => api_malloc(emu),
+    "calloc" => api_calloc(emu),
+    "realloc" => api_realloc(emu),
+    "free" => api_free(emu),
+    "atexit" => api_atexit(emu),
+    "write" => bsd_call(emu, Operation::Write, 3),
+    "read" => bsd_call(emu, Operation::Read, 3),
+    "open" => bsd_call(emu, Operation::Open, 2),
+    "close" => bsd_call(emu, Operation::Close, 1),
+    "strdup" => api_strdup(emu),
+    "strsep" => api_strsep(emu),
+    "mmap" => bsd_call(emu, Operation::Mmap, 6),
+    "munmap" => bsd_call(emu, Operation::Munmap, 2),
+    "mprotect" => bsd_call(emu, Operation::Mprotect, 3),
+    "madvise" => api_madvise(emu),
+    "bsearch" => api_bsearch(emu),
+    "qsort" => api_qsort(emu),
+
+    "setlocale" => api_setlocale(emu),
+    "getenv" => api_getenv(emu),
+    "setenv" => api_setenv(emu),
+    "isatty" => api_isatty(emu),
+    "ioctl" => bsd_call(emu, Operation::Ioctl, 2),
+    "getopt" | "getopt_long" => api_getopt_long(emu),
+    "signal" => api_signal(emu),
+    "kill" => api_kill(emu),
+    "getuid" => bsd_call(emu, Operation::Getuid, 0),
+    "geteuid" => bsd_call(emu, Operation::Getuid, 0),
+    "getgid" => bsd_call(emu, Operation::Getgid, 0),
+    "getegid" => bsd_call(emu, Operation::Getgid, 0),
+    "getpwuid" => api_getpwuid(emu),
+    "getpwnam" => api_getpwnam(emu),
+    "getgrgid" => api_getgrgid(emu),
+    "getgroups" => bsd_call(emu, Operation::Getgroups, 2),
+    "getgrouplist_2" => api_getgrouplist_2(emu),
+    "getlogin" => api_getlogin(emu),
+    "getaudit_addr" => api_getaudit_addr(emu),
+    "sysconf" => unix::sysconf(emu),
+    "getpagesize" => unix::getpagesize(emu),
+    "__error" => unix::errno_location(emu, _name),
+    "__stack_chk_fail" => api___stack_chk_fail(emu),
+    "__maskrune" => api___maskrune(emu),
+    "__tolower" => change_case(emu, false),
+    "__assert_rtn" => api___assert_rtn(emu),
+    "err" => api_err(emu),
+    "errx" => api_errx(emu),
+    "warn" => api_warn(emu),
+    "warnx" => api_warnx(emu),
+    "strerror" => api_strerror(emu),
+    "fflush" => api_fflush(emu),
+    "__swbuf" => api___swbuf(emu),
+    "fputc" => api_fputc(emu),
+    "fputs" => api_fputs(emu),
+    "fwrite" => api_fwrite(emu),
+    "ferror" => api_ferror(emu),
+    "strcoll" => api_strcoll(emu),
+    "time" => api_time(emu),
+    "localtime" => api_localtime(emu),
+    "strftime" => api_strftime(emu),
+    "readlink" => api_readlink(emu),
+    "strmode" => api_strmode(emu),
+    "user_from_uid" => api_user_from_uid(emu),
+    "group_from_gid" => api_group_from_gid(emu),
+    "reallocf" => api_realloc(emu),
+    "nl_langinfo" => api_nl_langinfo(emu),
+    "mbrtowc" => api_mbrtowc(emu),
+    "wcwidth" => api_wcwidth(emu),
+    "getbsize" => api_getbsize(emu),
+    "fflagstostr" => api_fflagstostr(emu),
+    "compat_mode" => api_compat_mode(emu),
+    "sysctl" => api_sysctl(emu),
+    "sysctlbyname" => api_sysctlbyname(emu),
+    "getxattr" => api_getxattr(emu),
+    "listxattr" => api_listxattr(emu),
+    "humanize_number" => api_humanize_number(emu),
+    "strtonum" => api_strtonum(emu),
+    "uuid_unparse_upper" => api_uuid_unparse_upper(emu),
+    "mbr_identifier_translate" => api_mbr_identifier_translate(emu),
+
+    // termcap
+    "tgetent" | "tgetstr" | "tgoto" | "tputs" => zero_stub(emu, _name),
+
+    // FTS filesystem traversal ($INODE64 variants)
+    "fts_open$INODE64" | "fts_open" => api_fts_open(emu),
+    "fts_read$INODE64" | "fts_read" => api_fts_read(emu),
+    "fts_close$INODE64" | "fts_close" => api_fts_close(emu),
+    "fts_set$INODE64" | "fts_set" => api_fts_set(emu),
+    "fts_children$INODE64" | "fts_children" => api_fts_children(emu),
+
+    // stat family ($INODE64 variants)
+    "stat$INODE64" | "stat" | "stat64" => api_stat(emu),
+    "lstat$INODE64" | "lstat" | "lstat64" => api_lstat(emu),
+    "fstat$INODE64" | "fstat" | "fstat64" => api_fstat(emu),
+});
+
+const REGISTRIES: &[HandlerRegistry] = &[
+    memory::HANDLERS,
+    HANDLERS,
+    process::HANDLERS,
+    pthread::HANDLERS,
+    sync::HANDLERS,
+    libc_extra::HANDLERS,
+];
+
+pub(crate) fn exports() -> impl Iterator<Item = &'static str> {
+    REGISTRIES
+        .iter()
+        .flat_map(|registry| registry.names.iter().copied())
+}
+
+pub(crate) fn is_guarded(name: &str) -> bool {
+    name.starts_with("acl_")
+}
+
+fn resolve(name: &str) -> Option<Handler> {
+    REGISTRIES
+        .iter()
+        .find_map(|registry| registry.find(name))
+        .or_else(|| is_guarded(name).then_some(zero_stub))
+}
+
 pub fn gateway(symbol: &str, emu: &mut Emu) {
-    if memory::dispatch(emu, symbol, true) {
-        return;
+    // Mach-O adds one underscore to the C name. Direct callers may use either spelling.
+    let name = symbol.strip_prefix('_').unwrap_or(symbol);
+    if let Some(handler) = resolve(name) {
+        handler(emu, name);
+    } else if let Some(handler) = resolve(symbol) {
+        handler(emu, symbol);
+    } else {
+        unsupported(emu, symbol);
     }
-    dispatch_api!(symbol, {
-        "_printf" | "printf" => api_printf(emu),
-        "_fprintf" | "fprintf" => api_fprintf(emu),
-        "_sprintf" | "sprintf" => api_sprintf(emu),
-        "_snprintf" | "snprintf" => api_snprintf(emu),
-        "_asprintf" | "asprintf" => api_asprintf(emu),
-        "_devname" | "devname" => api_devname(emu),
-        "_fmtcheck" | "fmtcheck" => api_fmtcheck(emu),
-        "_strvis" | "strvis" => api_strvis(emu),
-        "_ttyname" | "ttyname" => api_ttyname(emu),
-        "_puts" | "puts" => api_puts(emu),
-        "_putchar" | "putchar" => api_putchar(emu),
-        "_exit" | "exit" | "__exit" => api_exit(emu),
-        "_abort" | "abort" => api_abort(emu),
-        "_malloc" | "malloc" | "_malloc_type_malloc" | "malloc_type_malloc" => api_malloc(emu),
-        "_calloc" | "calloc" => api_calloc(emu),
-        "_realloc" | "realloc" => api_realloc(emu),
-        "_free" | "free" => api_free(emu),
-        "_atexit" | "atexit" => api_atexit(emu),
-        "_write" | "write" => bsd_call(emu,Operation::Write,3),
-        "_read" | "read" => bsd_call(emu,Operation::Read,3),
-        "_open" | "open" => bsd_call(emu,Operation::Open,2),
-        "_close" | "close" => bsd_call(emu,Operation::Close,1),
-        "_strdup" | "strdup" => api_strdup(emu),
-        "_strsep" | "strsep" => api_strsep(emu),
-        "_mmap" | "mmap" => bsd_call(emu,Operation::Mmap,6),
-        "_munmap" | "munmap" => bsd_call(emu,Operation::Munmap,2),
-        "_mprotect" | "mprotect" => bsd_call(emu,Operation::Mprotect,3),
-        "_madvise" | "madvise" => api_madvise(emu),
-        "_bsearch" | "bsearch" => api_bsearch(emu),
-        "_qsort" | "qsort" => api_qsort(emu),
-
-        // --- macOS-specific / ls-required APIs ---
-        "_setlocale" | "setlocale" => api_setlocale(emu),
-        "_getenv" | "getenv" => api_getenv(emu),
-        "_setenv" | "setenv" => api_setenv(emu),
-        "_isatty" | "isatty" => api_isatty(emu),
-        "_ioctl" | "ioctl" => bsd_call(emu,Operation::Ioctl,2),
-        "_getopt" | "getopt" | "_getopt_long" | "getopt_long" => api_getopt_long(emu),
-        "_signal" | "signal" => api_signal(emu),
-        "_kill" | "kill" => api_kill(emu),
-        "_getuid" | "getuid" => bsd_call(emu,Operation::Getuid,0),
-        "_geteuid" | "geteuid" => bsd_call(emu,Operation::Getuid,0),
-        "_getgid" | "getgid" => bsd_call(emu,Operation::Getgid,0),
-        "_getegid" | "getegid" => bsd_call(emu,Operation::Getgid,0),
-        "_getpwuid" | "getpwuid" => api_getpwuid(emu),
-        "_getpwnam" | "getpwnam" => api_getpwnam(emu),
-        "_getgrgid" | "getgrgid" => api_getgrgid(emu),
-        "_getgroups" | "getgroups" => bsd_call(emu,Operation::Getgroups,2),
-        "_getgrouplist_2" | "getgrouplist_2" => api_getgrouplist_2(emu),
-        "_getlogin" | "getlogin" => api_getlogin(emu),
-        "_getaudit_addr" | "getaudit_addr" => api_getaudit_addr(emu),
-        "_sysconf" | "sysconf" => unix::sysconf(emu),
-        "_getpagesize"|"getpagesize"=>unix::getpagesize(emu),
-        "___error" | "__error" => unix::errno_location(emu, symbol),
-        "___stack_chk_fail" | "__stack_chk_fail" => api___stack_chk_fail(emu),
-        "___maskrune" | "__maskrune" => api___maskrune(emu),
-        "___tolower" | "__tolower" => change_case(emu, false),
-        "___assert_rtn" | "__assert_rtn" => api___assert_rtn(emu),
-        "_err" | "err" => api_err(emu),
-        "_errx" | "errx" => api_errx(emu),
-        "_warn" | "warn" => api_warn(emu),
-        "_warnx" | "warnx" => api_warnx(emu),
-        "_strerror" | "strerror" => api_strerror(emu),
-        "_fflush" | "fflush" => api_fflush(emu),
-        "___swbuf" | "__swbuf" => api___swbuf(emu),
-        "_fputc" | "fputc" => api_fputc(emu),
-        "_fputs" | "fputs" => api_fputs(emu),
-        "_fwrite" | "fwrite" => api_fwrite(emu),
-        "_ferror" | "ferror" => api_ferror(emu),
-        "_strcoll" | "strcoll" => api_strcoll(emu),
-        "_time" | "time" => api_time(emu),
-        "_localtime" | "localtime" => api_localtime(emu),
-        "_strftime" | "strftime" => api_strftime(emu),
-        "_readlink" | "readlink" => api_readlink(emu),
-        "_strmode" | "strmode" => api_strmode(emu),
-        "_user_from_uid" | "user_from_uid" => api_user_from_uid(emu),
-        "_group_from_gid" | "group_from_gid" => api_group_from_gid(emu),
-        "_reallocf" | "reallocf" => api_realloc(emu),
-        "_nl_langinfo" | "nl_langinfo" => api_nl_langinfo(emu),
-        "_mbrtowc" | "mbrtowc" => api_mbrtowc(emu),
-        "_wcwidth" | "wcwidth" => api_wcwidth(emu),
-        "_getbsize" | "getbsize" => api_getbsize(emu),
-        "_fflagstostr" | "fflagstostr" => api_fflagstostr(emu),
-        "_compat_mode" | "compat_mode" => api_compat_mode(emu),
-        "_sysctl" | "sysctl" => api_sysctl(emu),
-        "_sysctlbyname" | "sysctlbyname" => api_sysctlbyname(emu),
-        "_getxattr" | "getxattr" => api_getxattr(emu),
-        "_listxattr" | "listxattr" => api_listxattr(emu),
-        "_humanize_number" | "humanize_number" => api_humanize_number(emu),
-        "_strtonum" | "strtonum" => api_strtonum(emu),
-        "_uuid_unparse_upper" | "uuid_unparse_upper" => api_uuid_unparse_upper(emu),
-        "_mbr_identifier_translate" | "mbr_identifier_translate" => api_mbr_identifier_translate(emu),
-
-        // termcap
-        "_tgetent" | "tgetent" | "_tgetstr" | "tgetstr" | "_tgoto" | "tgoto" | "_tputs"
-        | "tputs" => zero_stub(emu, symbol),
-
-        // ACL stubs
-        s if s.starts_with("_acl_") || s.starts_with("acl_") => zero_stub(emu, symbol),
-
-        // FTS filesystem traversal ($INODE64 variants)
-        "_fts_open$INODE64" | "_fts_open" | "fts_open$INODE64" | "fts_open" => api_fts_open(emu),
-        "_fts_read$INODE64" | "_fts_read" | "fts_read$INODE64" | "fts_read" => api_fts_read(emu),
-        "_fts_close$INODE64" | "_fts_close" | "fts_close$INODE64" | "fts_close" => api_fts_close(emu),
-        "_fts_set$INODE64" | "_fts_set" | "fts_set$INODE64" | "fts_set" => api_fts_set(emu),
-        "_fts_children$INODE64" | "_fts_children" | "fts_children$INODE64" | "fts_children" => api_fts_children(emu),
-
-        // stat family ($INODE64 variants)
-        "_stat$INODE64" | "_stat" | "stat$INODE64" | "stat" | "_stat64" | "stat64" => api_stat(emu),
-        "_lstat$INODE64" | "_lstat" | "lstat$INODE64" | "lstat" | "_lstat64" | "lstat64" => api_lstat(emu),
-        "_fstat$INODE64" | "_fstat" | "fstat$INODE64" | "fstat" | "_fstat64" | "fstat64" => api_fstat(emu),
-
-        _ if process::gateway(symbol, emu) => {},
-        _ if pthread::gateway(symbol, emu) => {},
-        _ if sync::gateway(symbol, emu) => {},
-        _ if libc_extra::gateway(symbol, emu) => {},
-    },
-        handled(()) => (),
-        fallback => unsupported(emu, symbol),
-    )
 }
 
-fn api_printf(emu: &mut Emu) {
-    let call = UnixApi;
-    let fmt_addr = api_try!(emu, call.arg(emu, 0));
-    let fmt = emu.maps.read_string(fmt_addr);
-    let result = api_try!(emu, format_printf(emu, &fmt, 1));
-    log::info!(
-        "{}** {} macOS API printf(\"{}\") -> \"{}\" {}",
-        emu.colors.light_red,
-        emu.pos,
-        fmt,
-        result,
-        emu.colors.nc
-    );
-    emu.emulated_stdout.extend_from_slice(result.as_bytes());
-    call.set_return(emu, result.len() as u64);
+enum PrintTarget {
+    Stdout,
+    Stream,
+    Buffer,
+    SizedBuffer,
 }
 
-fn api_fprintf(emu: &mut Emu) {
+fn api_printf(emu: &mut Emu, name: &str, target: PrintTarget) {
     let call = UnixApi;
-    let _stream = api_try!(emu, call.arg(emu, 0));
-    let fmt_addr = api_try!(emu, call.arg(emu, 1));
-    let fmt = emu.maps.read_string(fmt_addr);
-    let result = api_try!(emu, format_printf(emu, &fmt, 2));
-    log::info!(
-        "{}** {} macOS API fprintf(\"{}\") -> \"{}\" {}",
-        emu.colors.light_red,
-        emu.pos,
-        fmt,
-        result,
-        emu.colors.nc
-    );
-    emu.emulated_stdout.extend_from_slice(result.as_bytes());
-    call.set_return(emu, result.len() as u64);
-}
-
-fn api_sprintf(emu: &mut Emu) {
-    let call = UnixApi;
-    let dst_addr = api_try!(emu, call.arg(emu, 0));
-    let fmt_addr = api_try!(emu, call.arg(emu, 1));
-    let fmt = emu.maps.read_string(fmt_addr);
-    let result = api_try!(emu, format_printf(emu, &fmt, 2));
-    log::info!(
-        "{}** {} macOS API sprintf(0x{:x}, \"{}\") -> \"{}\" {}",
-        emu.colors.light_red,
-        emu.pos,
-        dst_addr,
-        fmt,
-        result,
-        emu.colors.nc
-    );
-    let bytes = result.as_bytes();
-    emu.maps.write_bytes(dst_addr, bytes);
-    emu.maps.write_byte(dst_addr + bytes.len() as u64, 0);
-    call.set_return(emu, bytes.len() as u64);
-}
-
-fn api_snprintf(emu: &mut Emu) {
-    let call = UnixApi;
-    let dst_addr = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg(emu, 1));
-    let fmt_addr = api_try!(emu, call.arg(emu, 2));
-    let fmt = emu.maps.read_string(fmt_addr);
-    let result = api_try!(emu, format_printf(emu, &fmt, 3));
-    log::info!(
-        "{}** {} macOS API snprintf(0x{:x}, {}, \"{}\") -> \"{}\" {}",
-        emu.colors.light_red,
-        emu.pos,
-        dst_addr,
-        size,
-        fmt,
-        result,
-        emu.colors.nc
-    );
-    let bytes = result.as_bytes();
-    if size > 0 {
-        let write_len = std::cmp::min(bytes.len(), (size - 1) as usize);
-        emu.maps.write_bytes(dst_addr, &bytes[..write_len]);
-        emu.maps.write_byte(dst_addr + write_len as u64, 0);
+    let (format_index, buffer) = match target {
+        PrintTarget::Stdout => (0, None),
+        PrintTarget::Stream => {
+            let _stream = api_try!(emu, call.arg(emu, 0));
+            (1, None)
+        }
+        PrintTarget::Buffer => (1, Some((api_try!(emu, call.arg(emu, 0)), u64::MAX))),
+        PrintTarget::SizedBuffer => {
+            let dest = api_try!(emu, call.arg(emu, 0));
+            let size = api_try!(emu, call.arg(emu, 1));
+            (2, Some((dest, size)))
+        }
+    };
+    let format = api_try!(emu, call.arg(emu, format_index));
+    let first = format_index + 1;
+    let result = if name.starts_with('v') {
+        let list = api_try!(emu, call.arg(emu, first));
+        api_try!(emu, printf::format_darwin_list(emu, format, list))
+    } else {
+        api_try!(emu, printf::format(emu, format, first, Darwin))
+    };
+    let len = result.len() as u64;
+    log::info!("macOS API {name} format={format:#x} output={result:?} length={len}");
+    if let Some((dest, size)) = buffer {
+        if size != 0 {
+            let mut bytes = result.into_bytes();
+            bytes.truncate(len.min(size - 1) as usize);
+            bytes.push(0);
+            api_try!(emu, memory::write(emu, dest, &bytes));
+        }
+    } else {
+        emu.emulated_stdout.extend_from_slice(result.as_bytes());
     }
-    call.set_return(emu, bytes.len() as u64);
+    call.set_return(emu, len);
 }
 
 fn api_asprintf(emu: &mut Emu) {
     let call = UnixApi;
     let ret_ptr = api_try!(emu, call.arg(emu, 0));
     let fmt_addr = api_try!(emu, call.arg(emu, 1));
-    let fmt = emu.maps.read_string(fmt_addr);
-    let result = api_try!(emu, format_printf(emu, &fmt, 2));
+    let result = api_try!(emu, printf::format(emu, fmt_addr, 2, Darwin));
     let s = alloc_string(emu, &result);
     emu.maps.write_qword(ret_ptr, s);
     log::info!(
         "{}** {} macOS API asprintf(\"{}\") -> \"{}\" {}",
         emu.colors.light_red,
         emu.pos,
-        fmt,
+        emu.maps.read_string(fmt_addr),
         result,
         emu.colors.nc
     );
@@ -367,11 +358,6 @@ fn api_ttyname(emu: &mut Emu) {
     }
 }
 
-fn format_printf(emu: &Emu, fmt: &str, first: usize) -> Result<String, ArgumentError> {
-    let call = UnixApi;
-    printf::format(emu, fmt, &|e, n| call.integer_vararg(e, first, n, Darwin))
-}
-
 fn api_puts(emu: &mut Emu) {
     let call = UnixApi;
     let s_addr = api_try!(emu, call.arg(emu, 0));
@@ -402,11 +388,28 @@ fn api_putchar(emu: &mut Emu) {
     call.set_return(emu, c as u64);
 }
 
+impl Emu {
+    /// Deliver the default SIGALRM action between instructions. Exiting a child
+    /// restores the parent, so the caller must fetch its PC again.
+    #[inline]
+    pub(crate) fn deliver_macos_alarm(&mut self) -> bool {
+        let Some(deadline) = self.processes.alarm_deadline else {
+            return false;
+        };
+        if self.guest_elapsed() < deadline {
+            return false;
+        }
+        self.processes.alarm_deadline = None;
+        end_process(self, signal_status(SIGALRM));
+        true
+    }
+}
+
 fn api_exit(emu: &mut Emu) {
     let call = UnixApi;
     let status = api_try!(emu, call.arg(emu, 0));
-    // Flush stdout and stderr buffers before exiting
-    flush_stdio_on_exit(emu);
+    api_try!(emu, flush_file_buffer_to_stdout(emu));
+    unix::print_stdout(emu);
     log::info!(
         "{}** {} macOS API exit({}) {}",
         emu.colors.light_red,
@@ -432,15 +435,6 @@ fn end_process(emu: &mut Emu, wait_status: u64) {
             emu.colors.nc
         );
         call.set_return(emu, child);
-    }
-}
-
-fn flush_stdio_on_exit(emu: &mut Emu) {
-    flush_file_buffer_to_stdout(emu);
-    if !emu.emulated_stdout.is_empty() {
-        let s = String::from_utf8_lossy(&emu.emulated_stdout).to_string();
-        print!("{}", s);
-        emu.emulated_stdout.clear();
     }
 }
 
@@ -604,8 +598,7 @@ fn bsd_call(emu: &mut Emu, operation: Operation, fixed: usize) {
         args[2] = api_try!(emu, call.integer_vararg(emu, 2, 0, Darwin));
     }
     let result = operation.run(emu, args);
-    let value = bsd::libc_result(emu, result);
-    call.set_return(emu, value);
+    unix::set_libc_result(emu, result);
 }
 
 fn api_bsearch(emu: &mut Emu) {
@@ -618,7 +611,11 @@ fn api_bsearch(emu: &mut Emu) {
 
     // The key is typically a pointer to a string (e.g. keyword lookup in ps).
     // Read the key string via dereferencing the key pointer.
-    let key_str_ptr = emu.maps.read_qword(key_ptr).unwrap_or(0);
+    if nel == 0 || width == 0 {
+        call.set_return(emu, 0);
+        return;
+    }
+    let key_str_ptr = api_try!(emu, memory::read_u64(emu, key_ptr, 0));
     let key_str = if key_str_ptr != 0 {
         emu.maps.read_string(key_str_ptr)
     } else {
@@ -627,9 +624,14 @@ fn api_bsearch(emu: &mut Emu) {
 
     // Linear scan: each element's first 8 bytes are a pointer to its name string.
     let mut found: u64 = 0;
+    let table_size = nel.saturating_mul(width) as u64;
+    api_try!(
+        emu,
+        memory::range(emu, base_ptr, table_size, MemoryAccess::Read)
+    );
     for i in 0..nel {
         let elem_addr = base_ptr + (i * width) as u64;
-        let name_ptr = emu.maps.read_qword(elem_addr).unwrap_or(0);
+        let name_ptr = api_try!(emu, memory::read_u64(emu, elem_addr, 0));
         if name_ptr == 0 {
             continue;
         }
@@ -832,12 +834,9 @@ fn api_isatty(emu: &mut Emu) {
 }
 
 fn find_global_addr(emu: &Emu, name: &str) -> Option<u64> {
-    emu.macho64.as_ref().and_then(|m| {
-        m.addr_to_symbol
-            .iter()
-            .find(|(_, n)| n.as_str() == name)
-            .map(|(&a, _)| a)
-    })
+    emu.macho_symbols()
+        .iter()
+        .find_map(|(&addr, symbol)| (symbol == name).then_some(addr))
 }
 
 fn api_getopt_long(emu: &mut Emu) {
@@ -852,7 +851,7 @@ fn api_getopt_long(emu: &mut Emu) {
     let optarg_addr = find_global_addr(emu, "_optarg").unwrap_or(0);
 
     let optind = if optind_addr != 0 {
-        emu.maps.read_dword(optind_addr).unwrap_or(1) as i32
+        api_try!(emu, memory::read_u32(emu, optind_addr, 0)) as i32
     } else {
         1
     };
@@ -861,7 +860,7 @@ fn api_getopt_long(emu: &mut Emu) {
     // continue from where we left off.
     let char_idx = emu.getopt_char_index;
 
-    if optind >= argc {
+    if optind < 0 || optind >= argc {
         emu.getopt_char_index = 0;
         log::info!(
             "{}** {} macOS API getopt_long() -> -1 (done) {}",
@@ -873,10 +872,10 @@ fn api_getopt_long(emu: &mut Emu) {
         return;
     }
 
-    let arg_addr = emu
-        .maps
-        .read_qword(argv_ptr + (optind as u64) * 8)
-        .unwrap_or(0);
+    let arg_addr = api_try!(
+        emu,
+        memory::read_u64(emu, argv_ptr, optind as u64 * size_of::<u64>() as u64)
+    );
     let arg_str = emu.maps.read_string(arg_addr);
 
     if !arg_str.starts_with('-') || arg_str == "-" {
@@ -895,7 +894,10 @@ fn api_getopt_long(emu: &mut Emu) {
     if arg_str == "--" {
         emu.getopt_char_index = 0;
         if optind_addr != 0 {
-            emu.maps.write_dword(optind_addr, (optind + 1) as u32);
+            api_try!(
+                emu,
+                memory::write(emu, optind_addr, &(optind + 1).to_le_bytes())
+            );
         }
         call.set_return(emu, -1i64 as u64);
         return;
@@ -916,34 +918,29 @@ fn api_getopt_long(emu: &mut Emu) {
         Some(opos) => {
             let needs_arg = optstring.as_bytes().get(opos + 1) == Some(&b':');
             if needs_arg || is_last {
-                // Advance optind: done with this argv element
-                let new_optind = optind + 1;
+                let mut next = optind + 1;
+                let argument = if needs_arg && next < argc {
+                    let slot = next as u64 * size_of::<u64>() as u64;
+                    next += 1;
+                    api_try!(emu, memory::read_u64(emu, argv_ptr, slot))
+                } else {
+                    0
+                };
+                if optarg_addr != 0 {
+                    api_try!(
+                        emu,
+                        memory::write(emu, optarg_addr, &argument.to_le_bytes())
+                    );
+                }
                 if optind_addr != 0 {
-                    emu.maps.write_dword(optind_addr, new_optind as u32);
+                    api_try!(emu, memory::write(emu, optind_addr, &next.to_le_bytes()));
                 }
                 emu.getopt_char_index = 0;
-
-                if needs_arg {
-                    if new_optind < argc {
-                        let next_arg_addr = emu
-                            .maps
-                            .read_qword(argv_ptr + (new_optind as u64) * 8)
-                            .unwrap_or(0);
-                        if optarg_addr != 0 {
-                            emu.maps.write_qword(optarg_addr, next_arg_addr);
-                        }
-                        if optind_addr != 0 {
-                            emu.maps.write_dword(optind_addr, (new_optind + 1) as u32);
-                        }
-                    }
-                } else if optarg_addr != 0 {
-                    emu.maps.write_qword(optarg_addr, 0);
-                }
             } else {
                 // More flags remain in this argv element
                 emu.getopt_char_index = pos + 1;
                 if optarg_addr != 0 {
-                    emu.maps.write_qword(optarg_addr, 0);
+                    api_try!(emu, memory::write(emu, optarg_addr, &0u64.to_le_bytes()));
                 }
             }
             log::info!(
@@ -959,7 +956,10 @@ fn api_getopt_long(emu: &mut Emu) {
             if is_last {
                 let new_optind = optind + 1;
                 if optind_addr != 0 {
-                    emu.maps.write_dword(optind_addr, new_optind as u32);
+                    api_try!(
+                        emu,
+                        memory::write(emu, optind_addr, &new_optind.to_le_bytes())
+                    );
                 }
                 emu.getopt_char_index = 0;
             } else {
@@ -1298,60 +1298,83 @@ fn api_fflush(emu: &mut Emu) {
         emu.colors.nc
     );
     // Drain any data that the inline putc macro wrote into the FILE buffer
-    flush_file_buffer_to_stdout(emu);
-    // Print and clear the buffered emulated output
-    if !emu.emulated_stdout.is_empty() {
-        let s = String::from_utf8_lossy(&emu.emulated_stdout).to_string();
-        print!("{}", s);
-        emu.emulated_stdout.clear();
-    }
+    api_try!(emu, flush_file_buffer_to_stdout(emu));
     call.set_return(emu, 0);
 }
 
-fn flush_file_buffer_to_stdout(emu: &mut Emu) {
-    if let Some(ref macho) = emu.macho64 {
-        let stdoutp_addr = macho
-            .addr_to_symbol
-            .iter()
-            .find(|(_, s)| s.as_str() == "___stdoutp")
-            .map(|(a, _)| *a);
-        if let Some(addr) = stdoutp_addr
-            && let Some(fp) = emu.maps.read_qword(addr)
-            && fp != 0
-        {
-            let p = emu.maps.read_qword(fp).unwrap_or(0);
-            let base = emu.maps.read_qword(fp + 24).unwrap_or(0);
-            let buf_size = emu.maps.read_dword(fp + 32).unwrap_or(0) as u64;
-            if base != 0 && p > base {
-                let count = p - base;
-                for i in 0..count {
-                    if let Some(b) = emu.maps.read_byte(base + i) {
-                        emu.emulated_stdout.push(b);
-                    }
-                }
-                emu.maps.write_qword(fp, base);
-                emu.maps.write_dword(fp + 12, buf_size as u32);
-            }
-        }
+fn flush_file_buffer_to_stdout(emu: &mut Emu) -> Result<(), MemoryError> {
+    let Some(pointer) = find_global_addr(emu, "___stdoutp") else {
+        return Ok(());
+    };
+    let file = memory::read_u64(emu, pointer, 0)?;
+    if file == 0 {
+        return Ok(());
     }
+    let base = memory::read_u64(emu, file, FILE_BUFFER)?;
+    let current = memory::read_u64(emu, file, FILE_CURRENT)?;
+    if base == 0 || current <= base {
+        return Ok(());
+    }
+    let size = current - base;
+    let capacity = memory::read_u32(emu, file, FILE_CAPACITY)?;
+    if size > capacity as u64 {
+        return Err(MemoryError {
+            address: base,
+            size,
+            access: MemoryAccess::ObjectBounds,
+        });
+    }
+    let data = emu
+        .maps
+        .try_read_bytes(base, size as usize)
+        .ok_or(MemoryError {
+            address: base,
+            size,
+            access: MemoryAccess::Read,
+        })?
+        .into_owned();
+    memory::range(
+        emu,
+        file,
+        FILE_WRITE_SPACE + size_of::<u32>() as u64,
+        MemoryAccess::Write,
+    )?;
+    memory::write_field(emu, file, FILE_CURRENT, &base.to_le_bytes())?;
+    memory::write_field(emu, file, FILE_WRITE_SPACE, &capacity.to_le_bytes())?;
+    emu.emulated_stdout.extend(data);
+    Ok(())
 }
 
 fn api___swbuf(emu: &mut Emu) {
     let call = UnixApi;
-    let c = api_try!(emu, call.arg_u8(emu, 0));
-    let fp = api_try!(emu, call.arg(emu, 1));
-    // Drain any data in the FILE buffer, then write the new char
-    flush_file_buffer_to_stdout(emu);
-    if fp != 0 {
-        let base = emu.maps.read_qword(fp + 24).unwrap_or(0);
-        if base != 0 {
-            emu.maps.write_byte(base, c);
-            emu.maps.write_qword(fp, base + 1);
-            let buf_size = emu.maps.read_dword(fp + 32).unwrap_or(0);
-            emu.maps.write_dword(fp + 12, buf_size.saturating_sub(1));
-        }
+    let byte = api_try!(emu, call.arg_u8(emu, 0));
+    let file = api_try!(emu, call.arg(emu, 1));
+    let base = api_try!(emu, memory::read_u64(emu, file, FILE_BUFFER));
+    let capacity = api_try!(emu, memory::read_u32(emu, file, FILE_CAPACITY));
+    api_try!(emu, flush_file_buffer_to_stdout(emu));
+    if base != 0 && capacity != 0 {
+        api_try!(
+            emu,
+            memory::range(
+                emu,
+                file,
+                FILE_WRITE_SPACE + size_of::<u32>() as u64,
+                MemoryAccess::Write
+            )
+        );
+        api_try!(emu, memory::write(emu, base, &[byte]));
+        api_try!(
+            emu,
+            memory::write_field(emu, file, FILE_CURRENT, &(base + 1).to_le_bytes())
+        );
+        api_try!(
+            emu,
+            memory::write_field(emu, file, FILE_WRITE_SPACE, &(capacity - 1).to_le_bytes())
+        );
+    } else {
+        emu.emulated_stdout.push(byte);
     }
-    call.set_return(emu, c as u64);
+    call.set_return(emu, byte as u64);
 }
 
 fn api_fputc(emu: &mut Emu) {
@@ -1426,9 +1449,9 @@ fn api_strcoll(emu: &mut Emu) {
     let s1 = emu.maps.read_string(s1_addr);
     let s2 = emu.maps.read_string(s2_addr);
     let result = match s1.cmp(&s2) {
-        std::cmp::Ordering::Less => -1i64 as u64,
-        std::cmp::Ordering::Equal => 0u64,
-        std::cmp::Ordering::Greater => 1u64,
+        cmp::Ordering::Less => -1i64 as u64,
+        cmp::Ordering::Equal => 0u64,
+        cmp::Ordering::Greater => 1u64,
     };
     call.set_return(emu, result);
 }
@@ -1495,7 +1518,7 @@ fn api_strftime(emu: &mut Emu) {
     );
     let result = "Jan  1 12:00";
     let bytes = result.as_bytes();
-    let write_len = std::cmp::min(bytes.len(), (maxsize.saturating_sub(1)) as usize);
+    let write_len = cmp::min(bytes.len(), (maxsize.saturating_sub(1)) as usize);
     emu.maps.write_bytes(dst, &bytes[..write_len]);
     emu.maps.write_byte(dst + write_len as u64, 0);
     call.set_return(emu, write_len as u64);
@@ -1622,19 +1645,27 @@ fn api_nl_langinfo(emu: &mut Emu) {
 }
 
 fn api_mbrtowc(emu: &mut Emu) {
+    const INCOMPLETE: u64 = (-2i64) as u64;
     let call = UnixApi;
-    let _pwc = api_try!(emu, call.arg(emu, 0));
-    let s = api_try!(emu, call.arg(emu, 1));
-    let _n = api_try!(emu, call.arg(emu, 2));
-    if s == 0 {
+    let output = api_try!(emu, call.arg(emu, 0));
+    let input = api_try!(emu, call.arg(emu, 1));
+    let count = api_try!(emu, call.arg(emu, 2));
+    if input == 0 {
         call.set_return(emu, 0);
         return;
     }
-    let b = emu.maps.read_byte(s).unwrap_or(0);
-    if _pwc != 0 {
-        emu.maps.write_dword(_pwc, b as u32);
+    if count == 0 {
+        call.set_return(emu, INCOMPLETE);
+        return;
     }
-    call.set_return(emu, if b == 0 { 0 } else { 1 });
+    let byte = api_try!(emu, memory::byte_at(emu, input, 0));
+    if output != 0 {
+        api_try!(
+            emu,
+            memory::write(emu, output, &(byte as u32).to_le_bytes())
+        );
+    }
+    call.set_return(emu, if byte == 0 { 0 } else { 1 });
 }
 
 fn api_wcwidth(emu: &mut Emu) {
@@ -1682,109 +1713,90 @@ fn api_compat_mode(emu: &mut Emu) {
 }
 
 fn api_sysctl(emu: &mut Emu) {
+    const CTL_KERN: u32 = 1;
+    const KERN_PROC: u32 = 14;
+    const PROCESSES: [(u32, u32, &str); 3] =
+        [(1, 0, "launchd"), (1234, 1, "zsh"), (5678, 1234, "ps")];
+    const TOTAL_SIZE: usize = KINFO_PROC_SIZE * PROCESSES.len();
+
     let call = UnixApi;
-    let name_ptr = api_try!(emu, call.arg(emu, 0));
-    let namelen = api_try!(emu, call.arg(emu, 1)) as usize;
-    let oldp = api_try!(emu, call.arg(emu, 2));
-    let oldlenp = api_try!(emu, call.arg(emu, 3));
+    let name = api_try!(emu, call.arg(emu, 0));
+    let count = api_try!(emu, call.arg_u32(emu, 1));
+    let output = api_try!(emu, call.arg(emu, 2));
+    let length = api_try!(emu, call.arg(emu, 3));
 
-    let mut mib = Vec::new();
-    for i in 0..namelen.min(6) {
-        mib.push(emu.maps.read_dword(name_ptr + i as u64 * 4).unwrap_or(0) as i32);
+    let field_size = size_of::<u32>() as u64;
+    api_try!(
+        emu,
+        memory::range(emu, name, count as u64 * field_size, MemoryAccess::Read)
+    );
+    if count < 2
+        || api_try!(emu, memory::read_u32(emu, name, 0)) != CTL_KERN
+        || api_try!(emu, memory::read_u32(emu, name, field_size)) != KERN_PROC
+    {
+        call.set_return(emu, u64::MAX);
+        return;
     }
-
-    // CTL_KERN=1, KERN_PROC=14
-    if mib.len() >= 2 && mib[0] == 1 && mib[1] == 14 {
-        // kinfo_proc size on macOS arm64 = 648 bytes
-        const KINFO_SIZE: u64 = 648;
-        let num_procs: u64 = 3;
-        let total_size = KINFO_SIZE * num_procs;
-
-        if oldp == 0 {
-            // Size query: return required buffer size
-            if oldlenp != 0 {
-                emu.maps.write_qword(oldlenp, total_size);
-            }
-            log::info!(
-                "{}** {} macOS API sysctl(KERN_PROC) size query -> {} {}",
-                emu.colors.light_red,
-                emu.pos,
-                total_size,
-                emu.colors.nc
+    if output == 0 {
+        if length != 0 {
+            api_try!(
+                emu,
+                memory::write(emu, length, &(TOTAL_SIZE as u64).to_le_bytes())
             );
-            call.set_return(emu, 0);
-            return;
         }
-
-        // Data query: fill with fake processes
-        let Some(buf) = allocate_memory(emu, total_size) else {
-            log::error!("sysctl: out of memory (size=0x{:x})", total_size);
-            call.set_return(emu, 0);
-            return;
-        };
-
-        // Zero-fill
-        for i in 0..total_size {
-            emu.maps.write_byte(buf + i, 0);
-        }
-
-        let procs: &[(i32, i32, &str)] = &[(1, 0, "launchd"), (1234, 1, "zsh"), (5678, 1234, "ps")];
-
-        for (idx, &(pid, ppid, comm)) in procs.iter().enumerate() {
-            let base = buf + idx as u64 * KINFO_SIZE;
-            // kp_proc.p_flag (offset 32): P_CONTROLT=0x2 (has controlling tty)
-            emu.maps.write_dword(base + 32, 0x2);
-            // kp_proc.p_stat (offset 36): SRUN=2
-            emu.maps.write_byte(base + 36, 2);
-            // kp_proc.p_pid (offset 40)
-            emu.maps.write_dword(base + 40, pid as u32);
-            // kp_proc.p_comm (offset 243), 17 bytes max
-            let comm_off = base + 243;
-            let bytes = comm.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
-                emu.maps.write_byte(comm_off + i as u64, b);
-            }
-            // kp_eproc.e_pcred.p_ruid (offset 392)
-            emu.maps.write_dword(base + 392, 501);
-            // kp_eproc.e_ucred.cr_uid (offset 420)
-            emu.maps.write_dword(base + 420, 501);
-            // kp_eproc.e_ppid (offset 560)
-            emu.maps.write_dword(base + 560, ppid as u32);
-            // kp_eproc.e_tdev (offset 572): /dev/ttys000 = 0x10000000
-            emu.maps.write_dword(base + 572, 0x10000000);
-        }
-
-        // Copy to caller's buffer
-        let avail = emu.maps.read_qword(oldlenp).unwrap_or(total_size);
-        let copy_size = total_size.min(avail);
-        for i in 0..copy_size {
-            let b = emu.maps.read_byte(buf + i).unwrap_or(0);
-            emu.maps.write_byte(oldp + i, b);
-        }
-        if oldlenp != 0 {
-            emu.maps.write_qword(oldlenp, copy_size);
-        }
-
-        log::info!(
-            "{}** {} macOS API sysctl(KERN_PROC) -> {} procs ({} bytes) {}",
-            emu.colors.light_red,
-            emu.pos,
-            num_procs,
-            copy_size,
-            emu.colors.nc
-        );
+        log::info!("macOS API sysctl(KERN_PROC) size={TOTAL_SIZE}");
         call.set_return(emu, 0);
         return;
     }
 
-    log::info!(
-        "{}** {} macOS API sysctl({:?}) -> -1 {}",
-        emu.colors.light_red,
-        emu.pos,
-        mib,
-        emu.colors.nc
+    let capacity = api_try!(emu, memory::read_u64(emu, length, 0));
+    api_try!(
+        emu,
+        memory::range(emu, length, size_of::<u64>() as u64, MemoryAccess::Write)
     );
-    call.set_return(emu, -1i64 as u64);
+    let mut data = [0; TOTAL_SIZE];
+    for (record, (pid, parent, name)) in data.chunks_exact_mut(KINFO_PROC_SIZE).zip(PROCESSES) {
+        write_process_info(record, pid, parent, name);
+    }
+    let size = capacity.min(TOTAL_SIZE as u64);
+    api_try!(emu, memory::write(emu, output, &data[..size as usize]));
+    api_try!(emu, memory::write(emu, length, &size.to_le_bytes()));
+    log::info!("macOS API sysctl(KERN_PROC) bytes={size} capacity={capacity}");
+    if size < TOTAL_SIZE as u64 {
+        unix::set_libc_result(emu, Err(bsd::ENOMEM));
+    } else {
+        call.set_return(emu, 0);
+    }
+}
+
+const KINFO_PROC_SIZE: usize = 648;
+
+fn write_process_info(record: &mut [u8], pid: u32, parent: u32, name: &str) {
+    const P_FLAG: usize = 32;
+    const P_STAT: usize = 36;
+    const P_PID: usize = 40;
+    const P_COMM: usize = 243;
+    const P_RUID: usize = 392;
+    const CR_UID: usize = 420;
+    const E_PPID: usize = 560;
+    const E_TDEV: usize = 572;
+
+    const P_CONTROLT: u32 = 2;
+    const SRUN: u8 = 2;
+    const TTY_DEVICE: u32 = 0x1000_0000;
+
+    for (field, value) in [
+        (P_FLAG, P_CONTROLT),
+        (P_PID, pid),
+        (P_RUID, bsd::DARWIN_UID),
+        (CR_UID, bsd::DARWIN_UID),
+        (E_PPID, parent),
+        (E_TDEV, TTY_DEVICE),
+    ] {
+        record[field..field + size_of::<u32>()].copy_from_slice(&value.to_le_bytes());
+    }
+    record[P_STAT] = SRUN;
+    record[P_COMM..P_COMM + name.len()].copy_from_slice(name.as_bytes());
 }
 
 fn api_sysctlbyname(emu: &mut Emu) {
@@ -1850,12 +1862,12 @@ fn api_fts_open(emu: &mut Emu) {
     let mut paths: Vec<String> = Vec::new();
     let mut ptr_addr = argv_addr;
     loop {
-        let p = emu.maps.read_qword(ptr_addr).unwrap_or(0);
+        let p = api_try!(emu, memory::read_u64(emu, ptr_addr, 0));
         if p == 0 {
             break;
         }
         paths.push(emu.maps.read_string(p));
-        ptr_addr += 8;
+        ptr_addr = ptr_addr.saturating_add(size_of::<u64>() as u64);
     }
     if paths.is_empty() {
         paths.push(".".to_string());
@@ -1872,7 +1884,7 @@ fn api_fts_open(emu: &mut Emu) {
 
     let mut entries: Vec<FtsEntry> = Vec::new();
     for path in &paths {
-        let host = match crate::sandbox::translate_unix(&emu.cfg.rootfs, path) {
+        let host = match translate_unix(&emu.cfg.rootfs, path) {
             Ok(p) => p,
             Err(_) => continue,
         };
@@ -1880,7 +1892,7 @@ fn api_fts_open(emu: &mut Emu) {
             entries.push(FtsEntry::from_metadata(path.clone(), &meta, true));
         }
         if host.is_dir()
-            && let Ok(rd) = std::fs::read_dir(&host)
+            && let Ok(rd) = fs::read_dir(&host)
         {
             for de in rd.flatten() {
                 let name = de.file_name().to_string_lossy().to_string();
@@ -2205,15 +2217,12 @@ fn api_stat(emu: &mut Emu) {
         buf,
         emu.colors.nc
     );
-    match crate::sandbox::translate_unix(&emu.cfg.rootfs, &path) {
-        Ok(host) => match std::fs::metadata(&host) {
-            Ok(meta) => {
-                let st = StatData::from_metadata(&meta);
-                write_stat_at(emu, buf, &st);
-                call.set_return(emu, 0);
-            }
-            Err(_) => call.set_return(emu, -1i64 as u64),
-        },
+    match translate_unix(&emu.cfg.rootfs, &path).and_then(fs::metadata) {
+        Ok(meta) => {
+            let st = StatData::from_metadata(&meta);
+            write_stat_at(emu, buf, &st);
+            call.set_return(emu, 0);
+        }
         Err(_) => call.set_return(emu, -1i64 as u64),
     }
 }
@@ -2231,15 +2240,12 @@ fn api_lstat(emu: &mut Emu) {
         buf,
         emu.colors.nc
     );
-    match crate::sandbox::translate_unix(&emu.cfg.rootfs, &path) {
-        Ok(host) => match std::fs::symlink_metadata(&host) {
-            Ok(meta) => {
-                let st = StatData::from_metadata(&meta);
-                write_stat_at(emu, buf, &st);
-                call.set_return(emu, 0);
-            }
-            Err(_) => call.set_return(emu, -1i64 as u64),
-        },
+    match translate_unix(&emu.cfg.rootfs, &path).and_then(fs::symlink_metadata) {
+        Ok(meta) => {
+            let st = StatData::from_metadata(&meta);
+            write_stat_at(emu, buf, &st);
+            call.set_return(emu, 0);
+        }
         Err(_) => call.set_return(emu, -1i64 as u64),
     }
 }
@@ -2290,8 +2296,8 @@ struct FtsEntry {
 }
 
 impl FtsEntry {
-    fn from_metadata(path: String, meta: &std::fs::Metadata, is_root: bool) -> Self {
-        let name = std::path::Path::new(&path)
+    fn from_metadata(path: String, meta: &fs::Metadata, is_root: bool) -> Self {
+        let name = Path::new(&path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
@@ -2351,7 +2357,7 @@ struct StatData {
 
 impl StatData {
     #[cfg(unix)]
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         StatData {
             dev: meta.dev() as u32,
@@ -2371,7 +2377,7 @@ impl StatData {
     }
 
     #[cfg(not(unix))]
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
         StatData {
             dev: 0,
             mode: if meta.is_dir() { 0o40755 } else { 0o100644 },

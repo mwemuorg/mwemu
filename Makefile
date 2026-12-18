@@ -1,4 +1,4 @@
-.PHONY: all tests test-ci clippy clippy-release fmt msrv api-modules complexity complexity-gate sloppy
+.PHONY: all tests test-ci clippy clippy-release fmt msrv rust-modules panic-gate sloppy
 .PHONY: sync-assets sync-test-fixtures sync-maps sync-maps-symsrv linux-driver macos-driver windows-driver dyld smoke
 .PHONY: test_linux test_macos test_windows test_sys test_speed test_fuzz
 
@@ -46,9 +46,8 @@ clippy-release: profile = --release
 clippy clippy-release:
 	cargo clippy-all $(profile) $(CARGO_TARGET) -- -D warnings
 
-api-modules:
-	$(PYTHON) scripts/check_api_modules.py --self-test
-	$(PYTHON) scripts/check_api_modules.py $(CARGO_TARGET)
+rust-modules:
+	$(PYTHON) scripts/check_rust_modules.py $(CARGO_TARGET)
 
 # Rebuild the Linux fixture with the running kernel headers.
 linux-driver:
@@ -76,7 +75,7 @@ sync-maps:
 	$(SYNC_ASSETS) maps
 
 sync-maps-symsrv:
-	$(SYNC_ASSETS) maps --source symbol-server
+	$(SYNC_ASSETS) maps --source symbol-server $(if $(ARCH),--arch $(ARCH))
 
 # Optional end-to-end smoke test: emulate a sample PE (needs network for the
 # winver DLL fetch).
@@ -86,9 +85,7 @@ smoke: sync-test-fixtures
 sloppy:
 	-$(PYTHON) scripts/sloppy.py
 
-# Extract macOS dylibs from the local dyld shared cache into maps/macos/aarch64/.
-# Requires macOS with dsc_extractor.bundle (ships with the OS).  The loader
-# strips directory prefixes, so every dylib lands flat in the target folder.
+# Optional local dylibs for --maps on Apple Silicon. Tests use virtual libSystem hooks.
 DYLD_MAPS := maps/macos/aarch64
 DYLD_EXTRACTOR := scripts/extract_dyld_cache
 
@@ -103,12 +100,7 @@ dyld: $(DYLD_EXTRACTOR)
 	mkdir -p "$(DYLD_MAPS)"; \
 	for f in "$$scratch"/usr/lib/*.dylib "$$scratch"/usr/lib/system/*.dylib; do \
 		[ -f "$$f" ] || continue; \
-		NAME=$$(basename "$$f"); \
-		if git ls-files --error-unmatch "$(DYLD_MAPS)/$$NAME" >/dev/null 2>&1; then \
-			echo "  skip $$NAME (tracked stub)"; \
-		else \
-			cp "$$f" "$(DYLD_MAPS)/$$NAME"; \
-		fi; \
+		cp "$$f" "$(DYLD_MAPS)/"; \
 	done; \
 	echo "[dyld] $$(ls $(DYLD_MAPS)/*.dylib 2>/dev/null | wc -l | tr -d ' ') dylibs in $(DYLD_MAPS)/"
 
@@ -128,8 +120,5 @@ test_fuzz:
 	cd fuzz && ASAN_OPTIONS=detect_leaks=0 cargo +nightly fuzz run fuzz_run_shellcode64 -- -max_total_time=$(FUZZ_TIME) $(FUZZ_DICT)
 	@echo "[fuzz] all 4 targets passed ($(FUZZ_TIME)s each)"
 
-complexity:
-	-@$(PYTHON) scripts/complexity.py --top 50
-
-complexity-gate:
-	@bash scripts/complexity-gate.sh
+panic-gate:
+	$(PYTHON) scripts/check_panics.py $(CARGO_TARGET)

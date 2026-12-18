@@ -1,4 +1,4 @@
-use crate::*;
+use crate::emu64;
 
 #[test]
 pub fn stress_shl2p_trigger() {

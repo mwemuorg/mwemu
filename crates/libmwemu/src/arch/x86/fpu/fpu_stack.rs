@@ -62,16 +62,28 @@ impl FPUStack {
         self.top = (self.top.wrapping_sub(1)) & 7;
     }
 
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "The caller supplies an x87 stack index in 0..8"
+    )]
     pub fn set_invalid(&mut self, idx: usize) {
         assert!(idx < 8);
         self.invalid_flag |= 1 << idx;
     }
 
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "The caller supplies an x87 stack index in 0..8"
+    )]
     pub fn clear_invalid(&mut self, idx: usize) {
         assert!(idx < 8);
         self.invalid_flag &= !(1 << idx);
     }
 
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "The caller supplies an x87 stack index in 0..8"
+    )]
     pub fn is_invalid(&self, idx: usize) -> bool {
         assert!(idx < 8);
         (self.invalid_flag & (1 << idx)) != 0

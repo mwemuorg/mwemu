@@ -1,35 +1,13 @@
-use crate::tests::helpers;
+use crate::flags::Flags;
 
 #[test]
-// test flag calculations and parity table
-pub fn flag_calculations() {
-    helpers::setup();
-
-    // Test parity flag calculation
-    assert!(crate::flags::PARITY_LOOKUP_TABLE[0]); // 0 has even parity (0 ones)
-    assert!(!crate::flags::PARITY_LOOKUP_TABLE[1]); // 1 has odd parity (1 one)
-    assert!(crate::flags::PARITY_LOOKUP_TABLE[3]); // 3 (11b) has even parity (2 ones)
-    assert!(!crate::flags::PARITY_LOOKUP_TABLE[7]); // 7 (111b) has odd parity (3 ones)
-    assert!(crate::flags::PARITY_LOOKUP_TABLE[15]); // 15 (1111b) has even parity (4 ones)
-    assert!(crate::flags::PARITY_LOOKUP_TABLE[255]); // 255 (11111111b) has even parity (8 ones)
-
-    // Test flag constants
-    assert_eq!(crate::flags::MIN_U8, 0);
-    assert_eq!(crate::flags::MAX_U8, 0xff);
-    assert_eq!(crate::flags::MIN_U16, 0);
-    assert_eq!(crate::flags::MAX_U16, 0xffff);
-    assert_eq!(crate::flags::MIN_U32, 0);
-    assert_eq!(crate::flags::MAX_U32, 0xffffffff);
-    assert_eq!(crate::flags::MIN_U64, 0);
-    assert_eq!(crate::flags::MAX_U64, 0xffffffffffffffff);
-
-    // Test signed constants
-    assert_eq!(crate::flags::MIN_I8, -128);
-    assert_eq!(crate::flags::MAX_I8, 0x7f);
-    assert_eq!(crate::flags::MIN_I16, -32768);
-    assert_eq!(crate::flags::MAX_I16, 0x7fff);
-    assert_eq!(crate::flags::MIN_I32, -2147483648);
-    assert_eq!(crate::flags::MAX_I32, 0x7fffffff);
-    assert_eq!(crate::flags::MIN_I64, -9223372036854775808);
-    assert_eq!(crate::flags::MAX_I64, 0x7fffffffffffffff);
+fn parity_flag_uses_only_the_low_byte() {
+    let mut flags = Flags::new();
+    for value in u8::MIN..=u8::MAX {
+        flags.calc_flags(0x0100 | value as u64, u16::BITS);
+        let even = value.count_ones().is_multiple_of(2);
+        assert_eq!(flags.pf(), even, "lazy PF for {value:#04x}");
+        flags.materialize_lazy();
+        assert_eq!(flags.f_pf, even, "materialized PF for {value:#04x}");
+    }
 }

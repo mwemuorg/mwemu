@@ -2,8 +2,7 @@ use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
 use crate::api::dispatch_api;
 use crate::api::windows::common::ntdll;
 use crate::emu;
-use crate::winapi::policy;
-use crate::winapi::policy::api_try;
+use crate::winapi::policy::{self, api_try};
 
 pub(super) fn dispatch(api: &str, emu: &mut emu::Emu) -> bool {
     if ntdll::dispatch_user_profile(api, emu) || ntdll::dispatch_counted_string(api, "ntdll", emu) {

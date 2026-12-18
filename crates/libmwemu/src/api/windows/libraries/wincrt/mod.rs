@@ -41,7 +41,6 @@ pub(crate) fn gateway(api: &str, addr: u64, emu: &mut Emu) -> String {
                 "system"
                 | "_wsystem"
                 | "signal"
-                | "setvbuf"
                 | "_setmode"
                 | "_wrename"
                 | "_putch"

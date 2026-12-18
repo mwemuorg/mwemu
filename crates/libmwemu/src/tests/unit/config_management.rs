@@ -1,13 +1,14 @@
 use crate::arch::Arch;
+use crate::config::Config;
 use crate::tests::helpers;
-use crate::*;
+use crate::{emu32, emu64};
 
 #[test]
 // test configuration management
 pub fn config_management() {
     helpers::setup();
 
-    let mut cfg = crate::config::Config::new();
+    let mut cfg = Config::new();
 
     // Test default values
     assert!(!cfg.is_x64()); // should default to 32-bit

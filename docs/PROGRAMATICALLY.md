@@ -17,8 +17,7 @@ The main instatiates emu module, set the config, loads the binary and run.
     emu.run(0);
 ```
 
-in run method we can specify a stop address, when emulator reach this address will end the run function.
-So we can do multiple runs.
+in run method we can specify a stop address, when emulator reach this address will end the run function. So we can do multiple runs.
 
 but run(0) means forever.
 

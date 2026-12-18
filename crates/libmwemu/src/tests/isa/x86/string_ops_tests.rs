@@ -1,21 +1,24 @@
+use crate::emu64;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
-fn test_scasb() {
+fn scasb() {
     helpers::setup();
     let mut emu = emu64();
 
     let code_addr = 0x400000;
     emu.maps
-        .create_map("code", code_addr, 0x1000, Permission::READ_WRITE_EXECUTE);
+        .create_map("code", code_addr, 0x1000, Permission::READ_WRITE_EXECUTE)
+        .unwrap();
     emu.maps
-        .create_map("stack", 0x0, 0x10000, Permission::READ_WRITE);
+        .create_map("stack", 0x0, 0x10000, Permission::READ_WRITE)
+        .unwrap();
 
     let string_addr = 0x500000;
     emu.maps
-        .create_map("data", string_addr, 0x1000, Permission::READ_WRITE);
+        .create_map("data", string_addr, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     // Write "Hello World\0"
     let s = b"Hello World\0";

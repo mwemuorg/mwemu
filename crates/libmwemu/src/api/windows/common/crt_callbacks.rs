@@ -1,4 +1,4 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi, call_guest};
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
@@ -28,11 +28,7 @@ pub(super) fn dispatch(emu: &mut Emu, runtime: Runtime, api: &str) -> bool {
 }
 
 fn invoke(emu: &mut Emu, callback: u64) -> Result<u32, ()> {
-    let result = if emu.cfg.arch.is_64bits() {
-        emu.call64(callback, &[]).map(|value| value as u32)
-    } else {
-        emu.call32(callback, &[])
-    };
+    let result = call_guest(emu, callback, []).map(|value| value as u32);
     result.map_err(|error| {
         log::warn!("CRT callback {callback:#x}: {error}");
         emu.stop();

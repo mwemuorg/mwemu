@@ -1,25 +1,26 @@
 mod guest_exec;
 pub(super) use guest_exec::{MAX_EXEC_BYTES, exec_layout};
 
-use crate::syscall::linux::constants::elf::*;
-use crate::windows::constants::memory::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::Path;
-
-use crate::arch::{Arch, OperatingSystem};
-use crate::emu::Emu;
-use crate::err::MwemuError;
 
 use rs_header::elf::ElfError;
 use rs_header::elf::elf64::Elf64;
+
+use crate::api::linux::libc;
+use crate::arch::{Arch, OperatingSystem};
+use crate::emu::Emu;
+use crate::err::MwemuError;
+use crate::syscall::linux::constants::elf::*;
+use crate::windows::constants::memory::*;
 
 use super::format::{FormatLoader, LoadInput, apply_entry_point_override, self_relocating_pie};
 
 /// Read an ELF64 off disk and parse it through rs-header. Plain I/O here; all
 /// byte interpretation lives in rs-header.
 fn parse_elf64_file(path: &str) -> Result<Elf64, ElfError> {
-    let raw =
-        std::fs::read(path).map_err(|e| ElfError::new(&format!("cannot read {}: {}", path, e)))?;
+    let raw = fs::read(path).map_err(|e| ElfError::new(&format!("cannot read {}: {}", path, e)))?;
     Elf64::parse(&raw)
 }
 
@@ -58,13 +59,15 @@ impl Emu {
             elf64.segment_mode = true;
         }
 
-        elf64.load(
-            &mut self.maps,
-            "elf64",
-            false,
-            dyn_link,
-            self.cfg.code_base_addr,
-        );
+        elf64
+            .load(
+                &mut self.maps,
+                "elf64",
+                false,
+                dyn_link,
+                self.cfg.code_base_addr,
+            )
+            .map_err(|error| MwemuError::new(&format!("cannot load {filename}: {error}")))?;
         self.check_guest_memory_limit()?;
         if self.cfg.arch.is_aarch64() {
             self.init_linux64_aarch64();
@@ -74,16 +77,16 @@ impl Emu {
         self.check_guest_memory_limit()?;
 
         if let Some(interpreter) = host_interp {
-            self.setup_ld_so_bootstrap(&mut elf64, &interpreter);
+            self.setup_ld_so_bootstrap(&mut elf64, &interpreter)?;
             self.elf64 = Some(elf64.into());
             return Ok(());
         }
 
-        // --- Dynamic linking: load stub libs and apply relocations ---
+        // --- Dynamic linking: bind modeled or loaded exports and apply relocations ---
         if !elf64.is_static()
             && !goblin::elf::Elf::parse(&elf64.bin).is_ok_and(|elf| self_relocating_pie(&elf))
         {
-            self.load_elf64_dynamic_libs(&mut elf64);
+            self.load_elf64_dynamic_libs(&mut elf64)?;
         }
 
         if !self.maps.mem_slab.iter().any(|(_, map)| {
@@ -132,12 +135,17 @@ impl Emu {
         Ok(())
     }
 
-    /// Load dynamic libraries for an ELF64 binary.
-    /// Loads real stub ELFs from disk, then applies relocations.
-    fn load_elf64_dynamic_libs(&mut self, elf64: &mut Elf64) {
+    /// Give every modeled symbol a distinct call target, independent of host libraries.
+    pub(super) fn map_linux_libc(&mut self) -> Result<HashMap<&'static str, u64>, MwemuError> {
+        Ok(self
+            .map_unix_hooks(libc::HOOK_MAP, libc::exports())?
+            .collect())
+    }
+
+    fn load_elf64_dynamic_libs(&mut self, elf64: &mut Elf64) -> Result<(), MwemuError> {
         let mut export_map: HashMap<String, u64> = HashMap::new();
-        let mut ifunc_resolvers: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let real_libc = self.cfg.linux_real_libc && !self.cfg.arch.is_aarch64();
+        let mut ifunc_resolvers: HashSet<u64> = HashSet::new();
+        let real_libc = self.can_load_host_libs();
 
         let libs = elf64.get_dynamic();
         elf64.needed_libs = libs.clone();
@@ -148,11 +156,20 @@ impl Emu {
         // the program. Without it the real libc code dereferences null pointers.
         let mut loaded_libs: Vec<(String, Elf64)> = Vec::new();
 
+        if !real_libc && libs.iter().any(|name| libc::models_library(name)) {
+            for (name, addr) in self.map_linux_libc()? {
+                export_map.insert(name.to_owned(), addr);
+                elf64.addr_to_symbol.insert(addr, name.to_owned());
+                elf64.sym_to_addr.insert(name.to_owned(), addr);
+            }
+        }
         for lib in &libs {
-            log::trace!("dynamic library {}", lib);
+            if !real_libc && libc::models_library(lib) {
+                continue;
+            }
 
-            let Some(local_path) = self.resolve_linux_stub_path(lib) else {
-                log::warn!("elf64: could not locate linux stub library {}", lib);
+            let Some(local_path) = self.resolve_linux_library_path(lib) else {
+                log::warn!("elf64: could not locate Linux library {}", lib);
                 continue;
             };
 
@@ -165,7 +182,9 @@ impl Emu {
             };
 
             let map_name = lib.rsplit('/').next().unwrap_or(lib);
-            elflib.load(&mut self.maps, map_name, true, true, CFG_DEFAULT_BASE);
+            elflib
+                .load(&mut self.maps, map_name, true, true, CFG_DEFAULT_BASE)
+                .map_err(|error| MwemuError::new(&format!("cannot load {local_path}: {error}")))?;
 
             for (sym, addr) in elflib.exported_symbols() {
                 export_map.entry(sym.clone()).or_insert(addr);
@@ -181,7 +200,7 @@ impl Emu {
 
         if self.cfg.arch.is_aarch64() {
             elf64.apply_rela_aarch64(&mut self.maps, &export_map);
-            return;
+            return Ok(());
         }
 
         // Real-libc mode: relocate the libraries themselves first (this is the
@@ -221,6 +240,7 @@ impl Emu {
         if real_libc && !irelative.is_empty() {
             self.resolve_ifunc_relocations(irelative);
         }
+        Ok(())
     }
 
     /// Execute each ifunc resolver and patch its relocation slot with the
@@ -266,7 +286,7 @@ impl Emu {
         self.pos = saved_pos;
     }
 
-    fn can_load_host_libs(&self) -> bool {
+    pub(crate) fn can_load_host_libs(&self) -> bool {
         self.uses_linux_host_files() && self.cfg.linux_real_libc && self.cfg.arch == Arch::X86_64
     }
 
@@ -296,16 +316,13 @@ impl Emu {
     /// stack with a full auxiliary vector, then start execution at ld.so's entry
     /// point — exactly like the Linux kernel does. ld.so then maps libc, applies
     /// every relocation, resolves ifuncs and sets up TLS by itself.
-    fn setup_ld_so_bootstrap(&mut self, elf64: &mut Elf64, host: &str) {
-        let mut ld = match parse_elf64_file(host) {
-            Ok(l) => l,
-            Err(err) => {
-                log::error!("ld.so bootstrap: failed to parse {}: {}", host, err);
-                return;
-            }
-        };
+    fn setup_ld_so_bootstrap(&mut self, elf64: &mut Elf64, host: &str) -> Result<(), MwemuError> {
+        let bootstrap_error =
+            |error| MwemuError::new(&format!("cannot load interpreter {host}: {error}"));
+        let mut ld = parse_elf64_file(host).map_err(bootstrap_error)?;
         ld.segment_mode = true;
-        ld.load(&mut self.maps, "ld-linux", true, true, CFG_DEFAULT_BASE);
+        ld.load(&mut self.maps, "ld-linux", true, true, CFG_DEFAULT_BASE)
+            .map_err(bootstrap_error)?;
 
         let ld_base = ld.base;
         let ld_entry = ld.rebase_vaddr(ld.elf_hdr.e_entry);
@@ -331,6 +348,7 @@ impl Emu {
             ld_entry,
             prog_entry
         );
+        Ok(())
     }
 
     /// Build the System V initial process stack for the ld.so entry:
@@ -418,7 +436,7 @@ impl Emu {
         self.save_linux_auxv(off - auxv_bytes as u64, auxv_bytes);
     }
 
-    fn resolve_linux_stub_path(&self, lib_name: &str) -> Option<String> {
+    fn resolve_linux_library_path(&self, lib_name: &str) -> Option<String> {
         // The guest names a library inside the configured symbol directories.
         if lib_name.is_empty()
             || lib_name.contains(['/', '\\', ':'])
@@ -426,10 +444,6 @@ impl Emu {
         {
             return None;
         }
-        let mut candidates = Vec::new();
-
-        // Real-libc mode: prefer the genuine system libraries so the real
-        // machine code (not a hand-crafted stub) gets mapped and executed.
         if self.can_load_host_libs() {
             for dir in [
                 "/usr/lib/x86_64-linux-gnu",
@@ -438,32 +452,18 @@ impl Emu {
                 "/usr/lib",
                 "/lib",
             ] {
-                candidates.push(format!("{}/{}", dir, lib_name));
+                let path = Path::new(dir).join(lib_name);
+                if path.is_file() {
+                    return Some(path.to_string_lossy().into_owned());
+                }
             }
         }
 
-        if !self.cfg.maps_folder.is_empty() {
-            candidates.push(self.cfg.get_maps_folder(lib_name));
+        if self.cfg.maps_folder.is_empty() {
+            return None;
         }
-
-        if self.cfg.arch.is_aarch64() {
-            candidates.push(format!("maps/linux/aarch64/{}", lib_name));
-            candidates.push(format!("../../maps/linux/aarch64/{}", lib_name));
-        } else {
-            candidates.push(format!("maps/linux/x86_64/{}", lib_name));
-            candidates.push(format!("../../maps/linux/x86_64/{}", lib_name));
-        }
-
-        // The map exports modeled libc entry points for the active architecture.
-        if !self.can_load_host_libs()
-            && lib_name.starts_with("libc.musl-")
-            && lib_name.ends_with(".so.1")
-        {
-            candidates.extend(self.resolve_linux_stub_path("libc.so.6"));
-        }
-        candidates
-            .into_iter()
-            .find(|candidate| Path::new(candidate).exists())
+        let path = self.cfg.get_maps_folder(lib_name);
+        Path::new(&path).is_file().then_some(path)
     }
 }
 
@@ -474,6 +474,7 @@ impl FormatLoader for Elf64X64 {
     fn load(&self, emu: &mut Emu, input: &LoadInput<'_>) -> Result<(), MwemuError> {
         emu.os = OperatingSystem::Linux;
         emu.cfg.arch = Arch::X86_64;
+        emu.maps.is_64bits = true;
         emu.maps.clear();
 
         log::trace!("elf64 x86_64 detected.");

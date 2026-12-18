@@ -70,7 +70,7 @@ thread_local! {
 }
 
 fn set_error<S: Into<Vec<u8>>>(msg: S) {
-    let c = CString::new(msg).unwrap_or_else(|_| CString::new("error").unwrap());
+    let c = CString::new(msg).unwrap_or_else(|_| c"error".to_owned());
     LAST_ERROR.with(|e| *e.borrow_mut() = Some(c));
 }
 
@@ -2923,7 +2923,15 @@ pub extern "C" fn mwemu_free_u64_buffer(ptr: *mut u64, count: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        MWEMU_PERM_RWX, MwemuGuestMemoryLimitExceeded, mwemu_alloc, mwemu_backing_bytes_used,
+        mwemu_deserialize, mwemu_free_buffer, mwemu_free_emu, mwemu_get_guest_memory_limit,
+        mwemu_get_guest_memory_limit_exceeded, mwemu_get_reg, mwemu_init64, mwemu_last_error,
+        mwemu_load, mwemu_load_code_bytes, mwemu_load_from_file, mwemu_load_from_minidump,
+        mwemu_read_qword, mwemu_serialize, mwemu_set_guest_memory_limit, mwemu_set_reg, mwemu_step,
+        mwemu_write_qword,
+    };
+    use std::{ffi::CString, ptr};
 
     fn cs(s: &str) -> CString {
         CString::new(s).unwrap()

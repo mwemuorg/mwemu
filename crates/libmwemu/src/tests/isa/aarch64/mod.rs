@@ -3,15 +3,17 @@ mod aarch64_compiler_ops;
 mod aarch64_fp_simd;
 
 use crate::emu::Emu;
+use crate::emu_aarch64;
 use crate::maps::mem64::Permission;
+use crate::tests::helpers;
 
 /// Build an AArch64 emulator with `words` (little-endian instruction
 /// encodings, as printed by `objdump -d`) loaded at the code base.
 pub fn emu_with(words: &[u32]) -> Emu {
-    crate::tests::helpers::setup();
+    helpers::setup();
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut emu = crate::emu_aarch64();
-    emu.load_code_bytes(&bytes);
+    let mut emu = emu_aarch64();
+    emu.load_code_bytes(&bytes).unwrap();
     emu
 }
 

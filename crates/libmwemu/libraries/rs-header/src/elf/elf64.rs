@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::str::from_utf8;
+
 use crate::elf::loader::{ElfLoader, Perm};
 use crate::elf::{ET_DYN, ET_EXEC, ElfError};
 use std::collections::HashMap;
@@ -357,7 +360,7 @@ impl Elf64 {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(self.elf_strtab.len() - offset);
-        std::str::from_utf8(&self.elf_strtab[offset..offset + end])
+        from_utf8(&self.elf_strtab[offset..offset + end])
             .map(|s| s.to_string())
             .unwrap_or_default()
     }
@@ -397,8 +400,8 @@ impl Elf64 {
     /// Addresses of exported STT_GNU_IFUNC resolvers. A relocation pointing at
     /// one of these must run the resolver to obtain the real implementation
     /// instead of being written directly.
-    pub fn ifunc_resolver_addrs(&self) -> std::collections::HashSet<u64> {
-        let mut set = std::collections::HashSet::new();
+    pub fn ifunc_resolver_addrs(&self) -> HashSet<u64> {
+        let mut set = HashSet::new();
         for sym in &self.elf_dynsym {
             if sym.st_value > 0 && sym.get_st_type() == STT_GNU_IFUNC {
                 set.insert(sym.st_value);
@@ -442,7 +445,7 @@ impl Elf64 {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(self.bin.len() - offset);
-        std::str::from_utf8(&self.bin[offset..offset + end])
+        from_utf8(&self.bin[offset..offset + end])
             .ok()
             .map(|s| s.to_string())
     }
@@ -541,7 +544,7 @@ impl Elf64 {
         loader: &mut L,
         export_map: &HashMap<String, u64>,
     ) -> Vec<String> {
-        let empty = std::collections::HashSet::new();
+        let empty = HashSet::new();
         self.apply_dynamic_relocations_full(loader, export_map, &empty)
             .unresolved
     }
@@ -555,7 +558,7 @@ impl Elf64 {
         &self,
         loader: &mut L,
         export_map: &HashMap<String, u64>,
-        ifunc_resolvers: &std::collections::HashSet<u64>,
+        ifunc_resolvers: &HashSet<u64>,
     ) -> RelocationOutcome {
         let mut outcome = RelocationOutcome::default();
         let Some(info) = self.dynamic_info() else {
@@ -615,7 +618,7 @@ impl Elf64 {
         &self,
         loader: &mut L,
         export_map: &HashMap<String, u64>,
-        ifunc_resolvers: &std::collections::HashSet<u64>,
+        ifunc_resolvers: &HashSet<u64>,
         rela_addr: u64,
         rela_size: u64,
         rela_ent: usize,
@@ -829,11 +832,12 @@ impl Elf64 {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(self.bin.len() - name_off);
-        std::str::from_utf8(&self.bin[name_off..name_off + end])
+        from_utf8(&self.bin[name_off..name_off + end])
             .unwrap_or("")
             .to_string()
     }
 
+    /// Map an image into the backend. A failure can leave earlier mappings in place.
     pub fn load<L: ElfLoader>(
         &mut self,
         loader: &mut L,
@@ -841,7 +845,7 @@ impl Elf64 {
         is_lib: bool,
         dynamic_linking: bool,
         force_base: u64,
-    ) {
+    ) -> Result<(), ElfError> {
         // Main images and sectionless libraries get their runtime bytes from PT_LOAD.
         // The section walk below still populates the symbol tables.
         let has_loads = self.elf_phdr.iter().any(|ph| ph.p_type == PT_LOAD);
@@ -852,7 +856,7 @@ impl Elf64 {
             if is_lib {
                 loader
                     .lib_alloc(self.image_size())
-                    .expect("cannot allocate elf64 library space")
+                    .ok_or_else(|| ElfError(format!("cannot allocate ELF64 library {name}")))?
             } else if self.elf_hdr.e_type == ET_EXEC {
                 0
             } else {
@@ -869,11 +873,12 @@ impl Elf64 {
 
         if !dynamic_linking && !map_by_segments {
             let hdr_copy_len = self.bin.len().min(512);
-            let Some(header) = loader.map("elf64.hdr", elf64_base, 512, Perm::READ_WRITE) else {
-                log::error!("cannot map the ELF64 header");
-                return;
-            };
-            loader.write_bytes(header, &self.bin[..hdr_copy_len]);
+            let header = loader
+                .map("elf64.hdr", elf64_base, 512, Perm::READ_WRITE)
+                .ok_or_else(|| ElfError::new("cannot map ELF64 header"))?;
+            if !loader.write_bytes(header, &self.bin[..hdr_copy_len]) {
+                return Err(ElfError::new("cannot write ELF64 header"));
+            }
         }
 
         self.base = elf64_base;
@@ -883,7 +888,7 @@ impl Elf64 {
 
         // Segment (PT_LOAD) mapping for running the real ld.so / libc code.
         if map_by_segments {
-            self.map_segments(loader, name, elf64_base);
+            self.map_segments(loader, name, elf64_base)?;
         }
 
         // pre-load .dynstr
@@ -1002,18 +1007,13 @@ impl Elf64 {
                 // The loader maps the region and reports where it actually
                 // landed; on an overlap it may relocate the map elsewhere, in
                 // which case we keep that address for the section.
-                sh_addr = match loader.map(&map_name, sh_addr, sh_size, permission) {
-                    Some(addr) => addr,
-                    None => {
-                        log::warn!(
-                            "elf64 {} could not map 0x{:x} {}",
-                            map_name,
-                            sh_addr,
-                            sh_size
-                        );
-                        continue;
-                    }
-                };
+                sh_addr = loader
+                    .map(&map_name, sh_addr, sh_size, permission)
+                    .ok_or_else(|| {
+                        ElfError(format!(
+                            "cannot map {map_name} at {sh_addr:#x} ({sh_size:#x} bytes)"
+                        ))
+                    })?;
 
                 // SHT_NOBITS (.bss / .tbss) occupies memory but has NO file
                 // contents — its `sh_offset` points at unrelated file bytes.
@@ -1043,17 +1043,25 @@ impl Elf64 {
                 }
 
                 let segment = &self.bin[sh_offset as usize..end_off];
-                loader.write_bytes(sh_addr, segment);
+                if !loader.write_bytes(sh_addr, segment) {
+                    return Err(ElfError(format!("cannot write ELF64 section {map_name}")));
+                }
 
                 self.elf_shdr[i].sh_addr = sh_addr;
             }
         }
+        Ok(())
     }
 
     /// Map the image by PT_LOAD segments (like the kernel/`mmap` does), so the
     /// ELF header, program headers and inter-section padding are all present and
     /// contiguous — required for the real ld.so / libc to introspect themselves.
-    fn map_segments<L: ElfLoader>(&mut self, loader: &mut L, name: &str, base: u64) {
+    fn map_segments<L: ElfLoader>(
+        &mut self,
+        loader: &mut L,
+        name: &str,
+        base: u64,
+    ) -> Result<(), ElfError> {
         const PAGE: u64 = 0x1000;
         for idx in 0..self.elf_phdr.len() {
             let phdr = &self.elf_phdr[idx];
@@ -1066,12 +1074,16 @@ impl Elf64 {
             // images carry offsets (p_vaddr < base -> base + p_vaddr). For the dynamic
             // paths (p_vaddr << base) this is byte-for-byte the old `base + p_vaddr`.
             let seg_vaddr = if phdr.p_vaddr < base {
-                base + phdr.p_vaddr
+                base.checked_add(phdr.p_vaddr)
+                    .ok_or_else(|| ElfError::new("ELF64 segment address overflow"))?
             } else {
                 phdr.p_vaddr
             };
             let map_start = seg_vaddr & !(PAGE - 1);
-            let map_end = (seg_vaddr + phdr.p_memsz + PAGE - 1) & !(PAGE - 1);
+            let map_end = seg_vaddr
+                .checked_add(phdr.p_memsz)
+                .and_then(|end| end.checked_next_multiple_of(PAGE))
+                .ok_or_else(|| ElfError::new("ELF64 segment extent overflow"))?;
             let map_size = (map_end - map_start).max(PAGE);
 
             let can_x = phdr.p_flags & 1 != 0;
@@ -1083,28 +1095,28 @@ impl Elf64 {
             let _ = can_w;
 
             let map_name = format!("{}.seg{}", name, idx);
-            let file_start = phdr.p_offset as usize;
-            let file_end = (phdr.p_offset + phdr.p_filesz).min(self.bin.len() as u64) as usize;
-
-            match loader.map(&map_name, map_start, map_size, perm) {
-                Some(actual) => {
-                    if file_end > file_start {
-                        loader.write_bytes(
-                            actual + (seg_vaddr - map_start),
-                            &self.bin[file_start..file_end],
-                        );
-                    }
-                }
-                None => {
-                    log::warn!(
-                        "segment map {} failed at 0x{:x} size 0x{:x}",
-                        map_name,
-                        map_start,
-                        map_size
-                    );
+            let actual = loader
+                .map(&map_name, map_start, map_size, perm)
+                .ok_or_else(|| {
+                    ElfError(format!(
+                        "cannot map {map_name} at {map_start:#x} ({map_size:#x} bytes)"
+                    ))
+                })?;
+            if phdr.p_filesz != 0 {
+                let file = phdr
+                    .p_offset
+                    .checked_add(phdr.p_filesz)
+                    .and_then(|end| self.bin.get(phdr.p_offset as usize..end as usize))
+                    .ok_or_else(|| ElfError(format!("incomplete ELF64 segment {map_name}")))?;
+                let dest = actual
+                    .checked_add(seg_vaddr - map_start)
+                    .ok_or_else(|| ElfError::new("ELF64 segment destination overflow"))?;
+                if !loader.write_bytes(dest, file) {
+                    return Err(ElfError(format!("cannot write ELF64 segment {map_name}")));
                 }
             }
         }
+        Ok(())
     }
 
     /// Apply RELR (DT_RELR / `.relr.dyn`) relative relocations: `*where += base`

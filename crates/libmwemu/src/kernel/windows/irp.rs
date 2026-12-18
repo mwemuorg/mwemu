@@ -16,10 +16,16 @@
 //!   driver's own code and try each, reporting which privileged operation it
 //!   reaches: the BYOVD question.
 
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use rs_header::elf::relocatable::RelSymbol;
+
 use super::structs::*;
-use super::*;
+use super::{KernelDevice, alloc_user_buffer, bootstrap, io, write_unicode_header};
+use crate::emu::Emu;
 use crate::err::MwemuError;
+use crate::kernel::PrivilegedOp;
 use crate::kernel::heap::Region;
+use crate::windows::constants::errors::*;
 
 /// Outcome of one request delivered to the driver.
 #[derive(Debug, Clone, Default)]
@@ -38,7 +44,7 @@ pub struct IrpResult {
     /// Error from the run loop, if the driver faulted.
     pub error: Option<String>,
     /// Privileged operations this request performed (MSR, port, physical).
-    pub privops: Vec<crate::kernel::PrivilegedOp>,
+    pub privops: Vec<PrivilegedOp>,
     /// Kernel APIs this request called that have no implementation.
     pub unimplemented: Vec<String>,
 }
@@ -225,9 +231,9 @@ impl Emu {
         if drv == 0 || major as u64 > IRP_MJ_MAXIMUM_FUNCTION {
             return None;
         }
-        let f = self
-            .maps
-            .read_qword(drv + DRVOBJ_MAJOR_FUNCTION + major as u64 * 8)?;
+        let f = self.maps.read_qword(
+            drv.checked_add(DRVOBJ_MAJOR_FUNCTION + major as u64 * size_of::<u64>() as u64)?,
+        )?;
         let module = &self.kernel.as_ref()?.module;
         if f != 0 && module.contains(f) {
             Some(f)
@@ -282,57 +288,48 @@ impl Emu {
         if drv == 0 {
             return;
         }
-        let unload = self
-            .maps
-            .read_qword(drv + DRVOBJ_DRIVER_UNLOAD)
-            .unwrap_or(0);
+        let unload = drv
+            .checked_add(DRVOBJ_DRIVER_UNLOAD)
+            .and_then(|address| self.maps.read_qword(address));
+        let add_device = drv
+            .checked_add(DRVOBJ_DRIVER_EXTENSION)
+            .and_then(|address| self.maps.read_qword(address))
+            .filter(|ext| *ext != 0)
+            .and_then(|ext| ext.checked_add(DRVEXT_ADD_DEVICE))
+            .and_then(|address| self.maps.read_qword(address));
         let table = self.kernel_dispatch_table();
         let Some(k) = self.kernel.as_mut() else {
             return;
         };
-        if unload != 0 && k.module.contains(unload) {
+        if let Some(unload) = unload.filter(|ptr| *ptr != 0 && k.module.contains(*ptr)) {
             k.module.exit = Some(unload);
-            k.module
-                .symbols
-                .push(rs_header::elf::relocatable::RelSymbol {
-                    name: "DriverUnload".to_string(),
-                    addr: unload,
-                    size: 0,
-                    is_func: true,
-                    is_global: true,
-                });
+            k.module.symbols.push(RelSymbol {
+                name: "DriverUnload".to_string(),
+                addr: unload,
+                size: 0,
+                is_func: true,
+                is_global: true,
+            });
         }
         for (_, name, addr) in &table {
             if k.module.symbol(name).is_none() {
-                k.module
-                    .symbols
-                    .push(rs_header::elf::relocatable::RelSymbol {
-                        name: name.to_string(),
-                        addr: *addr,
-                        size: 0,
-                        is_func: true,
-                        is_global: true,
-                    });
-            }
-        }
-        let add_device = self
-            .maps
-            .read_qword(drv + DRVOBJ_DRIVER_EXTENSION)
-            .and_then(|ext| self.maps.read_qword(ext + DRVEXT_ADD_DEVICE))
-            .unwrap_or(0);
-        let Some(k) = self.kernel.as_mut() else {
-            return;
-        };
-        if add_device != 0 && k.module.contains(add_device) {
-            k.module
-                .symbols
-                .push(rs_header::elf::relocatable::RelSymbol {
-                    name: "AddDevice".to_string(),
-                    addr: add_device,
+                k.module.symbols.push(RelSymbol {
+                    name: name.to_string(),
+                    addr: *addr,
                     size: 0,
                     is_func: true,
                     is_global: true,
                 });
+            }
+        }
+        if let Some(add_device) = add_device.filter(|ptr| *ptr != 0 && k.module.contains(*ptr)) {
+            k.module.symbols.push(RelSymbol {
+                name: "AddDevice".to_string(),
+                addr: add_device,
+                size: 0,
+                is_func: true,
+                is_global: true,
+            });
         }
         for (_, name, addr) in &table {
             log::info!("dispatch {} -> 0x{:x}", name, addr);
@@ -365,18 +362,33 @@ impl Emu {
     /// method, so the driver's validation code sees a realistic request.
     fn deliver(&mut self, device: u64, req: Request) -> Result<IrpResult, MwemuError> {
         let device = self.target_device(device)?;
+        let major_name = IRP_MJ_NAMES
+            .get(req.major as usize)
+            .ok_or_else(|| MwemuError::new("invalid IRP major function"))?;
         let dispatch = self.kernel_dispatch(req.major).ok_or_else(|| {
-            MwemuError::new(&format!(
-                "the driver installed no {} handler",
-                IRP_MJ_NAMES[req.major as usize]
-            ))
+            MwemuError::new(&format!("the driver installed no {major_name} handler"))
         })?;
-        let file = ensure_file_object(self, device);
-        let stack = self
-            .maps
-            .read_byte(device + DEVOBJ_STACK_SIZE)
-            .unwrap_or(1)
+        let stack = device
+            .checked_add(DEVOBJ_STACK_SIZE)
+            .and_then(|addr| self.maps.read_byte(addr))
+            .ok_or_else(|| MwemuError::new("cannot read device stack size"))?
             .max(1);
+        let flags = if matches!(req.major, IRP_MJ_READ | IRP_MJ_WRITE) {
+            device
+                .checked_add(DEVOBJ_FLAGS)
+                .and_then(|addr| self.maps.read_dword(addr))
+                .ok_or_else(|| MwemuError::new("cannot read device flags"))?
+        } else {
+            0
+        };
+        let in_len = u32::try_from(req.input.len())
+            .map_err(|_| MwemuError::new("IRP input is too large"))?;
+        let out_len = u32::try_from(req.output_len)
+            .map_err(|_| MwemuError::new("IRP output is too large"))?;
+        let file = ensure_file_object(self, device);
+        if file == 0 {
+            return Err(MwemuError::new("cannot allocate a file object"));
+        }
         let total = IRP_SIZE + stack as u64 * IO_STACK_LOCATION_SIZE;
         let irp = self.kernel_alloc(Region::Slab, total, "IRP", "IoAllocateIrp", true);
         if irp == 0 {
@@ -413,8 +425,6 @@ impl Emu {
         } else {
             alloc_user_buffer(self, req.output_len as u64, "out")
         };
-        let in_len = req.input.len() as u32;
-        let out_len = req.output_len as u32;
         let mut system_buffer = 0;
         let mut output_source = user_out;
 
@@ -487,7 +497,6 @@ impl Emu {
                 self.maps.write_dword(sl + IOSL_RW_LENGTH, len);
                 self.maps
                     .write_qword(sl + IOSL_RW_BYTE_OFFSET, req.byte_offset);
-                let flags = self.maps.read_dword(device + DEVOBJ_FLAGS).unwrap_or(0);
                 const DO_BUFFERED_IO: u32 = 0x4;
                 const DO_DIRECT_IO: u32 = 0x10;
                 let user = if req.major == IRP_MJ_READ {
@@ -542,7 +551,7 @@ impl Emu {
             .unwrap_or(0);
         log::info!(
             "sending {} (code 0x{:x}, in {} B, out {} B) to device 0x{:x} via 0x{:x}",
-            IRP_MJ_NAMES[req.major as usize],
+            major_name,
             req.code,
             in_len,
             out_len,
@@ -552,24 +561,25 @@ impl Emu {
         let call = self.kernel_call(dispatch, &[device, irp]);
         let (status, error) = match call {
             Ok(v) => (v as u32, None),
-            Err(e) => (0xC000_0001, Some(e.to_string())),
+            Err(e) => (STATUS_UNSUCCESSFUL as u32, Some(e.to_string())),
         };
 
-        let io_status = self.maps.read_dword(irp + IRP_IOSTATUS_STATUS).unwrap_or(0);
-        let information = self
-            .maps
-            .read_qword(irp + IRP_IOSTATUS_INFORMATION)
-            .unwrap_or(0);
+        let io_status = self.maps.read_dword(irp + IRP_IOSTATUS_STATUS);
+        let information = self.maps.read_qword(irp + IRP_IOSTATUS_INFORMATION);
+        let mdl = self.maps.read_qword(irp + IRP_MDL_ADDRESS);
         let completed = self
             .kernel
             .as_ref()
             .is_some_and(|k| k.win.completed_irps.contains(&irp));
-        let mut output = vec![0u8; req.output_len];
-        if output_source != 0 {
-            for (i, b) in output.iter_mut().enumerate() {
-                *b = self.maps.read_byte(output_source + i as u64).unwrap_or(0);
-            }
-        }
+        let output = if req.output_len == 0 {
+            Some(Vec::new())
+        } else if output_source == 0 {
+            None
+        } else {
+            self.maps
+                .try_read_bytes(output_source, req.output_len)
+                .map(|bytes| bytes.into_owned())
+        };
         let (privops, unimplemented) = self
             .kernel
             .as_ref()
@@ -587,15 +597,22 @@ impl Emu {
             if system_buffer != 0 {
                 self.kernel_free(system_buffer, "IoCompleteRequest");
             }
-            let mdl = self.maps.read_qword(irp + IRP_MDL_ADDRESS).unwrap_or(0);
-            if mdl != 0 {
+            if let Some(mdl) = mdl.filter(|ptr| *ptr != 0) {
                 self.kernel_free(mdl, "IoFreeMdl");
             }
             if let Some(k) = self.kernel.as_mut() {
                 k.win.completed_irps.retain(|i| *i != irp);
             }
             self.kernel_free(irp, "IoFreeIrp");
+            if mdl.is_none() {
+                return Err(MwemuError::new("cannot read the IRP memory descriptor"));
+            }
         }
+
+        let io_status = io_status.ok_or_else(|| MwemuError::new("cannot read the IRP status"))?;
+        let information =
+            information.ok_or_else(|| MwemuError::new("cannot read the IRP information"))?;
+        let output = output.ok_or_else(|| MwemuError::new("cannot read the IRP output"))?;
         Ok(IrpResult {
             status,
             io_status,
@@ -722,7 +739,6 @@ impl Emu {
     /// `IoControlCode` against these constants in their dispatch routine, so
     /// harvesting them is a reliable static source of what to send.
     pub fn kernel_ioctl_candidates(&self) -> Vec<u32> {
-        use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
         let Some(k) = self.kernel.as_ref() else {
             return Vec::new();
         };

@@ -1,20 +1,23 @@
 //! Post-mortem state and address annotations for radare2.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::{fs, io};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use crate::arch::Arch;
-use crate::emu::{Emu, decoded_instruction::DecodedInstruction, emu_context};
+use crate::emu::decoded_instruction::DecodedInstruction;
+use crate::emu::{Emu, emu_context};
 use crate::engine::aarch64::decode_instruction;
 use crate::exception::types::{ExceptionRecord, MemoryAccess};
 use crate::kernel::guard::Finding;
 use crate::maps::mem64::Permission;
-use crate::threading::{context::ArchThreadState, scheduler::ThreadScheduler};
+use crate::threading::context::ArchThreadState;
+use crate::threading::scheduler::ThreadScheduler;
 use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
 
 const RECENT_CALLS: usize = 32;
@@ -476,18 +479,24 @@ fn write_files(directory: &Path, report: Value, annotations: Annotations) -> io:
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{automatic_reason, capture, write};
     use crate::emu::ApiCallLogEntry;
     use crate::exception::types::ExceptionType;
+    use crate::exception::types::MemoryAccess;
     use crate::kernel::{
         KernelOs,
         guard::{ChunkOrigin, FindingKind},
     };
+    use crate::maps::mem64::Permission;
+    use crate::{emu_aarch64, emu64};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::Value;
+    use std::{fs, io};
 
     #[test]
     fn exports_finding_provenance_and_aggregates_comments() -> Result<(), Box<dyn std::error::Error>>
     {
-        let mut emu = crate::emu64();
+        let mut emu = emu64();
         emu.kernel_init(KernelOs::Linux);
         emu.set_pc(0x1000);
         let map =
@@ -573,7 +582,7 @@ mod tests {
 
     #[test]
     fn captures_an_unhandled_aarch64_memory_exception() {
-        let mut emu = crate::emu_aarch64();
+        let mut emu = emu_aarch64();
         emu.set_pc(0x3000);
         emu.set_sp(0x4000);
         emu.regs_aarch64_mut().x[30] = 0x5000;

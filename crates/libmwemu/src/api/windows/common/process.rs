@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionRecord, ExceptionType, MemoryAccess};
@@ -17,7 +19,9 @@ use crate::windows::constants::security::{
     GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, MAXIMUM_ALLOWED,
 };
 use crate::windows::kuser_shared::PROCESSOR_FEATURES;
-use crate::windows::structures::{ACTIVE_PROCESSOR_MASK, PROCESSORS, TEB, TEB64, save_system_info};
+use crate::windows::structures::{
+    ACTIVE_PROCESSOR_MASK, PROCESSORS, Structure, SystemInfo, TEB, TEB64,
+};
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
 use goblin::pe::header::COFF_MACHINE_UNKNOWN;
 use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
@@ -780,7 +784,7 @@ pub(crate) fn process_image(emu: &mut Emu, api: &str) {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Priorities {
     class: u32,
-    threads: std::collections::BTreeMap<u64, i32>,
+    threads: BTreeMap<u64, i32>,
 }
 impl Default for Priorities {
     fn default() -> Self {
@@ -870,12 +874,17 @@ pub(crate) fn system_info(emu: &mut Emu, library: &str, api: &str) {
     let info = api_try!(emu, call.arg(emu, 0));
     let wide = emu.cfg.arch.is_64bits();
     log_red!(emu, "{library}!{api} system_info={info:#x}");
-    if !save_system_info(
-        &mut emu.maps,
-        info,
-        wide,
-        wide || api == "GetNativeSystemInfo",
-    ) {
+    if info == 0 {
+        emu.exception(ExceptionType::BadAddressDereferencing);
+        return;
+    }
+    let saved = if wide {
+        SystemInfo::<u64>::new(true).and_then(|system| system.save(info, &mut emu.maps))
+    } else {
+        SystemInfo::<u32>::new(api == "GetNativeSystemInfo")
+            .and_then(|system| system.save(info, &mut emu.maps))
+    };
+    if saved.is_err() {
         emu.exception(ExceptionType::BadAddressDereferencing);
         return;
     }

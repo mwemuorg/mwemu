@@ -1,7 +1,46 @@
-use super::{TLM_IOC_WRITE, boot_driver, call_through, create_channel, write_req};
+use std::error::Error;
+
+use super::{TLM_IOC_WRITE, boot_driver, call_through, create_channel, load_driver, write_req};
+use crate::debug::gdb::tests::read_memory;
 use crate::kernel::guard::FindingKind;
 use crate::kernel::windows::structs::{IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL};
 use crate::kernel::windows::{alloc_user_buffer, write_unicode_header};
+
+#[test]
+fn gdb_reads_driver_sections_and_stack() -> Result<(), Box<dyn Error>> {
+    const STACK_BYTES: usize = 16;
+
+    let mut emu = load_driver();
+    let sections = &emu.kernel.as_ref().unwrap().module.sections;
+    let code = sections
+        .iter()
+        .find(|section| section.perm.execute)
+        .expect("executable section");
+    let data = sections
+        .iter()
+        .find(|section| section.name == ".rdata")
+        .expect("read-only section");
+    let regions = [
+        (code.addr, code.size as usize),
+        (data.addr, data.size as usize),
+        (emu.sp(), STACK_BYTES),
+    ];
+    let replies = read_memory(&mut emu, &regions)?;
+    assert_eq!(replies.len(), regions.len());
+    for ((address, size), bytes) in regions.into_iter().zip(replies) {
+        assert!(size > 0);
+        let expected = emu
+            .maps
+            .try_read_bytes(address, size)
+            .expect("readable guest memory");
+        assert_eq!(bytes.len(), size);
+        assert!(
+            bytes.as_slice() == expected.as_ref(),
+            "GDB read differs at {address:#x}"
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn driver_loads_and_driver_entry_installs_dispatch() {

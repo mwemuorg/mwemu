@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::elf::loader::{ElfLoader, Perm};
 use crate::elf::{ET_DYN, ElfError};
 
@@ -178,7 +180,6 @@ impl Elf32 {
     }
 
     fn map_load_pages<L: ElfLoader>(&self, loader: &mut L, segment_prefix: &str) {
-        use std::collections::BTreeSet;
         const PAGE_SIZE: u64 = 4096;
         const PAGE_MASK: u64 = PAGE_SIZE - 1;
         let mut events = Vec::new();

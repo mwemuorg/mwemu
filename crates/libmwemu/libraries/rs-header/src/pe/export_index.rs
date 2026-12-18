@@ -212,7 +212,7 @@ fn vaddr_to_off(sections: &[ImageSectionHeader], vaddr: u32) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ExportTarget, MAX_EXPORT_FUNCTIONS, build_export_index};
     use crate::pe::shared::ImageSectionHeader;
 
     /// Build a section whose virtual range is `[VA, VA + virtual_size)` and

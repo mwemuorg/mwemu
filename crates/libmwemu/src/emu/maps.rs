@@ -64,7 +64,7 @@ impl Emu {
     /// From a file-path this returns the filename with no path and no extension.
     /// Handles both `/` and `\` path separators so Windows CI paths work.
     pub fn filename_to_mapname(&self, filename: &str) -> String {
-        std::path::Path::new(filename)
+        Path::new(filename)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(filename)
@@ -98,6 +98,8 @@ impl Emu {
 mod tests {
     use std::fs;
 
+    use crate::emu32;
+
     #[test]
     fn maps_folder_requires_banzai_csv_only_when_skip_unimplemented() {
         let dir = tempfile::tempdir().expect("temp maps dir");
@@ -105,7 +107,7 @@ mod tests {
         fs::write(dir.path().join("kernel32.dll"), []).expect("kernel32 fixture");
         let folder = dir.path().to_str().expect("utf8 temp path");
 
-        let mut emu = crate::emu32();
+        let mut emu = emu32();
         emu.cfg.skip_unimplemented = false;
         assert!(emu.maps_folder_is_valid(folder));
 

@@ -2,11 +2,11 @@
 //! mnemonic with the SSE forms; the handlers used to `assert!` a 128-bit
 //! operand and abort the process on the 64-bit encoding.
 
-use crate::*;
+use crate::emu64;
 
 fn mm_op(opcode: &[u8], mm0: u64, mm1: u64) -> u64 {
     let mut emu = emu64();
-    emu.load_code_bytes(opcode);
+    emu.load_code_bytes(opcode).unwrap();
     emu.regs_mut().mm0 = mm0 as u128;
     emu.regs_mut().mm1 = mm1 as u128;
     assert!(emu.step(), "instruction {:x?} should emulate", opcode);

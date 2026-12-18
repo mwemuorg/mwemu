@@ -1,5 +1,7 @@
 //! Page protection shared by kernel32, kernelbase, NT API and syscalls.
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::Maps;
 use crate::maps::virtual_memory::{MemoryError, page_range as checked_page_range};

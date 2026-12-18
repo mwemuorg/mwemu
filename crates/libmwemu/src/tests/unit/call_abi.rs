@@ -1,10 +1,10 @@
-use crate::api::abi::ArgumentFault;
 use crate::api::abi::unix::UnixApi;
 use crate::api::abi::unix::VariadicConvention;
 use crate::api::abi::windows::{
     CallingConvention::{Cdecl, Stdcall, Thiscall},
     WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter},
 };
+use crate::api::abi::{ArgumentError, ArgumentFault};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::{emu_aarch64, emu32, emu64};
@@ -56,8 +56,17 @@ fn zero_is_a_readable_argument() {
             WinApi(Stdcall).arg(&emu, index).unwrap_err().fault,
             ArgumentFault::Unreadable
         );
+        if !is64 {
+            assert_eq!(
+                UnixApi.arg(&emu, index).unwrap_err().fault,
+                ArgumentFault::Unreadable
+            );
+        }
         map_bytes(&mut emu, STACK + offset, &vec![0; bytes as usize], false);
         assert_eq!(WinApi(Stdcall).arg(&emu, index), Ok(0));
+        if !is64 {
+            assert_eq!(UnixApi.arg(&emu, index), Ok(0));
+        }
     }
 }
 
@@ -248,13 +257,10 @@ fn unsupported_conventions_do_not_guess_another_layout() {
     ] {
         assert_eq!(result.unwrap_err(), ArgumentFault::UnsupportedConvention);
     }
-    let x86 = emu32();
-    for fault in [
-        UnixApi.arg(&x86, 0).unwrap_err().fault,
-        WinSyscall.arg(&x86, 0).unwrap_err().fault,
-    ] {
-        assert_eq!(fault, ArgumentFault::UnsupportedConvention);
-    }
+    assert_eq!(
+        WinSyscall.arg(&emu32(), 0).unwrap_err().fault,
+        ArgumentFault::UnsupportedConvention,
+    );
 }
 
 #[test]
@@ -335,14 +341,15 @@ fn x86_narrow_arguments_require_the_promoted_dword() {
     let mut emu = emu32();
     emu.set_sp(STACK);
     map_bytes(&mut emu, STACK, &[128, 255], false);
-    for fault in [
-        WinApi(Stdcall).arg_u8(&emu, 0).unwrap_err(),
-        WinApi(Cdecl).arg_i16(&emu, 0).unwrap_err(),
-    ] {
+    fn check<A>(fault: ArgumentError<A>) {
         assert_eq!(fault.address, Some(STACK + 2));
         assert_eq!(fault.fault, ArgumentFault::Unreadable);
         assert_eq!(fault.size, DWORD_BYTES as usize);
     }
+
+    check(WinApi(Stdcall).arg_u8(&emu, 0).unwrap_err());
+    check(WinApi(Cdecl).arg_i16(&emu, 0).unwrap_err());
+    check(UnixApi.arg_i16(&emu, 0).unwrap_err());
 }
 
 #[test]

@@ -1,5 +1,5 @@
+use super::layout;
 use super::p_scope_table_entry::PScopeTableEntry;
-use crate::maps::Maps;
 
 #[derive(Debug)]
 pub struct CppEhRecord {
@@ -12,20 +12,20 @@ pub struct CppEhRecord {
 }
 
 impl CppEhRecord {
-    pub fn load(addr: u64, maps: &Maps) -> CppEhRecord {
-        CppEhRecord {
-            old_esp: maps.read_dword(addr).unwrap_or(0),
-            exc_ptr: maps.read_dword(addr + 4).unwrap_or(0),
-            next: maps.read_dword(addr + 8).unwrap_or(0),
-            exception_handler: maps.read_dword(addr + 12).unwrap_or(0),
-            scope_table: PScopeTableEntry::load(addr + 16, maps),
-            try_level: maps
-                .read_dword(addr + 16 + PScopeTableEntry::size())
-                .unwrap_or(0),
-        }
-    }
+    const EXC_PTR_OFFSET: u64 = 4;
+    const NEXT_OFFSET: u64 = 8;
+    const EXCEPTION_HANDLER_OFFSET: u64 = 12;
+    const SCOPE_TABLE_OFFSET: u64 = 16;
+    const TRY_LEVEL_OFFSET: u64 = Self::SCOPE_TABLE_OFFSET + PScopeTableEntry::size();
+}
 
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
+layout::fields! {
+    CppEhRecord {
+        old_esp: 0,
+        exc_ptr: Self::EXC_PTR_OFFSET,
+        next: Self::NEXT_OFFSET,
+        exception_handler: Self::EXCEPTION_HANDLER_OFFSET,
+        scope_table: Self::SCOPE_TABLE_OFFSET,
+        try_level: Self::TRY_LEVEL_OFFSET,
     }
 }

@@ -192,6 +192,10 @@ pub const SEMAPHORE_OBJECT: u8 = 5;
 pub const NOTIFICATION_TIMER: u8 = 8;
 pub const SYNCHRONIZATION_TIMER: u8 = 9;
 
+pub const KAPC_KERNEL_ROUTINE: u64 = 0x30;
+pub const KAPC_NORMAL_ROUTINE: u64 = 0x40;
+pub const KAPC_NORMAL_CONTEXT: u64 = 0x48;
+
 /// `KTIMER`: header, `DueTime` 0x18, `TimerListEntry` 0x20, `Dpc` 0x30, `Period` 0x38.
 pub const KTIMER_DPC: u64 = 0x30;
 pub const KTIMER_PERIOD: u64 = 0x38;
@@ -230,6 +234,8 @@ pub const LOOKASIDE_FREE: u64 = 0x38;
 
 /// `WDF_BIND_INFO`: `Size` 0, `Component` 8, `Version` 0x10 (3 u32),
 /// `FuncCount` 0x1c, `FuncTable` 0x20, `Module` 0x28.
+pub const WDF_BIND_INFO_MAJOR: u64 = 0x10;
+pub const WDF_BIND_INFO_MINOR: u64 = 0x14;
 pub const WDF_BIND_INFO_FUNC_COUNT: u64 = 0x1c;
 pub const WDF_BIND_INFO_FUNC_TABLE: u64 = 0x20;
 

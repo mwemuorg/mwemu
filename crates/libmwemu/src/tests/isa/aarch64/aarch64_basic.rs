@@ -1,5 +1,7 @@
+use crate::arch::OperatingSystem;
+use crate::emu_aarch64;
+use crate::maps::mem64::Permission;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
 fn aarch64_add_1_plus_1() {
@@ -13,7 +15,7 @@ fn aarch64_add_1_plus_1() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     emu.step(); // mov x0, #1
     assert_eq!(emu.regs_aarch64().x[0], 1);
@@ -37,7 +39,7 @@ fn aarch64_sub_sets_flags() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     emu.step(); // mov x0, #5
     emu.step(); // mov x1, #5
@@ -64,7 +66,7 @@ fn aarch64_str_ldr_stack() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     emu.step(); // sub sp, sp, #0x10
     emu.step(); // mov x0, #42
@@ -90,7 +92,7 @@ fn aarch64_branch_and_link() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
     let base = emu.regs_aarch64().pc;
 
     emu.step(); // bl #8
@@ -115,7 +117,7 @@ fn aarch64_cbz_taken() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     emu.step(); // mov x0, #0
     emu.step(); // cbz x0, #8 -> taken since x0 == 0
@@ -160,7 +162,7 @@ fn aarch64_shellcode_sum_loop() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     // 2 setup + 3 instructions x 5 iterations = 17 steps
     for _ in 0..17 {
@@ -195,7 +197,7 @@ fn aarch64_shellcode_sum_loop_run_to() {
     ];
 
     let mut emu = emu_aarch64();
-    emu.load_code_bytes(&code);
+    emu.load_code_bytes(&code).unwrap();
 
     emu.run_to(16).unwrap_or_else(|e| {
         panic!(
@@ -223,8 +225,6 @@ fn aarch64_shellcode_sum_loop_run_to() {
 #[test]
 fn high_linux_mmap_branch_executes_guest_instructions() {
     use super::{emu_with, step_ok};
-    use crate::arch::OperatingSystem;
-    use crate::maps::mem64::Permission;
 
     let mut emu = emu_with(&[0xd61f_0000]); // br x0
     let address = 0x7ff0_0000_0000;

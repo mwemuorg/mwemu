@@ -83,7 +83,10 @@ pub fn t_load_module(s: &mut Server, a: &Value) -> Result<Value, String> {
     emu.load_kernel_module(&path)
         .map_err(|e| format!("cannot load kernel module: {e}"))?;
 
-    let kernel = emu.kernel.as_ref().expect("kernel env after load");
+    let kernel = emu
+        .kernel
+        .as_ref()
+        .ok_or("kernel environment missing after module load")?;
     let m = &kernel.module;
     Ok(json!({
         "ok": true,

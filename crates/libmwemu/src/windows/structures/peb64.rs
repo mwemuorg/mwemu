@@ -1,6 +1,4 @@
-use std::array;
-
-use crate::maps::{Maps, mem64::Mem64};
+use super::layout;
 use crate::windows::constants::process::PEB_BEING_DEBUGGED_OFFSET;
 
 /// Modeled fields of the 64-bit Windows process environment block.
@@ -147,7 +145,7 @@ impl Peb64 {
         0x1000 // Windows 10 x64 PEB extends to ~0x7B8; use a full page
     }
 
-    pub fn new(image_base_addr: u64, ldr: u64, process_parameters: u64) -> Self {
+    pub fn new(image_base_addr: u64, ldr: u64, process_parameters: u64, process_heap: u64) -> Self {
         Self {
             inherited_address_space: 0,
             read_image_file_exec_options: 0,
@@ -159,7 +157,7 @@ impl Peb64 {
             ldr,
             process_parameters,
             subsystem_data: 0,
-            process_heap: 0x520000,
+            process_heap,
             fast_peb_lock: 0x7710a900,
             system_dependent_02: 0,
             system_dependent_03: 0,
@@ -217,408 +215,75 @@ impl Peb64 {
             minimum_stack_commit: 0,
         }
     }
+}
 
-    pub fn load(addr: u64, maps: &Maps) -> Self {
-        Self {
-            inherited_address_space: maps.read_byte(addr).unwrap_or(0),
-            read_image_file_exec_options: maps
-                .read_byte(addr + Self::READ_IMAGE_FILE_EXEC_OPTIONS_OFFSET)
-                .unwrap_or(0),
-            being_debugged: maps
-                .read_byte(addr + PEB_BEING_DEBUGGED_OFFSET)
-                .unwrap_or(0),
-            system_dependent_01: maps
-                .read_byte(addr + Self::SYSTEM_DEPENDENT_01_OFFSET)
-                .unwrap_or(0),
-            padding: maps.read_dword(addr + Self::PADDING_OFFSET).unwrap_or(0),
-            mutant: maps.read_qword(addr + Self::MUTANT_OFFSET).unwrap_or(0),
-            image_base_addr: maps
-                .read_qword(addr + Self::IMAGE_BASE_ADDR_OFFSET)
-                .unwrap_or(0),
-            ldr: maps.read_qword(addr + Self::LDR_OFFSET).unwrap_or(0),
-            process_parameters: maps
-                .read_qword(addr + Self::PROCESS_PARAMETERS_OFFSET)
-                .unwrap_or(0),
-            subsystem_data: maps
-                .read_qword(addr + Self::SUBSYSTEM_DATA_OFFSET)
-                .unwrap_or(0),
-            process_heap: maps
-                .read_qword(addr + Self::PROCESS_HEAP_OFFSET)
-                .unwrap_or(0),
-            fast_peb_lock: maps
-                .read_qword(addr + Self::FAST_PEB_LOCK_OFFSET)
-                .unwrap_or(0),
-            system_dependent_02: maps
-                .read_qword(addr + Self::SYSTEM_DEPENDENT_02_OFFSET)
-                .unwrap_or(0),
-            system_dependent_03: maps
-                .read_qword(addr + Self::SYSTEM_DEPENDENT_03_OFFSET)
-                .unwrap_or(0),
-            system_dependent_04: maps
-                .read_qword(addr + Self::SYSTEM_DEPENDENT_04_OFFSET)
-                .unwrap_or(0),
-            kernel_callback_table: maps
-                .read_qword(addr + Self::KERNEL_CALLBACK_TABLE_OFFSET)
-                .unwrap_or(0),
-            system_reserved: maps
-                .read_dword(addr + Self::SYSTEM_RESERVED_OFFSET)
-                .unwrap_or(0),
-            system_dependent_05: maps
-                .read_dword(addr + Self::SYSTEM_DEPENDENT_05_OFFSET)
-                .unwrap_or(0),
-            system_dependent_06: maps
-                .read_qword(addr + Self::SYSTEM_DEPENDENT_06_OFFSET)
-                .unwrap_or(0),
-            tls_expansion_counter: maps
-                .read_dword(addr + Self::TLS_EXPANSION_COUNTER_OFFSET)
-                .unwrap_or(0),
-            tls_bitmap: maps.read_qword(addr + Self::TLS_BITMAP_OFFSET).unwrap_or(0),
-            tls_bitmap_bits: array::from_fn(|i| {
-                maps.read_dword(addr + Self::TLS_BITMAP_BITS_OFFSET + (i * size_of::<u32>()) as u64)
-                    .unwrap_or(0)
-            }),
-            read_only_shared_memory_base: maps
-                .read_qword(addr + Self::READ_ONLY_SHARED_MEMORY_BASE_OFFSET)
-                .unwrap_or(0),
-            system_dependent_07: maps
-                .read_qword(addr + Self::SYSTEM_DEPENDENT_07_OFFSET)
-                .unwrap_or(0),
-            read_only_static_server_data: maps
-                .read_qword(addr + Self::READ_ONLY_STATIC_SERVER_DATA_OFFSET)
-                .unwrap_or(0),
-            ansi_code_page_data: maps
-                .read_qword(addr + Self::ANSI_CODE_PAGE_DATA_OFFSET)
-                .unwrap_or(0),
-            oem_code_page_data: maps
-                .read_qword(addr + Self::OEM_CODE_PAGE_DATA_OFFSET)
-                .unwrap_or(0),
-            unicode_case_table_data: maps
-                .read_qword(addr + Self::UNICODE_CASE_TABLE_DATA_OFFSET)
-                .unwrap_or(0),
-            number_of_processors: maps
-                .read_dword(addr + Self::NUMBER_OF_PROCESSORS_OFFSET)
-                .unwrap_or(0),
-            nt_global_flag: maps
-                .read_dword(addr + Self::NT_GLOBAL_FLAG_OFFSET)
-                .unwrap_or(0),
-            critical_section_timeout: maps
-                .read_qword(addr + Self::CRITICAL_SECTION_TIMEOUT_OFFSET)
-                .unwrap_or(0),
-            heap_segment_reserve: maps
-                .read_qword(addr + Self::HEAP_SEGMENT_RESERVE_OFFSET)
-                .unwrap_or(0),
-            heap_segment_commit: maps
-                .read_qword(addr + Self::HEAP_SEGMENT_COMMIT_OFFSET)
-                .unwrap_or(0),
-            heap_decommit_total_free_threshold: maps
-                .read_qword(addr + Self::HEAP_DECOMMIT_TOTAL_FREE_THRESHOLD_OFFSET)
-                .unwrap_or(0),
-            heap_decommit_free_block_threshold: maps
-                .read_qword(addr + Self::HEAP_DECOMMIT_FREE_BLOCK_THRESHOLD_OFFSET)
-                .unwrap_or(0),
-            number_of_heaps: maps
-                .read_dword(addr + Self::NUMBER_OF_HEAPS_OFFSET)
-                .unwrap_or(0),
-            max_number_of_heaps: maps
-                .read_dword(addr + Self::MAX_NUMBER_OF_HEAPS_OFFSET)
-                .unwrap_or(0),
-            process_heaps: maps
-                .read_qword(addr + Self::PROCESS_HEAPS_OFFSET)
-                .unwrap_or(0),
-            gdi_shared_handle_table: maps
-                .read_qword(addr + Self::GDI_SHARED_HANDLE_TABLE_OFFSET)
-                .unwrap_or(0),
-            process_starter_helper: maps
-                .read_qword(addr + Self::PROCESS_STARTER_HELPER_OFFSET)
-                .unwrap_or(0),
-            gdi_dc_attribute_list: maps
-                .read_dword(addr + Self::GDI_DC_ATTRIBUTE_LIST_OFFSET)
-                .unwrap_or(0),
-            loader_lock: maps
-                .read_qword(addr + Self::LOADER_LOCK_OFFSET)
-                .unwrap_or(0),
-            os_major_version: maps
-                .read_dword(addr + Self::OS_MAJOR_VERSION_OFFSET)
-                .unwrap_or(0),
-            os_minor_version: maps
-                .read_dword(addr + Self::OS_MINOR_VERSION_OFFSET)
-                .unwrap_or(0),
-            os_build_number: maps
-                .read_word(addr + Self::OS_BUILD_NUMBER_OFFSET)
-                .unwrap_or(0),
-            os_csd_version: maps
-                .read_word(addr + Self::OS_CSD_VERSION_OFFSET)
-                .unwrap_or(0),
-            os_platform_id: maps
-                .read_dword(addr + Self::OS_PLATFORM_ID_OFFSET)
-                .unwrap_or(0),
-            image_subsystem: maps
-                .read_dword(addr + Self::IMAGE_SUBSYSTEM_OFFSET)
-                .unwrap_or(0),
-            image_subsystem_major_version: maps
-                .read_dword(addr + Self::IMAGE_SUBSYSTEM_MAJOR_VERSION_OFFSET)
-                .unwrap_or(0),
-            image_subsystem_minor_version: maps
-                .read_dword(addr + Self::IMAGE_SUBSYSTEM_MINOR_VERSION_OFFSET)
-                .unwrap_or(0),
-            active_process_affinity_mask: maps
-                .read_qword(addr + Self::ACTIVE_PROCESS_AFFINITY_MASK_OFFSET)
-                .unwrap_or(0),
-            gdi_handle_buffer: array::from_fn(|i| {
-                maps.read_dword(
-                    addr + Self::GDI_HANDLE_BUFFER_OFFSET + (i * size_of::<u32>()) as u64,
-                )
-                .unwrap_or(0)
-            }),
-            post_process_init_routine: maps
-                .read_qword(addr + Self::POST_PROCESS_INIT_ROUTINE_OFFSET)
-                .unwrap_or(0),
-            tls_expansion_bitmap: maps
-                .read_qword(addr + Self::TLS_EXPANSION_BITMAP_OFFSET)
-                .unwrap_or(0),
-            tls_expansion_bitmap_bits: array::from_fn(|i| {
-                maps.read_dword(
-                    addr + Self::TLS_EXPANSION_BITMAP_BITS_OFFSET + (i * size_of::<u32>()) as u64,
-                )
-                .unwrap_or(0)
-            }),
-            session_id: maps.read_dword(addr + Self::SESSION_ID_OFFSET).unwrap_or(0),
-            app_compat_flags: maps
-                .read_qword(addr + Self::APP_COMPAT_FLAGS_OFFSET)
-                .unwrap_or(0),
-            app_compat_flags_user: maps
-                .read_qword(addr + Self::APP_COMPAT_FLAGS_USER_OFFSET)
-                .unwrap_or(0),
-            p_shim_data: maps
-                .read_qword(addr + Self::P_SHIM_DATA_OFFSET)
-                .unwrap_or(0),
-            app_compat_info: maps
-                .read_qword(addr + Self::APP_COMPAT_INFO_OFFSET)
-                .unwrap_or(0),
-            csd_version: array::from_fn(|i| {
-                maps.read_qword(addr + Self::CSD_VERSION_OFFSET + (i * size_of::<u64>()) as u64)
-                    .unwrap_or(0)
-            }),
-            activate_context_data: maps
-                .read_qword(addr + Self::ACTIVATE_CONTEXT_DATA_OFFSET)
-                .unwrap_or(0),
-            process_assembly_storage_map: maps
-                .read_qword(addr + Self::PROCESS_ASSEMBLY_STORAGE_MAP_OFFSET)
-                .unwrap_or(0),
-            system_default_activation_context_data: maps
-                .read_qword(addr + Self::SYSTEM_DEFAULT_ACTIVATION_CONTEXT_DATA_OFFSET)
-                .unwrap_or(0),
-            system_assembly_storage_map: maps
-                .read_qword(addr + Self::SYSTEM_ASSEMBLY_STORAGE_MAP_OFFSET)
-                .unwrap_or(0),
-            minimum_stack_commit: maps
-                .read_qword(addr + Self::MINIMUM_STACK_COMMIT_OFFSET)
-                .unwrap_or(0),
-        }
-    }
-
-    pub fn save(&self, mem: &mut Mem64) {
-        let base = mem.get_base();
-        mem.write_byte(base, self.inherited_address_space);
-        mem.write_byte(
-            base + Self::READ_IMAGE_FILE_EXEC_OPTIONS_OFFSET,
-            self.read_image_file_exec_options,
-        );
-        mem.write_byte(base + PEB_BEING_DEBUGGED_OFFSET, self.being_debugged);
-        mem.write_byte(
-            base + Self::SYSTEM_DEPENDENT_01_OFFSET,
-            self.system_dependent_01,
-        );
-        mem.write_dword(base + Self::PADDING_OFFSET, self.padding);
-        mem.write_qword(base + Self::MUTANT_OFFSET, self.mutant);
-        mem.write_qword(base + Self::IMAGE_BASE_ADDR_OFFSET, self.image_base_addr);
-        mem.write_qword(base + Self::LDR_OFFSET, self.ldr);
-        mem.write_qword(
-            base + Self::PROCESS_PARAMETERS_OFFSET,
-            self.process_parameters,
-        );
-        mem.write_qword(base + Self::SUBSYSTEM_DATA_OFFSET, self.subsystem_data);
-        mem.write_qword(base + Self::PROCESS_HEAP_OFFSET, self.process_heap);
-        mem.write_qword(base + Self::FAST_PEB_LOCK_OFFSET, self.fast_peb_lock);
-        mem.write_qword(
-            base + Self::SYSTEM_DEPENDENT_02_OFFSET,
-            self.system_dependent_02,
-        );
-        mem.write_qword(
-            base + Self::SYSTEM_DEPENDENT_03_OFFSET,
-            self.system_dependent_03,
-        );
-        mem.write_qword(
-            base + Self::SYSTEM_DEPENDENT_04_OFFSET,
-            self.system_dependent_04,
-        );
-        mem.write_qword(
-            base + Self::KERNEL_CALLBACK_TABLE_OFFSET,
-            self.kernel_callback_table,
-        );
-        mem.write_dword(base + Self::SYSTEM_RESERVED_OFFSET, self.system_reserved);
-        mem.write_dword(
-            base + Self::SYSTEM_DEPENDENT_05_OFFSET,
-            self.system_dependent_05,
-        );
-        mem.write_qword(
-            base + Self::SYSTEM_DEPENDENT_06_OFFSET,
-            self.system_dependent_06,
-        );
-        mem.write_dword(
-            base + Self::TLS_EXPANSION_COUNTER_OFFSET,
-            self.tls_expansion_counter,
-        );
-        mem.write_qword(base + Self::TLS_BITMAP_OFFSET, self.tls_bitmap);
-        for (i, value) in self.tls_bitmap_bits.iter().enumerate() {
-            mem.write_dword(
-                base + Self::TLS_BITMAP_BITS_OFFSET + (i * size_of::<u32>()) as u64,
-                *value,
-            );
-        }
-        mem.write_qword(
-            base + Self::READ_ONLY_SHARED_MEMORY_BASE_OFFSET,
-            self.read_only_shared_memory_base,
-        );
-        mem.write_qword(
-            base + Self::SYSTEM_DEPENDENT_07_OFFSET,
-            self.system_dependent_07,
-        );
-        mem.write_qword(
-            base + Self::READ_ONLY_STATIC_SERVER_DATA_OFFSET,
-            self.read_only_static_server_data,
-        );
-        mem.write_qword(
-            base + Self::ANSI_CODE_PAGE_DATA_OFFSET,
-            self.ansi_code_page_data,
-        );
-        mem.write_qword(
-            base + Self::OEM_CODE_PAGE_DATA_OFFSET,
-            self.oem_code_page_data,
-        );
-        mem.write_qword(
-            base + Self::UNICODE_CASE_TABLE_DATA_OFFSET,
-            self.unicode_case_table_data,
-        );
-        mem.write_dword(
-            base + Self::NUMBER_OF_PROCESSORS_OFFSET,
-            self.number_of_processors,
-        );
-        mem.write_dword(base + Self::NT_GLOBAL_FLAG_OFFSET, self.nt_global_flag);
-        mem.write_qword(
-            base + Self::CRITICAL_SECTION_TIMEOUT_OFFSET,
-            self.critical_section_timeout,
-        );
-        mem.write_qword(
-            base + Self::HEAP_SEGMENT_RESERVE_OFFSET,
-            self.heap_segment_reserve,
-        );
-        mem.write_qword(
-            base + Self::HEAP_SEGMENT_COMMIT_OFFSET,
-            self.heap_segment_commit,
-        );
-        mem.write_qword(
-            base + Self::HEAP_DECOMMIT_TOTAL_FREE_THRESHOLD_OFFSET,
-            self.heap_decommit_total_free_threshold,
-        );
-        mem.write_qword(
-            base + Self::HEAP_DECOMMIT_FREE_BLOCK_THRESHOLD_OFFSET,
-            self.heap_decommit_free_block_threshold,
-        );
-        mem.write_dword(base + Self::NUMBER_OF_HEAPS_OFFSET, self.number_of_heaps);
-        mem.write_dword(
-            base + Self::MAX_NUMBER_OF_HEAPS_OFFSET,
-            self.max_number_of_heaps,
-        );
-        mem.write_qword(base + Self::PROCESS_HEAPS_OFFSET, self.process_heaps);
-        mem.write_qword(
-            base + Self::GDI_SHARED_HANDLE_TABLE_OFFSET,
-            self.gdi_shared_handle_table,
-        );
-        mem.write_qword(
-            base + Self::PROCESS_STARTER_HELPER_OFFSET,
-            self.process_starter_helper,
-        );
-        mem.write_dword(
-            base + Self::GDI_DC_ATTRIBUTE_LIST_OFFSET,
-            self.gdi_dc_attribute_list,
-        );
-        mem.write_qword(base + Self::LOADER_LOCK_OFFSET, self.loader_lock);
-        mem.write_dword(base + Self::OS_MAJOR_VERSION_OFFSET, self.os_major_version);
-        mem.write_dword(base + Self::OS_MINOR_VERSION_OFFSET, self.os_minor_version);
-        mem.write_word(base + Self::OS_BUILD_NUMBER_OFFSET, self.os_build_number);
-        mem.write_word(base + Self::OS_CSD_VERSION_OFFSET, self.os_csd_version);
-        mem.write_dword(base + Self::OS_PLATFORM_ID_OFFSET, self.os_platform_id);
-        mem.write_dword(base + Self::IMAGE_SUBSYSTEM_OFFSET, self.image_subsystem);
-        mem.write_dword(
-            base + Self::IMAGE_SUBSYSTEM_MAJOR_VERSION_OFFSET,
-            self.image_subsystem_major_version,
-        );
-        mem.write_dword(
-            base + Self::IMAGE_SUBSYSTEM_MINOR_VERSION_OFFSET,
-            self.image_subsystem_minor_version,
-        );
-        mem.write_qword(
-            base + Self::ACTIVE_PROCESS_AFFINITY_MASK_OFFSET,
-            self.active_process_affinity_mask,
-        );
-        for (i, value) in self.gdi_handle_buffer.iter().enumerate() {
-            mem.write_dword(
-                base + Self::GDI_HANDLE_BUFFER_OFFSET + (i * size_of::<u32>()) as u64,
-                *value,
-            );
-        }
-        mem.write_qword(
-            base + Self::POST_PROCESS_INIT_ROUTINE_OFFSET,
-            self.post_process_init_routine,
-        );
-        mem.write_qword(
-            base + Self::TLS_EXPANSION_BITMAP_OFFSET,
-            self.tls_expansion_bitmap,
-        );
-        for (i, value) in self.tls_expansion_bitmap_bits.iter().enumerate() {
-            mem.write_dword(
-                base + Self::TLS_EXPANSION_BITMAP_BITS_OFFSET + (i * size_of::<u32>()) as u64,
-                *value,
-            );
-        }
-        mem.write_dword(base + Self::SESSION_ID_OFFSET, self.session_id);
-        mem.write_qword(base + Self::APP_COMPAT_FLAGS_OFFSET, self.app_compat_flags);
-        mem.write_qword(
-            base + Self::APP_COMPAT_FLAGS_USER_OFFSET,
-            self.app_compat_flags_user,
-        );
-        mem.write_qword(base + Self::P_SHIM_DATA_OFFSET, self.p_shim_data);
-        mem.write_qword(base + Self::APP_COMPAT_INFO_OFFSET, self.app_compat_info);
-        for (i, value) in self.csd_version.iter().enumerate() {
-            mem.write_qword(
-                base + Self::CSD_VERSION_OFFSET + (i * size_of::<u64>()) as u64,
-                *value,
-            );
-        }
-        mem.write_qword(
-            base + Self::ACTIVATE_CONTEXT_DATA_OFFSET,
-            self.activate_context_data,
-        );
-        mem.write_qword(
-            base + Self::PROCESS_ASSEMBLY_STORAGE_MAP_OFFSET,
-            self.process_assembly_storage_map,
-        );
-        mem.write_qword(
-            base + Self::SYSTEM_DEFAULT_ACTIVATION_CONTEXT_DATA_OFFSET,
-            self.system_default_activation_context_data,
-        );
-        mem.write_qword(
-            base + Self::SYSTEM_ASSEMBLY_STORAGE_MAP_OFFSET,
-            self.system_assembly_storage_map,
-        );
-        mem.write_qword(
-            base + Self::MINIMUM_STACK_COMMIT_OFFSET,
-            self.minimum_stack_commit,
-        );
-    }
-
-    pub fn print(&self) {
-        log::trace!("{:#x?}", self);
+layout::fields! {
+    Peb64 {
+        inherited_address_space: 0,
+        read_image_file_exec_options: Self::READ_IMAGE_FILE_EXEC_OPTIONS_OFFSET,
+        being_debugged: PEB_BEING_DEBUGGED_OFFSET,
+        system_dependent_01: Self::SYSTEM_DEPENDENT_01_OFFSET,
+        padding: Self::PADDING_OFFSET,
+        mutant: Self::MUTANT_OFFSET,
+        image_base_addr: Self::IMAGE_BASE_ADDR_OFFSET,
+        ldr: Self::LDR_OFFSET,
+        process_parameters: Self::PROCESS_PARAMETERS_OFFSET,
+        subsystem_data: Self::SUBSYSTEM_DATA_OFFSET,
+        process_heap: Self::PROCESS_HEAP_OFFSET,
+        fast_peb_lock: Self::FAST_PEB_LOCK_OFFSET,
+        system_dependent_02: Self::SYSTEM_DEPENDENT_02_OFFSET,
+        system_dependent_03: Self::SYSTEM_DEPENDENT_03_OFFSET,
+        system_dependent_04: Self::SYSTEM_DEPENDENT_04_OFFSET,
+        kernel_callback_table: Self::KERNEL_CALLBACK_TABLE_OFFSET,
+        system_reserved: Self::SYSTEM_RESERVED_OFFSET,
+        system_dependent_05: Self::SYSTEM_DEPENDENT_05_OFFSET,
+        system_dependent_06: Self::SYSTEM_DEPENDENT_06_OFFSET,
+        tls_expansion_counter: Self::TLS_EXPANSION_COUNTER_OFFSET,
+        tls_bitmap: Self::TLS_BITMAP_OFFSET,
+        tls_bitmap_bits: Self::TLS_BITMAP_BITS_OFFSET,
+        read_only_shared_memory_base: Self::READ_ONLY_SHARED_MEMORY_BASE_OFFSET,
+        system_dependent_07: Self::SYSTEM_DEPENDENT_07_OFFSET,
+        read_only_static_server_data: Self::READ_ONLY_STATIC_SERVER_DATA_OFFSET,
+        ansi_code_page_data: Self::ANSI_CODE_PAGE_DATA_OFFSET,
+        oem_code_page_data: Self::OEM_CODE_PAGE_DATA_OFFSET,
+        unicode_case_table_data: Self::UNICODE_CASE_TABLE_DATA_OFFSET,
+        number_of_processors: Self::NUMBER_OF_PROCESSORS_OFFSET,
+        nt_global_flag: Self::NT_GLOBAL_FLAG_OFFSET,
+        critical_section_timeout: Self::CRITICAL_SECTION_TIMEOUT_OFFSET,
+        heap_segment_reserve: Self::HEAP_SEGMENT_RESERVE_OFFSET,
+        heap_segment_commit: Self::HEAP_SEGMENT_COMMIT_OFFSET,
+        heap_decommit_total_free_threshold: Self::HEAP_DECOMMIT_TOTAL_FREE_THRESHOLD_OFFSET,
+        heap_decommit_free_block_threshold: Self::HEAP_DECOMMIT_FREE_BLOCK_THRESHOLD_OFFSET,
+        number_of_heaps: Self::NUMBER_OF_HEAPS_OFFSET,
+        max_number_of_heaps: Self::MAX_NUMBER_OF_HEAPS_OFFSET,
+        process_heaps: Self::PROCESS_HEAPS_OFFSET,
+        gdi_shared_handle_table: Self::GDI_SHARED_HANDLE_TABLE_OFFSET,
+        process_starter_helper: Self::PROCESS_STARTER_HELPER_OFFSET,
+        gdi_dc_attribute_list: Self::GDI_DC_ATTRIBUTE_LIST_OFFSET,
+        loader_lock: Self::LOADER_LOCK_OFFSET,
+        os_major_version: Self::OS_MAJOR_VERSION_OFFSET,
+        os_minor_version: Self::OS_MINOR_VERSION_OFFSET,
+        os_build_number: Self::OS_BUILD_NUMBER_OFFSET,
+        os_csd_version: Self::OS_CSD_VERSION_OFFSET,
+        os_platform_id: Self::OS_PLATFORM_ID_OFFSET,
+        image_subsystem: Self::IMAGE_SUBSYSTEM_OFFSET,
+        image_subsystem_major_version: Self::IMAGE_SUBSYSTEM_MAJOR_VERSION_OFFSET,
+        image_subsystem_minor_version: Self::IMAGE_SUBSYSTEM_MINOR_VERSION_OFFSET,
+        active_process_affinity_mask: Self::ACTIVE_PROCESS_AFFINITY_MASK_OFFSET,
+        gdi_handle_buffer: Self::GDI_HANDLE_BUFFER_OFFSET,
+        post_process_init_routine: Self::POST_PROCESS_INIT_ROUTINE_OFFSET,
+        tls_expansion_bitmap: Self::TLS_EXPANSION_BITMAP_OFFSET,
+        tls_expansion_bitmap_bits: Self::TLS_EXPANSION_BITMAP_BITS_OFFSET,
+        session_id: Self::SESSION_ID_OFFSET,
+        app_compat_flags: Self::APP_COMPAT_FLAGS_OFFSET,
+        app_compat_flags_user: Self::APP_COMPAT_FLAGS_USER_OFFSET,
+        p_shim_data: Self::P_SHIM_DATA_OFFSET,
+        app_compat_info: Self::APP_COMPAT_INFO_OFFSET,
+        csd_version: Self::CSD_VERSION_OFFSET,
+        activate_context_data: Self::ACTIVATE_CONTEXT_DATA_OFFSET,
+        process_assembly_storage_map: Self::PROCESS_ASSEMBLY_STORAGE_MAP_OFFSET,
+        system_default_activation_context_data: Self::SYSTEM_DEFAULT_ACTIVATION_CONTEXT_DATA_OFFSET,
+        system_assembly_storage_map: Self::SYSTEM_ASSEMBLY_STORAGE_MAP_OFFSET,
+        minimum_stack_commit: Self::MINIMUM_STACK_COMMIT_OFFSET,
     }
 }

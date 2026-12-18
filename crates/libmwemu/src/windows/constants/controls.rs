@@ -39,7 +39,9 @@ pub const WM_TIMER: u32 = 0x0113;
 pub const WM_APP: u32 = 0x8000;
 
 pub const PM_REMOVE: u32 = 1;
+pub const QS_POSTMESSAGE: u32 = 0x0008;
 pub const QS_TIMER: u32 = 0x0010;
+pub const QS_ALLPOSTMESSAGE: u32 = 0x0100;
 
 pub const USER_TIMER_MINIMUM: u32 = 10;
 pub const USER_TIMER_MAXIMUM: u32 = 0x7fff_ffff;

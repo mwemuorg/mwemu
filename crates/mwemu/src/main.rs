@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
-// clippy v1 burn-down backlog (see V1-ROADMAP.md P2 #9)
-#![allow(clippy::unnecessary_unwrap)]
-
-extern crate clap;
 
 use clap::{App, Arg, ArgMatches};
+use fast_log::Config;
+use fast_log::appender::{Command, FastLogRecord, RecordFormat};
+use fast_log::filter::Filter;
 use libmwemu::ApiMode;
 use libmwemu::arch::{Arch, OperatingSystem};
 use libmwemu::debug::crashlog;
+use libmwemu::disable_color;
 use libmwemu::emu::Emu;
 use libmwemu::emu_aarch64;
 use libmwemu::emu_context::log_emu_state;
@@ -23,12 +23,8 @@ use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-//use libmwemu::definitions;
-use fast_log::Config;
-use fast_log::appender::{Command, FastLogRecord, RecordFormat};
-use fast_log::filter::Filter;
-use libmwemu::disable_color;
 
 #[cfg(test)]
 mod tests;
@@ -87,22 +83,6 @@ impl Filter for DropNoisyDepsFilter {
         }
         true
     }
-}
-
-macro_rules! match_register_arg {
-    ($matches:expr, $emu:expr, $reg:expr) => {
-        if $matches.is_present($reg) {
-            let value = u64::from_str_radix(
-                $matches
-                    .value_of($reg)
-                    .expect(concat!("select the ", $reg, " register"))
-                    .trim_start_matches("0x"),
-                16,
-            )
-            .expect("invalid register value");
-            $emu.regs_mut().set_reg_by_name($reg, value);
-        }
-    };
 }
 
 macro_rules! clap_arg {
@@ -210,7 +190,7 @@ fn cli() -> App<'static, 'static> {
         .arg(clap_arg!("strict_api", "", "strict-api", "force strict Windows API policy, overriding --api-mode and --banzai"))
         .arg(Arg::with_name("api_mode").long("api-mode").takes_value(true).possible_values(&["strict", "simulate-fail", "simulate-success"]).help("unsupported Windows API policy: strict by default, simulate-success with --banzai; both simulation modes use generic fallback when no model exists"))
         .arg(clap_arg!("realistic_tick", "", "realistic-tick", "GetTickCount/GetTickCount64 tick at 64 Hz (15.625 ms) and reading them does not advance time, like real Windows; by default every read advances the clock by 1 ms"))
-        .arg(clap_arg!("script", "x", "script", "launch an emulation script, see scripts_examples folder", "SCRIPT"))
+        .arg(clap_arg!("script", "x", "script", "launch an emulation script, see examples/", "SCRIPT"))
         .arg(Arg::with_name("args")
             .short("A")
             .long("args")
@@ -308,25 +288,80 @@ fn cli_api_mode(matches: &ArgMatches) -> (Option<ApiMode>, bool) {
     }
 }
 
-fn main() -> process::ExitCode {
-    let matches = cli().get_matches();
+fn parse_option<T: FromStr>(name: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid {name}: {value}"))
+}
 
-    if !matches.is_present("filename") {
-        log::error!("the filename is mandatory, try -f <FILENAME> or --help");
-        return process::ExitCode::from(1u8);
+fn hex_digits(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+}
+
+fn hex_option(matches: &ArgMatches, name: &str) -> Result<Option<u64>, String> {
+    matches
+        .value_of(name)
+        .map(|value| {
+            u64::from_str_radix(hex_digits(value).unwrap_or(value), 16)
+                .map_err(|_| format!("invalid hexadecimal {name}: {value}"))
+        })
+        .transpose()
+}
+
+fn number(name: &str, value: &str) -> Result<u64, String> {
+    match hex_digits(value) {
+        Some(digits) => {
+            u64::from_str_radix(digits, 16).map_err(|_| format!("invalid {name}: {value}"))
+        }
+        None => parse_option(name, value),
     }
+}
+
+fn set_registers(emu: &mut Emu, matches: &ArgMatches) -> Result<(), String> {
+    const REGISTERS: &[&str] = &[
+        "rax", "rbx", "rcx", "rdx", "rsp", "rip", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+        "r12", "r13", "r14", "r15", "rflags", "mxcsr",
+    ];
+    for &name in REGISTERS {
+        let Some(value) = hex_option(matches, name)? else {
+            continue;
+        };
+        if !emu.cfg.arch.is_x86() {
+            return Err(format!("--{name} requires an x86 or x86-64 guest"));
+        }
+        match name {
+            "rflags" => emu.flags_mut().load(value as u32),
+            "mxcsr" => emu.fpu_mut().mxcsr = value as u32,
+            _ => {
+                emu.regs_mut().set_reg_by_name(name, value);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> process::ExitCode {
+    match run(&cli().get_matches()) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("[mwemu] error: {message}");
+            process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(matches: &ArgMatches) -> Result<process::ExitCode, String> {
+    let filename = matches
+        .value_of("filename")
+        .ok_or("specify an input with -f <FILENAME>")?;
 
     let mut emu: Emu;
 
     // Architecture selection: --arch takes precedence, then legacy -6/--aarch64
     if let Some(arch_str) = matches.value_of("arch") {
-        let arch: Arch = match arch_str.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("[mwemu] error: {}", e);
-                return process::ExitCode::from(1u8);
-            }
-        };
+        let arch: Arch = parse_option("--arch", arch_str)?;
         emu = Emu::new(arch);
         emu.disable_ctrlc();
     } else if matches.is_present("aarch64") {
@@ -338,13 +373,10 @@ fn main() -> process::ExitCode {
     }
 
     emu.running_script = false;
-    if let Some(limit) = matches
-        .value_of("guest_memory_limit")
-        .and_then(|s| s.parse().ok())
-        && let Err(error) = emu.maps.set_guest_memory_limit(Some(limit))
-    {
-        eprintln!("[mwemu] {error}");
-        return process::ExitCode::FAILURE;
+    if let Some(limit) = matches.value_of("guest_memory_limit") {
+        emu.maps
+            .set_guest_memory_limit(Some(parse_option("--guest-memory-limit", limit)?))
+            .map_err(|error| error.to_string())?;
     }
 
     // `--handle`: Ctrl-C → spawn console. Set this BEFORE any emulation runs
@@ -356,12 +388,7 @@ fn main() -> process::ExitCode {
         emu.enable_ctrlc();
     }
 
-    // filename
-    let filename = matches
-        .value_of("filename")
-        .expect("the filename is mandatory, try -f <FILENAME> or --help.")
-        .to_string();
-    emu.cfg.filename = filename.clone();
+    emu.cfg.filename = filename.to_owned();
 
     // Reject the explicit `-6` + PE32 mismatch before we do anything expensive:
     // no `--winver`/`--iso`/`--maps` provisioning, no logger setup, no LdrInit.
@@ -369,14 +396,10 @@ fn main() -> process::ExitCode {
     // detector, so this never disagrees with `load_code` for a recognized PE.
     // Shellcode/ELF/Mach-O/garbage fall through and are handled by `load_code`
     // as usual.
-    let wants_64 = matches.is_present("64bits")
-        || matches
-            .value_of("arch")
-            .map(|a| matches!(a, "x86_64" | "x64" | "amd64"))
-            .unwrap_or(false);
-    if let Some(msg) = Emu::pe32_x64_mismatch_error(&filename, wants_64) {
-        eprintln!("[mwemu] error: {}", msg);
-        return process::ExitCode::from(1u8);
+    if let Some(message) =
+        Emu::pe32_x64_mismatch_error(filename, emu.cfg.arch.is_x86() && emu.cfg.is_x64())
+    {
+        return Err(message.to_string());
     }
 
     // verbose
@@ -395,107 +418,60 @@ fn main() -> process::ExitCode {
         emu.cfg.entropy = true;
     }
 
-    if matches.is_present("register") {
+    if let Some(regs) = matches.value_of("register") {
         emu.cfg.trace_reg = true;
-        let regs: String = matches
-            .value_of("register")
-            .expect("select the register example: eax,ebx")
-            .to_string();
-        emu.cfg.reg_names = regs.split(',').map(|x| x.to_string()).collect();
+        emu.cfg.reg_names = regs.split(',').map(str::to_owned).collect();
     }
-
-    if matches.is_present("string") {
+    if let Some(address) = hex_option(matches, "string")? {
         emu.cfg.trace_string = true;
-        emu.cfg.string_addr = u64::from_str_radix(
-            matches
-                .value_of("string")
-                .expect("select the address of the string")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
+        emu.cfg.string_addr = address;
     }
     emu.cfg.trace_filename = matches.value_of("trace_filename").map(str::to_owned);
-    if let Some(start) = matches.value_of("trace_start") {
-        let digits = start
-            .strip_prefix("0x")
-            .or_else(|| start.strip_prefix("0X"))
-            .unwrap_or(start);
-        let Ok(position) = u64::from_str_radix(digits, 16) else {
-            eprintln!("[mwemu] invalid hexadecimal instruction number for --trace_start: {start}");
-            return process::ExitCode::FAILURE;
-        };
+    if let Some(position) = hex_option(matches, "trace_start")? {
         emu.cfg.trace_start = position;
     }
-
-    // emulate winapi via syscall dispatcher (currently x64 only)
     if matches.is_present("ssdt") {
-        if !emu.cfg.is_x64() {
-            unimplemented!("SSDT mode is not supported in 32-bit mode yet");
+        if !emu.cfg.arch.is_x86() || !emu.cfg.is_x64() {
+            return Err("--ssdt requires an x86-64 guest".to_owned());
         }
         emu.cfg.emulate_winapi = true;
     }
-
-    // Linux real-libc execution mode (counterpart of --ssdt).
     if matches.is_present("libc") {
-        if !emu.cfg.is_x64() {
-            unimplemented!("--libc real-libc mode is only supported in 64-bit mode yet");
+        if !emu.cfg.arch.is_x86() || !emu.cfg.is_x64() {
+            return Err("--libc requires an x86-64 guest".to_owned());
         }
         emu.cfg.linux_real_libc = true;
     }
-    // -V N        → enable verbose from step N onwards (permanent)
-    // -V N-M      → enable verbose only between steps N and M (range, restores afterwards)
-    if matches.is_present("verbose_at") {
-        let range_str = matches
-            .value_of("verbose_at")
-            .expect("select a position like 123 or a range like 123-456");
-        let parts: Vec<&str> = range_str.splitn(2, '-').collect();
-        let start = parts[0]
-            .trim()
-            .parse::<u64>()
-            .expect("-V: invalid start position");
-        if parts.len() == 2 && !parts[1].trim().is_empty() {
-            // Range mode: verbose only between start and end.
-            let end = parts[1]
-                .trim()
-                .parse::<u64>()
-                .expect("-V: invalid end position");
-            emu.cfg.verbose_start = start;
-            emu.cfg.verbose_end = end;
-        } else {
-            // Single position: enable verbose permanently from start.
+    if let Some(range) = matches.value_of("verbose_at") {
+        let (start, end) = range.split_once('-').unwrap_or((range, ""));
+        let start = parse_option("-V start position", start.trim())?;
+        if end.trim().is_empty() {
             emu.cfg.verbose_at = Some(start);
+        } else {
+            emu.cfg.verbose_start = start;
+            emu.cfg.verbose_end = parse_option("-V end position", end.trim())?;
         }
     }
 
-    // console
-    if matches.is_present("console") {
+    if let Some(position) = matches.value_of("console") {
         emu.cfg.console = true;
         emu.cfg.console_enabled = true;
-        emu.cfg.console_num = matches
-            .value_of("console")
-            .expect("select the number of moment to inspect")
-            .parse::<u64>()
-            .expect("select a valid number to spawn console");
+        emu.cfg.console_num = parse_option("--console", position)?;
         emu.spawn_console_at(emu.cfg.console_num);
     }
     emu.cfg.loops = matches.is_present("loops");
 
-    if let Some(limit) = cli_loop_limit(&matches) {
+    if let Some(limit) = cli_loop_limit(matches) {
         emu.cfg.loop_limit = limit;
     }
     emu.cfg.nocolors = matches.is_present("nocolors");
 
-    // inspect
-    if matches.is_present("inspect") {
+    if let Some(sequence) = matches.value_of("inspect") {
         emu.cfg.inspect = true;
-        emu.cfg.inspect_seq = matches
-            .value_of("inspect")
-            .expect("select the address in the way 'dword ptr [eax + 0xa]'")
-            .to_string();
+        emu.cfg.inspect_seq = sequence.to_owned();
     }
 
-    let (api_mode, implicit_api_mode) = cli_api_mode(&matches);
+    let (api_mode, implicit_api_mode) = cli_api_mode(matches);
     if let Some(mode) = api_mode {
         emu.set_api_mode(mode);
     }
@@ -521,59 +497,44 @@ fn main() -> process::ExitCode {
         emu.maps.set_banzai(true);
     }
 
-    let target_os = match matches
+    let target_os = matches
         .value_of("sys")
         .map(str::parse::<OperatingSystem>)
         .transpose()
-    {
-        Ok(os) => os,
-        Err(error) => {
-            eprintln!("[mwemu] error: {error}");
-            return process::ExitCode::from(1u8);
-        }
-    };
+        .map_err(|error| error.to_string())?;
     let is_non_windows_target = if let Some(os) = target_os {
         emu.set_os(os);
         !os.is_windows()
     } else {
-        Emu::is_non_windows_file(&filename, matches.is_present("is_shellcode"))
+        Emu::is_non_windows_file(filename, matches.is_present("is_shellcode"))
     };
 
     // maps
-    if matches.is_present("iso") {
-        let iso = matches.value_of("iso").expect("specify the ISO path");
+    if let Some(iso) = matches.value_of("iso") {
         // The logger isn't initialized yet here and extracting from a multi-GB
         // ISO is slow, so talk to the user directly on stderr.
         eprintln!("[mwemu] extracting genuine system32 from {} ...", iso);
         match emu.set_maps_from_iso(iso) {
             Ok(()) => eprintln!("[mwemu] system32 ready: {}", emu.cfg.maps_folder),
             Err(e) => {
-                eprintln!("[mwemu] --iso failed: {}", e);
-                return process::ExitCode::from(1u8);
+                return Err(format!("--iso failed: {e}"));
             }
         }
     } else if is_non_windows_target {
-        // Linux/macOS guest: no Windows system DLLs needed. Honor an explicit
-        // --maps if the user gave one, otherwise leave maps untouched — the ELF/
-        // Mach-O loader maps the binary's own segments.
-        if matches.is_present("maps") {
-            emu.set_maps_folder(matches.value_of("maps").expect("specify the maps folder"));
+        if let Some(folder) = matches.value_of("maps") {
+            emu.cfg.set_maps_folder(folder);
         }
-    } else if matches.is_present("winver") {
-        let winver = matches
-            .value_of("winver")
-            .expect("specify the Windows version");
+    } else if let Some(winver) = matches.value_of("winver") {
         emu.cfg
             .set_winver_downloads(!matches.is_present("winver_offline"));
         match emu.set_maps_from_winver(winver) {
             Ok(()) => eprintln!("[mwemu] system32 ready: {}", emu.cfg.maps_folder),
             Err(e) => {
-                eprintln!("[mwemu] --winver failed: {}", e);
-                return process::ExitCode::from(1u8);
+                return Err(format!("--winver failed: {e}"));
             }
         }
-    } else if matches.is_present("maps") {
-        emu.set_maps_folder(matches.value_of("maps").expect("specify the maps folder"));
+    } else if let Some(folder) = matches.value_of("maps") {
+        emu.set_maps_folder(folder);
     } else {
         // No --iso/--winver/--maps: stay offline and use the bundled maps. The
         // symbol server is contacted only when the user opts in with
@@ -591,76 +552,18 @@ fn main() -> process::ExitCode {
         emu.set_maps_folder(legacy);
     }
 
-    // code base address
-    if matches.is_present("code_base_address") {
-        emu.cfg.code_base_addr = u64::from_str_radix(
-            matches
-                .value_of("code_base_address")
-                .expect("select the code base address -b")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
+    if let Some(address) = hex_option(matches, "code_base_address")? {
+        emu.cfg.code_base_addr = address;
         if !matches.is_present("entry_point")
-            && (matches.is_present("is_shellcode") || Emu::detect_pe_arch(&filename).is_none())
+            && (matches.is_present("is_shellcode") || Emu::detect_pe_arch(filename).is_none())
         {
-            eprintln!("--base requires --entry for input without a PE entry point");
-            return process::ExitCode::from(1u8);
+            return Err("--base requires --entry for input without a PE entry point".to_owned());
         }
     }
-
-    // stack address
-    if matches.is_present("stack_address") {
-        emu.cfg.stack_addr = u64::from_str_radix(
-            matches
-                .value_of("stack_address")
-                .expect("select the stack address")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
+    if let Some(address) = hex_option(matches, "stack_address")? {
+        emu.cfg.stack_addr = address;
     }
-
-    // register values
-    match_register_arg!(matches, emu, "rax");
-    match_register_arg!(matches, emu, "rbx");
-    match_register_arg!(matches, emu, "rcx");
-    match_register_arg!(matches, emu, "rdx");
-    match_register_arg!(matches, emu, "rsp");
-    match_register_arg!(matches, emu, "rip");
-    match_register_arg!(matches, emu, "rbp");
-    match_register_arg!(matches, emu, "rsi");
-    match_register_arg!(matches, emu, "rdi");
-    match_register_arg!(matches, emu, "r8");
-    match_register_arg!(matches, emu, "r9");
-    match_register_arg!(matches, emu, "r10");
-    match_register_arg!(matches, emu, "r11");
-    match_register_arg!(matches, emu, "r12");
-    match_register_arg!(matches, emu, "r13");
-    match_register_arg!(matches, emu, "r14");
-    match_register_arg!(matches, emu, "r15");
-    if matches.is_present("rflags") {
-        let value = u64::from_str_radix(
-            matches
-                .value_of("rflags")
-                .expect("select the rflags register")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
-        emu.flags_mut().load(value as u32);
-    }
-    if matches.is_present("mxcsr") {
-        let value = u64::from_str_radix(
-            matches
-                .value_of("mxcsr")
-                .expect("select the mxcsr register")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
-        emu.fpu_mut().mxcsr = value as u32;
-    }
+    set_registers(&mut emu, matches)?;
 
     if matches.is_present("multithread") {
         emu.cfg.enable_threading = true;
@@ -680,59 +583,20 @@ fn main() -> process::ExitCode {
         emu.cfg.endpoint = true;
     }
 
-    // console
-    if matches.is_present("console_addr") {
+    if let Some(address) = hex_option(matches, "console_addr")? {
         emu.cfg.console2 = true;
         emu.cfg.console_enabled = true;
-        emu.cfg.console_addr = u64::from_str_radix(
-            matches
-                .value_of("console_addr")
-                .expect("select the address to spawn console with -C")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
-        emu.spawn_console_at_addr(emu.cfg.console_addr);
+        emu.cfg.console_addr = address;
+        emu.spawn_console_at_addr(address);
     }
-
-    // entry point
-    if matches.is_present("entry_point") {
-        emu.cfg.entry_point = u64::from_str_radix(
-            matches
-                .value_of("entry_point")
-                .expect("select the entry point address -a")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("invalid address");
+    if let Some(address) = hex_option(matches, "entry_point")? {
+        emu.cfg.entry_point = address;
     }
-
-    // exit position
-    if matches.is_present("exit_position") {
-        let exit_pos_str = matches
-            .value_of("exit_position")
-            .expect("select the exit position address -e");
-
-        emu.cfg.exit_position = if exit_pos_str.starts_with("0x") {
-            // Handle hexadecimal format
-            u64::from_str_radix(exit_pos_str.trim_start_matches("0x"), 16)
-        } else {
-            // Handle decimal format
-            exit_pos_str.parse::<u64>()
-        }
-        .expect("invalid position");
+    if let Some(position) = matches.value_of("exit_position") {
+        emu.cfg.exit_position = number("--exit", position)?;
     }
-
-    // deterministic random source
-    if matches.is_present("seed") {
-        let seed_str = matches.value_of("seed").expect("specify the seed");
-        let seed = if let Some(hex) = seed_str.strip_prefix("0x") {
-            u64::from_str_radix(hex, 16)
-        } else {
-            seed_str.parse::<u64>()
-        }
-        .expect("invalid seed");
-        emu.set_seed(seed);
+    if let Some(seed) = matches.value_of("seed") {
+        emu.set_seed(number("--seed", seed)?);
     }
 
     // stack trace (push/pop logging in stack.rs)
@@ -755,32 +619,10 @@ fn main() -> process::ExitCode {
         emu.cfg.trace_flags = true;
     }
 
-    // cmd
-    if matches.is_present("cmd") {
-        emu.cfg.command = Some(
-            matches
-                .value_of("cmd")
-                .expect("specify the console command")
-                .to_string(),
-        );
-    }
-
-    if matches.is_present("is_shellcode") {
-        emu.cfg.shellcode = true;
-    }
-
-    // args
-    if matches.is_present("args") {
-        log::info!(
-            "espeicificando argumentos: {}",
-            matches
-                .value_of("args")
-                .expect("specify the argument string")
-        );
-        emu.cfg.arguments = matches
-            .value_of("args")
-            .expect("specify the argument string")
-            .replace('"', "");
+    emu.cfg.command = matches.value_of("cmd").map(str::to_owned);
+    emu.cfg.shellcode = matches.is_present("is_shellcode");
+    if let Some(args) = matches.value_of("args") {
+        emu.cfg.arguments = args.replace('"', "");
     }
 
     let crash_log = matches.value_of("crashlog").map(|directory| CrashLog {
@@ -791,46 +633,30 @@ fn main() -> process::ExitCode {
         crash_diagnostics: crash_log.as_ref().map(|log| Arc::clone(&log.recent)),
     };
 
-    // log to file
-    if matches.is_present("log") {
-        let filename = matches.value_of("log").expect("log filename is missing");
-        // `colors.disable()` alone is not enough: `show_instruction` / macros use `cfg.nocolors`,
-        // and `color!()` uses the global `color_enabled()` flag — both must be off for plain text.
+    let logger = Config::new()
+        .format(CustomLogFormat::new())
+        .chan_len(Some(100_000))
+        .add_filter(filter);
+    let logger = if let Some(filename) = matches.value_of("log") {
         emu.cfg.nocolors = true;
         disable_color();
         emu.colors.disable();
-        fast_log::init(
-            Config::new()
-                .format(CustomLogFormat::new())
-                .file(filename)
-                .chan_len(Some(100000))
-                .add_filter(filter),
-        )
-        .unwrap();
+        logger.file(filename)
     } else {
-        fast_log::init(
-            Config::new()
-                .format(CustomLogFormat::new())
-                .console()
-                .chan_len(Some(100000))
-                .add_filter(filter),
-        )
-        .unwrap();
-    }
-
-    // definitions
-    //emu.cfg.definitions = definitions::load_definitions("definitions/test.json");
+        logger.console()
+    };
+    fast_log::init(logger).map_err(|error| format!("cannot initialize logging: {error}"))?;
 
     // Run the emulation under `catch_unwind` so a panic anywhere in the run
     // still gets the state dump: once the stack has unwound we own `emu`
     // again and can read it safely (no global pointer to a borrowed `Emu`).
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-        execute(&mut emu, &matches, &filename, target_os, crash_log.as_ref())
+        execute(&mut emu, matches, filename, target_os, crash_log.as_ref())
     }));
     match outcome {
         Ok(code) => {
             log::logger().flush();
-            code
+            Ok(code)
         }
         Err(payload) => {
             let message = payload
@@ -1068,10 +894,17 @@ fn execute(
         }
     } else if matches.is_present("gdb") {
         // GDB server mode
-        let port: u16 = matches
+        let port = match matches
             .value_of("gdb_port")
-            .map(|p| p.parse().expect("invalid port number"))
-            .unwrap_or(9001);
+            .map(|value| parse_option("--gdb-port", value))
+            .transpose()
+        {
+            Ok(port) => port.unwrap_or(9001),
+            Err(error) => {
+                eprintln!("[mwemu] error: {error}");
+                return process::ExitCode::FAILURE;
+            }
+        };
 
         log::info!("Starting GDB remote debugging server...");
 

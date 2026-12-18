@@ -1,13 +1,13 @@
-use super::{Parameter, ReturnType, Signature};
+use super::{Parameter, ReturnType, Signature, kernelbase};
 
 pub(super) fn lookup(name: &str) -> Option<Signature> {
     match name {
         "DeviceIoControl" => {
             signature!(Win32Bool, 8, 8; Pointer(h_device), Dword(dw_io_control_code), Pointer(lp_in_buffer), Dword(n_in_buffer_size), Pointer(lp_out_buffer), Dword(n_out_buffer_size), Pointer(lp_bytes_returned), Pointer(lp_overlapped))
         }
-        "UnregisterTraceGuids" => super::kernelbase::lookup(name),
+        "UnregisterTraceGuids" => kernelbase::lookup(name),
         "SetThreadAffinityMask" => signature!(Generic,2,2; Pointer(thread), Pointer(affinity_mask)),
-        "SetProcessWorkingSetSize" => super::kernelbase::lookup(name),
+        "SetProcessWorkingSetSize" => kernelbase::lookup(name),
         "SetProcessAffinityMask" => {
             signature!(Win32Bool,2,2; Pointer(process), Pointer(affinity_mask))
         }
@@ -16,7 +16,7 @@ pub(super) fn lookup(name: &str) -> Option<Signature> {
         "WakeAllConditionVariable" => signature!(Void, 1, 1; Pointer(condition_variable)),
         "TryAcquireSRWLockShared" => signature!(Generic, 1, 1; Pointer(srw_lock)),
         "TryAcquireSRWLockExclusive" => signature!(Generic, 1, 1; Pointer(srw_lock)),
-        "SleepEx" => super::kernelbase::lookup(name),
+        "SleepEx" => kernelbase::lookup(name),
         "Sleep" => signature!(Void, 1, 1; Dword(milliseconds)),
         "ReleaseSRWLockShared" => signature!(Void, 1, 1; Pointer(srw_lock)),
         "ReleaseSRWLockExclusive" => signature!(Void, 1, 1; Pointer(srw_lock)),
@@ -26,35 +26,35 @@ pub(super) fn lookup(name: &str) -> Option<Signature> {
         "LoadLibraryExA" => {
             signature!(Handle, 3, 3; AnsiString(file_name), Pointer(file), Dword(flags))
         }
-        "IsProcessCritical" => super::kernelbase::lookup(name),
+        "IsProcessCritical" => kernelbase::lookup(name),
         "InitializeSRWLock" => signature!(Void, 1, 1; Pointer(srw_lock)),
         "InitializeConditionVariable" => signature!(Void, 1, 1; Pointer(condition_variable)),
         "InitOnceInitialize" => signature!(Void, 1, 1; Pointer(init_once)),
         "CreateRemoteThreadEx" => {
             signature!(Handle, 8, 8; Pointer(process), Pointer(attributes), Pointer(stack_size), Pointer(start_address), Pointer(parameter), Dword(creation_flags), Pointer(attribute_list), Pointer(thread_id))
         }
-        "CreateRemoteThread" => super::kernelbase::lookup(name),
+        "CreateRemoteThread" => kernelbase::lookup(name),
         "AcquireSRWLockShared" => signature!(Void, 1, 1; Pointer(srw_lock)),
         "AcquireSRWLockExclusive" => signature!(Void, 1, 1; Pointer(srw_lock)),
         "_local_unwind" => signature!(Void, 2, 2; Pointer(target_frame), Pointer(target_ip)),
         "__C_specific_handler" => {
             signature!(Generic, 4, 4; Pointer(exception_record), Pointer(establisher_frame), Pointer(context_record), Pointer(dispatcher_context))
         }
-        "WaitForThreadpoolWorkCallbacks" => super::kernelbase::lookup(name),
-        "WaitForThreadpoolWaitCallbacks" => super::kernelbase::lookup(name),
-        "WaitForThreadpoolTimerCallbacks" => super::kernelbase::lookup(name),
-        "WaitForThreadpoolIoCallbacks" => super::kernelbase::lookup(name),
-        "WaitForDebugEventEx" => super::kernelbase::lookup(name),
+        "WaitForThreadpoolWorkCallbacks" => kernelbase::lookup(name),
+        "WaitForThreadpoolWaitCallbacks" => kernelbase::lookup(name),
+        "WaitForThreadpoolTimerCallbacks" => kernelbase::lookup(name),
+        "WaitForThreadpoolIoCallbacks" => kernelbase::lookup(name),
+        "WaitForDebugEventEx" => kernelbase::lookup(name),
         "UpdateResourceW" => {
             signature!(Win32Bool, 6, 6; Pointer(update), Pointer(resource_type), Pointer(resource_name), Word(language), Pointer(data), Dword(size))
         }
         "UpdateResourceA" => {
             signature!(Win32Bool, 6, 6; Pointer(update), Pointer(resource_type), Pointer(resource_name), Word(language), Pointer(data), Dword(size))
         }
-        "SleepConditionVariableSRW" => super::kernelbase::lookup(name),
-        "SleepConditionVariableCS" => super::kernelbase::lookup(name),
-        "SetIoRingCompletionEvent" => super::kernelbase::lookup(name),
-        "SetEventWhenCallbackReturns" => super::kernelbase::lookup(name),
+        "SleepConditionVariableSRW" => kernelbase::lookup(name),
+        "SleepConditionVariableCS" => kernelbase::lookup(name),
+        "SetIoRingCompletionEvent" => kernelbase::lookup(name),
+        "SetEventWhenCallbackReturns" => kernelbase::lookup(name),
         "SetConsoleInputExeNameW" => signature!(Win32Bool, 1, 1; WideString(name)),
         "SetConsoleInputExeNameA" => signature!(Win32Bool, 1, 1; AnsiString(name)),
         "ReadConsoleInputExW" => {
@@ -63,13 +63,13 @@ pub(super) fn lookup(name: &str) -> Option<Signature> {
         "ReadConsoleInputExA" => {
             signature!(Win32Bool, 5, 5; Pointer(console_input), Pointer(buffer), Dword(length), Pointer(events_read), Word(flags))
         }
-        "LeaveCriticalSectionWhenCallbackReturns" => super::kernelbase::lookup(name),
+        "LeaveCriticalSectionWhenCallbackReturns" => kernelbase::lookup(name),
         "IsThreadpoolTimerSet" => signature!(Generic, 1, 1; Pointer(timer)),
-        "InterlockedPushListSListEx" => super::kernelbase::lookup(name),
+        "InterlockedPushListSListEx" => kernelbase::lookup(name),
         "InterlockedPushListSList" => {
             signature!(Generic, 4, 4; Pointer(list_head), Pointer(list), Pointer(list_end), Dword(count))
         }
-        "InterlockedPushEntrySList" => super::kernelbase::lookup(name),
+        "InterlockedPushEntrySList" => kernelbase::lookup(name),
         "InterlockedPopEntrySList" => signature!(Generic, 1, 1; Pointer(list_head)),
         "InterlockedFlushSList" => signature!(Generic, 1, 1; Pointer(list_head)),
         "GetConsoleInputExeNameW" => {
@@ -78,7 +78,7 @@ pub(super) fn lookup(name: &str) -> Option<Signature> {
         "GetConsoleInputExeNameA" => {
             signature!(Generic, 2, 2; Dword(buffer_length), Pointer(buffer))
         }
-        "FindActCtxSectionStringW" => super::kernelbase::lookup(name),
+        "FindActCtxSectionStringW" => kernelbase::lookup(name),
         "FindActCtxSectionStringA" => {
             signature!(Win32Bool, 5, 5; Dword(flags), Pointer(extension_guid), Dword(section_id), AnsiString(key), Pointer(returned_data))
         }
@@ -116,7 +116,7 @@ pub(super) fn lookup(name: &str) -> Option<Signature> {
         "SetThreadpoolTimer"
         | "SetThreadpoolTimerEx"
         | "SetThreadpoolWait"
-        | "SetThreadpoolWaitEx" => super::kernelbase::lookup(name),
+        | "SetThreadpoolWaitEx" => kernelbase::lookup(name),
         "FlsAlloc" => signature!(Generic, 1, 1; Pointer(lp_callback)),
         "CreateActCtxA" | "CreateActCtxW" => signature!(Generic, 1, 1; Pointer(act_ctx)),
         "ActivateActCtx" => signature!(Generic, 2, 2; Pointer(h_act_ctx), Pointer(lp_cookie)),

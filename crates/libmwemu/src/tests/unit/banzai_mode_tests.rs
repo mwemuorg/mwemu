@@ -7,14 +7,14 @@ use crate::tests::helpers::win32_maps_folder;
 use crate::{emu32, emu64};
 
 #[test]
-fn test_banzai_initially_empty() {
+fn banzai_initially_empty() {
     let emu = emu64();
 
     assert_eq!(emu.banzai.get_params("UnknownCall"), -1);
 }
 
 #[test]
-fn test_banzai_add_function() {
+fn banzai_add_function() {
     let mut emu = emu64();
 
     // Add a function to banazai list
@@ -26,7 +26,7 @@ fn test_banzai_add_function() {
 }
 
 #[test]
-fn test_banzai_add_multiple_functions() {
+fn banzai_add_multiple_functions() {
     let mut emu = emu64();
 
     // Add multiple functions
@@ -41,7 +41,7 @@ fn test_banzai_add_multiple_functions() {
 }
 
 #[test]
-fn test_banzai_different_param_counts() {
+fn banzai_different_param_counts() {
     let mut emu = emu64();
 
     // Add functions with different parameter counts
@@ -55,7 +55,7 @@ fn test_banzai_different_param_counts() {
 }
 
 #[test]
-fn test_banzai_add_overwrite() {
+fn banzai_add_overwrite() {
     let mut emu = emu64();
 
     // Add a function
@@ -74,7 +74,7 @@ fn test_banzai_add_overwrite() {
 }
 
 #[test]
-fn test_banzai_32bit_mode() {
+fn banzai_32bit_mode() {
     let mut emu = emu32();
 
     emu.banzai_add("TestFunc32", 3);
@@ -86,7 +86,7 @@ fn test_banzai_32bit_mode() {
 }
 
 #[test]
-fn test_banzai_enable_works() {
+fn banzai_enable_works() {
     let mut emu = emu64();
 
     // enable_banzai and disable_banzai exist and should not panic
@@ -95,7 +95,7 @@ fn test_banzai_enable_works() {
 }
 
 #[test]
-fn test_banzai_add_clears_previous() {
+fn banzai_add_clears_previous() {
     let mut emu = emu64();
 
     emu.banzai_add("Func1", 1);
@@ -106,7 +106,7 @@ fn test_banzai_add_clears_previous() {
 }
 
 #[test]
-fn test_banzai_load_headerless_csv() {
+fn banzai_load_headerless_csv() {
     let mut banzai = Banzai::new();
     banzai.add("CreateFileA", 99);
     banzai.load(&format!("{}banzai.csv", win32_maps_folder()));

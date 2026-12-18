@@ -1,9 +1,8 @@
+use crate::emu64;
 use crate::tests::helpers;
 use crate::winapi::winapi64;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
-
-use crate::*;
 
 #[test]
 // test 64bits allocators

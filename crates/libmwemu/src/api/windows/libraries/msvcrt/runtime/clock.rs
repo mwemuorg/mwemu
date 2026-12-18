@@ -1,4 +1,5 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Cdecl;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::winapi::policy::api_try;
@@ -14,9 +15,11 @@ pub fn clock(emu: &mut Emu) {
 pub fn _time32(emu: &mut Emu) {
     seconds(emu, true);
 }
+
 pub fn _time64(emu: &mut Emu) {
     seconds(emu, false);
 }
+
 pub fn time(emu: &mut Emu) {
     seconds(emu, !emu.cfg.arch.is_64bits());
 }

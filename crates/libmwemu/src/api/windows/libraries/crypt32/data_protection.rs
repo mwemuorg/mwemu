@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::winapi::common::{crypto_state, heap, memory, strings};
 use crate::winapi::policy::api_try;
@@ -136,9 +137,11 @@ fn protect_data(emu: &mut Emu, api: &str, decrypt: bool) {
     call.set_return(emu, u64::from(result.is_ok()));
     call.cleanup_args(emu, 7);
 }
+
 pub fn CryptProtectData(emu: &mut Emu) {
     protect_data(emu, "CryptProtectData", false);
 }
+
 pub fn CryptUnprotectData(emu: &mut Emu) {
     protect_data(emu, "CryptUnprotectData", true);
 }

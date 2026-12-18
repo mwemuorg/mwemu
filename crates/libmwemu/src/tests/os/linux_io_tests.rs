@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::linux_syscall::*;
 use crate::api::linux::libc;
 use crate::api::unix;
@@ -472,8 +474,7 @@ fn file_and_pipe_allocations_respect_each_others_descriptors() {
     let reader = emu.maps.read_dword(IOVEC).unwrap();
     let writer = emu.maps.read_dword(IOVEC + 4).unwrap();
     let second = invoke(&mut emu, Operation::Memfd, [DATA, 0, 0]) as u32;
-    let unique: std::collections::BTreeSet<_> =
-        [first, reader, writer, second].into_iter().collect();
+    let unique: BTreeSet<_> = [first, reader, writer, second].into_iter().collect();
     assert_eq!(unique.len(), 4);
     let mut other = environment(Arch::X86);
     other.set_linux_files(Vec::new(), Vec::new());

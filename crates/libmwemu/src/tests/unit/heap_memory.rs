@@ -1,14 +1,19 @@
-use crate::winapi::{winapi32, winapi64};
-use crate::windows::constants::memory::*;
+use std::thread::Builder;
+
+use itertools::iproduct;
 
 use crate::emu::Emu;
 use crate::emu::object_handle::HeapHandle;
+use crate::kernel::heap::{KernelHeap, Region};
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::serialization::Serialization;
 use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
 use crate::winapi::common::heap;
+use crate::winapi::{winapi32, winapi64};
+use crate::windows::constants::memory::*;
+use crate::windows::structures::{heap32, heap64};
 use crate::{emu32, emu64};
-use itertools::iproduct;
 
 const HEAP_SIZE_ERROR: u64 = u64::MAX;
 
@@ -30,6 +35,72 @@ fn prepare(is64: bool, guard: bool) -> (Emu, u64, u64) {
         handles.push(base);
     }
     (emu, handles[0], handles[1])
+}
+
+#[test]
+fn heap_initialization_rejects_short_or_read_only_headers_before_writing() {
+    const BASE: u64 = 0x10000;
+    for initialize in [
+        heap32::initialize,
+        heap64::initialize,
+        heap64::initialize_bootstrap,
+    ] {
+        for (size, permission) in [
+            (0x100, Permission::READ_WRITE),
+            (PAGE_SIZE, Permission::READ),
+        ] {
+            let mut emu = emu64();
+            let mem = emu
+                .maps
+                .create_map("header", BASE, size, permission)
+                .unwrap();
+            assert!(initialize(mem).is_err());
+            assert!(
+                mem.read_bytes(BASE, size as usize)
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn process_heap_headers_keep_list_heads_and_lock_pointers_in_both_layouts() {
+    const BASE: u64 = 0x10000;
+    const SIZE: u64 = 3 * PAGE_SIZE;
+    const LISTS32: [u64; 3] = [0xa4, 0xc0, 0x1ac];
+    const LISTS64: [u64; 4] = [0x110, 0x120, 0x138, 0x158];
+    const LOCKS32: [u64; 2] = [0xc8, 0x24c];
+    const LOCKS64: [u64; 2] = [0x168, 0x480];
+
+    for is64 in [false, true] {
+        let mut emu = if is64 { emu64() } else { emu32() };
+        let mem = emu
+            .maps
+            .create_map("header", BASE, SIZE, Permission::READ_WRITE)
+            .unwrap();
+        let (lists, locks, width): (&[u64], _, _) = if is64 {
+            heap64::initialize(mem).unwrap();
+            (&LISTS64, LOCKS64, size_of::<u64>() as u64)
+        } else {
+            heap32::initialize(mem).unwrap();
+            (&LISTS32, LOCKS32, size_of::<u32>() as u64)
+        };
+        let pointer = |offset| {
+            if is64 {
+                mem.read_qword(BASE + offset)
+            } else {
+                mem.read_dword(BASE + offset) as u64
+            }
+        };
+        for &offset in lists {
+            assert_eq!(pointer(offset), BASE + offset);
+            assert_eq!(pointer(offset + width), BASE + offset);
+        }
+        let lock = pointer(locks[0]);
+        assert!((BASE..BASE + SIZE).contains(&lock));
+        assert_eq!(lock, pointer(locks[1]));
+    }
 }
 
 #[test]
@@ -1070,7 +1141,7 @@ fn heap_after_deserialize_64() {
 
     // Serialization recurses deeply; run the body on a large stack the same
     // way `should_serialize` does.
-    let handle = std::thread::Builder::new()
+    let handle = Builder::new()
         .stack_size(1024 * 29055)
         .spawn(|| {
             let mut emu = emu64();
@@ -1146,6 +1217,25 @@ fn heap_handle_is_real_address_64() {
         destroyed, 1,
         "HeapDestroy with real-address handle must work"
     );
+}
+
+#[test]
+fn global_realloc_preserves_contents_and_maps_the_result() {
+    helpers::setup();
+    let mut emu = emu64();
+    let flags = GMEM_ZEROINIT as u64;
+    let original = call_winapi64(&mut emu, winapi64::kernel32::GlobalAlloc, &[flags, 8]);
+    assert!(emu.maps.write_byte(original, b'A'));
+
+    let size = PAGE_SIZE * 2;
+    let resized = call_winapi64(
+        &mut emu,
+        |emu| winapi64::kernel32::GlobalReAlloc(emu, 0),
+        &[original, size, flags],
+    );
+    assert_ne!(resized, 0);
+    assert_eq!(emu.maps.read_byte(resized), Some(b'A'));
+    assert_eq!(emu.maps.read_byte(resized + size - 1), Some(0));
 }
 
 #[test]
@@ -1394,8 +1484,6 @@ fn gdiplus_allocation_routes_share_heap_ownership() {
 
 #[test]
 fn kernel_heap_finds_interleaved_allocations_before_and_after_snapshot() {
-    use crate::kernel::heap::{KernelHeap, Region};
-
     let mut heap = KernelHeap::new(0x10000, 0x10000, 0x30000, 0x10000);
     let mut addresses = Vec::new();
     for region in [Region::Vmalloc, Region::Slab, Region::Pages, Region::Slab] {
@@ -1420,9 +1508,6 @@ fn kernel_heap_finds_interleaved_allocations_before_and_after_snapshot() {
 
 #[test]
 fn kernel_heap_rejects_unrepresentable_sizes_without_consuming_space() {
-    use crate::kernel::heap::{KernelHeap, Region};
-    use crate::maps::virtual_memory::PAGE_SIZE;
-
     let mut heap = KernelHeap::new(0x10000, 0x10000, 0x30000, 0x10000);
     for region in [Region::Slab, Region::Vmalloc, Region::Pages] {
         for size in [u64::MAX, u64::MAX - PAGE_SIZE + 1] {

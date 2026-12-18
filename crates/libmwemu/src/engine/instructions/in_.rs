@@ -1,7 +1,9 @@
+use iced_x86::{Instruction, OpKind, Register};
+
 use crate::color;
 use crate::emu::Emu;
+use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::exception::types::ExceptionType;
-use iced_x86::{Instruction, OpKind, Register};
 
 /// `in al/ax/eax, dx|imm8`: read an I/O port.
 ///
@@ -9,10 +11,7 @@ use iced_x86::{Instruction, OpKind, Register};
 /// last value written, or a preset), and the access is logged as a
 /// privileged operation: port I/O from an IOCTL path is a BYOVD primitive.
 pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(
-        color!("Red"),
-        &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-    );
+    emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
     if emu.kernel.as_ref().is_none_or(|k| k.ledger_only) {
         if emu.os.is_windows() {
             emu.exception(ExceptionType::PrivilegedInstruction);

@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 description = "Instruction-semantics test harness: drive libmwemu against hardware-oracle x86-64 test vectors (x86Tester pooled corpus) and diff the resulting CPU state."
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "mwemu-x86-test"
 path = "src/main.rs"

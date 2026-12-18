@@ -1,7 +1,6 @@
-use super::finish;
-use super::key_path;
-use super::read_name;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::{finish, key_path, read_name};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu;
 use crate::winapi::policy::api_try;
 use crate::winapi::registry_store::join;
@@ -42,6 +41,7 @@ fn delete_value_at(emu: &mut emu::Emu, api: &str, wide: bool, has_subkey: bool) 
 pub fn RegDeleteKeyValueA(emu: &mut emu::Emu) {
     delete_value_at(emu, "RegDeleteKeyValueA", false, true);
 }
+
 pub fn RegDeleteKeyValueW(emu: &mut emu::Emu) {
     delete_value_at(emu, "RegDeleteKeyValueW", true, true);
 }

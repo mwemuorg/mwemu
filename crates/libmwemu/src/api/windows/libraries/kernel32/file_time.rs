@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, Timelike};
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi::{self, WinApi};
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::winapi::common::memory::read_array;
@@ -16,7 +17,7 @@ use crate::windows::constants::nls::{
     DATE_SHORTDATE, EN_US_LOCALE, LOCALE_SYSTEM_DEFAULT, LOCALE_USER_DEFAULT,
 };
 use crate::windows::constants::time::*;
-use crate::windows::structures::SystemTime;
+use crate::windows::structures::{Structure, SystemTime};
 use crate::windows::time::{guest_file_time, performance_count};
 
 fn read_file_time(emu: &Emu, input: u64) -> Result<u64, u64> {
@@ -55,7 +56,10 @@ pub fn FileTimeToSystemTime(emu: &mut Emu) {
     let result = (|| {
         let value = read_file_time(emu, input)?;
         let date = SystemTime::from_file_time(value).ok_or(ERROR_INVALID_PARAMETER)?;
-        write_time(emu, output, &date.to_bytes())
+        if output == 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        date.save(output, &mut emu.maps).map_err(|_| ERROR_NOACCESS)
     })();
     return_conversion(emu, "FileTimeToSystemTime", 2, result);
 }
@@ -68,7 +72,7 @@ pub fn SystemTimeToFileTime(emu: &mut Emu) {
         if input == 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let date = SystemTime::from_bytes(read_array(emu, input).ok_or(ERROR_NOACCESS)?);
+        let date = SystemTime::load(input, &emu.maps).map_err(|_| ERROR_NOACCESS)?;
         let value = date.file_time().ok_or(ERROR_INVALID_PARAMETER)?;
         write_time(emu, output, &value.to_le_bytes())
     })();
@@ -168,7 +172,7 @@ fn clock_output(emu: &mut Emu, api: &str, structure: bool) {
     let value = guest_file_time(emu);
     let written = if structure {
         SystemTime::from_file_time(value)
-            .is_some_and(|time| emu.maps.write_bytes(address, &time.to_bytes()))
+            .is_some_and(|time| time.save(address, &mut emu.maps).is_ok())
     } else {
         emu.maps.write_bytes(address, &value.to_le_bytes())
     };
@@ -179,15 +183,19 @@ fn clock_output(emu: &mut Emu, api: &str, structure: bool) {
     }
     call.cleanup_args(emu, 1);
 }
+
 pub fn GetLocalTime(emu: &mut Emu) {
     clock_output(emu, "GetLocalTime", true);
 }
+
 pub fn GetSystemTime(emu: &mut Emu) {
     clock_output(emu, "GetSystemTime", true);
 }
+
 pub fn GetSystemTimeAsFileTime(emu: &mut Emu) {
     clock_output(emu, "GetSystemTimeAsFileTime", false);
 }
+
 pub fn GetSystemTimePreciseAsFileTime(emu: &mut Emu) {
     clock_output(emu, "GetSystemTimePreciseAsFileTime", false);
 }
@@ -216,6 +224,7 @@ pub(crate) fn nt_performance(emu: &mut Emu, call: WindowsAbi) {
     call.set_return(emu, status);
     call.cleanup_args(emu, 2);
 }
+
 pub(crate) fn win_performance(emu: &mut Emu, frequency: bool) {
     let call = WinApi(Stdcall);
     let ptr = api_try!(emu, call.arg(emu, 0));
@@ -331,15 +340,19 @@ pub(crate) fn format_local(emu: &mut Emu, library: &str, api: &str) {
         return;
     }
     let result = (|| {
-        let bytes = if ptr == 0 {
-            SystemTime::from_file_time(guest_file_time(emu))
-                .ok_or(ERROR_INVALID_PARAMETER)?
-                .to_bytes()
+        let SystemTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            ..
+        } = if ptr == 0 {
+            SystemTime::from_file_time(guest_file_time(emu)).ok_or(ERROR_INVALID_PARAMETER)?
         } else {
-            read_array::<SYSTEMTIME_BYTES>(emu, ptr).ok_or(ERROR_NOACCESS)?
+            SystemTime::load(ptr, &emu.maps).map_err(|_| ERROR_NOACCESS)?
         };
-        let [year, month, _, day, hour, minute, second, _]: [u16; SYSTEMTIME_FIELDS] =
-            std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
         if date {
             NaiveDate::from_ymd_opt(i32::from(year), u32::from(month), u32::from(day))
                 .ok_or(ERROR_INVALID_PARAMETER)?;

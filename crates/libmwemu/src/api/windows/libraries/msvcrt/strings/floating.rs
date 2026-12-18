@@ -1,3 +1,5 @@
+use std::slice;
+
 use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
 use crate::api::strconv::parse_c_float;
 use crate::emu::Emu;
@@ -89,7 +91,7 @@ impl Input<'_> {
             };
             if !word.is_empty() {
                 for letter in word {
-                    if !self.take(std::slice::from_ref(letter), &mut out)? {
+                    if !self.take(slice::from_ref(letter), &mut out)? {
                         break;
                     }
                 }

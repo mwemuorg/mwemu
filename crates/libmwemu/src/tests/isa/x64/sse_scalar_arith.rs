@@ -3,8 +3,9 @@
 //! used to multiply/add the raw bit patterns as integers, which is wrong for
 //! every input and, in debug builds, overflowed on the first real double.
 
+use crate::arch::OperatingSystem;
+use crate::emu64;
 use crate::tests::helpers;
-use crate::*;
 
 const HI: u128 = 0x1122_3344_5566_7788 << 64; // upper lane sentinel for xmm0
 const SRC_HI: u128 = 0xdead_beef_cafe_babe << 64; // upper lane of xmm1, must not leak
@@ -13,8 +14,8 @@ const SRC_HI: u128 = 0xdead_beef_cafe_babe << 64; // upper lane of xmm1, must no
 fn scalar_op(opcode: &[u8], xmm0_low: u128, xmm1_low: u128) -> u128 {
     helpers::setup();
     let mut emu = emu64();
-    emu.os = crate::arch::OperatingSystem::Linux;
-    emu.load_code_bytes(opcode);
+    emu.os = OperatingSystem::Linux;
+    emu.load_code_bytes(opcode).unwrap();
     emu.regs_mut().set_xmm_by_name("xmm0", HI | xmm0_low);
     emu.regs_mut().set_xmm_by_name("xmm1", SRC_HI | xmm1_low);
     assert!(emu.step(), "instruction {:x?} should emulate", opcode);

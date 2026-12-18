@@ -1,6 +1,6 @@
 use crate::arch::OperatingSystem;
+use crate::emu64;
 use crate::tests::helpers;
-use crate::*;
 
 #[test]
 // Exercise the System V integer calling convention.
@@ -22,7 +22,7 @@ pub fn linux_call64() {
     ];
     emu.set_verbose(0);
     emu.os = OperatingSystem::Linux;
-    emu.load_code_bytes(&opcodes);
+    emu.load_code_bytes(&opcodes).unwrap();
     emu.regs_mut().rax = 0;
     let rax = emu
         .linux_call64(emu.regs().rip, &[1, 2, 3, 4, 5, 6, 7])
@@ -37,7 +37,7 @@ fn instruction_limit_is_not_a_successful_host_return() {
     let mut emu = emu64();
     emu.os = OperatingSystem::Linux;
     emu.cfg.console_enabled = false;
-    emu.load_code_bytes(&[0x90, 0xc3]); // nop; ret
+    emu.load_code_bytes(&[0x90, 0xc3]).unwrap(); // nop; ret
     emu.cfg.max_instructions = Some(1);
     let entry = emu.regs().rip;
     let original_sp = emu.regs().rsp;

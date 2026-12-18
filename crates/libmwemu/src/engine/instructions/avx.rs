@@ -8,11 +8,9 @@ use crate::emu::Emu;
 use crate::engine::instructions::fp;
 
 pub fn to_pair(v: U256) -> (u128, u128) {
-    let b = v.to_little_endian();
-    (
-        u128::from_le_bytes(b[0..16].try_into().unwrap_or_default()),
-        u128::from_le_bytes(b[16..32].try_into().unwrap_or_default()),
-    )
+    let bytes = v.to_little_endian();
+    let (lanes, _) = bytes.as_chunks::<16>();
+    (u128::from_le_bytes(lanes[0]), u128::from_le_bytes(lanes[1]))
 }
 
 pub fn from_pair(lo: u128, hi: u128) -> U256 {
@@ -61,6 +59,7 @@ pub fn cmp_pred_f32(x: f32, y: f32, imm: u8) -> bool {
         _ => true,
     }
 }
+
 pub fn cmp_pred_f64(x: f64, y: f64, imm: u8) -> bool {
     let unord = x.is_nan() || y.is_nan();
     match imm & 0xf {
@@ -275,6 +274,7 @@ fn fma32(a: f32, b: f32, c: f32, order: u8, neg: bool, sub: bool) -> f32 {
     let add = if sub { -add } else { add };
     x.mul_add(y, add)
 }
+
 fn fma64(a: f64, b: f64, c: f64, order: u8, neg: bool, sub: bool) -> f64 {
     let (x, y, add) = match order {
         0 => (a, c, b),

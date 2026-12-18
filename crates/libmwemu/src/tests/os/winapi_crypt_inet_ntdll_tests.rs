@@ -1,13 +1,25 @@
+use goblin::pe::exception::RuntimeFunction;
+use goblin::pe::header::PE_POINTER_OFFSET;
+
 use crate::api::windows::policy::ApiMode;
+use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers::{self, roundtrip_snapshot};
+use crate::tests::helpers::{
+    self, call_winapi_export as call, call_winapi64, invoke_winapi_export, prepare_winapi,
+    roundtrip_snapshot,
+};
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::libraries::gdi32;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
+use crate::windows::constants::exceptions::{
+    EXCEPTION_EXIT_UNWIND, EXCEPTION_UNWINDING, UNW_FLAG_EHANDLER,
+};
+use crate::windows::constants::network::*;
 use crate::windows::constants::system::*;
-use crate::*;
+use crate::{emu, emu32, emu64};
 
 /// Call a 64-bit WinAPI that reads stack args at rsp+0x28, rsp+0x30, ...
 /// (the standard x64 convention with shadow space). Args 0-3 go in rcx/rdx/r8/r9,
@@ -913,7 +925,7 @@ fn certificate_hashes_use_sdk_argument_slots_and_atomic_output() {
                 &mut emu,
                 "crypt32.dll",
                 "CryptHashCertificate",
-                &[0, 0, 0, 1, u64::from(u32::MAX), bytes, length]
+                &[0, 0, 0, 1, u32::MAX as u64, bytes, length]
             ),
             0
         );
@@ -932,7 +944,8 @@ fn winhttp_full_flow_64() {
     let bytes_read_addr = 0x100400u64;
     let buffer_addr = 0x100500u64;
     emu.maps
-        .create_map("http_io", 0x100000, 0x1000, Permission::READ_WRITE);
+        .create_map("http_io", 0x100000, 0x1000, Permission::READ_WRITE)
+        .unwrap();
 
     // Write L"TestAgent"
     let agent: [u8; 20] = [
@@ -1071,9 +1084,6 @@ fn internet_reads_do_not_invent_payloads_or_overwrite_buffers() {
 
 #[test]
 fn rtl_critical_sections_share_ownership_and_return_native_status() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::{pointer_size, read_pointer};
-    use crate::windows::constants::errors::{STATUS_ACCESS_VIOLATION, STATUS_SUCCESS};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let width = pointer_size(&emu);
@@ -1119,12 +1129,6 @@ fn rtl_critical_sections_share_ownership_and_return_native_status() {
 
 #[test]
 fn static_function_table_must_fit_in_its_image() {
-    use goblin::pe::exception::RuntimeFunction;
-    use goblin::pe::header::PE_POINTER_OFFSET;
-
-    use crate::maps::mem64::Permission;
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-
     const BASE: u64 = 0x4100_0000;
     const IMAGE_SIZE: u32 = 0x1000;
     const ENTRY_SIZE: u32 = size_of::<RuntimeFunction>() as u32;
@@ -1188,7 +1192,6 @@ fn static_function_table_must_fit_in_its_image() {
 
 #[test]
 fn registered_runtime_function_tables_resolve_guest_entries_and_survive_snapshots() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
     let (mut emu, data) = prepare_winapi(true);
     let table = data + 0x200;
     let image_base = data + 0x1000;
@@ -1256,10 +1259,6 @@ fn registered_runtime_function_tables_resolve_guest_entries_and_survive_snapshot
 
 #[test]
 fn virtual_unwind_restores_the_caller_and_selects_handlers_only_in_the_body() {
-    use crate::context::context64::Context64;
-    use crate::tests::helpers::{call_winapi_export, prepare_winapi};
-    use crate::windows::constants::exceptions::UNW_FLAG_EHANDLER;
-
     // push rbp; sub rsp, 0x80; mov [rsp+0x18], rbx. The epilog restores the stack and pops rbp.
     let codes = [
         0x09, 12, 5, 0, 12, 0x34, 3, 0, 8, 0x01, 16, 0, 1, 0x50, 0, 0,
@@ -1287,7 +1286,7 @@ fn virtual_unwind_restores_the_caller_and_selects_handlers_only_in_the_body() {
             emu.maps.write_qword(sp + 0x18, 0x1234);
             emu.maps.write_qword(sp + allocation, 0x5678);
             emu.maps.write_qword(sp + allocation + 8, code + 0x40);
-            let handler = call_winapi_export(
+            let handler = helpers::call_winapi_export(
                 &mut emu,
                 dll,
                 "RtlVirtualUnwind",
@@ -1330,11 +1329,6 @@ fn virtual_unwind_restores_the_caller_and_selects_handlers_only_in_the_body() {
 
 #[test]
 fn unwind_ex_calls_the_termination_handler_then_resumes_the_target_frame() {
-    use crate::context::context64::Context64;
-    use crate::maps::mem64::Permission;
-    use crate::tests::helpers::{call_winapi64, invoke_winapi_export, prepare_winapi};
-    use crate::windows::constants::exceptions::EXCEPTION_UNWINDING;
-
     for dll in ["kernel32.dll", "ntdll.dll"] {
         let (mut emu, context) = prepare_winapi(true);
         let base = 0x4100_0000;
@@ -1395,10 +1389,6 @@ fn unwind_ex_calls_the_termination_handler_then_resumes_the_target_frame() {
 
 #[test]
 fn unwind_ex_ignores_the_continuation_address_during_exit_unwind() {
-    use crate::tests::helpers::{call_winapi64, invoke_winapi_export, prepare_winapi};
-    use crate::windows::constants::errors::STATUS_UNWIND;
-    use crate::windows::constants::exceptions::{EXCEPTION_EXIT_UNWIND, EXCEPTION_UNWINDING};
-
     let (mut emu, context) = prepare_winapi(true);
     let record = context + 0x600;
     let caller = 0x4100_0300;
@@ -1422,8 +1412,6 @@ fn unwind_ex_ignores_the_continuation_address_during_exit_unwind() {
 
 #[test]
 fn virtual_unwind_rejects_an_unwritable_output_before_updating_context() {
-    use crate::context::context64::Context64;
-    use crate::tests::helpers::{call_winapi64, invoke_winapi_export, prepare_winapi};
     use crate::winapi::policy::{ApiDisposition, ApiStopReason};
 
     let (mut emu, base) = prepare_winapi(true);
@@ -1463,8 +1451,6 @@ fn virtual_unwind_rejects_an_unwritable_output_before_updating_context() {
 
 #[test]
 fn internet_handles_keep_their_library_parent_and_request_url() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::{errors::*, network::*};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         let (host, path, size, output) = (data, data + 64, data + 128, data + 256);
@@ -1551,9 +1537,6 @@ fn internet_handles_keep_their_library_parent_and_request_url() {
 
 #[test]
 fn dns_compares_names_and_clears_offline_query_results() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::winapi::common::memory::{read_pointer, write_pointer};
-    use crate::windows::constants::errors::DNS_ERROR_RCODE_SERVER_FAILURE;
     for is64 in [false, true] {
         let (mut emu, first) = prepare_winapi(is64);
         let (second, records) = (first + 64, first + 128);
@@ -1585,7 +1568,6 @@ fn dns_compares_names_and_clears_offline_query_results() {
 
 #[test]
 fn certificate_comparisons_use_signed_serials_issuers_and_guest_time() {
-    use crate::winapi::common::memory::{pointer_size, write_pointer};
     for is64 in [false, true] {
         let (mut emu, base) = helpers::prepare_winapi(is64);
         let width = pointer_size(&emu);
@@ -1617,7 +1599,7 @@ fn certificate_comparisons_use_signed_serials_issuers_and_guest_time() {
             call(&mut emu, "CertVerifyValidityNesting", &[base, other]),
             1
         );
-        for (when, expected) in [(4, u64::from(u32::MAX)), (5, 0), (15, 0), (16, 1)] {
+        for (when, expected) in [(4, u32::MAX as u64), (5, 0), (15, 0), (16, 1)] {
             emu.maps.write_qword(time, when);
             assert_eq!(
                 call(&mut emu, "CertVerifyTimeValidity", &[time, base]),
@@ -1629,8 +1611,6 @@ fn certificate_comparisons_use_signed_serials_issuers_and_guest_time() {
 
 #[test]
 fn wininet_cache_groups_and_local_urls_respect_guest_widths() {
-    use crate::tests::helpers::{call_winapi_export as call, prepare_winapi};
-    use crate::windows::constants::errors::ERROR_INSUFFICIENT_BUFFER;
     for is64 in [false, true] {
         let (mut emu, base) = prepare_winapi(is64);
         let lib = "wininet.dll";
@@ -1672,11 +1652,6 @@ fn wininet_cache_groups_and_local_urls_respect_guest_widths() {
 
 #[test]
 fn empty_certificate_stores_follow_provider_and_handle_contracts() {
-    use crate::windows::constants::crypto::{CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W};
-    use crate::windows::constants::errors::{
-        CRYPT_E_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    };
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let dll = "crypt32.dll";

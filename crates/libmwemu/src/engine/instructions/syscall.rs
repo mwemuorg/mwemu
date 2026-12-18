@@ -1,15 +1,12 @@
-use crate::color;
-use crate::emu::Emu;
-use crate::syscall::linux;
-use crate::syscall::macos;
-use crate::syscall::windows;
 use iced_x86::Instruction;
 
+use crate::color;
+use crate::emu::Emu;
+use crate::emu::decoded_instruction::DecodedInstruction;
+use crate::syscall::{linux, macos, windows};
+
 pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(
-        color!("Red"),
-        &crate::emu::decoded_instruction::DecodedInstruction::X86(*ins),
-    );
+    emu.show_instruction(color!("Red"), &DecodedInstruction::X86(*ins));
 
     if emu.cfg.trace_calls && !emu.os.is_linux() {
         log::trace!(

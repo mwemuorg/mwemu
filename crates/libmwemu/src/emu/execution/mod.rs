@@ -11,29 +11,13 @@ use crate::exception::handlers;
 use crate::serialization::Serialization;
 use crate::threading::scheduler::ThreadScheduler;
 use crate::windows::peb::peb64;
-// Architecture precondition guards
-// ---------------------------------------------------------------------------
-//
-// The execution layer exposes two parallel public APIs:
-//
-//   * Generic compatibility wrappers (`run`, `step`, `decode_and_execute`,
-//     `advance_pc`, `run_single_threaded`, `run_multi_threaded`) that
-//     dispatch to the right ISA based on `cfg.arch`.
-//
-//   * ISA-specific public APIs (`run_x86`, `run_aarch64`, `step_x86`,
-//     `step_aarch64`, `decode_and_execute_x86`, `decode_and_execute_aarch64`,
-//     `advance_pc_x86`, `advance_pc_aarch64`, `run_single_threaded_x86`,
-//     `run_single_threaded_aarch64`, `run_multi_threaded_x86`,
-//     `run_multi_threaded_aarch64`) whose name guarantees the selected ISA.
-//
-// The ISA-specific methods validate their precondition via the helpers below
-// and panic with a consistent message identifying the offending method and the
-// configured architecture. These assertions exist so callers cannot accidentally
-// drive an AArch64 program through x86-only register/cache accessors (or vice
-// versa); the existing `ArchState` accessors remain the final invariant check
-// inside the typed code paths.
 
+// ISA-specific entry points reject mismatched emulator state before borrowing registers.
 #[inline]
+#[allow(
+    clippy::panic,
+    reason = "Calling an ISA-specific entry point with the wrong architecture violates its public contract"
+)]
 pub(crate) fn assert_x86_arch(emu: &Emu, method: &'static str) {
     if !emu.cfg.arch.is_x86() {
         panic!(
@@ -44,6 +28,10 @@ pub(crate) fn assert_x86_arch(emu: &Emu, method: &'static str) {
 }
 
 #[inline]
+#[allow(
+    clippy::panic,
+    reason = "Calling an ISA-specific entry point with the wrong architecture violates its public contract"
+)]
 pub(crate) fn assert_aarch64_arch(emu: &Emu, method: &'static str) {
     if !emu.cfg.arch.is_aarch64() {
         panic!(
@@ -140,6 +128,9 @@ impl Emu {
     /// Works for both x86 and aarch64. Handles hooks, threading, exit_position.
     #[inline]
     pub fn step(&mut self) -> bool {
+        if self.deliver_macos_alarm() {
+            return self.processes.exit_status.is_none();
+        }
         emu_context::set_mem_trace(self.cfg.trace_mem);
         if self.cfg.arch.is_aarch64() {
             self.step_aarch64()

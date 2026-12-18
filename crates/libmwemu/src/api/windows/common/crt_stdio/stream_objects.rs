@@ -8,7 +8,7 @@ use crate::winapi::common::crt_stdio::{
     FIRST_FD, Stream, close_descriptor, descriptors, mode_descriptor, read_text, set_errno,
     with_stream,
 };
-use crate::winapi::policy::api_try;
+use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::crt::*;
 
 fn standard_base(emu: &mut Emu, runtime: Runtime) -> Result<u64, i32> {
@@ -70,6 +70,32 @@ pub(super) fn iob(emu: &mut Emu, runtime: Runtime, api: &str) {
             set_errno(emu, runtime, error);
             call.set_return(emu, 0);
         }
+    }
+}
+
+pub(super) fn setvbuf(emu: &mut Emu, runtime: Runtime) {
+    let call = WinApi(Cdecl);
+    let file = api_try!(emu, call.arg(emu, 0));
+    let buffer = api_try!(emu, call.arg(emu, 1));
+    let mode = api_try!(emu, call.arg_i32(emu, 2));
+    let size = api_try!(emu, call.arg(emu, 3));
+    log_red!(
+        emu,
+        "{}!setvbuf stream={file:#x} buffer={buffer:#x} mode={mode:#x} size={size}",
+        runtime.library()
+    );
+
+    if file == 0 || !matches!(mode, _IONBF | _IOFBF | _IOLBF) {
+        set_errno(emu, runtime, EINVAL);
+        call.set_return(emu, EOF);
+    } else if with_stream(emu, runtime, file, |stream| stream.fd >= 0) != Some(true) {
+        set_errno(emu, runtime, EBADF);
+        call.set_return(emu, EOF);
+    } else if mode == _IONBF {
+        // Streams already perform direct I/O. The CRT ignores buffer and size in this mode.
+        call.set_return(emu, 0);
+    } else {
+        policy::unsupported_with_abi(emu, runtime.library(), "setvbuf", emu.pc(), call);
     }
 }
 
