@@ -693,22 +693,23 @@ fn fpu_control_and_environment_stores_use_encoded_layout_and_hooks() {
         let fpu = emu.fpu_mut();
         fpu.set_ctrl(0x300);
         fpu.status = 0x4100;
-        fpu.tag = 0xfffc;
+        // One occupied register: the stored status carries top 7 and the tag marks ST(7) valid.
+        fpu.push_f64(1.0);
         fpu.ip = 0x1234_5678;
         fpu.code_segment = 0x23;
         fpu.opcode = 0x321;
         fpu.operand_ptr = 0x2345_6789;
         fpu.data_segment = 0x2b;
         let expected: Vec<u8> = if short {
-            [0x300u16, 0x4100, 0xfffc, 0x5678, 0x23, 0x6789, 0x2b]
+            [0x300u16, 0x7900, 0x3fff, 0x5678, 0x23, 0x6789, 0x2b]
                 .into_iter()
                 .flat_map(u16::to_le_bytes)
                 .collect()
         } else {
             [
                 0x300u32,
-                0x4100,
-                0xfffc,
+                0x7900,
+                0x3fff,
                 0x1234_5678,
                 0x0321_0023,
                 0x2345_6789,

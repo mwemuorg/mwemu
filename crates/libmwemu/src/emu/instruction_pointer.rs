@@ -700,7 +700,9 @@ fn ssdt_unicode_to_multibyte(emu: &mut Emu) -> Option<u64> {
     let count = (ssdt_source_length(emu)? / 2).min(emu.regs().get_edx() as usize);
     let bytes = emu.maps.try_read_bytes(emu.regs().r9, count * 2)?;
     let data: Vec<u8> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| if pair[1] == 0 { pair[0] } else { b'?' })
         .collect();
     ssdt_write_conversion(emu, &data)
@@ -733,8 +735,10 @@ fn read_unicode_string(emu: &Emu, address: u64) -> Option<String> {
         .read_qword(address.checked_add(size_of::<u64>() as u64)?)?;
     let bytes = emu.maps.try_read_bytes(buffer, length)?;
     let units = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair));
     char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .ok()

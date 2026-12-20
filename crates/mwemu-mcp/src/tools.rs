@@ -454,7 +454,7 @@ fn t_maps(s: &mut Server, a: &Value) -> Result<Value, String> {
     let keyword = opt_str(a, "keyword");
     let e = s.emu()?;
     let mut v = Vec::new();
-    for (_base, idx) in e.maps.maps.iter() {
+    for idx in e.maps.maps.values() {
         if let Some(m) = e.maps.mem_slab.get(*idx) {
             let name = m.get_name();
             if keyword.is_some_and(|keyword| !name.contains(keyword)) {

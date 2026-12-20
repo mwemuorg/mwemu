@@ -448,8 +448,8 @@ impl Macho64 {
                     let Some(file_base) = self.slice_offset.checked_add(segment.fileoff) else {
                         continue;
                     };
-                    for (page, bytes) in pages.offsets.chunks_exact(size_of::<u16>()).enumerate() {
-                        let start = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    for (page, bytes) in pages.offsets.as_chunks::<2>().0.iter().enumerate() {
+                        let start = u16::from_le_bytes(*bytes);
                         if start == DYLD_CHAINED_PTR_START_NONE {
                             continue;
                         }

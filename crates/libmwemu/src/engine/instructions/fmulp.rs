@@ -1,16 +1,9 @@
-use crate::color;
-use crate::emu::Emu;
-use crate::emu::decoded_instruction::DecodedInstruction;
 use iced_x86::Instruction;
 
-pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
-    emu.show_instruction(color!("Green"), &DecodedInstruction::X86(*ins));
-    let value0 = try_operand!(emu.get_operand_value(ins, 0, false)) as usize;
-    let value1 = try_operand!(emu.get_operand_value(ins, 1, false)) as usize;
-    let result = emu.fpu_mut().get_st(value1) * emu.fpu_mut().get_st(value0);
+use super::x87_arithmetic;
+use crate::emu::Emu;
+use crate::fpu::f80::F80;
 
-    emu.fpu_mut().set_st(1, result);
-    emu.fpu_mut().pop_f64();
-    emu.sync_fpu_ip();
-    true
+pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
+    x87_arithmetic::execute(emu, ins, F80::multiply, false, true)
 }

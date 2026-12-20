@@ -86,8 +86,11 @@ def dep_file(artifact):
     if artifact["target"]["kind"] == ["custom-build"]:
         # Cargo gives build scripts a stable executable name in a hashed directory.
         name = artifact["target"]["name"].replace("-", "_")
-        suffix = path.parent.name.rsplit("-", 1)[-1]
-        return path.with_name(f"{name}-{suffix}.d")
+        directory, separator, suffix = path.parent.name.rpartition("-")
+        if separator:
+            return path.with_name(f"{name}-{suffix}.d")
+        # Newer Cargo layouts use <package>/<hash>/out and leave the hash out of the name.
+        return path.with_name(f"{name}.d")
     if path.suffix not in (".rmeta", ".rlib"):
         raise ValueError(f"unexpected cargo check artifact: {path}")
     return path.with_name(path.stem.removeprefix("lib") + ".d")

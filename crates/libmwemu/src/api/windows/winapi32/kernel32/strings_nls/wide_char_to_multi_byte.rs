@@ -45,7 +45,7 @@ fn convert(emu: &mut Emu, source: u64, count: i32, target: u64, capacity: i32) -
     };
 
     // The x86 model emits one byte per UTF-16 code unit.
-    let units = input.chunks_exact(size_of::<u16>());
+    let units = input.as_chunks::<2>().0;
     let required = units.len() as u64;
     if capacity == 0 {
         return Ok(required);
@@ -62,7 +62,7 @@ fn convert(emu: &mut Emu, source: u64, count: i32, target: u64, capacity: i32) -
         .try_reserve_exact(units.len())
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
     for unit in units {
-        let value = u16::from_le_bytes([unit[0], unit[1]]);
+        let value = u16::from_le_bytes(*unit);
         output.push(u8::try_from(value).unwrap_or(b'?'));
     }
     if !emu.maps.write_bytes(target, &output) {

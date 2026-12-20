@@ -18,8 +18,10 @@ def local_assertion(message, root):
         return False
     # debug_assert! expands to assert! in core. Dependency macros such as
     # construct_uint! also contain assertions outside this workspace.
+    # Resolve both sides. A root reached through a symlink, such as /var on macOS, would not match.
+    crates = (root / "crates").resolve()
     return any(
-        span["is_primary"] and (root / span["file_name"]).resolve().is_relative_to(root / "crates")
+        span["is_primary"] and (root / span["file_name"]).resolve().is_relative_to(crates)
         for span in message["spans"]
     )
 

@@ -23,11 +23,19 @@ const F64_FRACTION_MASK: u64 = (1 << F64_FRACTION_BITS) - 1;
 const F64_MAX_EXPONENT: u64 = (F64_EXP_BIAS as u64) * 2 + 1;
 const F64_ALIGNMENT: u32 = MANTISSA_BITS - f64::MANTISSA_DIGITS;
 
-const EXTENDED_NEAREST: u16 = 0x037f;
-const GUARD_BITS: u32 = 3;
+pub(super) const EXTENDED_NEAREST: u16 = 0x037f;
+pub(super) const GUARD_BITS: u32 = 3;
 const QUIET_BIT: u128 = INT_BIT_MASK >> 1;
+pub(super) const INFINITY: u128 = (EXP_MASK << EXP_SHIFT) | INT_BIT_MASK;
+pub(super) const ONE: u128 = ((F80_EXP_BIAS as u128) << EXP_SHIFT) | INT_BIT_MASK;
+const ROUNDING_SHIFT: u32 = 10;
+const ROUND_DOWN: u16 = 1;
+const ROUND_UP: u16 = 2;
+const ROUND_TOWARD_ZERO: u16 = 3;
+// Larger than any exponent difference, so a clamped FSCALE still saturates.
+const SCALE_LIMIT: i64 = 0x10000;
 
-fn shift_with_sticky(value: u128, shift: u32) -> u128 {
+pub(super) fn shift_with_sticky(value: u128, shift: u32) -> u128 {
     let high = value.checked_shr(shift).unwrap_or(0);
     let discarded = high.checked_shl(shift).unwrap_or(0) != value;
     high | u128::from(discarded)
@@ -185,7 +193,7 @@ impl F80 {
         (mantissa as u64) | (int_bit << 63)
     }
 
-    fn propagate_nan(&mut self, other: F80) -> bool {
+    pub(super) fn propagate_nan(&mut self, other: F80) -> bool {
         let unsupported = |x: F80| x.get_exponent() != 0 && !x.bit_integer();
         if unsupported(*self) || unsupported(other) {
             self.set_real_indefinite();
@@ -207,6 +215,14 @@ impl F80 {
 
     pub fn sub(&mut self, other: F80) {
         self.add_with_control(other, true, EXTENDED_NEAREST);
+    }
+
+    pub(crate) fn sum(&mut self, other: F80, control: u16) {
+        self.add_with_control(other, false, control);
+    }
+
+    pub(crate) fn difference(&mut self, other: F80, control: u16) {
+        self.add_with_control(other, true, control);
     }
 
     pub(super) fn add_with_control(&mut self, mut other: F80, subtract: bool, control: u16) {
@@ -262,7 +278,13 @@ impl F80 {
         self.set_rounded(sum, i32::from(exponent), negative, control);
     }
 
-    fn set_rounded(&mut self, mut sum: u128, mut exponent: i32, negative: bool, control: u16) {
+    pub(super) fn set_rounded(
+        &mut self,
+        mut sum: u128,
+        mut exponent: i32,
+        negative: bool,
+        control: u16,
+    ) {
         if exponent < 1 {
             sum = shift_with_sticky(sum, (1 - exponent) as u32);
             exponent = 1;
@@ -305,7 +327,7 @@ impl F80 {
         self.set_sign(negative);
     }
 
-    fn normalized_parts(self) -> (i32, u128) {
+    pub(super) fn normalized_parts(self) -> (i32, u128) {
         let significand = self.get_mantissa();
         let shift = significand.leading_zeros();
         (
@@ -339,9 +361,129 @@ impl F80 {
         }
     }
 
+    pub(crate) fn multiply(&mut self, factor: F80, control: u16) {
+        if self.propagate_nan(factor) {
+            return;
+        }
+        let negative = self.get_sign() != factor.get_sign();
+        let sign = if negative { SIGN_MASK } else { 0 };
+        if (self.is_zero() && factor.is_infinite()) || (self.is_infinite() && factor.is_zero()) {
+            self.set_real_indefinite();
+        } else if self.is_infinite() || factor.is_infinite() {
+            self.st = sign | INFINITY;
+        } else if self.is_zero() || factor.is_zero() {
+            self.st = sign;
+        } else {
+            let (a_exp, a) = self.normalized_parts();
+            let (b_exp, b) = factor.normalized_parts();
+            // Two normalized significands give a product in [2^126, 2^128).
+            let product = a * b;
+            let carry = (product >> (u128::BITS - 1)) as u32;
+            let leading_bit = 2 * INT_BIT_SHIFT + carry;
+            let sum = shift_with_sticky(product, leading_bit - INT_BIT_SHIFT - GUARD_BITS);
+            let exponent = a_exp + b_exp - F80_EXP_BIAS + carry as i32;
+            self.set_rounded(sum, exponent, negative, control);
+        }
+    }
+
+    /// The integer root and its remainder decide the rounding exactly.
+    pub(crate) fn sqrt(&mut self, control: u16) {
+        let operand = *self;
+        if self.propagate_nan(operand) || self.is_zero() {
+            return;
+        }
+        if self.get_sign() {
+            self.set_real_indefinite();
+            return;
+        }
+        if self.is_infinite() {
+            return;
+        }
+        let (exponent, significand) = self.normalized_parts();
+        let unbiased = exponent - F80_EXP_BIAS;
+        // An even exponent halves exactly. The spare bit moves into the radicand.
+        let odd = unbiased & 1;
+        let radicand = significand << (INT_BIT_SHIFT + odd as u32);
+        let root = radicand.isqrt();
+        let rest = radicand - root * root;
+        // (root + 1/2)^2 exceeds root^2 + root by a quarter, so `rest > root` is above half.
+        let half = u128::from(rest > root) << (GUARD_BITS - 1);
+        let sum = (root << GUARD_BITS) | half | u128::from(rest != 0);
+        self.set_rounded(sum, (unbiased - odd) / 2 + F80_EXP_BIAS, false, control);
+    }
+
+    /// FSCALE: multiplies by two raised to `power` truncated toward zero.
+    pub(crate) fn scale(&mut self, power: F80, control: u16) {
+        if self.propagate_nan(power) {
+            return;
+        }
+        let sign = self.st & SIGN_MASK;
+        if power.is_infinite() {
+            let shrinks = power.get_sign();
+            let invalid = if shrinks {
+                self.is_infinite()
+            } else {
+                self.is_zero()
+            };
+            if invalid {
+                self.set_real_indefinite();
+            } else {
+                self.st = sign | if shrinks { 0 } else { INFINITY };
+            }
+            return;
+        }
+        if self.is_zero() || self.is_infinite() {
+            return;
+        }
+        let saturated = if power.get_sign() {
+            -SCALE_LIMIT
+        } else {
+            SCALE_LIMIT
+        };
+        let steps = power
+            .signed_integer(i64::BITS, ROUND_TOWARD_ZERO << ROUNDING_SHIFT)
+            .unwrap_or(saturated)
+            .clamp(-SCALE_LIMIT, SCALE_LIMIT);
+        let (exponent, significand) = self.normalized_parts();
+        let sum = significand << GUARD_BITS;
+        self.set_rounded(sum, exponent + steps as i32, sign != 0, control);
+    }
+
+    /// FXTRACT: the significand in [1, 2) and the unbiased exponent.
+    pub(crate) fn extract(mut self) -> (F80, F80) {
+        let operand = self;
+        if self.propagate_nan(operand) {
+            return (self, self);
+        }
+        if self.is_infinite() {
+            return (self, F80 { st: INFINITY });
+        }
+        if self.is_zero() {
+            let exponent = F80 {
+                st: SIGN_MASK | INFINITY,
+            };
+            return (self, exponent);
+        }
+        let (exponent, significand) = self.normalized_parts();
+        let unbiased = exponent - F80_EXP_BIAS;
+        let sign = self.st & SIGN_MASK;
+        let significand = F80 {
+            st: sign | (ONE & !INT_BIT_MASK) | significand,
+        };
+        let exponent = F80 {
+            st: F80::encode_from_u128(unbiased.unsigned_abs().into(), unbiased < 0),
+        };
+        (significand, exponent)
+    }
+
+    pub fn abs(&mut self) {
+        self.st &= !SIGN_MASK;
+    }
+
     // A complete FPREM reports the low three quotient bits. For a partial
     // reduction Intel permits eliminating 32 to 63 exponent bits per step.
-    pub(crate) fn remainder(&mut self, divisor: F80) -> Option<u8> {
+    // FPREM1 (`nearest`) rounds the quotient to the nearest integer, ties to even.
+    pub(crate) fn remainder(&mut self, divisor: F80, nearest: bool) -> Option<u8> {
         if self.get_exponent() == 0 && self.bit_integer() {
             self.set_exponent(1);
         }
@@ -358,14 +500,28 @@ impl F80 {
         let (a_exp, a) = self.normalized_parts();
         let (b_exp, b) = divisor.normalized_parts();
         let gap = a_exp - b_exp;
-        if gap < 0 {
+        // Below the divisor only FPREM1 changes a dividend, once it passes half the divisor.
+        let above_half = nearest && gap == -1 && a > b;
+        if gap < 0 && !above_half {
             return Some(0);
         }
         let partial = gap >= MANTISSA_BITS as i32;
-        let shift = if partial { 32 } else { gap };
-        let scaled = a << shift;
-        let remainder = (scaled % b) as u64;
-        let negative = self.get_sign();
+        let shift = if partial { 32 } else { gap.max(0) };
+        let (scaled, modulus) = if above_half {
+            (a, b << 1)
+        } else {
+            (a << shift, b)
+        };
+        let mut quotient = scaled / modulus;
+        let mut remainder = scaled % modulus;
+        let mut negative = self.get_sign();
+        let doubled = remainder << 1;
+        if nearest && !partial && (doubled > modulus || (doubled == modulus && quotient & 1 != 0)) {
+            remainder = modulus - remainder;
+            quotient += 1;
+            negative = !negative;
+        }
+        let remainder = remainder as u64;
         if remainder == 0 {
             self.st = if negative { SIGN_MASK } else { 0 };
         } else {
@@ -378,7 +534,7 @@ impl F80 {
                 EXTENDED_NEAREST,
             );
         }
-        (!partial).then(|| ((scaled / b) & 7) as u8)
+        (!partial).then_some((quotient & 7) as u8)
     }
 
     pub(crate) fn numeric_cmp(self, other: F80) -> Option<Ordering> {
@@ -413,6 +569,18 @@ impl F80 {
         if exponent > INT_BIT_SHIFT as i32 {
             return None;
         }
+        let negative = self.get_sign();
+        let magnitude = self.integer_magnitude(control) as i128;
+        let limit = 1i128 << (width - 1);
+        if (negative && magnitude > limit) || (!negative && magnitude >= limit) {
+            return None;
+        }
+        Some(if negative { -magnitude } else { magnitude } as i64)
+    }
+
+    /// Rounds the magnitude to an integer. The exponent must not exceed 63.
+    fn integer_magnitude(self, control: u16) -> u128 {
+        let exponent = i32::from(self.get_exponent().max(1)) - F80_EXP_BIAS;
         let shift = (INT_BIT_SHIFT as i32 - exponent) as u32;
         let significand = self.get_mantissa();
         let whole = significand.checked_shr(shift).unwrap_or(0);
@@ -428,12 +596,81 @@ impl F80 {
             2 => !negative && tail != 0,
             _ => false,
         };
-        let magnitude = i128::from(whole) + i128::from(away);
-        let limit = 1i128 << (width - 1);
-        if (negative && magnitude > limit) || (!negative && magnitude >= limit) {
-            return None;
+        u128::from(whole) + u128::from(away)
+    }
+
+    /// FRNDINT. Values of 2^63 and above are already integers.
+    pub(crate) fn round_to_integer(&mut self, control: u16) {
+        let operand = *self;
+        if self.propagate_nan(operand)
+            || i32::from(self.get_exponent()) - F80_EXP_BIAS >= INT_BIT_SHIFT as i32
+        {
+            return;
         }
-        Some(if negative { -magnitude } else { magnitude } as i64)
+        self.st = F80::encode_from_u128(self.integer_magnitude(control), self.get_sign());
+    }
+
+    /// Encodes the value in a narrower IEEE format with the control word's rounding mode.
+    fn narrowed(self, control: u16, precision: u32, exponent_bits: u32) -> u64 {
+        let fraction_bits = precision - 1;
+        let max_exponent = (1u64 << exponent_bits) - 1;
+        let sign = u64::from(self.get_sign()) << (fraction_bits + exponent_bits);
+        let infinity = max_exponent << fraction_bits;
+        if u128::from(self.get_exponent()) == EXP_MASK {
+            if !self.is_nan() {
+                return sign | infinity;
+            }
+            // A store quiets a signaling NaN and keeps the upper payload bits.
+            let payload = self.get_fraction() >> (INT_BIT_SHIFT - fraction_bits);
+            return sign | infinity | payload | (1 << (fraction_bits - 1));
+        }
+        if self.get_mantissa() == 0 {
+            return sign;
+        }
+        let (exponent, significand) = self.normalized_parts();
+        let biased = exponent - F80_EXP_BIAS + (max_exponent >> 1) as i32;
+        let rounding = (control >> ROUNDING_SHIFT) & 3;
+        let negative = self.get_sign();
+        if biased >= max_exponent as i32 {
+            let overflows = match rounding {
+                ROUND_DOWN => negative,
+                ROUND_UP => !negative,
+                ROUND_TOWARD_ZERO => false,
+                _ => true,
+            };
+            return sign | if overflows { infinity } else { infinity - 1 };
+        }
+        // Two extra bits keep the half position and a sticky bit below the kept digits.
+        let shift = MANTISSA_BITS - precision + (1 - biased).max(0) as u32;
+        let kept = shift_with_sticky(significand << 2, shift);
+        let (whole, tail) = ((kept >> 2) as u64, kept & 3);
+        let away = match rounding {
+            ROUND_DOWN => negative && tail != 0,
+            ROUND_UP => !negative && tail != 0,
+            ROUND_TOWARD_ZERO => false,
+            _ => tail > 2 || (tail == 2 && whole & 1 != 0),
+        };
+        // The significand's leading bit and any rounding carry advance the exponent field.
+        let exponent_field = ((biased - 1).max(0) as u64) << fraction_bits;
+        sign | (exponent_field + whole + u64::from(away))
+    }
+
+    /// The bits FST stores for a 64-bit destination.
+    pub(crate) fn to_f64_bits(self, control: u16) -> u64 {
+        self.narrowed(
+            control,
+            f64::MANTISSA_DIGITS,
+            u64::BITS - f64::MANTISSA_DIGITS,
+        )
+    }
+
+    /// The bits FST stores for a 32-bit destination.
+    pub(crate) fn to_f32_bits(self, control: u16) -> u32 {
+        self.narrowed(
+            control,
+            f32::MANTISSA_DIGITS,
+            u32::BITS - f32::MANTISSA_DIGITS,
+        ) as u32
     }
 
     pub fn is_integer(&self) -> bool {
@@ -513,6 +750,43 @@ impl F80 {
         };
 
         self.st = F80::encode_from_u128(value, is_negative);
+    }
+
+    /// FBLD: eighteen decimal digits in nine bytes and the sign in bit 7 of the
+    /// tenth. The processor leaves an invalid digit undefined. It loads the
+    /// indefinite here.
+    pub(crate) fn from_packed_decimal(bytes: &[u8; 10]) -> F80 {
+        let (sign, digits) = (bytes[9], &bytes[..9]);
+        let mut value: u128 = 0;
+        for byte in digits.iter().rev() {
+            let (high, low) = (byte >> 4, byte & 0xf);
+            if high > 9 || low > 9 {
+                return F80 {
+                    st: REAL_INDEFINITE,
+                };
+            }
+            value = value * 100 + u128::from(high) * 10 + u128::from(low);
+        }
+        F80 {
+            st: F80::encode_from_u128(value, sign & 0x80 != 0),
+        }
+    }
+
+    /// FBSTP: the value rounded to an integer, as eighteen decimal digits and a
+    /// sign byte. `None` when it has more digits or is not a number.
+    pub(crate) fn to_packed_decimal(self, control: u16) -> Option<[u8; 10]> {
+        const DIGIT_LIMIT: u64 = 1_000_000_000_000_000_000;
+        let mut magnitude = self.signed_integer(i64::BITS, control)?.unsigned_abs();
+        if magnitude >= DIGIT_LIMIT {
+            return None;
+        }
+        let mut bytes = [0; 10];
+        for byte in &mut bytes[..9] {
+            *byte = (((magnitude / 10 % 10) << 4) | (magnitude % 10)) as u8;
+            magnitude /= 100;
+        }
+        bytes[9] = u8::from(self.get_sign()) << 7;
+        Some(bytes)
     }
 
     pub fn to_integer_u128(&self) -> u128 {

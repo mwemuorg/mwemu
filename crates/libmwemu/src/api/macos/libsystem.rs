@@ -1755,7 +1755,12 @@ fn api_sysctl(emu: &mut Emu) {
         memory::range(emu, length, size_of::<u64>() as u64, MemoryAccess::Write)
     );
     let mut data = [0; TOTAL_SIZE];
-    for (record, (pid, parent, name)) in data.chunks_exact_mut(KINFO_PROC_SIZE).zip(PROCESSES) {
+    for (record, (pid, parent, name)) in data
+        .as_chunks_mut::<KINFO_PROC_SIZE>()
+        .0
+        .iter_mut()
+        .zip(PROCESSES)
+    {
         write_process_info(record, pid, parent, name);
     }
     let size = capacity.min(TOTAL_SIZE as u64);

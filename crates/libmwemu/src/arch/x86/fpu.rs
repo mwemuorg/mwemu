@@ -1,12 +1,26 @@
 pub mod f80;
 pub mod fpu_stack;
+mod transcendental;
+mod wide;
+
+use std::array;
 
 use crate::emu;
 use f80::F80;
 
 pub(crate) const FPU_INVALID_OPERATION: u16 = 1;
+// Precision control applies to FADD, FSUB, FMUL, FDIV and FSQRT. Every other
+// instruction rounds to the full significand with the selected rounding mode.
+const PRECISION_EXTENDED: u16 = 0x0300;
+const TOP_SHIFT: u32 = 11;
+const TOP_MASK: u16 = 7 << TOP_SHIFT;
+const OPCODE_MASK: u16 = (1 << 11) - 1;
+const ENVIRONMENT_FIELDS: usize = 7;
+const ST_REGISTERS: usize = 8;
 use fpu_stack::FPUStack;
 use iced_x86::Register;
+use transcendental::Trig;
+use wide::Wide;
 
 pub struct FPUState {
     pub fpu_control_word: u16, // Control Word
@@ -205,9 +219,70 @@ impl FPU {
     }
 
     pub fn status_word(&self) -> u16 {
-        const TOP_SHIFT: u32 = 11;
-        const TOP_MASK: u16 = 7 << TOP_SHIFT;
         (self.status & !TOP_MASK) | (u16::from(self.st.get_top()) << TOP_SHIFT)
+    }
+
+    /// The environment that FNSTENV and FNSAVE store: seven 16-bit fields, or
+    /// seven 32-bit fields with the opcode above the code segment.
+    pub(crate) fn environment(&self, short: bool) -> Vec<u8> {
+        let fields = [
+            u32::from(self.ctrl),
+            u32::from(self.status_word()),
+            u32::from(self.st.tag_word()),
+            self.ip as u32,
+            u32::from(self.code_segment) | u32::from(self.opcode & OPCODE_MASK) << u16::BITS,
+            self.operand_ptr as u32,
+            u32::from(self.data_segment),
+        ];
+        if short {
+            fields
+                .into_iter()
+                .flat_map(|field| (field as u16).to_le_bytes())
+                .collect()
+        } else {
+            fields.into_iter().flat_map(u32::to_le_bytes).collect()
+        }
+    }
+
+    /// The registers in stack order, ST(0) first.
+    pub(crate) fn registers(&self) -> [u128; ST_REGISTERS] {
+        array::from_fn(|i| self.st.peek(self.st.physical_index(i)).get())
+    }
+
+    /// Loads an environment of either size, as FLDENV and FRSTOR do. Without
+    /// `registers` the registers keep their contents and only their tags change.
+    pub(crate) fn load_environment(
+        &mut self,
+        environment: &[u8],
+        registers: Option<[u128; ST_REGISTERS]>,
+    ) {
+        let width = environment.len() / ENVIRONMENT_FIELDS;
+        let mut fields = [0u32; ENVIRONMENT_FIELDS];
+        for (field, bytes) in fields.iter_mut().zip(environment.chunks(width)) {
+            *field = bytes
+                .iter()
+                .rev()
+                .fold(0, |value, byte| value << u8::BITS | u32::from(*byte));
+        }
+        let [control, status, tags, ip, code, operand, data] = fields;
+        self.ctrl = control as u16;
+        self.fpu_control_word = self.ctrl;
+        self.status = status as u16;
+        self.stat = self.status;
+        self.ip = ip.into();
+        self.code_segment = code as u16;
+        self.opcode = (code >> u16::BITS) as u16 & OPCODE_MASK;
+        self.operand_ptr = operand.into();
+        self.data_segment = data as u16;
+        let top = ((self.status & TOP_MASK) >> TOP_SHIFT) as u8;
+        let occupied = (0..ST_REGISTERS).fold(0, |occupied, index| {
+            occupied | u8::from(tags >> (2 * index) & 3 != 3) << index
+        });
+        let values = registers.unwrap_or_else(|| {
+            array::from_fn(|i| self.st.peek((top as usize + i) % ST_REGISTERS).get())
+        });
+        self.tag = self.st.restore_image(top, occupied, values);
+        self.st_depth = self.st.get_depth();
     }
 
     pub fn get_top(&mut self) -> u8 {
@@ -401,20 +476,142 @@ impl FPU {
         }
     }
 
-    pub fn fyl2x(&mut self) {
-        let v = self.st.get(1).get_f64() * self.st.get(0).get_f64().log2();
-        if let Some(st) = self.st.get_mut(1) {
-            st.set_f64(v)
-        }
+    fn extended_control(&self) -> u16 {
+        self.ctrl | PRECISION_EXTENDED
+    }
+
+    fn replace_st0(&mut self, operation: impl FnOnce(F80, u16) -> F80) {
+        let value = operation(self.st.get(0), self.extended_control());
+        self.set_st_u80(0, value.get());
+    }
+
+    /// Stores `operation(ST(1), ST(0))` in ST(1) and pops.
+    fn combine_and_pop(&mut self, operation: impl FnOnce(F80, F80, u16) -> F80) {
+        let value = operation(self.st.get(1), self.st.get(0), self.extended_control());
+        self.set_st_u80(1, value.get());
         self.st.pop();
     }
 
+    fn push_constant(&mut self, value: Wide) {
+        let rounded = value.round(self.extended_control());
+        self.st.push_f80(rounded);
+    }
+
+    pub fn fyl2x(&mut self) {
+        self.combine_and_pop(transcendental::y_log2_x);
+    }
+
     pub fn fyl2xp1(&mut self) {
-        let v = self.st.get(1).get_f64() * (self.st.get(0).get_f64().log2() + 1.0);
-        if let Some(st) = self.st.get_mut(1) {
-            st.set_f64(v)
+        self.combine_and_pop(transcendental::y_log2_x_plus_one);
+    }
+
+    pub fn fpatan(&mut self) {
+        self.combine_and_pop(transcendental::arctangent);
+    }
+
+    pub fn f2xm1(&mut self) {
+        self.replace_st0(transcendental::exp2_minus_one);
+    }
+
+    pub fn frndint(&mut self) {
+        self.replace_st0(|mut value, control| {
+            value.round_to_integer(control);
+            value
+        });
+    }
+
+    pub fn fscale(&mut self) {
+        let power = self.st.get(1);
+        self.replace_st0(|mut value, control| {
+            value.scale(power, control);
+            value
+        });
+    }
+
+    pub fn fsqrt(&mut self) {
+        let mut value = self.st.get(0);
+        value.sqrt(self.ctrl);
+        self.set_st_u80(0, value.get());
+    }
+
+    pub fn fabs(&mut self) {
+        if let Some(st) = self.st.get_mut(0) {
+            st.abs()
         }
-        self.st.pop();
+    }
+
+    /// Leaves ST(0) for the caller and reports an unreduced operand in C2.
+    fn trig_of_st0(&mut self) -> Option<Trig> {
+        let result = transcendental::trig(self.st.get(0), self.extended_control());
+        self.set_status_c2(result.is_none());
+        result
+    }
+
+    pub fn fsin(&mut self) {
+        if let Some(trig) = self.trig_of_st0() {
+            self.set_st_u80(0, trig.sine.get());
+        }
+    }
+
+    pub fn fcos(&mut self) {
+        if let Some(trig) = self.trig_of_st0() {
+            self.set_st_u80(0, trig.cosine.get());
+        }
+    }
+
+    pub fn fsincos(&mut self) {
+        if let Some(trig) = self.trig_of_st0() {
+            self.set_st_u80(0, trig.sine.get());
+            self.st.push_f80(trig.cosine);
+        }
+    }
+
+    pub fn fptan(&mut self) {
+        if let Some(trig) = self.trig_of_st0() {
+            self.set_st_u80(0, trig.tangent.get());
+            self.st.push_f80(F80 { st: f80::ONE });
+        }
+    }
+
+    /// The exponent replaces ST(0) and the significand becomes the new top.
+    pub fn fxtract(&mut self) {
+        let (significand, exponent) = self.st.get(0).extract();
+        self.set_st_u80(0, exponent.get());
+        self.st.push_f80(significand);
+    }
+
+    /// FPREM truncates the quotient and FPREM1 (`nearest`) rounds it. C2 reports
+    /// a partial reduction. Otherwise C0, C3 and C1 hold the low quotient bits.
+    pub fn fprem(&mut self, nearest: bool) {
+        let mut dividend = self.st.get(0);
+        let quotient = dividend.remainder(self.st.get(1), nearest);
+        self.set_st_u80(0, dividend.get());
+        self.set_status_c2(quotient.is_none());
+        if let Some(bits) = quotient {
+            self.set_status_c0(bits & 4 != 0);
+            self.set_status_c3(bits & 2 != 0);
+            self.set_status_c1(bits & 1 != 0);
+        }
+    }
+
+    pub fn fldpi(&mut self) {
+        self.push_constant(transcendental::PI);
+    }
+
+    pub fn fldl2e(&mut self) {
+        self.push_constant(transcendental::LOG2_E);
+    }
+
+    pub fn fldl2t(&mut self) {
+        self.push_constant(transcendental::LOG2_10);
+    }
+
+    pub fn fldlg2(&mut self) {
+        self.push_constant(transcendental::LOG10_2);
+    }
+
+    pub fn fldln2(&mut self) {
+        self.push_constant(transcendental::LN_2);
     }
 
     pub fn check_pending_exceptions(self) {}

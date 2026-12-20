@@ -182,6 +182,30 @@ impl FPUStack {
         tag
     }
 
+    /// The two-bit class of an occupied register: valid, zero or special.
+    fn class(reg: &F80) -> u16 {
+        if reg.is_zero() {
+            1
+        } else if matches!(reg.get_exponent(), 0 | 0x7fff) || reg.get_integer_bit() == 0 {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// The full tag word, two bits per physical register. Three marks an empty one.
+    pub(crate) fn tag_word(&self) -> u16 {
+        let occupied = self.abridged_tag();
+        self.regs.iter().enumerate().fold(0, |tags, (index, reg)| {
+            let tag = if occupied & (1 << index) == 0 {
+                3
+            } else {
+                Self::class(reg)
+            };
+            tags | tag << (2 * index)
+        })
+    }
+
     pub(crate) fn restore_image(&mut self, top: u8, occupied: u8, values: [u128; 8]) -> u16 {
         self.top = top;
         self.invalid_flag = !occupied;
@@ -195,13 +219,7 @@ impl FPUStack {
                 3
             } else {
                 self.depth = logical as u8 + 1;
-                if reg.is_zero() {
-                    1
-                } else if matches!(reg.get_exponent(), 0 | 0x7fff) || reg.get_integer_bit() == 0 {
-                    2
-                } else {
-                    0
-                }
+                Self::class(reg)
             };
             tags |= tag << (2 * index);
         }

@@ -6,34 +6,29 @@ use crate::emu::decoded_instruction::DecodedInstruction;
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
     emu.show_instruction(color!("Green"), &DecodedInstruction::X86(*ins));
-
-    let st0: f64 = emu.fpu_mut().get_st(0);
-
-    if st0.is_nan() {
-        // Undefined (QNaN)
-        emu.fpu_mut().set_status_c0(true);
-        emu.fpu_mut().set_status_c1(true);
-        emu.fpu_mut().set_status_c2(true);
-    } else if st0 == 0.0 {
-        // Zero or negative zero
-        emu.fpu_mut().set_status_c1(true);
-        emu.fpu_mut().set_status_c2(false);
-        emu.fpu_mut().set_status_c0(st0.is_sign_negative());
+    let empty = emu.fpu().st.get_depth() == 0;
+    let fpu = emu.fpu_mut();
+    let st0 = fpu.get_st_f80_copy(0);
+    // C3, C2 and C0 encode the class. C1 holds the sign, even for an empty register.
+    let (c3, c2, c0) = if empty {
+        (true, false, true)
+    } else if st0.get_exponent() != 0 && !st0.bit_integer() {
+        (false, false, false)
+    } else if st0.is_nan() {
+        (false, false, true)
     } else if st0.is_infinite() {
-        // Positive or negative Infinite
-        emu.fpu_mut().set_status_c1(false);
-        emu.fpu_mut().set_status_c2(true);
-        emu.fpu_mut().set_status_c0(st0.is_sign_negative());
-    } else if st0.abs() < f64::MIN_POSITIVE {
-        // Denormal
-        emu.fpu_mut().set_status_c0(true);
-        emu.fpu_mut().set_status_c1(true);
-        emu.fpu_mut().set_status_c2(false);
+        (false, true, true)
+    } else if st0.is_zero() {
+        (true, false, false)
+    } else if st0.is_denormal() {
+        (true, true, false)
     } else {
-        // Normal positive or negative
-        emu.fpu_mut().set_status_c0(st0.is_sign_negative());
-        emu.fpu_mut().set_status_c1(false);
-        emu.fpu_mut().set_status_c2(false);
-    }
+        (false, true, false)
+    };
+    fpu.set_status_c0(c0);
+    fpu.set_status_c1(st0.get_sign());
+    fpu.set_status_c2(c2);
+    fpu.set_status_c3(c3);
+    emu.sync_fpu_ip();
     true
 }

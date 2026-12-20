@@ -822,8 +822,10 @@ fn RtlUnicodeToMultiByteN(emu: &mut Emu, symbol: &str) {
         emu.maps.try_read_bytes(src, n as usize * size_of::<u16>())
     );
     let units: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_le_bytes(*p))
         .collect();
     let s = String::from_utf16_lossy(&units);
     let s = if symbol.contains("Upcase") {
@@ -922,7 +924,7 @@ fn guid_bytes(text: &str) -> Option<[u8; 16]> {
         if field.len() != width || !field.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        for pair in field.as_bytes().chunks_exact(2) {
+        for pair in field.as_bytes().as_chunks::<2>().0 {
             *output.next()? = u8::from_str_radix(from_utf8(pair).ok()?, 16).ok()?;
         }
     }

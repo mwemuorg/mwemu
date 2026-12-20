@@ -965,7 +965,9 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         Mnemonic::Ffree => instructions::ffree::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fbld => instructions::fbld::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fldcw => instructions::fldcw::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Fnstenv => instructions::fnstenv::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fnstenv | Mnemonic::Fstenv => {
+            instructions::fnstenv::execute(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::Fld => instructions::fld::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fldz => instructions::fldz::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fld1 => instructions::fld1::execute(emu, ins, instruction_sz, rep_step),
@@ -1003,6 +1005,28 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         Mnemonic::Fsub => instructions::fsub::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fadd => instructions::fadd::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fucom => instructions::fucom::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fiadd => instructions::fiadd::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fisub => instructions::fisub::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fisubr => instructions::fisubr::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fimul => instructions::fimul::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fidiv => instructions::fidiv::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fidivr => instructions::fidivr::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fcompp => instructions::fcompp::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Ficom => instructions::ficom::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Ficomp => instructions::ficomp::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fucomp => instructions::fucomp::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fucompp => instructions::fucompp::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fcomi => instructions::fcomi::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fcomip => instructions::fcomip::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fucomi => instructions::fucomi::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fucomip => instructions::fucomip::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fisttp => instructions::fisttp::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fbstp => instructions::fbstp::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fldenv => instructions::fldenv::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Frstor => instructions::frstor::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Fnsave | Mnemonic::Fsave => {
+            instructions::fnsave::execute(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::F2xm1 => instructions::f2xm1::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fyl2x => instructions::fyl2x::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Fyl2xp1 => instructions::fyl2xp1::execute(emu, ins, instruction_sz, rep_step),
