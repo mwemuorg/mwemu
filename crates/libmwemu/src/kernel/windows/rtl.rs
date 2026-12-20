@@ -36,6 +36,7 @@ use crate::kernel::{DeferredCall, HandlerRegistry, kernel_handlers, return_one, 
 use crate::maps::mem64::Permission;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::system::FEATURE_CONFIGURATION_CHANGE_STAMP;
+use crate::windows::hash_unicode_string;
 use crate::windows::structures::{Structure, UnicodeString64};
 use crate::windows::time::guest_file_time;
 
@@ -910,11 +911,7 @@ fn RtlHashUnicodeString(emu: &mut Emu, _symbol: &str) {
     let ci = api_try!(emu, call.arg(emu, 1)) != 0;
     let out = api_try!(emu, call.arg(emu, 3));
     let s = if ci { s.to_uppercase() } else { s };
-    let mut h: u32 = 0;
-    for c in s.encode_utf16() {
-        h = h.wrapping_mul(65599).wrapping_add(c as u32);
-    }
-    write_out_dword(emu, out, h);
+    write_out_dword(emu, out, hash_unicode_string(&s));
     call.set_return(emu, 0);
 }
 

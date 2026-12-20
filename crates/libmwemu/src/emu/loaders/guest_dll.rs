@@ -90,13 +90,21 @@ impl Emu {
                 "guest DLL entry point is not executable",
             ));
         }
-        let ldr = if self.maps.get_map_by_name("peb").is_none() {
-            0
+        let ldr = if !self.maps.exists_mapname("peb") {
+            Ok(0)
         } else if self.cfg.is_x64() {
             peb64::link_dynamic_entry(base, header_offset, path, self)
         } else {
             peb32::link_dynamic_entry(base, entry as u32, path, self)
-        };
+        }
+        .map_err(|error| {
+            self.maps.unmap_range(base, span);
+            self.export_indexes.remove(&name);
+            PeLoadError::new(
+                ERROR_DLL_INIT_FAILED,
+                format!("cannot link {path}: {error}"),
+            )
+        })?;
         self.guest_dlls.insert(
             base,
             GuestDll {

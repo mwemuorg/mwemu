@@ -1,6 +1,6 @@
 use super::{
-    EXPORT_DIRECTORY_OFFSET32, LDR_NAME_RESERVE, LdrNames, command_line, map_wide_string,
-    named_export, unicode_capacity, unlink_dynamic_entry,
+    EXPORT_DIRECTORY_OFFSET32, LDR_NAME_RESERVE, LdrNames, command_line, init_ldr_hash_table,
+    link_ldr_hash, map_wide_string, named_export, unicode_capacity, unlink_dynamic_entry,
 };
 use crate::emu;
 use crate::err::MwemuError;
@@ -41,6 +41,7 @@ pub fn init_ldr(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
         module_entry + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32;
     ldr.entry_in_progress = module_entry;
     ldr.save(ldr_addr, &mut emu.maps)?;
+    init_ldr_hash_table(emu, module_entry as u64, &image_path)?;
 
     Ok(ldr_addr)
 }
@@ -394,18 +395,21 @@ pub fn dynamic_unlink_module(libname: &str, emu: &mut emu::Emu) {
 }
 
 pub fn dynamic_link_module(base: u64, pe_off: u32, libname: &str, emu: &mut emu::Emu) {
-    link_dynamic_entry(base, pe_off, libname, emu);
+    if let Err(error) = link_dynamic_entry(base, pe_off, libname, emu) {
+        log::error!("cannot link {libname}: {error}");
+    }
 }
 
-pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mut emu::Emu) -> u64 {
-    /*
-     * LoadLibary* family triggers this.
-     */
-
+pub(crate) fn link_dynamic_entry(
+    base: u64,
+    pe_off: u32,
+    libname: &str,
+    emu: &mut emu::Emu,
+) -> Result<u64, MwemuError> {
     let peb_addr = emu.maps.get_mem("peb").get_base();
     let ldr_addr = emu.maps.read_dword(peb_addr + Peb::LDR_OFFSET).unwrap_or(0) as u64;
     if ldr_addr == 0 {
-        return 0;
+        return Err(MwemuError::new("missing PEB loader data"));
     }
 
     // The 32-bit lists are circular and use the first entry as the head rather
@@ -416,13 +420,13 @@ pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mu
         .read_dword(ldr_addr + PebLdrData::IN_LOAD_ORDER_MODULE_LIST_OFFSET)
         .unwrap_or(0) as u64;
     if first_flink == 0 {
-        return 0;
+        return Err(MwemuError::new("missing load order list"));
     }
     let mut tail = first_flink;
     for _ in 0..MAX_LOADER_ENTRIES {
         let next = emu.maps.read_dword(tail).unwrap_or(0) as u64;
         if next == 0 {
-            return 0;
+            return Err(MwemuError::new("broken load order list"));
         }
         if next == first_flink {
             break;
@@ -430,20 +434,14 @@ pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mu
         tail = next;
     }
 
-    let space_addr = match create_ldr_entry(
+    let space_addr = create_ldr_entry(
         emu,
         base as u32,
         pe_off,
         libname,
         first_flink as u32,
         tail as u32,
-    ) {
-        Ok(address) => address,
-        Err(error) => {
-            log::error!("cannot link {libname}: {error}");
-            return 0;
-        }
-    };
+    )?;
 
     // Link the new entry after the current tail and before the first entry.
     emu.maps.write_dword(tail, space_addr as u32);
@@ -481,7 +479,7 @@ pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mu
         ldr_addr + PebLdrData::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET + ListEntry::BLINK_OFFSET,
         (space_addr + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET) as u32,
     );
-    space_addr
+    Ok(space_addr)
 }
 
 pub fn create_ldr_entry(
@@ -558,11 +556,18 @@ pub fn create_ldr_entry(
     ldr.flags = 0;
     ldr.load_count = 0;
     ldr.tls_index = 0;
-    ldr.hash_links.flink = next_flink;
-    ldr.hash_links.blink = prev_flink;
+    let hash_links_addr = (space_addr + LdrDataTableEntry::HASH_LINKS_OFFSET) as u32;
+    ldr.hash_links.flink = hash_links_addr;
+    ldr.hash_links.blink = hash_links_addr;
     mem.write_wide_string(u64::from(ldr.full_dll_name.buffer), &names.full);
     mem.write_wide_string(u64::from(ldr.base_dll_name.buffer), libname);
     ldr.save(space_addr, &mut emu.maps)?;
+    if next_flink != 0
+        && let Err(error) = link_ldr_hash(emu, space_addr, libname)
+    {
+        emu.maps.dealloc(space_addr);
+        return Err(error);
+    }
 
     Ok(space_addr)
 }

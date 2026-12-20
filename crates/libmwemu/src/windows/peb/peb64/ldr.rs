@@ -8,8 +8,8 @@ use crate::maps::mem64::Permission;
 use crate::winapi::common::modules::main_module_path;
 use crate::winapi::winapi64::kernel32::resolve_forwarded_export_string_depth;
 use crate::windows::peb::{
-    ENTRY_POINT_RVA_OFFSET, EXPORT_DIRECTORY_OFFSET64, LDR_NAME_RESERVE, LdrNames, named_export,
-    unlink_dynamic_entry,
+    ENTRY_POINT_RVA_OFFSET, EXPORT_DIRECTORY_OFFSET64, LDR_NAME_RESERVE, LdrNames, link_ldr_hash,
+    named_export, unlink_dynamic_entry,
 };
 use crate::windows::structures::{
     ImageExportDirectory, LdrDataTableEntry64, ListEntry64, OrdinalTable, Peb64, PebLdrData64,
@@ -316,17 +316,24 @@ pub fn dynamic_unlink_module(libname: &str, emu: &mut emu::Emu) {
 }
 
 pub fn dynamic_link_module(base: u64, pe_off: u32, libname: &str, emu: &mut emu::Emu) {
-    link_dynamic_entry(base, pe_off, libname, emu);
+    if let Err(error) = link_dynamic_entry(base, pe_off, libname, emu) {
+        log::error!("cannot link {libname}: {error}");
+    }
 }
 
-pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mut emu::Emu) -> u64 {
+pub(crate) fn link_dynamic_entry(
+    base: u64,
+    pe_off: u32,
+    libname: &str,
+    emu: &mut emu::Emu,
+) -> Result<u64, MwemuError> {
     let peb_base = emu.maps.get_mem("peb").get_base();
     let ldr_addr = emu
         .maps
         .read_qword(peb_base + Peb64::LDR_OFFSET)
         .unwrap_or(0);
     if ldr_addr == 0 {
-        return 0;
+        return Err(MwemuError::new("missing PEB loader data"));
     }
 
     // Sentinel LIST_ENTRY nodes inside PEB_LDR_DATA (address, not value).
@@ -368,14 +375,7 @@ pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mu
     };
 
     // New entry: Flink = sentinel (end of list), Blink = current tail.
-    let space_addr =
-        match create_ldr_entry(emu, base, entry_point, libname, sentinel_load, last_load) {
-            Ok(address) => address,
-            Err(error) => {
-                log::error!("cannot link {libname}: {error}");
-                return 0;
-            }
-        };
+    let space_addr = create_ldr_entry(emu, base, entry_point, libname, sentinel_load, last_load)?;
 
     // Patch the old tail to point forward to the new entry.
     emu.maps.write_qword(last_load, space_addr);
@@ -400,7 +400,7 @@ pub(crate) fn link_dynamic_entry(base: u64, pe_off: u32, libname: &str, emu: &mu
         space_addr + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
     );
 
-    space_addr
+    Ok(space_addr)
 }
 
 pub fn create_ldr_entry(
@@ -464,7 +464,6 @@ pub fn create_ldr_entry(
         ldr.in_initialization_order_links.blink =
             space_addr + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
     }
-    // Only the guest loader knows where this build of ntdll keeps its hash table.
     let hash_links_addr = space_addr + LdrDataTableEntry64::HASH_LINKS_OFFSET;
     ldr.hash_links.flink = hash_links_addr;
     ldr.hash_links.blink = hash_links_addr;
@@ -486,6 +485,12 @@ pub fn create_ldr_entry(
     mem.write_wide_string(ldr.full_dll_name.buffer, &names.full);
     mem.write_wide_string(ldr.base_dll_name.buffer, libname);
     ldr.save(space_addr, &mut emu.maps)?;
+    if next_flink != 0
+        && let Err(error) = link_ldr_hash(emu, space_addr, libname)
+    {
+        emu.maps.dealloc(space_addr);
+        return Err(error);
+    }
 
     // Create a DDAG node so Win11's parallel loader treats this module as
     // fully loaded (State = 9 = LdrModulesReadyToRun, LoadCount = -1).

@@ -9,9 +9,10 @@ use goblin::pe::optional_header::{
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::Maps;
-use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::common::memory::{pointer_size, read_pointer, writable_pointer, write_pointer};
+use crate::windows::hash_unicode_string;
 use crate::windows::structures::{
-    ImageExportDirectory, LdrDataTableEntry64, OrdinalTable, Peb, PebLdrData,
+    ImageExportDirectory, LdrDataTableEntry, LdrDataTableEntry64, OrdinalTable, Peb, PebLdrData,
 };
 
 pub mod peb32;
@@ -27,6 +28,9 @@ const EXPORT_DIRECTORY_OFFSET64: u64 =
 
 // Reserve space for loader-owned UTF-16 names, including names replaced after startup.
 const LDR_NAME_RESERVE: u64 = 0x840;
+
+const LDR_HASH_TABLE: &str = "ldr_hash_table";
+const LDR_HASH_BUCKETS: u64 = 32;
 
 fn named_export(
     maps: &Maps,
@@ -73,6 +77,10 @@ fn named_export(
     })
 }
 
+fn module_basename(path: &str) -> &str {
+    path.rsplit_once(['\\', '/']).map_or(path, |(_, name)| name)
+}
+
 struct LdrNames<'a> {
     full: String,
     base: &'a str,
@@ -82,9 +90,11 @@ struct LdrNames<'a> {
 
 impl<'a> LdrNames<'a> {
     fn new(path: &'a str) -> Option<Self> {
-        let (full, base) = match path.rsplit_once(['\\', '/']) {
-            Some((_, base)) => (path.to_owned(), base),
-            None => (format!(r"C:\Windows\System32\{path}"), path),
+        let base = module_basename(path);
+        let full = if base == path {
+            format!(r"C:\Windows\System32\{path}")
+        } else {
+            path.to_owned()
         };
         Some(Self {
             full_capacity: unicode_capacity(&full).ok()?,
@@ -99,7 +109,73 @@ impl<'a> LdrNames<'a> {
     }
 }
 
-/// Remove a loader-owned entry from the load, memory and initialization lists.
+fn hash_links_offset(emu: &Emu) -> u64 {
+    if emu.cfg.arch.is_64bits() {
+        LdrDataTableEntry64::HASH_LINKS_OFFSET
+    } else {
+        LdrDataTableEntry::HASH_LINKS_OFFSET
+    }
+}
+
+// The guest loader owns its private table in SSDT mode. WinAPI keeps the
+// bucket heads in a separate guest map so snapshots preserve all links.
+fn init_ldr_hash_table(emu: &mut Emu, image: u64, path: &str) -> Result<(), MwemuError> {
+    if emu.cfg.emulate_winapi {
+        return Ok(());
+    }
+
+    let width = pointer_size(emu);
+    let stride = 2 * width;
+    let size = LDR_HASH_BUCKETS * stride;
+    let table = emu
+        .maps
+        .alloc_rw_pages(LDR_HASH_TABLE, size)
+        .ok_or_else(|| MwemuError::new("cannot allocate the loader hash table"))?
+        .get_base();
+    for bucket in 0..LDR_HASH_BUCKETS {
+        let head = table + bucket * stride;
+        if !write_pointer(emu, head, head) || !write_pointer(emu, head + width, head) {
+            return Err(MwemuError::new("cannot initialize the loader hash table"));
+        }
+    }
+    link_ldr_hash(emu, image, module_basename(path))
+}
+
+fn link_ldr_hash(emu: &mut Emu, entry: u64, name: &str) -> Result<(), MwemuError> {
+    if emu.cfg.emulate_winapi {
+        return Ok(());
+    }
+    let Some(table) = emu.maps.get_map_by_name(LDR_HASH_TABLE) else {
+        // Older snapshots and externally supplied PEBs have no host-owned index.
+        return Ok(());
+    };
+
+    let width = pointer_size(emu);
+    let bucket = hash_unicode_string(&name.to_uppercase()) as u64 % LDR_HASH_BUCKETS;
+    let head = table.get_base() + bucket * 2 * width;
+    let tail = read_pointer(emu, head + width)
+        .filter(|&tail| tail != 0 && read_pointer(emu, tail) == Some(head))
+        .ok_or_else(|| MwemuError::new("invalid loader hash chain"))?;
+    let node = entry + hash_links_offset(emu);
+    let links = [
+        (node, head),
+        (node + width, tail),
+        (tail, node),
+        (head + width, node),
+    ];
+    // Check both neighbors before changing either side of the list.
+    if links.iter().any(|&(addr, _)| !writable_pointer(emu, addr)) {
+        return Err(MwemuError::new("loader hash chain is not writable"));
+    }
+    for (addr, value) in links {
+        if !write_pointer(emu, addr, value) {
+            return Err(MwemuError::new("cannot link the loader hash entry"));
+        }
+    }
+    Ok(())
+}
+
+/// Remove a loader-owned entry from the three module lists and its hash bucket.
 pub(crate) fn unlink_dynamic_entry(emu: &mut Emu, entry: u64) {
     let width = pointer_size(emu);
     let list_size = 2 * width;
@@ -111,6 +187,8 @@ pub(crate) fn unlink_dynamic_entry(emu: &mut Emu, entry: u64) {
     } else {
         None
     };
+    let hash_offset = (!emu.cfg.emulate_winapi && emu.maps.exists_mapname(LDR_HASH_TABLE))
+        .then(|| hash_links_offset(emu));
     let mut unlink = |offset: u64, header: Option<u64>| {
         let Some((node, blink)) = entry
             .checked_add(offset)
@@ -147,8 +225,8 @@ pub(crate) fn unlink_dynamic_entry(emu: &mut Emu, entry: u64) {
             head32.map(|ldr| ldr + PebLdrData::IN_LOAD_ORDER_MODULE_LIST_OFFSET + offset),
         );
     }
-    if width == 8 {
-        unlink(LdrDataTableEntry64::HASH_LINKS_OFFSET, None);
+    if let Some(offset) = hash_offset {
+        unlink(offset, None);
     }
     emu.maps.dealloc(entry);
 }

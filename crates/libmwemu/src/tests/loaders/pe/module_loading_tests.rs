@@ -18,6 +18,7 @@ use crate::tests::helpers::{
     roundtrip_snapshot,
 };
 use crate::winapi::common::file_names::read_path;
+use crate::winapi::common::memory::{pointer_size, read_pointer};
 use crate::winapi::policy::{ApiDisposition, ApiStopReason};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
@@ -587,8 +588,43 @@ fn guest_dll_caller(is64: bool) -> (Emu, u64, u64) {
     (emu, data, base)
 }
 
+fn assert_ldr_bucket(emu: &Emu, bucket: u64, modules: &[u64]) {
+    let width = pointer_size(emu);
+    let (links_offset, base_offset) = if emu.cfg.arch.is_64bits() {
+        (
+            structures::LdrDataTableEntry64::HASH_LINKS_OFFSET,
+            structures::LdrDataTableEntry64::DLL_BASE_OFFSET,
+        )
+    } else {
+        (
+            structures::LdrDataTableEntry::HASH_LINKS_OFFSET,
+            structures::LdrDataTableEntry::DLL_BASE_OFFSET,
+        )
+    };
+    let table = emu
+        .maps
+        .get_map_by_name("ldr_hash_table")
+        .expect("WinAPI loader table");
+    let head = table.get_base() + bucket * 2 * width;
+    let mut prev = head;
+    for &base in modules {
+        let node = read_pointer(emu, prev).unwrap();
+        assert_ne!(node, head);
+        assert_eq!(
+            read_pointer(emu, node - links_offset + base_offset),
+            Some(base)
+        );
+        assert_eq!(read_pointer(emu, node + width), Some(prev));
+        prev = node;
+    }
+    assert_eq!(read_pointer(emu, prev), Some(head));
+    assert_eq!(read_pointer(emu, head + width), Some(prev));
+}
+
 #[test]
 fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
+    // Both base names, PLUGIN.PROBE.DLL and SERVICE.DLL, hash to bucket 11.
+    const SHARED_BUCKET: u64 = 11;
     for is64 in [false, true] {
         const DLL_CHARACTERISTICS_OFFSET: usize = 70;
         let (mut emu, data, preferred) = guest_dll_caller(is64);
@@ -604,14 +640,16 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
         let path = r"C:\app\plugin.probe.dll";
         let base = emu.load_guest_dll(path, plugin).unwrap();
         assert_ne!(base, preferred);
+        assert_ldr_bucket(&emu, SHARED_BUCKET, &[base]);
         assert_eq!(emu.retain_guest_dll("PLUGIN.PROBE.DLL"), Some(base));
         let sibling = preferred;
         assert_eq!(
-            emu.load_guest_dll(r"C:\app\sibling.dll", guest_dll_image(is64, sibling, true))
+            emu.load_guest_dll(r"C:\app\Service.dll", guest_dll_image(is64, sibling, true))
                 .unwrap(),
             sibling
         );
         let mut emu = roundtrip_snapshot(&emu);
+        assert_ldr_bucket(&emu, SHARED_BUCKET, &[base, sibling]);
         emu.maps.write_string(data, "Answer");
         let address = call(&mut emu, "kernel32.dll", "GetProcAddress", &[base, data]);
         assert!(address > base);
@@ -625,6 +663,7 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
         assert_eq!(emu.regs().rax, 42);
         assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
         assert!(emu.maps.is_mapped(address));
+        assert_ldr_bucket(&emu, SHARED_BUCKET, &[base, sibling]);
         assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
         assert!(!emu.maps.is_mapped(address));
         assert!(emu.export_indexes.get_by_base(base).is_none());
@@ -635,16 +674,48 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
             peb32::get_module_base
         };
         assert_eq!(find("plugin.probe.dll", &mut emu), None);
-        assert_eq!(find("sibling.dll", &mut emu), Some(sibling));
+        assert_eq!(find("service.dll", &mut emu), Some(sibling));
+        assert_ldr_bucket(&emu, SHARED_BUCKET, &[sibling]);
         assert_eq!(
             call(&mut emu, "kernel32.dll", "GetProcAddress", &[base, data]),
             0
+        );
+        assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[sibling]), 1);
+        assert_ldr_bucket(&emu, SHARED_BUCKET, &[]);
+    }
+}
+
+#[test]
+fn guest_dll_load_rolls_back_if_the_hash_table_is_read_only() {
+    for is64 in [false, true] {
+        let (mut emu, _, base) = guest_dll_caller(is64);
+        emu.maps
+            .get_map_by_name_mut("ldr_hash_table")
+            .unwrap()
+            .set_permission(Permission::READ);
+        let err = emu
+            .load_guest_dll("service.dll", guest_dll_image(is64, base, true))
+            .unwrap_err();
+        assert_eq!(err.win32_error(), ERROR_DLL_INIT_FAILED);
+        assert!(emu.maps.allocation_at(base).is_none());
+        assert!(emu.export_indexes.get_by_base(base).is_none());
+        assert!(emu.guest_dll_base("service.dll").is_none());
+
+        emu.maps
+            .get_map_by_name_mut("ldr_hash_table")
+            .unwrap()
+            .set_permission(Permission::READ_WRITE);
+        assert_eq!(
+            emu.load_guest_dll("service.dll", guest_dll_image(is64, base, true))
+                .unwrap(),
+            base
         );
     }
 }
 
 #[test]
 fn guest_dll_attach_failure_runs_detach_and_rolls_back_the_load() {
+    const REJECTED_BUCKET: u64 = 20;
     for is64 in [false, true] {
         let (mut emu, output, base) = guest_dll_caller(is64);
         emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
@@ -670,6 +741,7 @@ fn guest_dll_attach_failure_runs_detach_and_rolls_back_the_load() {
         assert!(emu.maps.allocation_at(base).is_none());
         assert!(emu.export_indexes.get_by_base(base).is_none());
         assert!(emu.guest_dll_base("rejected.dll").is_none());
+        assert_ldr_bucket(&emu, REJECTED_BUCKET, &[]);
         assert_eq!(emu.pc(), GUEST_CALLER);
     }
 }
