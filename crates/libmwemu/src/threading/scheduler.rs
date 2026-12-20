@@ -184,7 +184,10 @@ impl ThreadScheduler {
             emu.advance_pc(sz);
         }
 
-        result_ok
+        // Mirror the single-threaded loop's stop checks so a memory-limit/API
+        // stop ends the multi-threaded run instead of spinning on the next
+        // step. Matches run_single_threaded_x86 / _aarch64.
+        result_ok && emu.check_execution_stop().is_ok()
     }
 
     /// Main thread scheduling step - replaces the complex logic in step()

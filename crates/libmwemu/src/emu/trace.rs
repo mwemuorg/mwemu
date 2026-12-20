@@ -160,7 +160,7 @@ impl Emu {
         let pre_op_regs = self.pre_op_regs();
         let post_op_regs = self.post_op_regs();
         let mut registers = String::new();
-        if index == self.cfg.trace_start || index == 1 {
+        if index == 1 {
             registers = format!(
                 "{} rax: {:x}-> {:x}",
                 registers, pre_op_regs.rax, post_op_regs.rax
