@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 
 use crate::api::abi::unix::UnixApi;
-use crate::api::unix::{MemoryAccess, MemoryError, api_try};
-use crate::api::{HandlerRegistry, api_handlers};
+use crate::api::dispatch::ApiExit;
+use crate::api::unix::ApiResult;
+use crate::api::unix::unix_exports;
+use crate::api::unix::{MemoryAccess, MemoryError};
 use crate::emu::Emu;
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
@@ -201,92 +203,78 @@ fn object_bounds(destination: u64, count: u64, capacity: u64) -> Result<(), Memo
     }
 }
 
-pub(crate) const HANDLERS: HandlerRegistry = api_handlers!(|emu, _symbol| {
-    "memcpy" | "memmove" => memcpy(emu, false),
-    "__memcpy_chk" | "__memmove_chk" => memcpy(emu, true),
-    "memset" => memset(emu, false),
-    "__memset_chk" => memset(emu, true),
-    "bzero" => bzero(emu, false),
-    "memcmp" => memcmp(emu, false),
-    "memchr" => memchr(emu, false),
-    "strlen" => strlen(emu, false),
-    "strnlen" => strnlen(emu, false),
-    "strcasecmp" => strcasecmp(emu, false),
-    "strncasecmp" => strncasecmp(emu, false),
-    "strcmp" => strcmp(emu, false),
-    "strncmp" => strncmp(emu, false),
-    "strcpy" => strcpy(emu, false),
-    "__strcpy_chk" => strcpy(emu, true),
-    "strncpy" => strncpy(emu, false),
-    "__strncpy_chk" => strncpy(emu, true),
-    "strcat" => strcat(emu, false),
-    "__strcat_chk" => strcat(emu, true),
-    "strncat" => strncat(emu, false),
-    "__strncat_chk" => strncat(emu, true),
-    "strlcpy" => strlcpy(emu, false),
-    "__strlcpy_chk" => strlcpy(emu, true),
-    "strlcat" => strlcat(emu, false),
-    "__strlcat_chk" => strlcat(emu, true),
-    "strchr" => strchr(emu, false),
-    "strrchr" => strrchr(emu, false),
-    "strstr" => strstr(emu, false),
-});
-
-pub(crate) fn dispatch(emu: &mut Emu, name: &str) -> bool {
-    let Some(handler) = HANDLERS.find(name) else {
-        return false;
-    };
-    log::info!(
-        "{}** {} Linux API {} {}",
-        emu.colors.light_red,
-        emu.pos,
-        name,
-        emu.colors.nc
-    );
-    handler(emu, name);
-    true
-}
-
-fn memcpy(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
-    if checked {
-        let capacity = api_try!(emu, call.arg(emu, 3));
-        api_try!(emu, object_bounds(destination, count, capacity));
+unix_exports! {
+    Memory, |_symbol| {
+        memcpy => memcpy(false),
+        memmove => memcpy(false),
+        __memcpy_chk => memcpy(true),
+        __memmove_chk => memcpy(true),
+        memset => memset(false),
+        __memset_chk => memset(true),
+        bzero => bzero(false),
+        memcmp => memcmp(false),
+        memchr => memchr(false),
+        strlen => strlen(false),
+        strnlen => strnlen(false),
+        strcasecmp => strcasecmp(false),
+        strncasecmp => strncasecmp(false),
+        strcmp => strcmp(false),
+        strncmp => strncmp(false),
+        strcpy => strcpy(false),
+        __strcpy_chk => strcpy(true),
+        strncpy => strncpy(false),
+        __strncpy_chk => strncpy(true),
+        strcat => strcat(false),
+        __strcat_chk => strcat(true),
+        strncat => strncat(false),
+        __strncat_chk => strncat(true),
+        strlcpy => strlcpy(false),
+        __strlcpy_chk => strlcpy(true),
+        strlcat => strlcat(false),
+        __strlcat_chk => strlcat(true),
+        strchr => strchr(false),
+        strrchr => strrchr(false),
+        strstr => strstr(false),
     }
-    api_try!(emu, copy(emu, destination, source, count));
-    call.set_return(emu, destination);
 }
 
-fn memset(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let value = api_try!(emu, call.arg_u8(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn memcpy(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     if checked {
-        let capacity = api_try!(emu, call.arg(emu, 3));
-        api_try!(emu, object_bounds(destination, count, capacity));
+        let capacity = call.arg(emu, 3)?;
+        object_bounds(destination, count, capacity)?;
     }
-    api_try!(emu, fill(emu, destination, value, count));
-    call.set_return(emu, destination);
+    copy(emu, destination, source, count)?;
+    Ok(ApiExit::Return(destination))
 }
 
-fn bzero(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let count = api_try!(emu, call.arg(emu, 1));
-    api_try!(emu, fill(emu, destination, 0, count));
+fn memset(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let value = call.arg_u8(emu, 1)?;
+    let count = call.arg(emu, 2)?;
+    if checked {
+        let capacity = call.arg(emu, 3)?;
+        object_bounds(destination, count, capacity)?;
+    }
+    fill(emu, destination, value, count)?;
+    Ok(ApiExit::Return(destination))
 }
 
-fn memcmp(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
-    let difference = api_try!(emu, compare_bytes(emu, left, right, count));
-    call.set_return(emu, difference as u64);
+fn bzero(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let count = call.arg(emu, 1)?;
+    fill(emu, destination, 0, count)?;
+    Ok(ApiExit::Void)
+}
+
+fn memcmp(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
+    let difference = compare_bytes(emu, left, right, count)?;
+    Ok(ApiExit::Return(difference as u64))
 }
 
 pub(crate) fn compare_bytes(
@@ -307,26 +295,23 @@ pub(crate) fn compare_bytes(
     Ok(difference)
 }
 
-fn memchr(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let source = api_try!(emu, call.arg(emu, 0));
-    let value = api_try!(emu, call.arg_u8(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn memchr(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let value = call.arg_u8(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     for index in 0..count {
-        let address = api_try!(emu, offset(source, index, MemoryAccess::Read));
-        if api_try!(emu, byte(emu, address)) == value {
-            call.set_return(emu, address);
-            return;
+        let address = offset(source, index, MemoryAccess::Read)?;
+        if byte(emu, address)? == value {
+            return Ok(ApiExit::Return(address));
         }
     }
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-fn strlen(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let source = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, length(emu, source, u64::MAX));
-    call.set_return(emu, size);
+fn strlen(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let size = length(emu, source, u64::MAX)?;
+    Ok(ApiExit::Return(size))
 }
 
 pub(crate) fn compare_strings(
@@ -351,21 +336,19 @@ pub(crate) fn compare_strings(
     Ok(0)
 }
 
-fn strcmp(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
-    let result = api_try!(emu, compare_strings(emu, left, right, u64::MAX, false));
-    call.set_return(emu, result as u64);
+fn strcmp(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
+    let result = compare_strings(emu, left, right, u64::MAX, false)?;
+    Ok(ApiExit::Return(result as u64))
 }
 
-fn strncmp(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
-    let result = api_try!(emu, compare_strings(emu, left, right, count, false));
-    call.set_return(emu, result as u64);
+fn strncmp(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
+    let result = compare_strings(emu, left, right, count, false)?;
+    Ok(ApiExit::Return(result as u64))
 }
 
 pub(crate) fn terminated_copy(
@@ -385,40 +368,31 @@ pub(crate) fn terminated_copy(
     put_byte(emu, end, 0)
 }
 
-fn strcpy(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let capacity = if checked {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        u64::MAX
-    };
-    let size = api_try!(emu, length(emu, source, capacity));
-    api_try!(
-        emu,
-        object_bounds(destination, size.saturating_add(1), capacity)
-    );
-    api_try!(emu, terminated_copy(emu, destination, source, size));
-    call.set_return(emu, destination);
+fn strcpy(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let capacity = if checked { call.arg(emu, 2)? } else { u64::MAX };
+    let size = length(emu, source, capacity)?;
+    object_bounds(destination, size.saturating_add(1), capacity)?;
+    terminated_copy(emu, destination, source, size)?;
+    Ok(ApiExit::Return(destination))
 }
 
-fn strncpy(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn strncpy(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     if checked {
-        let capacity = api_try!(emu, call.arg(emu, 3));
-        api_try!(emu, object_bounds(destination, count, capacity));
+        let capacity = call.arg(emu, 3)?;
+        object_bounds(destination, count, capacity)?;
     }
-    let size = api_try!(emu, length(emu, source, count));
-    api_try!(emu, range(emu, destination, count, MemoryAccess::Write));
-    api_try!(emu, copy(emu, destination, source, size));
+    let size = length(emu, source, count)?;
+    range(emu, destination, count, MemoryAccess::Write)?;
+    copy(emu, destination, source, size)?;
     if size < count {
-        api_try!(emu, fill(emu, destination + size, 0, count - size));
+        fill(emu, destination + size, 0, count - size)?;
     }
-    call.set_return(emu, destination);
+    Ok(ApiExit::Return(destination))
 }
 
 fn append(
@@ -444,75 +418,57 @@ fn append(
     )
 }
 
-fn strcat(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let capacity = if checked {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        u64::MAX
-    };
-    api_try!(emu, append(emu, destination, source, u64::MAX, capacity));
-    call.set_return(emu, destination);
+fn strcat(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let capacity = if checked { call.arg(emu, 2)? } else { u64::MAX };
+    append(emu, destination, source, u64::MAX, capacity)?;
+    Ok(ApiExit::Return(destination))
 }
 
-fn strncat(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
-    let capacity = if checked {
-        api_try!(emu, call.arg(emu, 3))
-    } else {
-        u64::MAX
-    };
-    api_try!(emu, append(emu, destination, source, count, capacity));
-    call.set_return(emu, destination);
+fn strncat(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
+    let capacity = if checked { call.arg(emu, 3)? } else { u64::MAX };
+    append(emu, destination, source, count, capacity)?;
+    Ok(ApiExit::Return(destination))
 }
 
-fn strlcpy(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn strlcpy(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     if checked {
-        let capacity = api_try!(emu, call.arg(emu, 3));
-        api_try!(emu, object_bounds(destination, count, capacity));
+        let capacity = call.arg(emu, 3)?;
+        object_bounds(destination, count, capacity)?;
     }
-    let size = api_try!(emu, length(emu, source, u64::MAX));
+    let size = length(emu, source, u64::MAX)?;
     if count > 0 {
-        api_try!(
-            emu,
-            terminated_copy(emu, destination, source, size.min(count - 1))
-        );
+        terminated_copy(emu, destination, source, size.min(count - 1))?;
     }
-    call.set_return(emu, size);
+    Ok(ApiExit::Return(size))
 }
 
-fn strlcat(emu: &mut Emu, checked: bool) {
-    let call = UnixApi;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn strlcat(emu: &mut Emu, call: UnixApi, checked: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     if checked {
-        let capacity = api_try!(emu, call.arg(emu, 3));
-        api_try!(emu, object_bounds(destination, count, capacity));
+        let capacity = call.arg(emu, 3)?;
+        object_bounds(destination, count, capacity)?;
     }
-    let existing = api_try!(emu, length(emu, destination, count));
-    let size = api_try!(emu, length(emu, source, u64::MAX));
+    let existing = length(emu, destination, count)?;
+    let size = length(emu, source, u64::MAX)?;
     if existing < count {
-        api_try!(
+        terminated_copy(
             emu,
-            terminated_copy(
-                emu,
-                destination + existing,
-                source,
-                size.min(count - existing - 1)
-            )
-        );
+            destination + existing,
+            source,
+            size.min(count - existing - 1),
+        )?;
     }
-    call.set_return(emu, existing.wrapping_add(size));
+    Ok(ApiExit::Return(existing.wrapping_add(size)))
 }
 
 pub(crate) fn find_character(
@@ -538,20 +494,18 @@ pub(crate) fn find_character(
     }
 }
 
-fn strchr(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let source = api_try!(emu, call.arg(emu, 0));
-    let value = api_try!(emu, call.arg_u8(emu, 1));
-    let result = api_try!(emu, find_character(emu, source, value, false));
-    call.set_return(emu, result);
+fn strchr(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let value = call.arg_u8(emu, 1)?;
+    let result = find_character(emu, source, value, false)?;
+    Ok(ApiExit::Return(result))
 }
 
-fn strrchr(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let source = api_try!(emu, call.arg(emu, 0));
-    let value = api_try!(emu, call.arg_u8(emu, 1));
-    let result = api_try!(emu, find_character(emu, source, value, true));
-    call.set_return(emu, result);
+fn strrchr(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let value = call.arg_u8(emu, 1)?;
+    let result = find_character(emu, source, value, true)?;
+    Ok(ApiExit::Return(result))
 }
 
 pub(crate) fn find_string(emu: &Emu, mut source: u64, needle: u64) -> Result<u64, MemoryError> {
@@ -578,35 +532,31 @@ pub(crate) fn find_string(emu: &Emu, mut source: u64, needle: u64) -> Result<u64
     }
 }
 
-fn strstr(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let source = api_try!(emu, call.arg(emu, 0));
-    let needle = api_try!(emu, call.arg(emu, 1));
-    let result = api_try!(emu, find_string(emu, source, needle));
-    call.set_return(emu, result);
+fn strstr(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let needle = call.arg(emu, 1)?;
+    let result = find_string(emu, source, needle)?;
+    Ok(ApiExit::Return(result))
 }
 
-fn strnlen(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let source = api_try!(emu, call.arg(emu, 0));
-    let count = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, length(emu, source, count));
-    call.set_return(emu, size);
+fn strnlen(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let count = call.arg(emu, 1)?;
+    let size = length(emu, source, count)?;
+    Ok(ApiExit::Return(size))
 }
 
-fn strcasecmp(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
-    let result = api_try!(emu, compare_strings(emu, left, right, u64::MAX, true));
-    call.set_return(emu, result as u64);
+fn strcasecmp(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
+    let result = compare_strings(emu, left, right, u64::MAX, true)?;
+    Ok(ApiExit::Return(result as u64))
 }
 
-fn strncasecmp(emu: &mut Emu, _checked: bool) {
-    let call = UnixApi;
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
-    let result = api_try!(emu, compare_strings(emu, left, right, count, true));
-    call.set_return(emu, result as u64);
+fn strncasecmp(emu: &mut Emu, call: UnixApi, _checked: bool) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
+    let result = compare_strings(emu, left, right, count, true)?;
+    Ok(ApiExit::Return(result as u64))
 }

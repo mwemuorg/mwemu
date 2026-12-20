@@ -1,9 +1,9 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 
-pub fn GetActiveProcessorGroupCount(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "processor group count: 1");
-    call.set_return(emu, 1);
+pub(crate) fn GetActiveProcessorGroupCount(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu, "processor group count: 1");
+    Ok(ApiExit::Return(1))
 }
-pub use GetActiveProcessorGroupCount as GetMaximumProcessorGroupCount;
+pub(crate) use GetActiveProcessorGroupCount as GetMaximumProcessorGroupCount;

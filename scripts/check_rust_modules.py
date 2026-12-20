@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from windows_modules import check_exports
+from api_modules import check_api_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -175,7 +175,7 @@ def inspect(root, target=None):
         "orphans": names(sources - modules),
         "test_only": names(p for p in linked & auxiliary if not auxiliary_source(p.relative_to(root))),
         "not_compiled": names(linked - production - auxiliary),
-        "module_style": check_exports(root),
+        "module_style": check_api_modules(root),
     }
 
 

@@ -1,11 +1,11 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::common::strings;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
 
@@ -31,12 +31,11 @@ fn parse_address(family: u32, text: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn to_text(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let family = api_try!(emu, call.arg_u32(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
-    let capacity = api_try!(emu, call.arg(emu, 3));
+pub(crate) fn to_text(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let family = call.arg_u32(emu, 0)?;
+    let address = call.arg(emu, 1)?;
+    let output = call.arg(emu, 2)?;
+    let capacity = call.arg(emu, 3)?;
     let result = (|| {
         let text = format_address(emu, family, address)?;
         if output == 0 {
@@ -52,23 +51,21 @@ fn to_text(emu: &mut Emu, api: &str, wide: bool) {
         }
         Ok(output)
     })();
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} family={family} address={address:#x} output={output:#x} capacity={capacity} => {result:?}"
+        "family={family} address={address:#x} output={output:#x} capacity={capacity} => {result:?}"
     );
     let value = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(value))
 }
 
-fn from_text(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let family = api_try!(emu, call.arg_u32(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn from_text(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let family = call.arg_u32(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let output = call.arg(emu, 2)?;
     let result = (|| {
         if !matches!(family, AF_INET | AF_INET6) {
             return Err(WSAEAFNOSUPPORT);
@@ -89,32 +86,15 @@ fn from_text(emu: &mut Emu, api: &str, wide: bool) {
         }
         Ok(1)
     })();
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} family={family} source={source:#x} output={output:#x} => {result:?}"
+        "family={family} source={source:#x} output={output:#x} => {result:?}"
     );
     let value = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         SOCKET_ERROR
     });
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
-}
-
-pub fn inet_ntop(emu: &mut Emu) {
-    to_text(emu, "inet_ntop", false);
-}
-
-pub fn InetNtopW(emu: &mut Emu) {
-    to_text(emu, "InetNtopW", true);
-}
-
-pub fn inet_pton(emu: &mut Emu) {
-    from_text(emu, "inet_pton", false);
-}
-
-pub fn InetPtonW(emu: &mut Emu) {
-    from_text(emu, "InetPtonW", true);
+    Ok(ApiExit::Return(value))
 }
 
 // inet_addr accepts the historical one- through four-part IPv4 spelling.
@@ -154,23 +134,21 @@ fn legacy_ipv4(text: &str) -> Option<Ipv4Addr> {
     None
 }
 
-pub fn inet_addr(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn inet_addr(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let source = call.arg(emu, 0)?;
     let text = strings::read_text_checked(emu, source, false);
     let value = text
         .as_deref()
         .and_then(legacy_ipv4)
         .map_or(u32::MAX, |address| u32::from_le_bytes(address.octets()));
-    log_red!(emu, "ws2_32!inet_addr address={text:?} result={value:#x}");
-    call.set_return(emu, value.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "address={text:?} result={value:#x}");
+    Ok(ApiExit::Return(value.into()))
 }
 
-pub fn inet_ntoa(emu: &mut Emu) {
+pub(crate) fn inet_ntoa(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const INET_ADDRSTRLEN: u64 = 16;
-    let call = WinApi(Stdcall);
-    let address = Ipv4Addr::from(api_try!(emu, call.arg_u32(emu, 0)).to_le_bytes());
+
+    let address = Ipv4Addr::from(call.arg_u32(emu, 0)?.to_le_bytes());
     let key = format!("winsock_inet_ntoa_{}", emu.current_thread().id);
     let result = (|| {
         let buffer = if let Some(map) = emu.maps.get_map_by_name(&key) {
@@ -186,7 +164,6 @@ pub fn inet_ntoa(emu: &mut Emu) {
             .write_bytes(buffer, format!("{address}\0").as_bytes())
             .then_some(buffer)
     })();
-    log_red!(emu, "ws2_32!inet_ntoa address={address} result={result:?}");
-    call.set_return(emu, result.unwrap_or(0));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "address={address} result={result:?}");
+    Ok(ApiExit::Return(result.unwrap_or(0)))
 }

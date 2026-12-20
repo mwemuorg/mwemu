@@ -1,32 +1,22 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::{pointer_size, read_pointer};
 use crate::winapi::common::trace::input_string;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 
-pub fn PathFindSuffixArrayA(emu: &mut Emu) {
-    invoke(emu, false, "PathFindSuffixArrayA");
-}
-
-pub fn PathFindSuffixArrayW(emu: &mut Emu) {
-    invoke(emu, true, "PathFindSuffixArrayW");
-}
-
-fn invoke(emu: &mut Emu, wide: bool, api: &str) {
-    let call = WinApi(Stdcall);
-    let path = api_try!(emu, call.arg(emu, 0));
-    let array = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg_i32(emu, 2));
+pub(crate) fn invoke(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let path = call.arg(emu, 0)?;
+    let array = call.arg(emu, 1)?;
+    let count = call.arg_i32(emu, 2)?;
     let codec = Encoding::from_wide(wide);
     let found = find_suffix(emu, codec, path, array, count);
-    log_red!(
+    log_api!(
         emu,
-        "shlwapi!{api} path={path} count={count} result={found:?}",
+        "path={path} count={count} result={found:?}",
         path = input_string(emu, path, codec)
     );
-    call.set_return(emu, found.unwrap_or(0));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(found.unwrap_or(0)))
 }
 
 fn find_suffix(emu: &Emu, codec: Encoding, path: u64, array: u64, count: i32) -> Option<u64> {

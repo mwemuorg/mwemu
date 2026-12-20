@@ -491,58 +491,131 @@ pub const fn handlers() -> HandlerRegistry {
 
         // --- memory ---------------------------------------------------------------
         "memcpy" | "memmove" | "RtlCopyBytes" | "RtlMoveBytes" => memcpy,
-        "memcpy_s"|"memmove_s"=>secure_copy,
-        "memset" | "RtlFillBytes" | "RtlFillMemoryUlong" | "RtlFillMemoryUlonglong" => memset,
+        "memcpy_s" => secure_copy(true),
+        "memmove_s" => secure_copy(false),
+        "memset" => memset(Fill::Byte),
+        "RtlFillBytes" => memset(Fill::RtlByte),
+        "RtlFillMemoryUlong" => memset(Fill::Dword),
+        "RtlFillMemoryUlonglong" => memset(Fill::Qword),
         "memcmp" | "RtlCompareBytes" => memcmp,
         "memchr" => memchr,
 
         // --- narrow strings ---------------------------------------------------------
-        "strlen" => strlen,
-        "strnlen" | "strnlen_s" => strnlen,
-        "strcmp" | "strncmp" | "_stricmp" | "_strnicmp" | "_strcmpi" | "stricmp" | "strnicmp" => strcmp,
-        "strcpy" | "strcpy_s" => strcpy,
-        "strncpy" | "strncpy_s" => strncpy,
-        "strcat" | "strcat_s" | "strncat" | "strncat_s" => strcat,
-        "strchr" | "strrchr" => strchr,
-        "strstr" | "wcsstr" => find_substring,
-        "_strlwr" | "_strupr" | "strlwr" | "strupr" => _strlwr,
-        "toupper" | "tolower" | "_toupper" | "_tolower" => toupper,
-        "isdigit" | "isspace" | "isalpha" | "isalnum" | "isupper" | "islower" | "isxdigit"
-        | "isprint" => isdigit,
-        "atoi" | "atol" | "_atoi64" | "strtol" | "strtoul" | "_strtoui64" | "_strtoi64"
-        | "strtoll" | "strtoull" => integer_from_string,
-        "_itoa" | "_ltoa" | "_ultoa" | "_i64toa" | "_ui64toa" | "_itoa_s" | "_ultoa_s" => _itoa,
+        "strlen" => string_length(false, Length::Unlimited),
+        "strnlen" => string_length(false, Length::Bounded),
+        "strnlen_s" => string_length(false, Length::Checked),
+        "strcmp" => compare_string_units(false, Comparison::Exact),
+        "strncmp" => compare_string_units(false, Comparison::Bounded),
+        "_stricmp" | "_strcmpi" | "stricmp" => compare_string_units(false, Comparison::Folded),
+        "_strnicmp" | "strnicmp" => compare_string_units(false, Comparison::BoundedFolded),
+        "strcpy" => string_copy(false, CopyKind::Copy, false),
+        "strcpy_s" => string_copy(false, CopyKind::Copy, true),
+        "strncpy" => string_copy(false, CopyKind::CopyBounded, false),
+        "strncpy_s" => string_copy(false, CopyKind::CopyBounded, true),
+        "strcat" => string_copy(false, CopyKind::Append, false),
+        "strcat_s" => string_copy(false, CopyKind::Append, true),
+        "strncat" => string_copy(false, CopyKind::AppendBounded, false),
+        "strncat_s" => string_copy(false, CopyKind::AppendBounded, true),
+        "strchr" => find_string_unit(false, false),
+        "strrchr" => find_string_unit(false, true),
+        "strstr" => find_substring(false),
+        "wcsstr" => find_substring(true),
+        "_strlwr" => _strlwr(true),
+        "_strupr" => _strlwr(false),
+        "strlwr" => _strlwr(true),
+        "strupr" => _strlwr(false),
+        "toupper" => toupper(true),
+        "tolower" => toupper(false),
+        "_toupper" => toupper(true),
+        "_tolower" => toupper(false),
+        "isdigit" => isdigit(CharacterClass::Digit),
+        "isspace" => isdigit(CharacterClass::Space),
+        "isalpha" => isdigit(CharacterClass::Alpha),
+        "isalnum" => isdigit(CharacterClass::Alphanumeric),
+        "isupper" => isdigit(CharacterClass::Upper),
+        "islower" => isdigit(CharacterClass::Lower),
+        "isxdigit" => isdigit(CharacterClass::Hex),
+        "isprint" => isdigit(CharacterClass::Printable),
+        "atoi" | "atol" => integer_from_string(false, IntegerKind::Decimal),
+        "_atoi64" => integer_from_string(false, IntegerKind::Decimal64),
+        "strtol" => integer_from_string(false, IntegerKind::Signed),
+        "strtoul" => integer_from_string(false, IntegerKind::Unsigned),
+        "_strtoui64" => integer_from_string(false, IntegerKind::Unsigned64),
+        "_strtoi64" | "strtoll" => integer_from_string(false, IntegerKind::Signed64),
+        "strtoull" => integer_from_string(false, IntegerKind::Unsigned64),
+        "_itoa" | "_ltoa" => _itoa(false, false),
+        "_ultoa" => _itoa(false, true),
+        "_i64toa" => _itoa(false, false),
+        "_ui64toa" => _itoa(false, true),
+        "_itoa_s" => _itoa(true, false),
+        "_ultoa_s" => _itoa(true, true),
 
         // --- wide strings ---------------------------------------------------------------
-        "wcslen" => wcslen,
-        "wcsnlen" | "wcsnlen_s" => wcsnlen,
-        "wcscmp" | "wcsncmp" | "_wcsicmp" | "_wcsnicmp" | "wcsicmp" | "wcsnicmp" => wcscmp,
-        "wcscpy" | "wcscpy_s" => wcscpy,
-        "wcsncpy" | "wcsncpy_s" => wcsncpy,
-        "wcscat" | "wcscat_s" | "wcsncat" | "wcsncat_s" => wcscat,
-        "wcschr" | "wcsrchr" => wcschr,
-        "_wcslwr" | "_wcsupr" | "wcslwr" | "wcsupr" => _wcslwr,
-        "towupper" | "towlower" => towupper,
-        "iswdigit" | "iswspace" | "iswalpha" | "iswalnum" | "iswxdigit" => iswdigit,
-        "_wtoi" | "_wtol" | "_wtoi64" | "wcstol" | "wcstoul" | "_wcstoui64" | "_wcstoi64"
-        | "wcstoll" | "wcstoull" => integer_from_string,
-        "mbstowcs" | "wcstombs" => mbstowcs,
-        "wcsspn" | "wcscspn" => wcsspn,
+        "wcslen" => string_length(true, Length::Unlimited),
+        "wcsnlen" => string_length(true, Length::Bounded),
+        "wcsnlen_s" => string_length(true, Length::Checked),
+        "wcscmp" => compare_string_units(true, Comparison::Exact),
+        "wcsncmp" => compare_string_units(true, Comparison::Bounded),
+        "_wcsicmp" | "wcsicmp" => compare_string_units(true, Comparison::Folded),
+        "_wcsnicmp" | "wcsnicmp" => compare_string_units(true, Comparison::BoundedFolded),
+        "wcscpy" => string_copy(true, CopyKind::Copy, false),
+        "wcscpy_s" => string_copy(true, CopyKind::Copy, true),
+        "wcsncpy" => string_copy(true, CopyKind::CopyBounded, false),
+        "wcsncpy_s" => string_copy(true, CopyKind::CopyBounded, true),
+        "wcscat" => string_copy(true, CopyKind::Append, false),
+        "wcscat_s" => string_copy(true, CopyKind::Append, true),
+        "wcsncat" => string_copy(true, CopyKind::AppendBounded, false),
+        "wcsncat_s" => string_copy(true, CopyKind::AppendBounded, true),
+        "wcschr" => find_string_unit(true, false),
+        "wcsrchr" => find_string_unit(true, true),
+        "_wcslwr" => _wcslwr(true),
+        "_wcsupr" => _wcslwr(false),
+        "wcslwr" => _wcslwr(true),
+        "wcsupr" => _wcslwr(false),
+        "towupper" => towupper(true),
+        "towlower" => towupper(false),
+        "iswdigit" => iswdigit(WideClass::Digit),
+        "iswspace" => iswdigit(WideClass::Space),
+        "iswalpha" => iswdigit(WideClass::Alpha),
+        "iswalnum" => iswdigit(WideClass::Alphanumeric),
+        "iswxdigit" => iswdigit(WideClass::Hex),
+        "_wtoi" | "_wtol" => integer_from_string(true, IntegerKind::Decimal),
+        "_wtoi64" => integer_from_string(true, IntegerKind::Decimal64),
+        "wcstol" => integer_from_string(true, IntegerKind::Signed),
+        "wcstoul" => integer_from_string(true, IntegerKind::Unsigned),
+        "_wcstoui64" => integer_from_string(true, IntegerKind::Unsigned64),
+        "_wcstoi64" | "wcstoll" => integer_from_string(true, IntegerKind::Signed64),
+        "wcstoull" => integer_from_string(true, IntegerKind::Unsigned64),
+        "mbstowcs" => mbstowcs(true),
+        "wcstombs" => mbstowcs(false),
+        "wcsspn" => wcsspn(true),
+        "wcscspn" => wcsspn(false),
 
         // --- scanf family ------------------------------------------------------------------
         "swscanf" | "swscanf_s" | "sscanf" | "sscanf_s" | "_snscanf" | "_snwscanf" => scanf_stub,
 
         // --- printf family -----------------------------------------------------------------
-        "sprintf" | "_snprintf" | "sprintf_s" | "_snprintf_s" => sprintf,
-        "vsprintf" | "_vsnprintf" | "vsprintf_s" | "_vsnprintf_s" => vsprintf,
-        "swprintf" | "_snwprintf" | "swprintf_s" | "_snwprintf_s" => swprintf,
-        "vswprintf" | "_vsnwprintf" | "vswprintf_s" | "_vsnwprintf_s" => vswprintf,
+        "sprintf" => sprintf(PrintSize::Unlimited),
+        "_snprintf" | "sprintf_s" => sprintf(PrintSize::Capacity),
+        "_snprintf_s" => sprintf(PrintSize::CapacityAndCount),
+        "vsprintf" => vsprintf(PrintSize::Unlimited),
+        "_vsnprintf" | "vsprintf_s" => vsprintf(PrintSize::Capacity),
+        "_vsnprintf_s" => vsprintf(PrintSize::CapacityAndCount),
+        "swprintf" => swprintf(PrintSize::Unlimited),
+        "_snwprintf" | "swprintf_s" => swprintf(PrintSize::Capacity),
+        "_snwprintf_s" => swprintf(PrintSize::CapacityAndCount),
+        "vswprintf" => vswprintf(PrintSize::Unlimited),
+        "_vsnwprintf" | "vswprintf_s" => vswprintf(PrintSize::Capacity),
+        "_vsnwprintf_s" => vswprintf(PrintSize::CapacityAndCount),
         // ntstrsafe out-of-line forms: (Dest, DestSize, Format, ...)
-        "RtlStringCbPrintfA"
-        | "RtlStringCchPrintfA"
-        | "RtlStringCbPrintfW"
-        | "RtlStringCchPrintfW" => RtlStringCbPrintfA,
-        "RtlStringCbCopyA" | "RtlStringCchCopyA" | "RtlStringCbCopyW" | "RtlStringCchCopyW" => RtlStringCbCopyA,
+        "RtlStringCbPrintfA" => RtlStringCbPrintfA(false, true),
+        "RtlStringCchPrintfA" => RtlStringCbPrintfA(false, false),
+        "RtlStringCbPrintfW" => RtlStringCbPrintfA(true, true),
+        "RtlStringCchPrintfW" => RtlStringCbPrintfA(true, false),
+        "RtlStringCbCopyA" => RtlStringCbCopyA(false, true),
+        "RtlStringCchCopyA" => RtlStringCbCopyA(false, false),
+        "RtlStringCbCopyW" => RtlStringCbCopyA(true, true),
+        "RtlStringCchCopyW" => RtlStringCbCopyA(true, false),
 
         // --- runtime support ------------------------------------------------------------------
         // SEH personality: only reached through exception dispatch, which
@@ -641,7 +714,7 @@ fn memcpy(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, dst);
 }
 
-fn secure_copy(emu: &mut Emu, symbol: &str) {
+fn secure_copy(emu: &mut Emu, _symbol: &str, clear_on_error: bool) {
     let call = WinApi(Stdcall);
     let dst = api_try!(emu, call.arg(emu, 0));
     let capacity = api_try!(emu, call.arg(emu, 1));
@@ -663,7 +736,7 @@ fn secure_copy(emu: &mut Emu, symbol: &str) {
         checked_copy(emu, dst, src, len);
         0
     };
-    if error != 0 && symbol == "memcpy_s" && dst != 0 && capacity != 0 {
+    if error != 0 && clear_on_error && dst != 0 && capacity != 0 {
         if !emu.maps.validate_write_range(dst, capacity) {
             emu.exception(ExceptionType::BadAddressDereferencing);
             return;
@@ -673,16 +746,24 @@ fn secure_copy(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, error as u64);
 }
 
-fn memset(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    Byte,
+    RtlByte,
+    Dword,
+    Qword,
+}
+
+fn memset(emu: &mut Emu, _symbol: &str, kind: Fill) {
     let call = WinApi(Stdcall);
     let dst = api_try!(emu, call.arg(emu, 0));
-    match symbol {
-        "memset" => {
+    match kind {
+        Fill::Byte => {
             let byte = api_try!(emu, call.arg_u8(emu, 1));
             let len = api_try!(emu, call.arg(emu, 2));
             checked_fill(emu, dst, byte, len);
         }
-        "RtlFillBytes" => {
+        Fill::RtlByte => {
             let len = api_try!(emu, call.arg(emu, 1));
             let byte = api_try!(emu, call.arg_u8(emu, 2));
             checked_fill(emu, dst, byte, len);
@@ -690,7 +771,7 @@ fn memset(emu: &mut Emu, symbol: &str) {
         _ => {
             let len = api_try!(emu, call.arg(emu, 1));
             let pat = api_try!(emu, call.arg(emu, 2));
-            let unit = if symbol.ends_with("Ulong") { 4 } else { 8 };
+            let unit = if kind == Fill::Dword { 4 } else { 8 };
             let rip = emu.pc();
             emu.kernel_guard_range(rip, dst, len, true);
             let len = mapped_extent(emu, dst, len);
@@ -790,15 +871,22 @@ fn write_units(emu: &mut Emu, base: u64, units: &[u16], wide: bool) {
     checked_copy_bytes(emu, base, &bytes);
 }
 
-fn string_length(emu: &mut Emu, symbol: &str, wide: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Length {
+    Unlimited,
+    Bounded,
+    Checked,
+}
+
+fn string_length(emu: &mut Emu, _symbol: &str, wide: bool, length_kind: Length) {
     let call = WinApi(Stdcall);
     let address = api_try!(emu, call.arg(emu, 0));
-    let limit = if symbol.contains("nlen") {
+    let limit = if length_kind != Length::Unlimited {
         api_try!(emu, call.arg(emu, 1))
     } else {
         u64::MAX
     };
-    if address == 0 && symbol.ends_with("_s") {
+    if address == 0 && length_kind == Length::Checked {
         call.set_return(emu, 0);
         return;
     }
@@ -815,17 +903,25 @@ fn string_length(emu: &mut Emu, symbol: &str, wide: bool) {
     call.set_return(emu, length);
 }
 
-fn compare_string_units(emu: &mut Emu, symbol: &str, wide: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    Exact,
+    Folded,
+    Bounded,
+    BoundedFolded,
+}
+
+fn compare_string_units(emu: &mut Emu, _symbol: &str, wide: bool, comparison: Comparison) {
     let call = WinApi(Stdcall);
     let left = api_try!(emu, call.arg(emu, 0));
     let right = api_try!(emu, call.arg(emu, 1));
-    let limited = symbol.contains("ncmp") || symbol.contains("nicmp");
+    let limited = matches!(comparison, Comparison::Bounded | Comparison::BoundedFolded);
     let limit = if limited {
         api_try!(emu, call.arg(emu, 2))
     } else {
         u64::MAX
     };
-    let insensitive = symbol.contains("icmp") || symbol.contains("cmpi");
+    let insensitive = matches!(comparison, Comparison::Folded | Comparison::BoundedFolded);
     for index in 0..limit {
         let Some(mut a) = read_unit(emu, left, index, wide) else {
             return;
@@ -849,10 +945,19 @@ fn compare_string_units(emu: &mut Emu, symbol: &str, wide: bool) {
     call.set_return(emu, 0);
 }
 
-fn string_copy(emu: &mut Emu, symbol: &str, wide: bool, append: bool, limited: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyKind {
+    Copy,
+    CopyBounded,
+    Append,
+    AppendBounded,
+}
+
+fn string_copy(emu: &mut Emu, _symbol: &str, wide: bool, kind: CopyKind, secure: bool) {
     let call = WinApi(Stdcall);
     let destination = api_try!(emu, call.arg(emu, 0));
-    let secure = symbol.ends_with("_s");
+    let append = matches!(kind, CopyKind::Append | CopyKind::AppendBounded);
+    let limited = matches!(kind, CopyKind::AppendBounded | CopyKind::CopyBounded);
     let capacity = if secure {
         api_try!(emu, call.arg(emu, 1))
     } else {
@@ -927,7 +1032,7 @@ fn string_copy(emu: &mut Emu, symbol: &str, wide: bool, append: bool, limited: b
     call.set_return(emu, if secure { result as u64 } else { destination });
 }
 
-fn find_string_unit(emu: &mut Emu, symbol: &str, wide: bool) {
+fn find_string_unit(emu: &mut Emu, _symbol: &str, wide: bool, reverse: bool) {
     let call = WinApi(Stdcall);
     let base = api_try!(emu, call.arg(emu, 0));
     let target = if wide {
@@ -935,7 +1040,6 @@ fn find_string_unit(emu: &mut Emu, symbol: &str, wide: bool) {
     } else {
         api_try!(emu, call.arg_u8(emu, 1)) as u16
     };
-    let reverse = symbol.ends_with("rchr");
     let mut found = 0;
     for index in 0..u64::MAX {
         let Some(value) = read_unit(emu, base, index, wide) else {
@@ -957,39 +1061,10 @@ fn find_string_unit(emu: &mut Emu, symbol: &str, wide: bool) {
     call.set_return(emu, found);
 }
 
-fn strlen(emu: &mut Emu, symbol: &str) {
-    string_length(emu, symbol, false);
-}
-
-fn strnlen(emu: &mut Emu, symbol: &str) {
-    string_length(emu, symbol, false);
-}
-
-fn strcmp(emu: &mut Emu, symbol: &str) {
-    compare_string_units(emu, symbol, false);
-}
-
-fn strcpy(emu: &mut Emu, symbol: &str) {
-    string_copy(emu, symbol, false, false, false);
-}
-
-fn strncpy(emu: &mut Emu, symbol: &str) {
-    string_copy(emu, symbol, false, false, true);
-}
-
-fn strcat(emu: &mut Emu, symbol: &str) {
-    string_copy(emu, symbol, false, true, symbol.contains("ncat"));
-}
-
-fn strchr(emu: &mut Emu, symbol: &str) {
-    find_string_unit(emu, symbol, false);
-}
-
-fn find_substring(emu: &mut Emu, symbol: &str) {
+fn find_substring(emu: &mut Emu, _symbol: &str, wide: bool) {
     let call = WinApi(Stdcall);
     let source = api_try!(emu, call.arg(emu, 0));
     let pattern = api_try!(emu, call.arg(emu, 1));
-    let wide = symbol == "wcsstr";
     let Some(needle) = string_units(emu, pattern, u64::MAX, wide) else {
         return;
     };
@@ -1009,11 +1084,11 @@ fn find_substring(emu: &mut Emu, symbol: &str) {
     }
 }
 
-fn _strlwr(emu: &mut Emu, symbol: &str) {
+fn _strlwr(emu: &mut Emu, _symbol: &str, lower: bool) {
     let call = WinApi(Stdcall);
     let p = api_try!(emu, call.arg(emu, 0));
     let s = emu.maps.read_string(p);
-    let t = if symbol.contains("lwr") {
+    let t = if lower {
         s.to_lowercase()
     } else {
         s.to_uppercase()
@@ -1022,10 +1097,10 @@ fn _strlwr(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, p);
 }
 
-fn toupper(emu: &mut Emu, symbol: &str) {
+fn toupper(emu: &mut Emu, _symbol: &str, upper: bool) {
     let call = WinApi(Stdcall);
     let c = api_try!(emu, call.arg_u8(emu, 0)) as char;
-    let r = if symbol.contains("upper") {
+    let r = if upper {
         c.to_ascii_uppercase()
     } else {
         c.to_ascii_lowercase()
@@ -1033,30 +1108,48 @@ fn toupper(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, r as u64);
 }
 
-fn isdigit(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharacterClass {
+    Digit,
+    Space,
+    Alpha,
+    Alphanumeric,
+    Upper,
+    Lower,
+    Hex,
+    Printable,
+}
+
+fn isdigit(emu: &mut Emu, _symbol: &str, kind: CharacterClass) {
     let call = WinApi(Stdcall);
     let c = api_try!(emu, call.arg_u8(emu, 0)) as char;
-    let r = match symbol {
-        "isdigit" => c.is_ascii_digit(),
-        "isspace" => c.is_ascii_whitespace(),
-        "isalpha" => c.is_ascii_alphabetic(),
-        "isalnum" => c.is_ascii_alphanumeric(),
-        "isupper" => c.is_ascii_uppercase(),
-        "islower" => c.is_ascii_lowercase(),
-        "isxdigit" => c.is_ascii_hexdigit(),
-        _ => c.is_ascii_graphic() || c == ' ',
+    let r = match kind {
+        CharacterClass::Digit => c.is_ascii_digit(),
+        CharacterClass::Space => c.is_ascii_whitespace(),
+        CharacterClass::Alpha => c.is_ascii_alphabetic(),
+        CharacterClass::Alphanumeric => c.is_ascii_alphanumeric(),
+        CharacterClass::Upper => c.is_ascii_uppercase(),
+        CharacterClass::Lower => c.is_ascii_lowercase(),
+        CharacterClass::Hex => c.is_ascii_hexdigit(),
+        CharacterClass::Printable => c.is_ascii_graphic() || c == ' ',
     };
     call.set_return(emu, r as u64);
 }
 
-fn integer_from_string(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntegerKind {
+    Decimal,
+    Decimal64,
+    Signed,
+    Signed64,
+    Unsigned,
+    Unsigned64,
+}
+
+fn integer_from_string(emu: &mut Emu, _symbol: &str, wide: bool, kind: IntegerKind) {
     let call = WinApi(Stdcall);
     let source = api_try!(emu, call.arg(emu, 0));
-    let wide = symbol.starts_with("_wt") || symbol.contains("wcs");
-    let simple = matches!(
-        symbol,
-        "atoi" | "atol" | "_atoi64" | "_wtoi" | "_wtol" | "_wtoi64"
-    );
+    let simple = matches!(kind, IntegerKind::Decimal | IntegerKind::Decimal64);
     let (end_ptr, base) = if simple {
         (0, 10)
     } else {
@@ -1070,8 +1163,11 @@ fn integer_from_string(emu: &mut Emu, symbol: &str) {
         return;
     }
 
-    let unsigned = symbol.contains("tou");
-    let limit = if symbol.ends_with("64") || symbol.ends_with("ll") {
+    let unsigned = matches!(kind, IntegerKind::Unsigned | IntegerKind::Unsigned64);
+    let limit = if matches!(
+        kind,
+        IntegerKind::Decimal64 | IntegerKind::Signed64 | IntegerKind::Unsigned64
+    ) {
         u64::MAX
     } else {
         u32::MAX as u64
@@ -1098,10 +1194,10 @@ fn integer_from_string(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, number.bits & limit);
 }
 
-fn _itoa(emu: &mut Emu, symbol: &str) {
+fn _itoa(emu: &mut Emu, _symbol: &str, secure: bool, unsigned: bool) {
     let call = WinApi(Stdcall);
     let v = api_try!(emu, call.arg(emu, 0));
-    let (buf, radix) = if symbol.ends_with("_s") {
+    let (buf, radix) = if secure {
         (
             api_try!(emu, call.arg(emu, 1)),
             api_try!(emu, call.arg_u32(emu, 3)),
@@ -1117,7 +1213,7 @@ fn _itoa(emu: &mut Emu, symbol: &str) {
         8 => format!("{:o}", v),
         2 => format!("{:b}", v),
         _ => {
-            if symbol.contains("u") {
+            if unsigned {
                 v.to_string()
             } else {
                 (v as i64).to_string()
@@ -1125,42 +1221,14 @@ fn _itoa(emu: &mut Emu, symbol: &str) {
         }
     };
     emu.maps.write_string(buf, &s);
-    call.set_return(emu, if symbol.ends_with("_s") { 0 } else { buf });
+    call.set_return(emu, if secure { 0 } else { buf });
 }
 
-fn wcslen(emu: &mut Emu, symbol: &str) {
-    string_length(emu, symbol, true);
-}
-
-fn wcsnlen(emu: &mut Emu, symbol: &str) {
-    string_length(emu, symbol, true);
-}
-
-fn wcscmp(emu: &mut Emu, symbol: &str) {
-    compare_string_units(emu, symbol, true);
-}
-
-fn wcscpy(emu: &mut Emu, symbol: &str) {
-    string_copy(emu, symbol, true, false, false);
-}
-
-fn wcsncpy(emu: &mut Emu, symbol: &str) {
-    string_copy(emu, symbol, true, false, true);
-}
-
-fn wcscat(emu: &mut Emu, symbol: &str) {
-    string_copy(emu, symbol, true, true, symbol.contains("ncat"));
-}
-
-fn wcschr(emu: &mut Emu, symbol: &str) {
-    find_string_unit(emu, symbol, true);
-}
-
-fn _wcslwr(emu: &mut Emu, symbol: &str) {
+fn _wcslwr(emu: &mut Emu, _symbol: &str, lower: bool) {
     let call = WinApi(Stdcall);
     let p = api_try!(emu, call.arg(emu, 0));
     let s = emu.maps.read_wide_string(p);
-    let t = if symbol.contains("lwr") {
+    let t = if lower {
         s.to_lowercase()
     } else {
         s.to_uppercase()
@@ -1169,10 +1237,10 @@ fn _wcslwr(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, p);
 }
 
-fn towupper(emu: &mut Emu, symbol: &str) {
+fn towupper(emu: &mut Emu, _symbol: &str, upper: bool) {
     let call = WinApi(Stdcall);
     let c = char::from_u32(api_try!(emu, call.arg_u16(emu, 0)) as u32).unwrap_or('\0');
-    let r = if symbol == "towupper" {
+    let r = if upper {
         c.to_uppercase().next()
     } else {
         c.to_lowercase().next()
@@ -1180,25 +1248,34 @@ fn towupper(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, r.unwrap_or(c) as u64);
 }
 
-fn iswdigit(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WideClass {
+    Digit,
+    Space,
+    Alpha,
+    Alphanumeric,
+    Hex,
+}
+
+fn iswdigit(emu: &mut Emu, _symbol: &str, kind: WideClass) {
     let call = WinApi(Stdcall);
     let c = char::from_u32(api_try!(emu, call.arg_u16(emu, 0)) as u32).unwrap_or('\0');
-    let r = match symbol {
-        "iswdigit" => c.is_ascii_digit(),
-        "iswspace" => c.is_whitespace(),
-        "iswalpha" => c.is_alphabetic(),
-        "iswalnum" => c.is_alphanumeric(),
-        _ => c.is_ascii_hexdigit(),
+    let r = match kind {
+        WideClass::Digit => c.is_ascii_digit(),
+        WideClass::Space => c.is_whitespace(),
+        WideClass::Alpha => c.is_alphabetic(),
+        WideClass::Alphanumeric => c.is_alphanumeric(),
+        WideClass::Hex => c.is_ascii_hexdigit(),
     };
     call.set_return(emu, r as u64);
 }
 
-fn mbstowcs(emu: &mut Emu, symbol: &str) {
+fn mbstowcs(emu: &mut Emu, _symbol: &str, to_wide: bool) {
     let call = WinApi(Stdcall);
     let dst = api_try!(emu, call.arg(emu, 0));
     let src = api_try!(emu, call.arg(emu, 1));
     let n = api_try!(emu, call.arg(emu, 2)) as usize;
-    if symbol == "mbstowcs" {
+    if to_wide {
         let s: String = emu.maps.read_string(src).chars().take(n).collect();
         if dst != 0 {
             emu.maps.write_wide_string(dst, &s);
@@ -1213,11 +1290,11 @@ fn mbstowcs(emu: &mut Emu, symbol: &str) {
     }
 }
 
-fn wcsspn(emu: &mut Emu, symbol: &str) {
+fn wcsspn(emu: &mut Emu, _symbol: &str, include_set: bool) {
     let call = WinApi(Stdcall);
     let s = emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 0)));
     let accept = emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 1)));
-    let n = if symbol == "wcsspn" {
+    let n = if include_set {
         s.chars().take_while(|c| accept.contains(*c)).count()
     } else {
         s.chars().take_while(|c| !accept.contains(*c)).count()
@@ -1230,14 +1307,20 @@ fn scanf_stub(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn sprintf(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintSize {
+    Unlimited,
+    Capacity,
+    CapacityAndCount,
+}
+
+fn sprintf(emu: &mut Emu, _symbol: &str, size: PrintSize) {
     let call = WinApi(Stdcall);
     let buf = api_try!(emu, call.arg(emu, 0));
-    let (count, fmt_idx) = match symbol {
-        "sprintf" => (u64::MAX, 1),
-        "_snprintf" => (api_try!(emu, call.arg(emu, 1)), 2),
-        "sprintf_s" => (api_try!(emu, call.arg(emu, 1)), 2),
-        _ => (
+    let (count, fmt_idx) = match size {
+        PrintSize::Unlimited => (u64::MAX, 1),
+        PrintSize::Capacity => (api_try!(emu, call.arg(emu, 1)), 2),
+        PrintSize::CapacityAndCount => (
             api_try!(emu, call.arg(emu, 2)).min(api_try!(emu, call.arg(emu, 1))),
             3,
         ),
@@ -1251,13 +1334,13 @@ fn sprintf(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, r);
 }
 
-fn vsprintf(emu: &mut Emu, symbol: &str) {
+fn vsprintf(emu: &mut Emu, _symbol: &str, size: PrintSize) {
     let call = WinApi(Stdcall);
     let buf = api_try!(emu, call.arg(emu, 0));
-    let (count, fmt_idx) = match symbol {
-        "vsprintf" => (u64::MAX, 1),
-        "_vsnprintf" | "vsprintf_s" => (api_try!(emu, call.arg(emu, 1)), 2),
-        _ => (
+    let (count, fmt_idx) = match size {
+        PrintSize::Unlimited => (u64::MAX, 1),
+        PrintSize::Capacity => (api_try!(emu, call.arg(emu, 1)), 2),
+        PrintSize::CapacityAndCount => (
             api_try!(emu, call.arg(emu, 2)).min(api_try!(emu, call.arg(emu, 1))),
             3,
         ),
@@ -1277,13 +1360,13 @@ fn vsprintf(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, r);
 }
 
-fn swprintf(emu: &mut Emu, symbol: &str) {
+fn swprintf(emu: &mut Emu, _symbol: &str, size: PrintSize) {
     let call = WinApi(Stdcall);
     let buf = api_try!(emu, call.arg(emu, 0));
-    let (count, fmt_idx) = match symbol {
-        "swprintf" => (u64::MAX, 1),
-        "_snwprintf" | "swprintf_s" => (api_try!(emu, call.arg(emu, 1)), 2),
-        _ => (
+    let (count, fmt_idx) = match size {
+        PrintSize::Unlimited => (u64::MAX, 1),
+        PrintSize::Capacity => (api_try!(emu, call.arg(emu, 1)), 2),
+        PrintSize::CapacityAndCount => (
             api_try!(emu, call.arg(emu, 2)).min(api_try!(emu, call.arg(emu, 1))),
             3,
         ),
@@ -1299,13 +1382,13 @@ fn swprintf(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, r);
 }
 
-fn vswprintf(emu: &mut Emu, symbol: &str) {
+fn vswprintf(emu: &mut Emu, _symbol: &str, size: PrintSize) {
     let call = WinApi(Stdcall);
     let buf = api_try!(emu, call.arg(emu, 0));
-    let (count, fmt_idx) = match symbol {
-        "vswprintf" => (u64::MAX, 1),
-        "_vsnwprintf" | "vswprintf_s" => (api_try!(emu, call.arg(emu, 1)), 2),
-        _ => (
+    let (count, fmt_idx) = match size {
+        PrintSize::Unlimited => (u64::MAX, 1),
+        PrintSize::Capacity => (api_try!(emu, call.arg(emu, 1)), 2),
+        PrintSize::CapacityAndCount => (
             api_try!(emu, call.arg(emu, 2)).min(api_try!(emu, call.arg(emu, 1))),
             3,
         ),
@@ -1327,16 +1410,11 @@ fn vswprintf(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, r);
 }
 
-fn RtlStringCbPrintfA(emu: &mut Emu, symbol: &str) {
+fn RtlStringCbPrintfA(emu: &mut Emu, _symbol: &str, wide: bool, bytes: bool) {
     let call = WinApi(Stdcall);
     let buf = api_try!(emu, call.arg(emu, 0));
     let size = api_try!(emu, call.arg(emu, 1));
-    let wide = symbol.ends_with('W');
-    let count = if symbol.contains("Cb") && wide {
-        size / 2
-    } else {
-        size
-    };
+    let count = if bytes && wide { size / 2 } else { size };
     let fmt = if wide {
         emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 2)))
     } else {
@@ -1358,16 +1436,11 @@ fn RtlStringCbPrintfA(emu: &mut Emu, symbol: &str) {
     );
 }
 
-fn RtlStringCbCopyA(emu: &mut Emu, symbol: &str) {
+fn RtlStringCbCopyA(emu: &mut Emu, _symbol: &str, wide: bool, bytes: bool) {
     let call = WinApi(Stdcall);
     let buf = api_try!(emu, call.arg(emu, 0));
     let size = api_try!(emu, call.arg(emu, 1));
-    let wide = symbol.ends_with('W');
-    let count = if symbol.contains("Cb") && wide {
-        size / 2
-    } else {
-        size
-    };
+    let count = if bytes && wide { size / 2 } else { size };
     let s = if wide {
         emu.maps.read_wide_string(api_try!(emu, call.arg(emu, 2)))
     } else {

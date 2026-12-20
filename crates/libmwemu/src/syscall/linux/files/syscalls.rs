@@ -27,7 +27,7 @@ pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Op {
+pub(crate) enum Op {
     Open,
     OpenAt,
     Creat,
@@ -76,7 +76,7 @@ pub(super) enum Op {
     GetDents,
 }
 
-fn operation(arch: Arch, nr: u64) -> Option<Op> {
+pub(crate) fn operation(arch: Arch, nr: u64) -> Option<Op> {
     use Arch::{Aarch64, X86, X86_64};
     Some(match (arch, nr) {
         (X86, NR32_READ) | (X86_64, NR64_READ) | (Aarch64, NRA64_READ) => Op::Read,
@@ -845,10 +845,7 @@ fn fallback(emu: &mut Emu, call: LinuxSyscall, op: Op, args: [u64; 6]) -> bool {
     true
 }
 
-pub(crate) fn dispatch(emu: &mut Emu, call: LinuxSyscall, nr: u64) -> bool {
-    let Some(op) = operation(call.arch, nr) else {
-        return false;
-    };
+pub(crate) fn invoke(emu: &mut Emu, call: LinuxSyscall, op: Op) -> bool {
     let mut args = call.args(emu);
     // An empty fstatat path addresses the descriptor, including pipes and sockets.
     let op = if matches!(op, Op::FstatAt)

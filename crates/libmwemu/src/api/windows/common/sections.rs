@@ -1,14 +1,14 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::SectionHandle;
 use crate::maps::virtual_memory::{
     ALLOCATION_GRANULARITY, Allocation, MemoryKind, PAGE_SIZE, PageState, align_up,
 };
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory;
 use crate::winapi::common::process::require_memory_access;
 use crate::winapi::common::strings;
-use crate::winapi::common::trace;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::memory::*;
@@ -300,24 +300,21 @@ pub(crate) fn close(emu: &mut Emu, handle: u64) -> bool {
     success
 }
 
-pub(crate) fn create_file_mapping(emu: &mut Emu, wide: bool) {
-    let call = WinApi(Stdcall);
-    let file = api_try!(emu, call.arg(emu, 0));
-    let protection = api_try!(emu, call.arg_u32(emu, 2));
-    let size = ((api_try!(emu, call.arg_u32(emu, 3)) as u64) << 32)
-        | (api_try!(emu, call.arg_u32(emu, 4)) as u64);
-    let ptr = api_try!(emu, call.arg(emu, 5));
-    finish_create_mapping(emu, file, size, protection, ptr, wide, 6);
+pub(crate) fn create_file_mapping(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let file = call.arg(emu, 0)?;
+    let protection = call.arg_u32(emu, 2)?;
+    let size = ((call.arg_u32(emu, 3)? as u64) << 32) | (call.arg_u32(emu, 4)? as u64);
+    let ptr = call.arg(emu, 5)?;
+    finish_create_mapping(emu, file, size, protection, ptr, wide)
 }
 
-fn create_mapping_from_app(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let file = api_try!(emu, call.arg(emu, 0));
-    let protect = api_try!(emu, call.arg_u32(emu, 2));
-    let size = api_try!(emu, call.arg_u64(emu, 3));
+fn create_mapping_from_app(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let file = call.arg(emu, 0)?;
+    let protect = call.arg_u32(emu, 2)?;
+    let size = call.arg_u64(emu, 3)?;
     let name_index = if emu.cfg.arch.is_64bits() { 4 } else { 5 };
-    let ptr = api_try!(emu, call.arg(emu, name_index));
-    finish_create_mapping(emu, file, size, protect, ptr, true, name_index + 1);
+    let ptr = call.arg(emu, name_index)?;
+    finish_create_mapping(emu, file, size, protect, ptr, true)
 }
 
 fn finish_create_mapping(
@@ -327,9 +324,7 @@ fn finish_create_mapping(
     protection: u32,
     ptr: u64,
     wide: bool,
-    slots: usize,
-) {
-    let call = WinApi(Stdcall);
+) -> ApiResult {
     let name = if ptr == 0 {
         String::new()
     } else {
@@ -355,8 +350,7 @@ fn finish_create_mapping(
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(value))
 }
 
 fn view_protection(access: u32) -> Result<u32, u64> {
@@ -374,10 +368,9 @@ fn view_protection(access: u32) -> Result<u32, u64> {
     }
 }
 
-pub(crate) fn open_file_mapping(emu: &mut Emu, wide: bool) {
-    let call = WinApi(Stdcall);
-    let access = api_try!(emu, call.arg_u32(emu, 0));
-    let name_ptr = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn open_file_mapping(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let access = call.arg_u32(emu, 0)?;
+    let name_ptr = call.arg(emu, 2)?;
     let name = strings::read_text(emu, name_ptr, wide);
     let result = (|| {
         let protection = view_protection(access)?;
@@ -401,41 +394,25 @@ pub(crate) fn open_file_mapping(emu: &mut Emu, wide: bool) {
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn map_view(emu: &mut Emu, extended: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let access = api_try!(emu, call.arg_u32(emu, 1));
-    let offset = ((api_try!(emu, call.arg_u32(emu, 2)) as u64) << 32)
-        | (api_try!(emu, call.arg_u32(emu, 3)) as u64);
-    let size = api_try!(emu, call.arg(emu, 4));
-    let address = if extended {
-        api_try!(emu, call.arg(emu, 5))
-    } else {
-        0
-    };
-    finish_map_view(
-        emu,
-        handle,
-        access,
-        offset,
-        size,
-        address,
-        if extended { 6 } else { 5 },
-    );
+pub(crate) fn map_view(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let access = call.arg_u32(emu, 1)?;
+    let offset = ((call.arg_u32(emu, 2)? as u64) << 32) | (call.arg_u32(emu, 3)? as u64);
+    let size = call.arg(emu, 4)?;
+    let address = if extended { call.arg(emu, 5)? } else { 0 };
+    finish_map_view(emu, handle, access, offset, size, address)
 }
 
-fn map_view_from_app(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let access = api_try!(emu, call.arg_u32(emu, 1));
-    let offset = api_try!(emu, call.arg_u64(emu, 2));
+fn map_view_from_app(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let access = call.arg_u32(emu, 1)?;
+    let offset = call.arg_u64(emu, 2)?;
     let size_index = if emu.cfg.arch.is_64bits() { 3 } else { 4 };
-    let size = api_try!(emu, call.arg(emu, size_index));
-    finish_map_view(emu, handle, access, offset, size, 0, size_index + 1);
+    let size = call.arg(emu, size_index)?;
+    finish_map_view(emu, handle, access, offset, size, 0)
 }
 
 fn finish_map_view(
@@ -445,9 +422,7 @@ fn finish_map_view(
     offset: u64,
     size: u64,
     address: u64,
-    slots: usize,
-) {
-    let call = WinApi(Stdcall);
+) -> ApiResult {
     let result = view_protection(access)
         .and_then(|protection| map(emu, handle, address, offset, size, protection));
     let value = match result {
@@ -457,14 +432,12 @@ fn finish_map_view(
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn unmap_view(emu: &mut Emu, extended: bool) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let result = if extended && api_try!(emu, call.arg(emu, 1)) != 0 {
+pub(crate) fn unmap_view(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let result = if extended && call.arg(emu, 1)? != 0 {
         Err(STATUS_NOT_IMPLEMENTED)
     } else {
         unmap(emu, address)
@@ -476,15 +449,13 @@ pub(crate) fn unmap_view(emu: &mut Emu, extended: bool) {
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, if extended { 2 } else { 1 });
+    Ok(ApiExit::Return(value))
 }
 
-fn unmap_view_in_process(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let process = api_try!(emu, call.arg(emu, 0));
-    let base = api_try!(emu, call.arg(emu, 1));
-    let flags = api_try!(emu, call.arg_u32(emu, 2));
+fn unmap_view_in_process(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let base = call.arg(emu, 1)?;
+    let flags = call.arg_u32(emu, 2)?;
     let result = if let Err(error) = require_memory_access(emu, process, PROCESS_VM_OPERATION) {
         Err(error)
     } else if flags != 0 {
@@ -495,16 +466,15 @@ fn unmap_view_in_process(emu: &mut Emu) {
     if let Err(status) = result {
         emu.set_last_error(error_to_win32(status));
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub(crate) fn nt_create(emu: &mut Emu, call: WindowsAbi) {
-    let output = api_try!(emu, call.arg(emu, 0));
-    let maximum = api_try!(emu, call.arg(emu, 3));
-    let protection = api_try!(emu, call.arg_u32(emu, 4));
-    let attributes = api_try!(emu, call.arg_u32(emu, 5));
-    let file = api_try!(emu, call.arg(emu, 6));
+pub(crate) fn nt_create(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let maximum = call.arg(emu, 3)?;
+    let protection = call.arg_u32(emu, 4)?;
+    let attributes = call.arg_u32(emu, 5)?;
+    let file = call.arg(emu, 6)?;
     let result = (|| {
         if !memory::writable_pointer(emu, output) {
             return Err(STATUS_ACCESS_VIOLATION);
@@ -529,20 +499,19 @@ pub(crate) fn nt_create(emu: &mut Emu, call: WindowsAbi) {
         memory::write_pointer(emu, output, handle);
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
-pub(crate) fn nt_map(emu: &mut Emu, call: WindowsAbi) {
-    let process = api_try!(emu, call.arg(emu, 1));
-    let zero_bits = api_try!(emu, call.arg(emu, 3));
-    let commit_size = api_try!(emu, call.arg(emu, 4));
-    let flags = api_try!(emu, call.arg_u32(emu, 8));
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let base_ptr = api_try!(emu, call.arg(emu, 2));
-    let offset_ptr = api_try!(emu, call.arg(emu, 5));
-    let size_ptr = api_try!(emu, call.arg(emu, 6));
-    let protection = api_try!(emu, call.arg_u32(emu, 9));
+pub(crate) fn nt_map(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let process = call.arg(emu, 1)?;
+    let zero_bits = call.arg(emu, 3)?;
+    let commit_size = call.arg(emu, 4)?;
+    let flags = call.arg_u32(emu, 8)?;
+    let handle = call.arg(emu, 0)?;
+    let base_ptr = call.arg(emu, 2)?;
+    let offset_ptr = call.arg(emu, 5)?;
+    let size_ptr = call.arg(emu, 6)?;
+    let protection = call.arg_u32(emu, 9)?;
     let result = (|| {
         require_memory_access(emu, process, PROCESS_VM_OPERATION)?;
         if zero_bits != 0 || flags & !(MEM_TOP_DOWN | SEC_NO_CHANGE) != 0 {
@@ -578,62 +547,30 @@ pub(crate) fn nt_map(emu: &mut Emu, call: WindowsAbi) {
         memory::write_pointer(emu, size_ptr, length);
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, 10);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
-pub(crate) fn nt_unmap(emu: &mut Emu, call: WindowsAbi) {
-    let process = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn nt_unmap(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
     let result = require_memory_access(emu, process, PROCESS_VM_OPERATION)
         .and_then(|()| unmap(emu, address));
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    let (handler, parameters, returns_value): (fn(&mut Emu), &str, bool) = match api {
-        "OpenFileMappingA" => (
-            |emu| open_file_mapping(emu, false),
-            "access inherit name",
-            true,
-        ),
-        "OpenFileMappingW" | "OpenFileMappingFromApp" => (
-            |emu| open_file_mapping(emu, true),
-            "access inherit name",
-            true,
-        ),
-        "CreateFileMappingA" => (
-            |emu| create_file_mapping(emu, false),
-            "file security protection size_high size_low name",
-            true,
-        ),
-        "CreateFileMappingW" => (
-            |emu| create_file_mapping(emu, true),
-            "file security protection size_high size_low name",
-            true,
-        ),
-        "CreateFileMappingFromApp" => (
-            create_mapping_from_app,
-            "file security protection size name",
-            true,
-        ),
-        "MapViewOfFileFromApp" => (map_view_from_app, "mapping access offset size", true),
-        "UnmapViewOfFile2" => (unmap_view_in_process, "process address flags", true),
-        "MapViewOfFile" => (
-            |emu| map_view(emu, false),
-            "mapping access offset_high offset_low size",
-            true,
-        ),
-        "MapViewOfFileEx" => (
-            |emu| map_view(emu, true),
-            "mapping access offset_high offset_low size address",
-            true,
-        ),
-        "UnmapViewOfFile" => (|emu| unmap_view(emu, false), "address", true),
-        "UnmapViewOfFileEx" => (|emu| unmap_view(emu, true), "address flags", true),
-        _ => return false,
-    };
-    trace::api(emu, api, parameters, returns_value, handler);
-    true
+windows_exports! {
+    Kernel32, EXPORTS, {
+        OpenFileMappingA => open_file_mapping(false) trace("access inherit name", true),
+        OpenFileMappingW => open_file_mapping(true) trace("access inherit name", true),
+        OpenFileMappingFromApp => open_file_mapping(true) trace("access inherit name", true),
+        CreateFileMappingA => create_file_mapping(false) trace("file security protection size_high size_low name", true),
+        CreateFileMappingW => create_file_mapping(true) trace("file security protection size_high size_low name", true),
+        CreateFileMappingFromApp => create_mapping_from_app() trace("file security protection size name", true),
+        MapViewOfFileFromApp => map_view_from_app() trace("mapping access offset size", true),
+        UnmapViewOfFile2 => unmap_view_in_process() trace("process address flags", true),
+        MapViewOfFile => map_view(false) trace("mapping access offset_high offset_low size", true),
+        MapViewOfFileEx => map_view(true) trace("mapping access offset_high offset_low size address", true),
+        UnmapViewOfFile => unmap_view(false) trace("address", true),
+        UnmapViewOfFileEx => unmap_view(true) trace("address flags", true),
+    }
 }

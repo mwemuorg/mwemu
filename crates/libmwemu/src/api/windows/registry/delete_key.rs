@@ -1,27 +1,26 @@
 use super::finish;
 use super::key_path;
 use super::read_name;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::ApiResult;
 use crate::emu;
-use crate::winapi::policy::api_try;
 use crate::winapi::registry_store as store;
 use crate::windows::constants::errors::*;
 
-pub(super) fn delete_key(emu: &mut emu::Emu, api: &str, wide: bool, tree: bool) {
-    let call = WinApi(Stdcall);
-    let slots = if api.starts_with("RegDeleteKeyEx") {
-        4
-    } else {
-        2
-    };
-    let hkey = api_try!(emu, call.arg(emu, 0));
-    let sub = match read_name(emu, api_try!(emu, call.arg(emu, 1)), wide) {
+pub(crate) fn delete_registry_key(
+    emu: &mut emu::Emu,
+    call: WindowsAbi,
+    wide: bool,
+    tree: bool,
+) -> ApiResult {
+    let hkey = call.arg(emu, 0)?;
+    let sub = match read_name(emu, call.arg(emu, 1)?, wide) {
         Ok(value) => value,
-        Err(error) => return finish(emu, slots, api, "", error),
+        Err(error) => return finish(emu, "", error),
     };
     let base = match key_path(emu, hkey) {
         Ok(base) => base,
-        Err(err) => return finish(emu, slots, api, "", err),
+        Err(err) => return finish(emu, "", err),
     };
     let err = match sub.as_deref() {
         // RegDeleteTree without a subkey empties the key itself
@@ -41,7 +40,7 @@ pub(super) fn delete_key(emu: &mut emu::Emu, api: &str, wide: bool, tree: bool) 
             .unwrap_or(ERROR_SUCCESS),
     };
     let what = store::join(&base, sub.as_deref().unwrap_or(""));
-    finish(emu, slots, api, &what, err);
+    finish(emu, &what, err)
 }
 
 pub(super) fn delete_subkey(emu: &mut emu::Emu, path: &str, recursive: bool) -> Result<(), u64> {

@@ -1,9 +1,10 @@
 use super::{layout::*, read, write};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
 use crate::winapi::environment_store::Encoding::Wide;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::{errors::*, files::*};
 
 fn pointer_outputs(emu: &mut Emu, outputs: &[(u64, u64)]) -> Result<(), u64> {
@@ -21,15 +22,11 @@ fn pointer_outputs(emu: &mut Emu, outputs: &[(u64, u64)]) -> Result<(), u64> {
     Ok(())
 }
 
-fn backslash(emu: &mut Emu, add: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let cap = api_try!(emu, call.arg(emu, 1)) as usize;
+fn backslash(emu: &mut Emu, call: WindowsAbi, add: bool, extended: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let cap = call.arg(emu, 1)? as usize;
     let (end, remaining) = if extended {
-        (
-            api_try!(emu, call.arg(emu, 2)),
-            api_try!(emu, call.arg(emu, 3)),
-        )
+        (call.arg(emu, 2)?, call.arg(emu, 3)?)
     } else {
         (0, 0)
     };
@@ -68,22 +65,29 @@ fn backslash(emu: &mut Emu, add: bool, extended: bool) {
         )?;
         Ok(if changed { S_OK } else { S_FALSE })
     })();
-    call.cleanup_args(emu, if extended { 4 } else { 2 });
-    call.set_return(emu, result.unwrap_or_else(|hr| hr));
+
+    Ok(ApiExit::Return(result.unwrap_or_else(|hr| hr)))
 }
 
-fn find(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let find_ext = api == "PathCchFindExtension";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Component {
+    Extension,
+    Root,
+    Unc,
+}
+
+fn find_component(emu: &mut Emu, call: WindowsAbi, operation: Component) -> ApiResult {
+    let find_ext = operation == Component::Extension;
+    let address = call.arg(emu, 0)?;
+
     let cap = if find_ext {
-        api_try!(emu, call.arg(emu, 1)) as usize
+        call.arg(emu, 1)? as usize
     } else {
         PATHCCH_MAX_CCH
     };
-    let output = api_try!(emu, call.arg(emu, if find_ext { 2 } else { 1 }));
+    let output = call.arg(emu, if find_ext { 2 } else { 1 })?;
     let result = (|| {
-        if output == 0 && api != "PathIsUNCEx" {
+        if output == 0 && operation != Component::Unc {
             return Err(HRESULT_E_INVALID_ARG);
         }
         pointer_outputs(emu, &[(output, 0)])?;
@@ -91,34 +95,41 @@ fn find(emu: &mut Emu, api: &str) {
             return Err(HRESULT_E_INVALID_ARG);
         }
         let p = read(emu, address, Wide, cap).map_err(|_| HRESULT_E_INVALID_ARG)?;
-        let index = match api {
-            "PathCchFindExtension" => Some(extension(&p)),
-            "PathCchSkipRoot" => root(&p),
+        let index = match operation {
+            Component::Extension => Some(extension(&p)),
+            Component::Root => root(&p),
             _ => unc(&p),
         }
         .ok_or(HRESULT_E_INVALID_ARG)?;
         pointer_outputs(emu, &[(output, address + 2 * index as u64)])?;
         Ok(S_OK)
     })();
-    let value = if api == "PathIsUNCEx" {
+    let value = if operation == Component::Unc {
         u64::from(result.is_ok())
     } else {
         result.unwrap_or_else(|hr| hr)
     };
-    call.cleanup_args(emu, if find_ext { 3 } else { 2 });
-    call.set_return(emu, value);
+
+    Ok(ApiExit::Return(value))
 }
 
-fn edit(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let cap = api_try!(emu, call.arg(emu, 1)) as usize;
-    let extra = matches!(api, "PathCchAddExtension" | "PathCchRenameExtension");
-    let suffix = if extra {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        0
-    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    Add,
+    AddExtension,
+    RenameExtension,
+    RemoveExtension,
+    RemoveFileSpec,
+    StripPrefix,
+    StripToRoot,
+}
+
+fn edit_component(emu: &mut Emu, call: WindowsAbi, operation: Edit) -> ApiResult {
+    let extra = matches!(operation, Edit::AddExtension | Edit::RenameExtension);
+    let address = call.arg(emu, 0)?;
+    let cap = call.arg(emu, 1)? as usize;
+
+    let suffix = if extra { call.arg(emu, 2)? } else { 0 };
     let result = (|| {
         if cap == 0 || cap > PATHCCH_MAX_CCH {
             return Err(HRESULT_E_INVALID_ARG);
@@ -133,7 +144,7 @@ fn edit(emu: &mut Emu, api: &str) {
                 return Err(HRESULT_E_INVALID_ARG);
             }
             let at = extension(&p);
-            if api == "PathCchAddExtension" && at < p.len() {
+            if operation == Edit::AddExtension && at < p.len() {
                 return Ok(S_FALSE);
             }
             p.truncate(at);
@@ -141,15 +152,15 @@ fn edit(emu: &mut Emu, api: &str) {
                 p.push(DOT);
                 p.extend(ext);
             }
-        } else if api == "PathCchStripPrefix" {
+        } else if operation == Edit::StripPrefix {
             let Some(value) = strip_prefix(&p) else {
                 return Ok(S_FALSE);
             };
             p = value;
         } else {
-            let len = match api {
-                "PathCchRemoveExtension" => extension(&p),
-                "PathCchRemoveFileSpec" => remove_spec(&p),
+            let len = match operation {
+                Edit::RemoveExtension => extension(&p),
+                Edit::RemoveFileSpec => remove_spec(&p),
                 _ => {
                     let Some(mut n) = root(&p) else {
                         write(emu, address, Wide, cap, &[])?;
@@ -169,25 +180,25 @@ fn edit(emu: &mut Emu, api: &str) {
         write(emu, address, Wide, cap, &p)?;
         Ok(S_OK)
     })();
-    call.cleanup_args(emu, if extra { 3 } else { 2 });
-    call.set_return(emu, result.unwrap_or_else(|e| e));
+
+    Ok(ApiExit::Return(result.unwrap_or_else(|e| e)))
 }
 
-fn build(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let output = api_try!(emu, call.arg(emu, 0));
-    let cap = api_try!(emu, call.arg(emu, 1)) as usize;
-    let first = api_try!(emu, call.arg(emu, 2));
-    let combined = api.starts_with("PathCchCombine");
-    let append = api.starts_with("PathCchAppend");
-    let second = if combined {
-        api_try!(emu, call.arg(emu, 3))
-    } else {
-        0
-    };
-    let extended = api.ends_with("Ex");
+fn build_path(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    append: bool,
+    combined: bool,
+    extended: bool,
+) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let cap = call.arg(emu, 1)? as usize;
+    let first = call.arg(emu, 2)?;
+
+    let second = if combined { call.arg(emu, 3)? } else { 0 };
+
     let flags = if extended {
-        api_try!(emu, call.arg_u32(emu, 3 + usize::from(combined)))
+        call.arg_u32(emu, 3 + usize::from(combined))?
     } else {
         0
     };
@@ -226,45 +237,45 @@ fn build(emu: &mut Emu, api: &str) {
         }
         Ok(S_OK)
     })();
-    call.cleanup_args(emu, 3 + usize::from(combined) + usize::from(extended));
-    call.set_return(emu, result.unwrap_or_else(|e| e));
+
+    Ok(ApiExit::Return(result.unwrap_or_else(|e| e)))
 }
 
-pub(super) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    if !api.starts_with("PathCch") && api != "PathIsUNCEx" {
-        return false;
-    }
-    log_red!(emu, "kernelbase!{api}");
-    match api {
-        "PathCchAddBackslash"
-        | "PathCchAddBackslashEx"
-        | "PathCchRemoveBackslash"
-        | "PathCchRemoveBackslashEx" => {
-            backslash(emu, api.starts_with("PathCchAdd"), api.ends_with("Ex"))
-        }
-        "PathCchSkipRoot" | "PathCchFindExtension" | "PathIsUNCEx" => find(emu, api),
-        "PathCchAddExtension"
-        | "PathCchRenameExtension"
-        | "PathCchRemoveExtension"
-        | "PathCchRemoveFileSpec"
-        | "PathCchStripPrefix"
-        | "PathCchStripToRoot" => edit(emu, api),
-        "PathCchAppend"
-        | "PathCchAppendEx"
-        | "PathCchCanonicalize"
-        | "PathCchCanonicalizeEx"
-        | "PathCchCombine"
-        | "PathCchCombineEx" => build(emu, api),
-        "PathCchIsRoot" => test_root(emu),
-        _ => return false,
-    }
-    true
-}
-
-fn test_root(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
+fn test_root(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
     let result = read(emu, ptr, Wide, PATHCCH_MAX_CCH).is_ok_and(|p| is_root(&p));
-    call.cleanup_args(emu, 1);
-    call.set_return(emu, u64::from(result));
+
+    Ok(ApiExit::Return(u64::from(result)))
+}
+
+windows_exports! {
+    KernelBase, EXPORTS, {
+        PathCchAddBackslash => backslash(true, false) trace(),
+        PathCchAddBackslashEx => backslash(true, true) trace(),
+        PathCchRemoveBackslash => backslash(false, false) trace(),
+        PathCchRemoveBackslashEx => backslash(false, true) trace(),
+        PathCchAdd => edit_component(Edit::Add) trace(),
+        PathCchSkipRoot => find_component(Component::Root) trace(),
+        PathCchFindExtension => find_component(Component::Extension) trace(),
+        PathIsUNCEx => find_component(Component::Unc) trace(),
+        PathCchAddExtension => edit_component(Edit::AddExtension) trace(),
+        PathCchRenameExtension => edit_component(Edit::RenameExtension) trace(),
+        PathCchRemoveExtension => edit_component(Edit::RemoveExtension) trace(),
+        PathCchRemoveFileSpec => edit_component(Edit::RemoveFileSpec) trace(),
+        PathCchStripPrefix => edit_component(Edit::StripPrefix) trace(),
+        PathCchStripToRoot => edit_component(Edit::StripToRoot) trace(),
+        PathCchAppend => build_path(true, false, false) trace(),
+        PathCchAppendEx => build_path(true, false, true) trace(),
+        PathCchCanonicalize => build_path(false, false, false) trace(),
+        PathCchCanonicalizeEx => build_path(false, false, true) trace(),
+        PathCchCombine => build_path(false, true, false) trace(),
+        PathCchCombineEx => build_path(false, true, true) trace(),
+        PathCchIsRoot => test_root() trace(),
+    } unsupported {
+        "PathAllocCanonicalize",
+        "PathAllocCombine",
+        "PathCreateFromUrlAlloc",
+        "PathIsValidCharA",
+        "PathIsValidCharW",
+    }
 }

@@ -1,7 +1,6 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::controls::{DESKTOP_WINDOW, WS_VISIBLE};
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,
@@ -30,9 +29,8 @@ fn extent(value: i32, default: i32) -> i32 {
     }
 }
 
-fn rectangle(emu: &mut Emu, api: &str, client: bool) {
-    let call = WinApi(Stdcall);
-    let [window, output] = api_try!(emu, call.args(emu));
+pub(crate) fn rectangle(emu: &mut Emu, call: WindowsAbi, client: bool) -> ApiResult {
+    let [window, output] = call.args(emu)?;
     let geometry = if window == DESKTOP_WINDOW {
         Some([0, 0, SCREEN_WIDTH, SCREEN_HEIGHT])
     } else {
@@ -73,12 +71,8 @@ fn rectangle(emu: &mut Emu, api: &str, client: bool) {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         false
     };
-    log_red!(
-        emu,
-        "user32!{api} hwnd={window:#x} rect={output:#x} success={result}"
-    );
-    call.set_return(emu, result.into());
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "hwnd={window:#x} rect={output:#x} success={result}");
+    Ok(ApiExit::Return(result.into()))
 }
 
 fn visible(emu: &Emu, mut hwnd: u64) -> bool {
@@ -97,18 +91,17 @@ fn visible(emu: &Emu, mut hwnd: u64) -> bool {
     false
 }
 
-fn show(emu: &mut Emu, api: &str, close: bool) {
-    let call = WinApi(Stdcall);
-    let hwnd = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn show(emu: &mut Emu, call: WindowsAbi, close: bool) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
     let command = if close {
         SW_MINIMIZE
     } else {
-        api_try!(emu, call.arg_u32(emu, 1))
+        call.arg_u32(emu, 1)?
     };
-    log_red!(emu, "user32!{api} hwnd={hwnd:#x} command={command}");
+    log_api!(emu, "hwnd={hwnd:#x} command={command}");
     if command > 11 {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
-        call.set_return(emu, 0);
+        Ok(ApiExit::Return(0))
     } else if let Some(w) = emu.guest_windows.get_mut(hwnd) {
         let previous = w.style & WS_VISIBLE != 0;
         if command == SW_HIDE {
@@ -124,62 +117,38 @@ fn show(emu: &mut Emu, api: &str, close: bool) {
                 w.style &= !WS_MINIMIZE;
             }
         }
-        call.set_return(emu, u64::from(close || previous));
+        Ok(ApiExit::Return(u64::from(close || previous)))
     } else {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        call.set_return(emu, 0);
+        Ok(ApiExit::Return(0))
     }
-    call.cleanup_args(emu, if close { 1 } else { 2 });
 }
 
-pub fn GetClientRect(emu: &mut Emu) {
-    rectangle(emu, "GetClientRect", true);
+pub fn GetDesktopWindow(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu);
+    Ok(ApiExit::Return(DESKTOP_WINDOW))
 }
 
-pub fn GetWindowRect(emu: &mut Emu) {
-    rectangle(emu, "GetWindowRect", false);
-}
-
-pub fn CloseWindow(emu: &mut Emu) {
-    show(emu, "CloseWindow", true);
-}
-
-pub fn ShowWindow(emu: &mut Emu) {
-    show(emu, "ShowWindow", false);
-}
-
-pub fn GetDesktopWindow(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "user32!GetDesktopWindow");
-    call.set_return(emu, DESKTOP_WINDOW);
-    call.cleanup_args(emu, 0);
-}
-
-pub fn GetTopWindow(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let parent = api_try!(emu, call.arg(emu, 0));
+pub fn GetTopWindow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let parent = call.arg(emu, 0)?;
     let result = emu.guest_windows.find(
         if parent == DESKTOP_WINDOW { 0 } else { parent },
         0,
         None,
         None,
     );
-    log_red!(emu, "user32!GetTopWindow hwnd={parent:#x} top={result:#x}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "hwnd={parent:#x} top={result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub fn IsWindowVisible(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hwnd = api_try!(emu, call.arg(emu, 0));
+pub fn IsWindowVisible(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
     let value = visible(emu, hwnd);
-    log_red!(emu, "user32!IsWindowVisible hwnd={hwnd:#x} visible={value}");
-    call.set_return(emu, value.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "hwnd={hwnd:#x} visible={value}");
+    Ok(ApiExit::Return(value.into()))
 }
 
-pub fn GetFocus(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn GetFocus(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let window = emu
         .guest_windows
         .user
@@ -192,25 +161,23 @@ pub fn GetFocus(emu: &mut Emu) {
     } else {
         0
     };
-    log_red!(emu, "user32!GetFocus hwnd={result:#x}");
-    call.set_return(emu, result);
+    log_api!(emu, "hwnd={result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub fn GetForegroundWindow(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn GetForegroundWindow(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let window = emu.guest_windows.user.foreground;
     let result = if emu.guest_windows.contains(window) {
         window
     } else {
         0
     };
-    log_red!(emu, "user32!GetForegroundWindow hwnd={result:#x}");
-    call.set_return(emu, result);
+    log_api!(emu, "hwnd={result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub fn SetFocus(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hwnd = api_try!(emu, call.arg(emu, 0));
+pub fn SetFocus(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
     let thread = emu.current_thread().id;
     let old = if hwnd != 0
         && emu
@@ -233,40 +200,32 @@ pub fn SetFocus(emu: &mut Emu) {
             0
         }
     };
-    log_red!(emu, "user32!SetFocus hwnd={hwnd:#x} previous={old:#x}");
-    call.set_return(emu, old);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "hwnd={hwnd:#x} previous={old:#x}");
+    Ok(ApiExit::Return(old))
 }
 
-pub fn SetForegroundWindow(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hwnd = api_try!(emu, call.arg(emu, 0));
+pub fn SetForegroundWindow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
     let ok = emu.guest_windows.contains(hwnd);
     if ok {
         emu.guest_windows.user.foreground = hwnd;
     }
-    log_red!(
-        emu,
-        "user32!SetForegroundWindow hwnd={hwnd:#x} success={ok}"
-    );
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "hwnd={hwnd:#x} success={ok}");
+    Ok(ApiExit::Return(ok.into()))
 }
 
-pub fn SetWindowPos(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [hwnd, insert_after, x, y, width, height, flags] = api_try!(emu, call.args(emu));
+pub fn SetWindowPos(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [hwnd, insert_after, x, y, width, height, flags] = call.args(emu)?;
     let flags = flags as u32;
-    log_red!(
+    log_api!(
         emu,
-        "user32!SetWindowPos hwnd={hwnd:#x} insert_after={insert_after:#x} x={x} y={y} width={width} height={height} flags={flags:#x}"
+        "hwnd={hwnd:#x} insert_after={insert_after:#x} x={x} y={y} width={width} height={height} flags={flags:#x}"
     );
     if !emu.guest_windows.contains(hwnd) {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        call.set_return(emu, 0);
+        return Ok(ApiExit::Return(0));
     } else if flags & SWP_NOZORDER == 0 {
-        policy::unsupported(emu, "user32", "SetWindowPos", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     } else if let Some(w) = emu.guest_windows.get_mut(hwnd) {
         if flags & SWP_NOMOVE == 0 {
             w.bounds[0] = x as i32;
@@ -282,7 +241,7 @@ pub fn SetWindowPos(emu: &mut Emu) {
         if flags & SWP_HIDEWINDOW != 0 {
             w.style &= !WS_VISIBLE;
         }
-        call.set_return(emu, 1);
+        return Ok(ApiExit::Return(1));
     }
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(0))
 }

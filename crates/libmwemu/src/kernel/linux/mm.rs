@@ -95,14 +95,11 @@ pub const fn handlers() -> HandlerRegistry {
         "__kmalloc_cache_node_noprof" => __kmalloc_cache_node_noprof,
         "kcalloc" | "kcalloc_noprof" | "kmalloc_array" | "kmalloc_array_noprof" => kcalloc,
         "kfree" | "kfree_sensitive" | "kzfree" => free_allocation,
-        "krealloc"
-        | "krealloc_noprof"
-        | "__krealloc_noprof"
-        | "krealloc_node_align_noprof"
-        | "__krealloc_node_align_noprof" => krealloc,
+        "krealloc" | "krealloc_noprof" | "__krealloc_noprof" => krealloc(false),
+        "krealloc_node_align_noprof" | "__krealloc_node_align_noprof" => krealloc(true),
         "kmemdup" | "kmemdup_noprof" | "kvmemdup" => kmemdup,
-        "kstrdup" | "kstrdup_noprof" | "kstrdup_const" => kstrdup,
-        "kstrndup" | "kstrndup_noprof" => kstrdup,
+        "kstrdup" | "kstrdup_noprof" | "kstrdup_const" => kstrdup(false),
+        "kstrndup" | "kstrndup_noprof" => kstrdup(true),
 
         // --- kmem_cache -----------------------------------------------------
         // A named cache is worth modelling properly: object lifetimes in real
@@ -113,11 +110,9 @@ pub const fn handlers() -> HandlerRegistry {
         | "__kmem_cache_create_args"
         | "__kmem_cache_create" => kmem_cache_create,
         "kmem_cache_destroy" => kmem_cache_destroy,
-        "kmem_cache_alloc"
-        | "kmem_cache_alloc_noprof"
-        | "kmem_cache_alloc_node"
-        | "kmem_cache_alloc_node_noprof"
-        | "kmem_cache_zalloc" => kmem_cache_alloc,
+        "kmem_cache_alloc" | "kmem_cache_alloc_noprof" | "kmem_cache_alloc_node"
+        | "kmem_cache_alloc_node_noprof" => kmem_cache_alloc(false),
+        "kmem_cache_zalloc" => kmem_cache_alloc(true),
         "kmem_cache_free" => kmem_cache_free,
 
         // --- vmalloc / kvmalloc ---------------------------------------------
@@ -130,7 +125,8 @@ pub const fn handlers() -> HandlerRegistry {
         | "vmalloc_node_noprof" => vmalloc,
         "vzalloc" | "vzalloc_noprof" | "vcalloc" | "vcalloc_noprof" => vzalloc,
         "vfree" | "vfree_atomic" | "kvfree" | "kvfree_sensitive" => free_allocation,
-        "kvmalloc" | "kvmalloc_node" | "kvmalloc_node_noprof" | "kvzalloc" => kvmalloc,
+        "kvmalloc" | "kvmalloc_node" | "kvmalloc_node_noprof" => kvmalloc(false),
+        "kvzalloc" => kvmalloc(true),
 
         // --- raw pages ------------------------------------------------------
         "__get_free_pages" | "get_free_pages" | "alloc_pages" | "alloc_pages_noprof" => __get_free_pages,
@@ -138,18 +134,22 @@ pub const fn handlers() -> HandlerRegistry {
         "free_pages" | "__free_pages" | "free_page" | "__free_page" => free_allocation,
 
         // --- devm_* (device-managed) ----------------------------------------
-        "devm_kmalloc" | "devm_kzalloc" | "devm_kmalloc_noprof" => devm_kmalloc,
+        "devm_kmalloc" => devm_kmalloc(false),
+        "devm_kzalloc" => devm_kmalloc(true),
+        "devm_kmalloc_noprof" => devm_kmalloc(false),
         "devm_kfree" => kmem_cache_free,
 
         // --- user copies ----------------------------------------------------
         // There is no user address space here: the caller sets up a buffer and
         // passes its address, so a copy is an ordinary guarded memcpy. The
         // return value follows the kernel convention: bytes *not* copied.
-        "copy_from_user" | "_copy_from_user" | "__copy_from_user" | "_copy_from_user_nocheck" => copy_user,
-        "copy_to_user" | "_copy_to_user" | "__copy_to_user" | "_copy_to_user_nocheck" => copy_user,
+        "copy_from_user" | "_copy_from_user" => copy_user(true),
+        "__copy_from_user" | "_copy_from_user_nocheck" => copy_user(false),
+        "copy_to_user" | "_copy_to_user" | "__copy_to_user" | "_copy_to_user_nocheck" => copy_user(false),
         "clear_user" | "__clear_user" => clear_user,
         "strncpy_from_user" => strncpy_from_user,
-        "memdup_user" | "vmemdup_user" | "memdup_user_nul" => memdup_user,
+        "memdup_user" | "vmemdup_user" => memdup_user(false),
+        "memdup_user_nul" => memdup_user(true),
     }
 }
 
@@ -194,14 +194,14 @@ fn free_allocation(emu: &mut Emu, symbol: &str) {
     emu.kernel_free(ptr, symbol);
 }
 
-fn krealloc(emu: &mut Emu, symbol: &str) {
+fn krealloc(emu: &mut Emu, symbol: &str, node_align: bool) {
     let call = UnixApi;
     let old = api_try!(emu, call.arg(emu, 0));
     let new_size = api_try!(emu, call.arg(emu, 1));
     // krealloc(objp, size, flags) puts flags at arg2, but the newer
     // krealloc_node_align_noprof(objp, size, align, flags, nid) puts it
     // at arg3 (no kmalloc token unless CONFIG_KMALLOC_PARTITION_CACHES).
-    let flags = if symbol.contains("node_align") {
+    let flags = if node_align {
         api_try!(emu, call.arg(emu, 3))
     } else {
         api_try!(emu, call.arg(emu, 2))
@@ -250,10 +250,9 @@ fn kmemdup(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, ptr);
 }
 
-fn kstrdup(emu: &mut Emu, symbol: &str) {
+fn kstrdup(emu: &mut Emu, symbol: &str, bounded: bool) {
     let call = UnixApi;
     let source = api_try!(emu, call.arg(emu, 0));
-    let bounded = symbol.starts_with("kstrndup");
     let limit = if bounded {
         api_try!(emu, call.arg(emu, 1))
     } else {
@@ -313,7 +312,7 @@ fn kmem_cache_destroy(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn kmem_cache_alloc(emu: &mut Emu, symbol: &str) {
+fn kmem_cache_alloc(emu: &mut Emu, symbol: &str, zero: bool) {
     let call = UnixApi;
     let handle = api_try!(emu, call.arg(emu, 0));
     let flags = api_try!(emu, call.arg(emu, 1));
@@ -323,7 +322,7 @@ fn kmem_cache_alloc(emu: &mut Emu, symbol: &str) {
         .and_then(|k| k.caches.get(&handle))
         .map(|c| (c.name.clone(), c.obj_size))
         .unwrap_or_else(|| ("kmem_cache-unknown".to_string(), 128));
-    let zeroed = flags & GFP_ZERO != 0 || symbol == "kmem_cache_zalloc";
+    let zeroed = flags & GFP_ZERO != 0 || zero;
     let ptr = emu.kernel_alloc(Region::Slab, size, &name, symbol, zeroed);
     call.set_return(emu, ptr);
 }
@@ -346,11 +345,11 @@ fn vzalloc(emu: &mut Emu, symbol: &str) {
     large_alloc(emu, size, true, symbol, Region::Vmalloc);
 }
 
-fn kvmalloc(emu: &mut Emu, symbol: &str) {
+fn kvmalloc(emu: &mut Emu, symbol: &str, zero: bool) {
     let call = UnixApi;
     let size = api_try!(emu, call.arg(emu, 0));
     let flags = api_try!(emu, call.arg(emu, 1));
-    let zeroed = flags & GFP_ZERO != 0 || symbol == "kvzalloc";
+    let zeroed = flags & GFP_ZERO != 0 || zero;
     // kvmalloc tries the slab first and only falls back to vmalloc for
     // big requests — same threshold as the kernel (PAGE_SIZE * 2).
     if size <= 0x2000 {
@@ -376,16 +375,16 @@ fn get_zeroed_page(emu: &mut Emu, symbol: &str) {
     large_alloc(emu, 0x1000, true, symbol, Region::Pages);
 }
 
-fn devm_kmalloc(emu: &mut Emu, symbol: &str) {
+fn devm_kmalloc(emu: &mut Emu, symbol: &str, zero: bool) {
     let call = UnixApi;
     let size = api_try!(emu, call.arg(emu, 1));
     let flags = api_try!(emu, call.arg(emu, 2));
-    let zeroed = flags & GFP_ZERO != 0 || symbol == "devm_kzalloc";
+    let zeroed = flags & GFP_ZERO != 0 || zero;
     let ptr = emu.kernel_alloc(Region::Slab, size, "devm", symbol, zeroed);
     call.set_return(emu, ptr);
 }
 
-fn copy_user(emu: &mut Emu, symbol: &str) {
+fn copy_user(emu: &mut Emu, _symbol: &str, zero_tail: bool) {
     let call = UnixApi;
     let dst = api_try!(emu, call.arg(emu, 0));
     let src = api_try!(emu, call.arg(emu, 1));
@@ -398,7 +397,7 @@ fn copy_user(emu: &mut Emu, symbol: &str) {
         call.set_return(emu, len);
         return;
     }
-    if copied < writable && matches!(symbol, "copy_from_user" | "_copy_from_user") {
+    if copied < writable && zero_tail {
         api_try!(emu, memory::fill(emu, dst + copied, 0, writable - copied));
     }
     call.set_return(emu, len - copied);
@@ -435,11 +434,10 @@ fn strncpy_from_user(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, result);
 }
 
-fn memdup_user(emu: &mut Emu, symbol: &str) {
+fn memdup_user(emu: &mut Emu, symbol: &str, nul: bool) {
     let call = UnixApi;
     let src = api_try!(emu, call.arg(emu, 0));
     let len = api_try!(emu, call.arg(emu, 1));
-    let nul = symbol == "memdup_user_nul";
     let size = len.saturating_add(u64::from(nul)).max(1);
     let ptr = slab_alloc(emu, size, 0, symbol);
     let result = if ptr == 0 {

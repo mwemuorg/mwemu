@@ -1,8 +1,10 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi, call_guest};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::abi::windows::call_guest;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::{
     buffers,
     crt::Runtime,
@@ -10,22 +12,6 @@ use crate::winapi::common::{
     memory::{pointer_size, read_pointer, write_pointer},
     threads,
 };
-use crate::winapi::policy::api_try;
-
-pub(super) fn dispatch(emu: &mut Emu, runtime: Runtime, api: &str) -> bool {
-    match api {
-        "_initterm" | "_initterm_e" => initializers(emu, api == "_initterm_e"),
-        "_initialize_onexit_table" => initialize_onexit(emu),
-        "_register_onexit_function" | "atexit" | "_crt_atexit" | "_onexit" => {
-            register(emu, runtime, api)
-        }
-        "_execute_onexit_table" => execute_table(emu),
-        "__dllonexit" => dll_onexit(emu),
-        "exit" | "_exit" | "_Exit" | "_cexit" | "_c_exit" => terminate(emu, runtime, api),
-        _ => return false,
-    }
-    true
-}
 
 fn invoke(emu: &mut Emu, callback: u64) -> Result<u32, ()> {
     let result = call_guest(emu, callback, []).map(|value| value as u32);
@@ -35,49 +21,45 @@ fn invoke(emu: &mut Emu, callback: u64) -> Result<u32, ()> {
     })
 }
 
-fn initializers(emu: &mut Emu, with_result: bool) {
-    let call = WinApi(Cdecl);
-    let mut slot = api_try!(emu, call.arg(emu, 0));
-    let end = api_try!(emu, call.arg(emu, 1));
+fn initializers(emu: &mut Emu, call: WindowsAbi, with_result: bool) -> ApiResult {
+    let mut slot = call.arg(emu, 0)?;
+    let end = call.arg(emu, 1)?;
     let width = pointer_size(emu);
     while slot < end {
         let Some(callback) = read_pointer(emu, slot) else {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         };
         if callback != 0 {
             let result = invoke(emu, callback);
             match result {
                 Ok(value) if with_result && value != 0 => {
-                    call.set_return(emu, value.into());
-                    return;
+                    return Ok(ApiExit::Return(value.into()));
                 }
                 Ok(_) => {}
-                Err(()) => return,
+                Err(()) => return Ok(ApiExit::Stopped),
             }
         }
         let Some(next) = slot.checked_add(width) else {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         };
         slot = next;
     }
-    if with_result {
-        call.set_return(emu, 0);
-    }
+    Ok(if with_result {
+        ApiExit::Return(0)
+    } else {
+        ApiExit::Void
+    })
 }
 
 const ONEXIT_FIELDS: u64 = 3;
 const INITIAL_ONEXIT_CAPACITY: u64 = 32;
 
-fn initialize_onexit(emu: &mut Emu) {
-    let call = WinApi(Cdecl);
-    let table = api_try!(emu, call.arg(emu, 0));
+fn initialize_onexit(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let table = call.arg(emu, 0)?;
     let width = pointer_size(emu);
     let size = (ONEXIT_FIELDS * width) as usize;
     if table == 0 {
-        call.set_return(emu, u32::MAX as u64);
-        return;
+        return Ok(ApiExit::Return(u32::MAX as u64));
     }
     let (Some(first), Some(end)) = (
         read_pointer(emu, table),
@@ -85,21 +67,18 @@ fn initialize_onexit(emu: &mut Emu) {
             .checked_add(2 * width)
             .and_then(|p| read_pointer(emu, p)),
     ) else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     };
     if first != end {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     if !emu.maps.write_bytes(
         table,
         &[0; ONEXIT_FIELDS as usize * size_of::<u64>()][..size],
     ) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
 fn append(emu: &mut Emu, table: u64, callback: u64) -> Result<bool, ()> {
@@ -167,61 +146,64 @@ fn global_table(emu: &mut Emu, runtime: Runtime) -> Option<u64> {
     Some(address)
 }
 
-fn register(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let arg = api_try!(emu, call.arg(emu, 0));
-    let (table, callback) = if api == "_register_onexit_function" {
-        (arg, api_try!(emu, call.arg(emu, 1)))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Table,
+    AtExit,
+    OnExit,
+}
+
+fn register(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    operation: Registration,
+) -> ApiResult {
+    let arg = call.arg(emu, 0)?;
+    let (table, callback) = if operation == Registration::Table {
+        (arg, call.arg(emu, 1)?)
     } else {
         (global_table(emu, runtime).unwrap_or(0), arg)
     };
     let result = match append(emu, table, callback) {
-        Ok(true) if api == "_onexit" => callback,
-        Ok(false) if api != "_onexit" => u32::MAX.into(),
+        Ok(true) if operation == Registration::OnExit => callback,
+        Ok(false) if operation != Registration::OnExit => u32::MAX.into(),
         Ok(_) => 0,
         Err(()) => {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         }
     };
-    call.set_return(emu, result);
+    Ok(ApiExit::Return(result))
 }
 
-fn dll_onexit(emu: &mut Emu) {
-    let call = WinApi(Cdecl);
-    let callback = api_try!(emu, call.arg(emu, 0));
-    let first_ptr = api_try!(emu, call.arg(emu, 1));
-    let end_ptr = api_try!(emu, call.arg(emu, 2));
+fn dll_onexit(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let callback = call.arg(emu, 0)?;
+    let first_ptr = call.arg(emu, 1)?;
+    let end_ptr = call.arg(emu, 2)?;
     let width = pointer_size(emu);
     if first_ptr == 0 || end_ptr == 0 {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     if !emu.maps.validate_write_range(first_ptr, width)
         || !emu.maps.validate_write_range(end_ptr, width)
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     let (Some(first), Some(end)) = (read_pointer(emu, first_ptr), read_pointer(emu, end_ptr))
     else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     };
     let Some(used) = end
         .checked_sub(first)
         .filter(|used| used.is_multiple_of(width))
     else {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     };
     let Some(size) = used.checked_add(width) else {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     };
     if first == 0 && end != 0 {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let base = if first == 0 {
         buffers::allocate(emu, size, width, 0, BufferKind::Crt)
@@ -229,34 +211,32 @@ fn dll_onexit(emu: &mut Emu) {
         buffers::reallocate(emu, first, size, BufferKind::Crt)
     };
     let Some(base) = base else {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     };
     if !write_pointer(emu, base + used, callback)
         || !write_pointer(emu, first_ptr, base)
         || !write_pointer(emu, end_ptr, base + size)
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.set_return(emu, callback);
+    Ok(ApiExit::Return(callback))
 }
 
-fn execute_table(emu: &mut Emu) {
-    let call = WinApi(Cdecl);
-    let table = api_try!(emu, call.arg(emu, 0));
+fn execute_table(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let table = call.arg(emu, 0)?;
     if table == 0 {
-        call.set_return(emu, u32::MAX.into());
-    } else if drain(emu, table) {
-        call.set_return(emu, 0);
+        return Ok(ApiExit::Return(u32::MAX.into()));
     }
+    Ok(match drain(emu, table) {
+        Ok(()) => ApiExit::Return(0),
+        Err(exit) => exit,
+    })
 }
 
-fn drain(emu: &mut Emu, table: u64) -> bool {
+fn drain(emu: &mut Emu, table: u64) -> Result<(), ApiExit> {
     let width = pointer_size(emu);
     if !emu.maps.validate_write_range(table, ONEXIT_FIELDS * width) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return false;
+        return Err(ApiExit::bad_address(emu));
     }
     // A callback can append entries, reallocate the table, or drain it recursively.
     loop {
@@ -265,53 +245,78 @@ fn drain(emu: &mut Emu, table: u64) -> bool {
             read_pointer(emu, table + width),
             read_pointer(emu, table + 2 * width),
         ) else {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return false;
+            return Err(ApiExit::bad_address(emu));
         };
         if first > last || last > end || !(last - first).is_multiple_of(width) {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return false;
+            return Err(ApiExit::bad_address(emu));
         }
         if first == last {
             if first != 0 {
                 buffers::free(emu, first, BufferKind::Crt);
             }
-            return emu.maps.write_bytes(
+            if !emu.maps.write_bytes(
                 table,
                 &[0; 3 * size_of::<u64>()][..(ONEXIT_FIELDS * width) as usize],
-            );
+            ) {
+                return Err(ApiExit::bad_address(emu));
+            }
+            return Ok(());
         }
         let slot = last - width;
         let Some(callback) = read_pointer(emu, slot) else {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return false;
+            return Err(ApiExit::bad_address(emu));
         };
         if !write_pointer(emu, table + width, slot) {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return false;
+            return Err(ApiExit::bad_address(emu));
         }
         if callback != 0 && invoke(emu, callback).is_err() {
-            return false;
+            return Err(ApiExit::Stopped);
         }
     }
 }
 
-fn terminate(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let code = if matches!(api, "exit" | "_exit" | "_Exit") {
-        Some(api_try!(emu, call.arg_u32(emu, 0)))
+fn terminate(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    exit_process: bool,
+    run_callbacks: bool,
+) -> ApiResult {
+    let code = if exit_process {
+        Some(call.arg_u32(emu, 0)?)
     } else {
         None
     };
-    if matches!(api, "exit" | "_cexit") {
+    if run_callbacks {
         if let Some(table) = global_table(emu, runtime)
-            && !drain(emu, table)
+            && let Err(exit) = drain(emu, table)
         {
-            return;
+            return Ok(exit);
         }
         crt_stdio::close_streams(emu, runtime);
     }
     if let Some(code) = code {
         threads::exit_with_code(emu, code);
+        return Ok(ApiExit::Stopped);
+    }
+    Ok(ApiExit::Void)
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        _initterm => initializers(false),
+        _initterm_e => initializers(true),
+        _initialize_onexit_table => initialize_onexit(),
+        _register_onexit_function => register(Runtime::from(library), Registration::Table),
+        atexit => register(Runtime::from(library), Registration::AtExit),
+        _crt_atexit => register(Runtime::from(library), Registration::AtExit),
+        _onexit => register(Runtime::from(library), Registration::OnExit),
+        _execute_onexit_table => execute_table(),
+        __dllonexit => dll_onexit(),
+        exit => terminate(Runtime::from(library), true, true),
+        _exit => terminate(Runtime::from(library), true, false),
+        _Exit => terminate(Runtime::from(library), true, false),
+        _cexit => terminate(Runtime::from(library), false, true),
+        _c_exit => terminate(Runtime::from(library), false, false),
     }
 }

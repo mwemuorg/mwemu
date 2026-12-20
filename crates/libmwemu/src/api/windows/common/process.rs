@@ -1,15 +1,24 @@
 use std::collections::BTreeMap;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+use goblin::pe::header::COFF_MACHINE_UNKNOWN;
+use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
+
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult, Handler};
+use crate::api::dispatch_api;
+use crate::api::windows::Continuation;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionRecord, ExceptionType, MemoryAccess};
 use crate::exception::{handlers, raise};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{
     pointer_size, read_guest_bytes, read_pointer, writable_pointer, write_pointer,
 };
-use crate::winapi::common::{handles, modules, nt_api, threads, trace};
+use crate::winapi::common::nt_api::NtApi;
+use crate::winapi::common::{handles, modules, threads, trace};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::policy;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::{
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER, EXCEPTION_MAXIMUM_PARAMETERS,
@@ -22,9 +31,6 @@ use crate::windows::kuser_shared::PROCESSOR_FEATURES;
 use crate::windows::structures::{
     ACTIVE_PROCESSOR_MASK, PROCESSORS, Structure, SystemInfo, TEB, TEB64,
 };
-use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
-use goblin::pe::header::COFF_MACHINE_UNKNOWN;
-use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
 
 const DEFAULT_PROCESS_ID: u64 = 0x123;
 const PROCESS_COOKIE: u32 = 0x0123_4567;
@@ -45,11 +51,10 @@ pub(crate) fn current_process_id(emu: &Emu) -> u64 {
         .unwrap_or(DEFAULT_PROCESS_ID)
 }
 
-pub fn GetCurrentProcessId(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub(crate) fn GetCurrentProcessId(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let pid = current_process_id(emu);
-    log_red!(emu, "kernel32!GetCurrentProcessId => {}", pid);
-    call.set_return(emu, pid);
+    log_api!(emu, "=> {}", pid);
+    Ok(ApiExit::Return(pid))
 }
 
 pub(crate) fn query_current_process(emu: &Emu, handle: u64) -> bool {
@@ -86,20 +91,29 @@ pub(crate) fn query_information_process(emu: &mut Emu, call: WindowsAbi) {
     trace::invoke(
         emu,
         call,
-        "ntdll!NtQueryInformationProcess",
+        Some(NtApi::NtQueryInformationProcess),
         "ProcessHandle Class Buffer Length ReturnLength",
         true,
         |emu| {
-            let handle = api_try!(emu, call.arg(emu, 0));
-            let class = api_try!(emu, call.arg_u32(emu, 1)) as u64;
-            let buffer = api_try!(emu, call.arg(emu, 2));
-            let length = api_try!(emu, call.arg_u32(emu, 3));
-            let returned = api_try!(emu, call.arg(emu, 4));
-            let status = query_process(emu, handle, class, buffer, length, returned);
-            call.cleanup_args(emu, 5);
-            call.set_return(emu, status);
+            Handler::windows(
+                call,
+                NtApi::NtQueryInformationProcess.words(),
+                query_process_information,
+            )
+            .invoke(emu)
         },
     );
+}
+
+fn query_process_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let class = call.arg_u32(emu, 1)? as u64;
+    let buffer = call.arg(emu, 2)?;
+    let length = call.arg_u32(emu, 3)?;
+    let returned = call.arg(emu, 4)?;
+    let status = query_process(emu, handle, class, buffer, length, returned);
+
+    Ok(ApiExit::Return(status))
 }
 
 fn query_process(
@@ -130,10 +144,7 @@ fn query_process(
         | PROCESS_EXECUTE_FLAGS
         | PROCESS_INFORMATION_CLASS_PROCESS_COOKIE => size_of::<u32>(),
         _ => {
-            log::warn!(
-                "NtQueryInformationProcess: unsupported information class {}",
-                class
-            );
+            trace::warning(emu, format_args!("unsupported information class {class}"));
             return STATUS_NOT_IMPLEMENTED;
         }
     };
@@ -268,19 +279,18 @@ fn invalid_close_information(
     STATUS_SUCCESS
 }
 
-fn set_invalid_close_policy(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, _, buffer, length] = api_try!(emu, call.args(emu));
+fn set_invalid_close_policy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, _, buffer, length] = call.args(emu)?;
     let status = invalid_close_information(emu, handle, buffer, length as u32, None);
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!NtSetInformationProcess ProcessRaiseUMExceptionOnInvalidHandleClose process={handle:#x} => {status:#x}"
+        "ProcessRaiseUMExceptionOnInvalidHandleClose process={handle:#x} => {status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
-fn set_console_host_process(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, _, buffer, length] = api_try!(emu, call.args(emu));
+fn set_console_host_process(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, _, buffer, length] = call.args(emu)?;
     let status = if length as u32 != pointer_size(emu) as u32 {
         STATUS_INFO_LENGTH_MISMATCH
     } else if let Err(status) = require_memory_access(emu, handle, PROCESS_SET_INFORMATION) {
@@ -291,56 +301,63 @@ fn set_console_host_process(emu: &mut Emu, call: WindowsAbi) {
     } else {
         STATUS_ACCESS_VIOLATION
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
 pub(crate) fn dispatch_set_information(emu: &mut Emu, call: WindowsAbi) -> bool {
-    let Ok(class) = call.arg_u32(emu, 1) else {
-        return false;
+    let class = match call.arg_u32(emu, 1) {
+        Ok(class) => class,
+        Err(error) => {
+            policy::argument_fault(emu, error);
+            return true;
+        }
     };
     match class as u64 {
-        PROCESS_EXECUTE_FLAGS => set_execute_flags(emu, call),
-        PROCESS_CONSOLE_HOST_PROCESS => set_console_host_process(emu, call),
-        PROCESS_RAISE_UM_EXCEPTION_ON_INVALID_HANDLE_CLOSE => set_invalid_close_policy(emu, call),
+        PROCESS_EXECUTE_FLAGS => {
+            dispatch_api!(emu, NtApi::NtSetInformationProcess.layout(call) => set_execute_flags())
+        }
+        PROCESS_CONSOLE_HOST_PROCESS => {
+            dispatch_api!(emu, NtApi::NtSetInformationProcess.layout(call) => set_console_host_process())
+        }
+        PROCESS_RAISE_UM_EXCEPTION_ON_INVALID_HANDLE_CLOSE => {
+            dispatch_api!(emu, NtApi::NtSetInformationProcess.layout(call) => set_invalid_close_policy())
+        }
         _ => return false,
     }
     true
 }
 
-pub(crate) fn dispatch_nt(api: &str, emu: &mut Emu, call: WindowsAbi) -> bool {
-    match nt_api::normalize(api).as_ref() {
-        "NtQueryInformationProcess" => query_information_process(emu, call),
-        "NtSetInformationProcess" => return dispatch_set_information(emu, call),
-        "NtQueryInformationThread" => query_information_thread(emu, call),
+pub(crate) fn dispatch_nt(service: NtApi, emu: &mut Emu, call: WindowsAbi) -> bool {
+    match service {
+        NtApi::NtQueryInformationProcess => query_information_process(emu, call),
+        NtApi::NtSetInformationProcess => return dispatch_set_information(emu, call),
+        NtApi::NtQueryInformationThread => query_information_thread(emu, call),
         _ => return false,
     }
     true
 }
 
-pub fn GetErrorMode(emu: &mut Emu) {
+fn GetErrorMode(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let mode = emu.process_error_mode;
-    WinApi(Stdcall).set_return(emu, u64::from(mode));
+    Ok(ApiExit::Return(u64::from(mode)))
 }
 
-pub fn SetErrorMode(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let mode = api_try!(emu, call.arg_u32(emu, 0));
+fn SetErrorMode(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let mode = call.arg_u32(emu, 0)?;
     let previous = emu.process_error_mode;
     emu.process_error_mode = mode | (previous & SEM_NOALIGNMENTFAULTEXCEPT);
-    call.cleanup_args(emu, 1);
-    call.set_return(emu, u64::from(previous));
+
+    Ok(ApiExit::Return(u64::from(previous)))
 }
 
-pub fn GetThreadErrorMode(emu: &mut Emu) {
+fn GetThreadErrorMode(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let mode = emu.current_thread().error_mode;
-    WinApi(Stdcall).set_return(emu, u64::from(mode));
+    Ok(ApiExit::Return(u64::from(mode)))
 }
 
-pub fn SetThreadErrorMode(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let mode = api_try!(emu, call.arg_u32(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+fn SetThreadErrorMode(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let mode = call.arg_u32(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let previous = emu.current_thread().error_mode;
     let success =
         if mode & !(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) != 0 {
@@ -356,15 +373,15 @@ pub fn SetThreadErrorMode(emu: &mut Emu) {
             emu.current_thread_mut().error_mode = mode;
             true
         };
-    call.cleanup_args(emu, 2);
-    call.set_return(emu, u64::from(success));
+
+    Ok(ApiExit::Return(u64::from(success)))
 }
 
-pub(crate) fn native_open_process(emu: &mut Emu, call: WindowsAbi) {
-    let [output, desired_access, attributes, client] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn native_open_process(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [output, desired_access, attributes, client] = call.args(emu)?;
+    log_api!(
         emu,
-        "ntdll!NtOpenProcess process_handle={output:#x} desired_access={desired_access:#x} object_attributes={attributes:#x} client_id={client:#x}"
+        "process_handle={output:#x} desired_access={desired_access:#x} object_attributes={attributes:#x} client_id={client:#x}"
     );
     // OBJECT_ATTRIBUTES holds a length and five pointer-aligned fields.
     let width = pointer_size(emu);
@@ -409,18 +426,15 @@ pub(crate) fn native_open_process(emu: &mut Emu, call: WindowsAbi) {
         Some(STATUS_SUCCESS)
     })();
     if let Some(status) = result {
-        call.set_return(emu, status);
-        call.cleanup_args(emu, 4);
-    } else {
-        policy::unsupported_with_abi(emu, "ntdll", "NtOpenProcess", emu.pc(), call);
+        return Ok(ApiExit::Return(status));
     }
+    Ok(ApiExit::Unsupported)
 }
 
-pub fn OpenProcess(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let access = api_try!(emu, call.arg_u32(emu, 0));
-    let inherit = api_try!(emu, call.arg_u32(emu, 1));
-    let pid = api_try!(emu, call.arg_u32(emu, 2));
+fn OpenProcess(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let access = call.arg_u32(emu, 0)?;
+    let inherit = call.arg_u32(emu, 1)?;
+    let pid = call.arg_u32(emu, 2)?;
     let handle = if pid != 0 && u64::from(pid) == current_process_id(emu) {
         emu.handle_management.insert_process_handle(
             pid,
@@ -431,40 +445,37 @@ pub fn OpenProcess(emu: &mut Emu) {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     };
-    call.cleanup_args(emu, 3);
-    call.set_return(emu, u64::from(handle));
+
+    Ok(ApiExit::Return(u64::from(handle)))
 }
 
-pub fn GetProcessId(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+fn GetProcessId(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let id = if query_current_process(emu, handle) {
         current_process_id(emu)
     } else {
         emu.set_last_error(ERROR_INVALID_HANDLE);
         0
     };
-    call.cleanup_args(emu, 1);
-    call.set_return(emu, id);
+
+    Ok(ApiExit::Return(id))
 }
 
-pub fn GetProcessIdOfThread(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+fn GetProcessIdOfThread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let id = if threads::thread_index(emu, handle).is_some() {
         current_process_id(emu)
     } else {
         emu.set_last_error(ERROR_INVALID_HANDLE);
         0
     };
-    call.cleanup_args(emu, 1);
-    call.set_return(emu, id);
+
+    Ok(ApiExit::Return(id))
 }
 
-fn exit_code(emu: &mut Emu, thread: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn exit_code(emu: &mut Emu, call: WindowsAbi, thread: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let code = if thread {
         threads::thread_index(emu, handle)
             .map(|index| emu.threads[index].exit_value.unwrap_or(STATUS_PENDING))
@@ -483,16 +494,8 @@ fn exit_code(emu: &mut Emu, thread: bool) {
         emu.set_last_error(ERROR_INVALID_HANDLE);
         false
     };
-    call.cleanup_args(emu, 2);
-    call.set_return(emu, u64::from(success));
-}
 
-pub fn GetExitCodeProcess(emu: &mut Emu) {
-    exit_code(emu, false);
-}
-
-pub fn GetExitCodeThread(emu: &mut Emu) {
-    exit_code(emu, true);
+    Ok(ApiExit::Return(u64::from(success)))
 }
 
 const DEP_ENABLED_WITHOUT_ATL: u32 = PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION;
@@ -536,8 +539,8 @@ fn update_execute_flags(emu: &mut Emu, flags: u32) -> u64 {
     STATUS_SUCCESS
 }
 
-fn set_execute_flags(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, _, buffer, length] = api_try!(emu, call.args(emu));
+fn set_execute_flags(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, _, buffer, length] = call.args(emu)?;
     let status = if length as u32 != size_of::<u32>() as u32 {
         STATUS_INFO_LENGTH_MISMATCH
     } else if let Err(status) = require_memory_access(emu, handle, PROCESS_SET_INFORMATION) {
@@ -547,17 +550,15 @@ fn set_execute_flags(emu: &mut Emu, call: WindowsAbi) {
     } else {
         STATUS_ACCESS_VIOLATION
     };
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!NtSetInformationProcess ProcessExecuteFlags process={handle:#x} buffer={buffer:#x} length={length} => {status:#x}"
+        "ProcessExecuteFlags process={handle:#x} buffer={buffer:#x} length={length} => {status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
-fn GetSystemDEPPolicy(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    call.set_return(emu, u64::from(DEP_OPT_IN));
+fn GetSystemDEPPolicy(_emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    Ok(ApiExit::Return(u64::from(DEP_OPT_IN)))
 }
 
 fn set_dep_policy(emu: &mut Emu, flags: u32) -> Result<(), u64> {
@@ -577,20 +578,18 @@ fn set_dep_policy(emu: &mut Emu, flags: u32) -> Result<(), u64> {
     Ok(())
 }
 
-fn SetProcessDEPPolicy(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let flags = api_try!(emu, call.arg_u32(emu, 0));
+fn SetProcessDEPPolicy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
     let result = set_dep_policy(emu, flags);
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.cleanup_args(emu, 1);
-    call.set_return(emu, result.is_ok().into());
+
+    Ok(ApiExit::Return(result.is_ok().into()))
 }
 
-fn GetProcessDEPPolicy(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [handle, flags_output, permanent_output] = api_try!(emu, call.args(emu));
+fn GetProcessDEPPolicy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, flags_output, permanent_output] = call.args(emu)?;
     if let Err(status) = require_memory_access(emu, handle, PROCESS_QUERY_INFORMATION) {
         let error = if status == STATUS_INVALID_HANDLE {
             ERROR_INVALID_HANDLE
@@ -598,9 +597,8 @@ fn GetProcessDEPPolicy(emu: &mut Emu) {
             ERROR_ACCESS_DENIED
         };
         emu.set_last_error(error);
-        call.cleanup_args(emu, 3);
-        call.set_return(emu, 0);
-        return;
+
+        return Ok(ApiExit::Return(0));
     }
 
     let options = execute_flags(emu);
@@ -620,53 +618,40 @@ fn GetProcessDEPPolicy(emu: &mut Emu) {
                 size_of::<u32>(),
                 MemoryAccess::Write,
             );
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
     }
-    call.cleanup_args(emu, 3);
-    call.set_return(emu, 1);
-}
 
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    let (params, handler): (&str, fn(&mut Emu)) = match api {
-        "GetErrorMode" => ("", GetErrorMode),
-        "SetErrorMode" => ("mode", SetErrorMode),
-        "GetSystemDEPPolicy" if library == "kernel32" => ("", GetSystemDEPPolicy),
-        "SetProcessDEPPolicy" if library == "kernel32" => ("flags", SetProcessDEPPolicy),
-        "GetProcessDEPPolicy" if library == "kernel32" => {
-            ("process flags permanent", GetProcessDEPPolicy)
-        }
-        "GetThreadErrorMode" => ("", GetThreadErrorMode),
-        "SetThreadErrorMode" => ("mode old_mode", SetThreadErrorMode),
-        "OpenProcess" => ("access inherit pid", OpenProcess),
-        "GetProcessId" => ("process", GetProcessId),
-        "GetProcessIdOfThread" => ("thread", GetProcessIdOfThread),
-        "GetExitCodeProcess" => ("process code", GetExitCodeProcess),
-        "GetExitCodeThread" => ("thread code", GetExitCodeThread),
-        _ => return false,
-    };
-    trace::api(emu, &format!("{library}!{api}"), params, true, handler);
-    true
+    Ok(ApiExit::Return(1))
 }
 
 pub(crate) fn query_information_thread(emu: &mut Emu, call: WindowsAbi) {
     trace::invoke(
         emu,
         call,
-        "ntdll!NtQueryInformationThread",
+        Some(NtApi::NtQueryInformationThread),
         "thread class buffer length returned",
         true,
         |emu| {
-            let handle = api_try!(emu, call.arg(emu, 0));
-            let class = u64::from(api_try!(emu, call.arg_u32(emu, 1)));
-            let buffer = api_try!(emu, call.arg(emu, 2));
-            let length = api_try!(emu, call.arg_u32(emu, 3));
-            let returned = api_try!(emu, call.arg(emu, 4));
-            let status = query_thread(emu, handle, class, buffer, length, returned);
-            call.cleanup_args(emu, 5);
-            call.set_return(emu, status);
+            Handler::windows(
+                call,
+                NtApi::NtQueryInformationThread.words(),
+                query_thread_information,
+            )
+            .invoke(emu)
         },
     );
+}
+
+fn query_thread_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let class = u64::from(call.arg_u32(emu, 1)?);
+    let buffer = call.arg(emu, 2)?;
+    let length = call.arg_u32(emu, 3)?;
+    let returned = call.arg(emu, 4)?;
+    let status = query_thread(emu, handle, class, buffer, length, returned);
+
+    Ok(ApiExit::Return(status))
 }
 
 fn query_thread(
@@ -728,9 +713,8 @@ fn query_thread(
     STATUS_SUCCESS
 }
 
-pub(crate) fn process_image(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [handle, flags, out, size] = api_try!(emu, call.args(emu));
+pub(crate) fn process_image(emu: &mut Emu, call: WindowsAbi, codec: Encoding) -> ApiResult {
+    let [handle, flags, out, size] = call.args(emu)?;
     let result = (|| {
         if !query_current_process(emu, handle) {
             return Err(ERROR_INVALID_HANDLE);
@@ -755,7 +739,6 @@ pub(crate) fn process_image(emu: &mut Emu, api: &str) {
                 .ok_or(ERROR_INVALID_PARAMETER)?,
             _ => return Err(ERROR_INVALID_PARAMETER),
         };
-        let codec = Encoding::from_wide(api.ends_with('W'));
         let bytes = codec.terminated(&path.encode_utf16().collect::<Vec<_>>());
         let capacity = emu.maps.read_dword(size).ok_or(ERROR_NOACCESS)? as usize;
         let units = bytes.len() / codec.width();
@@ -773,12 +756,11 @@ pub(crate) fn process_image(emu: &mut Emu, api: &str) {
         emu.maps.write_dword(size, (units - 1) as u32);
         Ok(())
     })();
-    log_red!(emu, "{api} process={handle:#x}");
+    log_api!(emu, "process={handle:#x}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -795,16 +777,10 @@ impl Default for Priorities {
     }
 }
 
-pub(crate) fn priority(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let set = api.starts_with("Set");
-    let (value, arguments) = if set {
-        (api_try!(emu, call.arg_i32(emu, 1)), 2)
-    } else {
-        (0, 1)
-    };
-    let thread = api.ends_with("ThreadPriority");
+fn thread_priority(emu: &mut Emu, call: WindowsAbi, thread: bool, set: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+
+    let value = if set { call.arg_i32(emu, 1)? } else { 0 };
     let result = (|| {
         if thread {
             let idx = threads::thread_index(emu, handle).ok_or(ERROR_INVALID_HANDLE)?;
@@ -864,56 +840,51 @@ pub(crate) fn priority(emu: &mut Emu, api: &str) {
             0
         }
     });
-    log_red!(emu, "{api} handle={handle:#x}");
-    call.set_return(emu, value);
-    call.cleanup_args(emu, arguments);
+    log_api!(emu, "handle={handle:#x}");
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn system_info(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let info = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn system_info(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiResult {
+    let info = call.arg(emu, 0)?;
     let wide = emu.cfg.arch.is_64bits();
-    log_red!(emu, "{library}!{api} system_info={info:#x}");
+    log_api!(emu, "system_info={info:#x}");
     if info == 0 {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     let saved = if wide {
         SystemInfo::<u64>::new(true).and_then(|system| system.save(info, &mut emu.maps))
     } else {
-        SystemInfo::<u32>::new(api == "GetNativeSystemInfo")
-            .and_then(|system| system.save(info, &mut emu.maps))
+        SystemInfo::<u32>::new(native).and_then(|system| system.save(info, &mut emu.maps))
     };
     if saved.is_err() {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
-pub(crate) fn process_platform(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let machines = api == "IsWow64Process2";
-    let native_machine = if machines {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        0
-    };
-    match api {
-        "IsWow64Process2" => log_red!(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlatformQuery {
+    Wow64,
+    Machines,
+    Debugger,
+}
+
+pub(crate) fn query_platform(emu: &mut Emu, call: WindowsAbi, query: PlatformQuery) -> ApiResult {
+    let machines = query == PlatformQuery::Machines;
+    let handle = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+
+    let native_machine = if machines { call.arg(emu, 2)? } else { 0 };
+    match query {
+        PlatformQuery::Machines => log_api!(
             emu,
-            "{library}!{api} process={handle:#x} process_machine={output:#x} native_machine={native_machine:#x}"
+            "process={handle:#x} process_machine={output:#x} native_machine={native_machine:#x}"
         ),
-        "IsWow64Process" => log_red!(emu, "{library}!{api} process={handle:#x} wow64={output:#x}"),
-        _ => log_red!(
-            emu,
-            "{library}!{api} process={handle:#x} debugger_present={output:#x}"
-        ),
+        PlatformQuery::Wow64 => log_api!(emu, "process={handle:#x} wow64={output:#x}"),
+        _ => log_api!(emu, "process={handle:#x} debugger_present={output:#x}"),
     }
     let result = (|| {
-        let debugger = api == "CheckRemoteDebuggerPresent";
+        let debugger = query == PlatformQuery::Debugger;
         if debugger && (handle == 0 || output == 0) {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -955,7 +926,7 @@ pub(crate) fn process_platform(emu: &mut Emu, library: &str, api: &str) {
             if output == 0 || !emu.maps.validate_write_range(output, 4) {
                 return Err(ERROR_NOACCESS);
             }
-            let present = api == "IsWow64Process" && wow64;
+            let present = query == PlatformQuery::Wow64 && wow64;
             emu.maps.write_dword(output, u32::from(present));
         }
         Ok(())
@@ -963,36 +934,25 @@ pub(crate) fn process_platform(emu: &mut Emu, library: &str, api: &str) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, if machines { 3 } else { 2 });
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub(crate) fn current_package_path(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let [length, path] = api_try!(emu, call.args(emu));
-    log_red!(
-        emu,
-        "{library}!GetCurrentPackagePath path_length={length:#x} path={path:#x}"
-    );
+pub(crate) fn current_package_path(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [length, path] = call.args(emu)?;
+    log_api!(emu, "path_length={length:#x} path={path:#x}");
     let result = match emu.maps.read_dword(length) {
         _ if length == 0 => ERROR_INVALID_PARAMETER,
         None => ERROR_NOACCESS,
         Some(n) if n != 0 && path == 0 => ERROR_INVALID_PARAMETER,
         Some(_) => APPMODEL_ERROR_NO_PACKAGE,
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn terminate(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let exit_code = api_try!(emu, call.arg_u32(emu, 1));
-    log_red!(
-        emu,
-        "{library}!TerminateProcess process={handle:#x} exit_code={exit_code}"
-    );
-    call.cleanup_args(emu, 2);
+pub(crate) fn terminate(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let exit_code = call.arg_u32(emu, 1)?;
+    log_api!(emu, "process={handle:#x} exit_code={exit_code}");
     if !query_current_process(emu, handle) {
         emu.set_last_error(ERROR_INVALID_HANDLE);
     } else if emu
@@ -1002,53 +962,40 @@ pub(crate) fn terminate(emu: &mut Emu, library: &str) {
     {
         emu.set_last_error(ERROR_ACCESS_DENIED);
     } else {
-        threads::force_exit_process(emu, exit_code);
-        return;
+        return Ok(ApiExit::resume(
+            None,
+            Continuation::TerminateProcess(exit_code),
+        ));
     }
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-pub(crate) fn hardware_support(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let feature = api_try!(emu, call.arg_u32(emu, 0));
-    log_red!(emu, "{library}!{api} feature={feature:#x}");
+pub(crate) fn hardware_support(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let feature = call.arg_u32(emu, 0)?;
+    log_api!(emu, "feature={feature:#x}");
     // The guest CPU has neither enclaves nor user-mode shadow stacks.
-    call.set_return(emu, 0);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(0))
 }
 
-pub(crate) fn processor_feature(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let feature = api_try!(emu, call.arg_u32(emu, 0));
+pub(crate) fn processor_feature(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let feature = call.arg_u32(emu, 0)?;
     let present = PROCESSOR_FEATURES.contains(&feature);
-    log_red!(
-        emu,
-        "{library}!IsProcessorFeaturePresent feature={feature} present={present}"
-    );
-    call.set_return(emu, u64::from(present));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "feature={feature} present={present}");
+    Ok(ApiExit::Return(u64::from(present)))
 }
 
-pub(crate) fn process_masks(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let process = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let affinity = api == "GetProcessAffinityMask";
-    let (system, arguments) = if affinity {
-        (api_try!(emu, call.arg(emu, 2)), 3)
-    } else {
-        (0, 2)
-    };
+fn query_process_masks(emu: &mut Emu, call: WindowsAbi, affinity: bool) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+
+    let system = if affinity { call.arg(emu, 2)? } else { 0 };
     if affinity {
-        log_red!(
+        log_api!(
             emu,
-            "{library}!{api} process={process:#x} process_mask={output:#x} system_mask={system:#x}"
+            "process={process:#x} process_mask={output:#x} system_mask={system:#x}"
         );
     } else {
-        log_red!(
-            emu,
-            "{library}!{api} process={process:#x} critical={output:#x}"
-        );
+        log_api!(emu, "process={process:#x} critical={output:#x}");
     }
     let result = if !query_current_process(emu, process) {
         Err(ERROR_INVALID_HANDLE)
@@ -1085,13 +1032,11 @@ pub(crate) fn process_masks(emu: &mut Emu, library: &str, api: &str) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, arguments);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub(crate) fn startup_info(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn startup_info(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     const STARTUPINFO32_SIZE: usize = 68;
     const STARTUPINFO64_SIZE: usize = 104;
     let bytes = if emu.cfg.is_x64() {
@@ -1099,34 +1044,30 @@ pub(crate) fn startup_info(emu: &mut Emu, library: &str, api: &str) {
     } else {
         STARTUPINFO32_SIZE
     };
-    log_red!(emu, "{library}!{api} startup_info={address:#x}");
+    log_api!(emu, "startup_info={address:#x}");
     if address == 0 || !emu.maps.validate_write_range(address, bytes as u64) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     emu.maps.fill_range(address, 0, bytes);
     emu.maps.write_dword(address, bytes as u32);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
 const ALL_PROCESSOR_GROUPS: u16 = u16::MAX;
-pub(crate) fn processor_count(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    if api == "GetCurrentProcessorNumber" {
-        log_red!(emu, "{library}!{api} processor=0");
-        call.set_return(emu, 0);
-        return;
+pub(crate) fn processor_count(emu: &mut Emu, call: WindowsAbi, current: bool) -> ApiResult {
+    if current {
+        log_api!(emu, "processor=0");
+        return Ok(ApiExit::Return(0));
     }
-    let group = api_try!(emu, call.arg_u16(emu, 0));
+    let group = call.arg_u16(emu, 0)?;
     let count = if group == 0 || group == ALL_PROCESSOR_GROUPS {
         PROCESSORS
     } else {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     };
-    log_red!(emu, "{library}!{api} group={group} count={count}");
-    call.set_return(emu, u64::from(count));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "group={group} count={count}");
+    Ok(ApiExit::Return(u64::from(count)))
 }
 
 fn being_debugged(emu: &Emu) -> bool {
@@ -1140,33 +1081,30 @@ fn being_debugged(emu: &Emu) -> bool {
         != 0
 }
 
-pub(crate) fn debugger_present(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
+pub(crate) fn debugger_present(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let present = being_debugged(emu);
-    log_red!(emu, "{library}!IsDebuggerPresent present={present}");
-    call.set_return(emu, u64::from(present));
+    log_api!(emu, "present={present}");
+    Ok(ApiExit::Return(u64::from(present)))
 }
 
-pub(crate) fn last_error(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    if api != "GetLastError" {
-        let error = api_try!(emu, call.arg_u32(emu, 0));
-        log_red!(emu, "{library}!{api} error={error}");
+fn thread_error(emu: &mut Emu, call: WindowsAbi, setter: bool) -> ApiResult {
+    if setter {
+        let error = call.arg_u32(emu, 0)?;
+        log_api!(emu, "error={error}");
         emu.set_last_error(u64::from(error));
-        call.cleanup_args(emu, 1);
     } else {
         let error = emu.get_last_error();
-        log_red!(emu, "{library}!{api} => {error}");
-        call.set_return(emu, error);
+        log_api!(emu, "=> {error}");
+        return Ok(ApiExit::Return(error));
     }
+    Ok(ApiExit::Void)
 }
 
-pub(crate) fn working_set(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let [process, minimum, maximum] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn working_set(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [process, minimum, maximum] = call.args(emu)?;
+    log_api!(
         emu,
-        "{library}!GetProcessWorkingSetSize process={process:#x} minimum_size={minimum:#x} maximum_size={maximum:#x}"
+        "process={process:#x} minimum_size={minimum:#x} maximum_size={maximum:#x}"
     );
     const DEFAULT_MINIMUM_WORKING_SET: u64 = 200 * 1024;
     const DEFAULT_MAXIMUM_WORKING_SET: u64 = 345 * 4096;
@@ -1194,36 +1132,32 @@ pub(crate) fn working_set(emu: &mut Emu, library: &str) {
     if let Err(error) = outcome {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(outcome.is_ok()));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(u64::from(outcome.is_ok())))
 }
 
-pub(crate) fn debug_output(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let message = Encoding::from_wide(api.ends_with('W'))
+pub(crate) fn debug_output(emu: &mut Emu, call: WindowsAbi, codec: Encoding) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let message = codec
         .read(emu, address)
         .map(|units| String::from_utf16_lossy(&units));
-    log_red!(emu, "{library}!{api} message={message:?}");
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "message={message:?}");
+    Ok(ApiExit::Void)
 }
 
-pub(crate) fn set_unhandled_exception_filter(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let callback = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn set_unhandled_exception_filter(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let callback = call.arg(emu, 0)?;
     let previous = emu.uef();
-    log_red!(
-        emu,
-        "{library}!SetUnhandledExceptionFilter callback={callback:#x} => {previous:#x}"
-    );
+    log_api!(emu, "callback={callback:#x} => {previous:#x}");
     emu.set_uef(callback);
-    call.set_return(emu, previous);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(previous))
 }
 
-pub(crate) fn unhandled_exception_filter(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let info = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn unhandled_exception_filter(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    library: &str,
+) -> ApiResult {
+    let info = call.arg(emu, 0)?;
     let Some(record) = read_pointer(emu, info) else {
         emu.memory_exception(
             ExceptionType::BadAddressDereferencing,
@@ -1231,7 +1165,7 @@ pub(crate) fn unhandled_exception_filter(emu: &mut Emu, library: &str) {
             pointer_size(emu) as usize,
             MemoryAccess::Read,
         );
-        return;
+        return Ok(ApiExit::after_exception(emu));
     };
     let Some(code) = emu.maps.read_dword(record) else {
         emu.memory_exception(
@@ -1240,7 +1174,7 @@ pub(crate) fn unhandled_exception_filter(emu: &mut Emu, library: &str) {
             size_of::<u32>(),
             MemoryAccess::Read,
         );
-        return;
+        return Ok(ApiExit::after_exception(emu));
     };
     let callback = emu.uef();
     let disposition = if being_debugged(emu) {
@@ -1251,35 +1185,32 @@ pub(crate) fn unhandled_exception_filter(emu: &mut Emu, library: &str) {
         let Some(value) =
             policy::invoke_callback(emu, library, "UnhandledExceptionFilter", callback, [info])
         else {
-            return;
+            return Ok(ApiExit::Stopped);
         };
         match value as u32 {
             EXCEPTION_CONTINUE_SEARCH => EXCEPTION_EXECUTE_HANDLER,
             value => value,
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "{library}!UnhandledExceptionFilter info={info:#x} code={code:#x} callback={callback:#x} => {disposition:#x}"
+        "info={info:#x} code={code:#x} callback={callback:#x} => {disposition:#x}"
     );
-    call.set_return(emu, u64::from(disposition));
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(u64::from(disposition)))
 }
 
-pub(crate) fn raise_exception(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let code = api_try!(emu, call.arg_u32(emu, 0));
-    let flags = api_try!(emu, call.arg_u32(emu, 1));
-    let count = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    let arguments = api_try!(emu, call.arg(emu, 3));
+pub(crate) fn raise_exception(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let code = call.arg_u32(emu, 0)?;
+    let flags = call.arg_u32(emu, 1)?;
+    let count = call.arg_u32(emu, 2)? as usize;
+    let arguments = call.arg(emu, 3)?;
     let width = pointer_size(emu);
-    log_red!(
+    log_api!(
         emu,
-        "{library}!RaiseException code={code:#x} flags={flags:#x} count={count} arguments={arguments:#x}"
+        "code={code:#x} flags={flags:#x} count={count} arguments={arguments:#x}"
     );
     if emu.cfg.arch.is_aarch64() {
-        policy::unsupported(emu, library, "RaiseException", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let mut information = Vec::new();
     if arguments != 0 {
@@ -1288,13 +1219,22 @@ pub(crate) fn raise_exception(emu: &mut Emu, library: &str) {
                 .checked_add(index as u64 * width)
                 .and_then(|ptr| read_pointer(emu, ptr))
             else {
-                emu.exception(ExceptionType::BadAddressDereferencing);
-                return;
+                return Ok(ApiExit::bad_address(emu));
             };
             information.push(value);
         }
     }
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::resume(
+        None,
+        Continuation::Raise {
+            code,
+            flags,
+            information,
+        },
+    ))
+}
+
+pub(crate) fn deliver_exception(emu: &mut Emu, code: u32, flags: u32, information: Vec<u64>) {
     let record = ExceptionRecord {
         code,
         flags,
@@ -1311,5 +1251,44 @@ pub(crate) fn raise_exception(emu: &mut Emu, library: &str) {
         }
     } else {
         emu.dispatch_vectored_exception(&record, 0);
+    }
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetErrorMode => GetErrorMode() trace("", true),
+        SetErrorMode => SetErrorMode() trace("mode", true),
+        GetThreadErrorMode => GetThreadErrorMode() trace("", true),
+        SetThreadErrorMode => SetThreadErrorMode() trace("mode old_mode", true),
+        OpenProcess => OpenProcess() trace("access inherit pid", true),
+        GetProcessId => GetProcessId() trace("process", true),
+        GetProcessIdOfThread => GetProcessIdOfThread() trace("thread", true),
+        GetExitCodeProcess => exit_code(false) trace("process code", true),
+        GetExitCodeThread => exit_code(true) trace("thread code", true),
+    }
+}
+
+windows_exports! {
+    Kernel32, KERNEL_ONLY, {
+        GetSystemDEPPolicy => GetSystemDEPPolicy() trace("", true),
+        SetProcessDEPPolicy => SetProcessDEPPolicy() trace("flags", true),
+        GetProcessDEPPolicy => GetProcessDEPPolicy() trace("process flags permanent", true),
+    }
+}
+
+windows_exports! {
+    Kernel32, SYSTEM, {
+        GetLastError => thread_error(false),
+        SetLastError => thread_error(true),
+        RestoreLastError => thread_error(true),
+        GetProcessAffinityMask => query_process_masks(true),
+        IsProcessCritical => query_process_masks(false),
+        IsWow64Process => query_platform(PlatformQuery::Wow64),
+        IsWow64Process2 => query_platform(PlatformQuery::Machines),
+        CheckRemoteDebuggerPresent => query_platform(PlatformQuery::Debugger),
+        GetPriorityClass => thread_priority(false, false),
+        GetThreadPriority => thread_priority(true, false),
+        SetPriorityClass => thread_priority(false, true),
+        SetThreadPriority => thread_priority(true, true),
     }
 }

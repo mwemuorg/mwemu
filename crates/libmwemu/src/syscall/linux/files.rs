@@ -24,7 +24,7 @@ pub(crate) use descriptors::{FileTable, Resource, SavedDescriptors};
 pub(super) use host::{read as read_host, seek as seek_host};
 pub use process::LinuxFileContext;
 use process::PendingExec;
-pub(super) use syscalls::dispatch;
+pub(super) use syscalls::{Op, invoke, operation};
 pub(crate) use syscalls::{close, open, read, write};
 
 pub(crate) fn open_needs_mode(arch: Arch, flags: u32) -> bool {

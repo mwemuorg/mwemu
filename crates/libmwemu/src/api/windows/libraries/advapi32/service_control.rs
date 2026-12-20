@@ -1,9 +1,9 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::ServiceObject;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::winapi::registry::create_path;
 use crate::winapi::registry_store::{REG_EXPAND_SZ, Value, dword, join, sz};
 use crate::windows::constants::errors::*;
@@ -31,20 +31,19 @@ fn checked_handle(emu: &mut Emu, result: Result<u64, u64>) -> u64 {
     })
 }
 
-fn open_manager(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let machine_ptr = api_try!(emu, call.arg(emu, 0));
-    let database_ptr = api_try!(emu, call.arg(emu, 1));
-    let desired_access = api_try!(emu, call.arg_u32(emu, 2));
+pub(crate) fn open_manager(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let machine_ptr = call.arg(emu, 0)?;
+    let database_ptr = call.arg(emu, 1)?;
+    let desired_access = call.arg_u32(emu, 2)?;
     let machine = (machine_ptr != 0)
         .then(|| name(emu, machine_ptr, wide))
         .transpose();
     let database = (database_ptr != 0)
         .then(|| name(emu, database_ptr, wide))
         .transpose();
-    log_red!(
+    log_api!(
         emu,
-        "advapi32!{api} machine_name={} database_name={} desired_access={desired_access:#x}",
+        "machine_name={} database_name={} desired_access={desired_access:#x}",
         input_string(emu, machine_ptr, Encoding::from_wide(wide)),
         input_string(emu, database_ptr, Encoding::from_wide(wide))
     );
@@ -64,8 +63,7 @@ fn open_manager(emu: &mut Emu, api: &str, wide: bool) {
             }))
     })();
     let handle = checked_handle(emu, result);
-    call.set_return(emu, handle);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(handle))
 }
 
 fn validate_service_name(service: &str) -> Result<(), u64> {
@@ -78,15 +76,14 @@ fn validate_service_name(service: &str) -> Result<(), u64> {
     Ok(())
 }
 
-fn open_service(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let scm_handle = api_try!(emu, call.arg(emu, 0));
-    let service_ptr = api_try!(emu, call.arg(emu, 1));
-    let desired_access = api_try!(emu, call.arg_u32(emu, 2));
+pub(crate) fn open_service(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let scm_handle = call.arg(emu, 0)?;
+    let service_ptr = call.arg(emu, 1)?;
+    let desired_access = call.arg_u32(emu, 2)?;
     let service = name(emu, service_ptr, wide);
-    log_red!(
+    log_api!(
         emu,
-        "advapi32!{api} scm_handle={scm_handle:#x} service_name={} desired_access={desired_access:#x}",
+        "scm_handle={scm_handle:#x} service_name={} desired_access={desired_access:#x}",
         input_string(emu, service_ptr, Encoding::from_wide(wide))
     );
     let result = (|| {
@@ -110,43 +107,20 @@ fn open_service(emu: &mut Emu, api: &str, wide: bool) {
             }))
     })();
     let handle = checked_handle(emu, result);
-    call.set_return(emu, handle);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(handle))
 }
 
-pub fn OpenSCManagerA(emu: &mut Emu) {
-    open_manager(emu, "OpenSCManagerA", false);
-}
-
-pub fn OpenSCManagerW(emu: &mut Emu) {
-    open_manager(emu, "OpenSCManagerW", true);
-}
-
-pub fn OpenServiceA(emu: &mut Emu) {
-    open_service(emu, "OpenServiceA", false);
-}
-
-pub fn OpenServiceW(emu: &mut Emu) {
-    open_service(emu, "OpenServiceW", true);
-}
-
-pub fn CloseServiceHandle(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let service_handle = api_try!(emu, call.arg(emu, 0));
-    log_red!(
-        emu,
-        "advapi32!CloseServiceHandle service_handle={service_handle:#x}"
-    );
+pub fn CloseServiceHandle(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let service_handle = call.arg(emu, 0)?;
+    log_api!(emu, "service_handle={service_handle:#x}");
     let closed = emu.handle_management.close_service_object(service_handle);
     if !closed {
         emu.set_last_error(ERROR_INVALID_HANDLE);
     }
-    call.set_return(emu, closed.into());
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(closed.into()))
 }
 
-fn create_service(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn create_service(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     let [
         scm_handle,
         service_ptr,
@@ -161,15 +135,15 @@ fn create_service(emu: &mut Emu, api: &str, wide: bool) {
         dependencies,
         account,
         password,
-    ] = api_try!(emu, call.args(emu));
+    ] = call.args(emu)?;
     let service = name(emu, service_ptr, wide);
     let binary = name(emu, binary_ptr, wide);
     let display = (display_ptr != 0)
         .then(|| name(emu, display_ptr, wide))
         .transpose();
-    log_red!(
+    log_api!(
         emu,
-        "advapi32!{api} scm_handle={scm_handle:#x} service_name={} display_name={} desired_access={:#x} service_type={:#x} start_type={:#x} error_control={:#x} binary_path={}",
+        "scm_handle={scm_handle:#x} service_name={} display_name={} desired_access={:#x} service_type={:#x} start_type={:#x} error_control={:#x} binary_path={}",
         input_string(emu, service_ptr, Encoding::from_wide(wide)),
         input_string(emu, display_ptr, Encoding::from_wide(wide)),
         desired_access as u32,
@@ -192,8 +166,7 @@ fn create_service(emu: &mut Emu, api: &str, wide: bool) {
         .into_iter()
         .any(|ptr| ptr != 0)
     {
-        policy::unsupported(emu, "advapi32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     } else {
         (|| {
             let (service, binary, display) = (service?, binary?, display?);
@@ -235,14 +208,5 @@ fn create_service(emu: &mut Emu, api: &str, wide: bool) {
         })()
     };
     let handle = checked_handle(emu, result);
-    call.set_return(emu, handle);
-    call.cleanup_args(emu, 13);
-}
-
-pub fn CreateServiceA(emu: &mut Emu) {
-    create_service(emu, "CreateServiceA", false);
-}
-
-pub fn CreateServiceW(emu: &mut Emu) {
-    create_service(emu, "CreateServiceW", true);
+    Ok(ApiExit::Return(handle))
 }

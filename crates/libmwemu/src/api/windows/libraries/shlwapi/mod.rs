@@ -1,31 +1,47 @@
-use crate::api::dispatch_api;
-use crate::emu::Emu;
-use crate::winapi::common::{paths, shell_strings};
-mod path_file_exists;
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::files;
+use crate::winapi::common::shell_strings;
+use crate::winapi::common::shell_strings::Search;
+use crate::winapi::environment_store::Encoding;
+
 mod path_find_suffix_array;
 mod path_is_content_type;
 
-pub use path_file_exists::{PathFileExistsA, PathFileExistsW};
-pub use path_find_suffix_array::{PathFindSuffixArrayA, PathFindSuffixArrayW};
-pub use path_is_content_type::{PathIsContentTypeA, PathIsContentTypeW};
-
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    if paths::dispatch(api, "shlwapi", emu) {
-        return true;
+windows_exports! {
+    Shlwapi, EXPORTS, {
+        StrChrA => shell_strings::search(Encoding::Ansi, false, Search::Character),
+        StrChrW => shell_strings::search(Encoding::Wide, false, Search::Character),
+        StrChrIA => shell_strings::search(Encoding::Ansi, true, Search::Character),
+        StrChrIW => shell_strings::search(Encoding::Wide, true, Search::Character),
+        StrStrA => shell_strings::search(Encoding::Ansi, false, Search::Substring),
+        StrStrW => shell_strings::search(Encoding::Wide, false, Search::Substring),
+        StrStrIA => shell_strings::search(Encoding::Ansi, true, Search::Substring),
+        StrStrIW => shell_strings::search(Encoding::Wide, true, Search::Substring),
+        StrPBrkA => shell_strings::search(Encoding::Ansi, false, Search::AnyOf),
+        StrPBrkW => shell_strings::search(Encoding::Wide, false, Search::AnyOf),
+        StrSpnA => shell_strings::search(Encoding::Ansi, false, Search::Span),
+        StrSpnW => shell_strings::search(Encoding::Wide, false, Search::Span),
+        StrCSpnA => shell_strings::search(Encoding::Ansi, false, Search::ComplementSpan),
+        StrCSpnW => shell_strings::search(Encoding::Wide, false, Search::ComplementSpan),
+        StrCSpnIA => shell_strings::search(Encoding::Ansi, true, Search::ComplementSpan),
+        StrCSpnIW => shell_strings::search(Encoding::Wide, true, Search::ComplementSpan),
+        StrRChrA => shell_strings::reverse_search(Encoding::Ansi, false, Search::Character),
+        StrRChrW => shell_strings::reverse_search(Encoding::Wide, false, Search::Character),
+        StrRChrIA => shell_strings::reverse_search(Encoding::Ansi, true, Search::Character),
+        StrRChrIW => shell_strings::reverse_search(Encoding::Wide, true, Search::Character),
+        StrRStrIA => shell_strings::reverse_search(Encoding::Ansi, true, Search::Substring),
+        StrRStrIW => shell_strings::reverse_search(Encoding::Wide, true, Search::Substring),
+        StrCmpNA => shell_strings::compare_bounded(Encoding::Ansi, false),
+        StrCmpNW => shell_strings::compare_bounded(Encoding::Wide, false),
+        StrCmpNIA => shell_strings::compare_bounded(Encoding::Ansi, true),
+        StrCmpNIW => shell_strings::compare_bounded(Encoding::Wide, true),
+        StrTrimA => shell_strings::trim(false),
+        StrTrimW => shell_strings::trim(true),
+        PathIsContentTypeA => path_is_content_type::invoke(false),
+        PathIsContentTypeW => path_is_content_type::invoke(true),
+        PathFindSuffixArrayW => path_find_suffix_array::invoke(true),
+        PathFindSuffixArrayA => path_find_suffix_array::invoke(false),
+        PathFileExistsA => files::query_attributes(false, files::FileQuery::Exists),
+        PathFileExistsW => files::query_attributes(true, files::FileQuery::Exists),
     }
-    dispatch_api!(api, {
-        "StrChrA" | "StrChrW" | "StrChrIA" | "StrChrIW" | "StrStrA" | "StrStrW" | "StrStrIA" | "StrStrIW" | "StrPBrkA" | "StrPBrkW" | "StrSpnA" | "StrSpnW" | "StrCSpnA" | "StrCSpnW" | "StrCSpnIA" | "StrCSpnIW" => shell_strings::search(emu, api),
-        "StrRChrA" | "StrRChrW" | "StrRChrIA" | "StrRChrIW" | "StrRStrIA" | "StrRStrIW" => shell_strings::reverse_search(emu, api),
-        "StrCmpNA" | "StrCmpNW" | "StrCmpNIA" | "StrCmpNIW" => shell_strings::compare_bounded(emu, "shlwapi", api),
-        "StrTrimA" | "StrTrimW" => shell_strings::trim(emu, api),
-        "PathIsContentTypeA" => PathIsContentTypeA(emu),
-        "PathIsContentTypeW" => PathIsContentTypeW(emu),
-        "PathFindSuffixArrayW" => PathFindSuffixArrayW(emu),
-        "PathFindSuffixArrayA" => PathFindSuffixArrayA(emu),
-        "PathFileExistsA" => PathFileExistsA(emu),
-        "PathFileExistsW" => PathFileExistsW(emu),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
 }

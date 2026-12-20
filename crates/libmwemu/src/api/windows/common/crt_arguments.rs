@@ -2,16 +2,15 @@
 
 use std::iter::repeat_n;
 
-use crate::api::abi::windows::CallingConvention::{Cdecl, Stdcall};
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::memory::{pointer_size, read_array, read_pointer, write_pointer};
 use crate::winapi::common::{crt, crt_environment};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::*;
 use crate::windows::peb::{command_line, peb64};
 use crate::windows::structures::{RtlUserProcessParameters64, UnicodeString64};
@@ -118,39 +117,40 @@ fn ensure_arguments(emu: &mut Emu, runtime: Runtime) -> Result<u64, i32> {
     Ok(base)
 }
 
-fn report_error(emu: &mut Emu, runtime: Runtime, error: i32, result: u64) {
-    let call = WinApi(Cdecl);
+fn report_error(emu: &mut Emu, runtime: Runtime, error: i32, result: u64) -> ApiResult {
     let Some(address) = crt::errno_address(emu, runtime) else {
-        call.set_return(emu, result);
-        return;
+        return Ok(ApiExit::Return(result));
     };
     if !emu.maps.write_bytes(address, &error.to_le_bytes()) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.set_return(emu, result);
+    Ok(ApiExit::Return(result))
 }
 
-fn pointer(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let cell = match api {
-        "__p___argc" => 0,
-        "__p___argv" => 1,
-        _ => 2,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentCell {
+    Count,
+    Narrow,
+    Wide,
+}
+
+fn pointer(emu: &mut Emu, _call: WindowsAbi, runtime: Runtime, cell: ArgumentCell) -> ApiResult {
+    let cell = match cell {
+        ArgumentCell::Count => 0,
+        ArgumentCell::Narrow => 1,
+        ArgumentCell::Wide => 2,
     };
     match ensure_arguments(emu, runtime) {
-        Ok(base) => call.set_return(emu, base + cell * pointer_size(emu)),
+        Ok(base) => Ok(ApiExit::Return(base + cell * pointer_size(emu))),
         Err(error) => report_error(emu, runtime, error, 0),
     }
 }
 
-fn configure(emu: &mut Emu, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let mode = api_try!(emu, call.arg_i32(emu, 0));
+fn configure(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let mode = call.arg_i32(emu, 0)?;
     let error = match mode {
         CRT_ARGV_NO_ARGUMENTS => {
-            call.set_return(emu, 0);
-            return;
+            return Ok(ApiExit::Return(0));
         }
         CRT_ARGV_UNEXPANDED_ARGUMENTS => None,
         CRT_ARGV_EXPANDED_ARGUMENTS if !emu.cfg.arguments.contains(['*', '?']) => None,
@@ -159,21 +159,19 @@ fn configure(emu: &mut Emu, runtime: Runtime) {
     };
     let result = error.map_or_else(|| ensure_arguments(emu, runtime).map(|_| ()), Err);
     match result {
-        Ok(()) => call.set_return(emu, 0),
+        Ok(()) => Ok(ApiExit::Return(0)),
         Err(error) => report_error(emu, runtime, error, error as u64),
     }
 }
 
-fn getmainargs(emu: &mut Emu, runtime: Runtime, wide: bool) {
-    let call = WinApi(Cdecl);
-    let argc = api_try!(emu, call.arg(emu, 0));
-    let argv = api_try!(emu, call.arg(emu, 1));
-    let environment = api_try!(emu, call.arg(emu, 2));
-    let wildcard = api_try!(emu, call.arg_i32(emu, 3));
-    let startup = api_try!(emu, call.arg(emu, 4));
+fn getmainargs(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    let argc = call.arg(emu, 0)?;
+    let argv = call.arg(emu, 1)?;
+    let environment = call.arg(emu, 2)?;
+    let wildcard = call.arg_i32(emu, 3)?;
+    let startup = call.arg(emu, 4)?;
     if argc == 0 || argv == 0 || environment == 0 {
-        report_error(emu, runtime, EINVAL, u32::MAX as u64);
-        return;
+        return report_error(emu, runtime, EINVAL, u32::MAX as u64);
     }
     let width = pointer_size(emu);
     if !emu.maps.validate_write_range(argc, size_of::<u32>() as u64)
@@ -181,62 +179,34 @@ fn getmainargs(emu: &mut Emu, runtime: Runtime, wide: bool) {
         || !emu.maps.validate_write_range(environment, width)
         || (startup != 0 && read_array::<4>(emu, startup).is_none())
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     if wildcard != 0 && emu.cfg.arguments.contains(['*', '?']) {
-        report_error(emu, runtime, ENOSYS, u32::MAX as u64);
-        return;
+        return report_error(emu, runtime, ENOSYS, u32::MAX as u64);
     }
     let base = match ensure_arguments(emu, runtime) {
         Ok(base) => base,
         Err(error) => {
-            report_error(emu, runtime, error, u32::MAX as u64);
-            return;
+            return report_error(emu, runtime, error, u32::MAX as u64);
         }
     };
     let Some(count) = read_array::<4>(emu, base) else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     };
     let Some(arguments) = read_pointer(emu, base + width * (1 + wide as u64)) else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     };
-    let Some(env) = crt_environment::initial_array(emu, runtime, wide) else {
-        return;
+    let env = match crt_environment::initial_array(emu, runtime, wide) {
+        Ok(env) => env,
+        Err(error) => return crt_environment::report_error(emu, runtime, error, u32::MAX as u64),
     };
     if !emu.maps.write_bytes(argc, &count)
         || !write_pointer(emu, argv, arguments)
         || !write_pointer(emu, environment, env)
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.set_return(emu, 0);
-}
-
-pub(crate) fn dispatch(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    match api {
-        "__p__acmdln" | "__p__wcmdln" => {
-            log_red!(emu, "{}!{api}", runtime.library());
-            command_cell(emu, runtime, api);
-        }
-        "__p___argc" | "__p___argv" | "__p___wargv" => {
-            log_red!(emu, "{}!{api}", runtime.library());
-            pointer(emu, runtime, api);
-        }
-        "_configure_narrow_argv" | "_configure_wide_argv" => {
-            log_red!(emu, "{}!{api}", runtime.library());
-            configure(emu, runtime);
-        }
-        "__getmainargs" | "__wgetmainargs" => {
-            log_red!(emu, "{}!{api}", runtime.library());
-            getmainargs(emu, runtime, api == "__wgetmainargs");
-        }
-        _ => return false,
-    }
-    true
+    Ok(ApiExit::Return(0))
 }
 
 pub(crate) fn command_string(emu: &mut Emu, wide: bool) -> Option<u64> {
@@ -289,36 +259,24 @@ pub(crate) fn command_string(emu: &mut Emu, wide: bool) -> Option<u64> {
     Some(base)
 }
 
-pub fn GetCommandLineA(emu: &mut Emu) {
-    get_command_line(emu, false);
-}
-
-pub fn GetCommandLineW(emu: &mut Emu) {
-    get_command_line(emu, true);
-}
-
-fn get_command_line(emu: &mut Emu, wide: bool) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "GetCommandLine{}", if wide { "W" } else { "A" });
+pub(crate) fn get_command_line(emu: &mut Emu, _call: WindowsAbi, wide: bool) -> ApiResult {
+    log_api!(emu);
     let value = command_string(emu, wide).unwrap_or(0);
-    call.set_return(emu, value);
+    Ok(ApiExit::Return(value))
 }
 
-fn command_cell(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let key = format!("{}_{}", runtime.library(), api);
+fn command_cell(emu: &mut Emu, _call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    let cell = if wide { "__p__wcmdln" } else { "__p__acmdln" };
+    let key = format!("{}_{}", runtime.library(), cell);
     if let Some(map) = emu.maps.get_map_by_name(&key) {
-        call.set_return(emu, map.get_base());
-        return;
+        return Ok(ApiExit::Return(map.get_base()));
     }
-    let Some(value) = command_string(emu, api == "__p__wcmdln") else {
-        report_error(emu, runtime, ENOMEM, 0);
-        return;
+    let Some(value) = command_string(emu, wide) else {
+        return report_error(emu, runtime, ENOMEM, 0);
     };
     let width = pointer_size(emu);
     let Some(base) = emu.maps.alloc(width) else {
-        report_error(emu, runtime, ENOMEM, 0);
-        return;
+        return report_error(emu, runtime, ENOMEM, 0);
     };
     if emu
         .maps
@@ -326,8 +284,21 @@ fn command_cell(emu: &mut Emu, runtime: Runtime, api: &str) {
         .is_err()
         || !write_pointer(emu, base, value)
     {
-        report_error(emu, runtime, ENOMEM, 0);
-        return;
+        return report_error(emu, runtime, ENOMEM, 0);
     }
-    call.set_return(emu, base);
+    Ok(ApiExit::Return(base))
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        __p__acmdln => command_cell(Runtime::from(library), false) trace(),
+        __p__wcmdln => command_cell(Runtime::from(library), true) trace(),
+        __p___argc => pointer(Runtime::from(library), ArgumentCell::Count) trace(),
+        __p___argv => pointer(Runtime::from(library), ArgumentCell::Narrow) trace(),
+        __p___wargv => pointer(Runtime::from(library), ArgumentCell::Wide) trace(),
+        _configure_narrow_argv => configure(Runtime::from(library)) trace(),
+        _configure_wide_argv => configure(Runtime::from(library)) trace(),
+        __getmainargs => getmainargs(Runtime::from(library), false) trace(),
+        __wgetmainargs => getmainargs(Runtime::from(library), true) trace(),
+    }
 }

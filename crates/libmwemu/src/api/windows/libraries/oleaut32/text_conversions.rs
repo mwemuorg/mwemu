@@ -1,18 +1,18 @@
 use std::iter::repeat_n;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use super::fixed_point::write_fixed;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::OleAut32;
 use crate::winapi::common::automation::{self, Decimal, Number};
 use crate::winapi::common::{bstr, memory, strings};
-use crate::winapi::policy::{api_try, unsupported};
 use crate::windows::constants::errors::{
     DISP_E_OVERFLOW, DISP_E_TYPEMISMATCH, E_OUTOFMEMORY, E_POINTER, S_OK,
 };
 use crate::windows::constants::nls::{
     LOCALE_INVARIANT, LOCALE_SYSTEM_DEFAULT, LOCALE_USER_DEFAULT,
 };
-
-use super::fixed_point::write_fixed;
 
 const EN_US: u64 = 0x0409;
 
@@ -54,18 +54,13 @@ fn parse_fixed(text: &str) -> Result<Decimal, u64> {
     })
 }
 
-fn from_string(emu: &mut Emu, api: &str, kind: Option<Number>) {
-    let call = WinApi(Stdcall);
-    let [input, locale, flags, output] = api_try!(emu, call.args(emu));
+pub(super) fn from_string(emu: &mut Emu, call: WindowsAbi, kind: Option<Number>) -> ApiResult {
+    let [input, locale, flags, output] = call.args(emu)?;
     if !english_number_format(locale, flags) {
-        unsupported(emu, "oleaut32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let text = strings::read_text_checked(emu, input, true);
-    log_red!(
-        emu,
-        "oleaut32!{api} text={text:?} locale={locale:#x} output={output:#x}"
-    );
+    log_api!(emu, "text={text:?} locale={locale:#x} output={output:#x}");
     let result = text.as_deref().ok_or(DISP_E_TYPEMISMATCH).and_then(|s| {
         let s = s.trim();
         if matches!(kind, Some(Number::Bool))
@@ -92,23 +87,8 @@ fn from_string(emu: &mut Emu, api: &str, kind: Option<Number>) {
         }
         write_fixed(emu, output, parse_fixed(s)?, kind)
     });
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
-
-macro_rules! from_strings {
-    ($($name:ident => $kind:expr),+ $(,)?) => {
-        $(pub fn $name(emu: &mut Emu) { from_string(emu, stringify!($name), $kind); })+
-    };
-}
-from_strings!(
-    VarBoolFromStr => Some(Number::Bool), VarI1FromStr => Some(Number::Signed(i8::BITS)),
-    VarUI1FromStr => Some(Number::Unsigned(u8::BITS)), VarI2FromStr => Some(Number::Signed(i16::BITS)),
-    VarUI2FromStr => Some(Number::Unsigned(u16::BITS)), VarI4FromStr => Some(Number::Signed(i32::BITS)),
-    VarUI4FromStr => Some(Number::Unsigned(u32::BITS)), VarI8FromStr => Some(Number::Signed(i64::BITS)),
-    VarUI8FromStr => Some(Number::Unsigned(u64::BITS)), VarR4FromStr => Some(Number::Single),
-    VarR8FromStr => Some(Number::Double), VarDecFromStr => None,
-);
 
 fn format_fixed(value: Decimal) -> String {
     let digits = value.magnitude.to_string();
@@ -136,19 +116,14 @@ fn format_fixed(value: Decimal) -> String {
     text
 }
 
-fn to_bstr(emu: &mut Emu, api: &str, words: usize, text: Result<String, u64>) {
-    let call = WinApi(Stdcall);
-    let locale = api_try!(emu, automation::argument_at(emu, 1, words));
-    let flags = api_try!(emu, automation::argument_at(emu, 2, words + 1));
-    let output = api_try!(emu, automation::argument_at(emu, 3, words + 2));
+fn to_bstr(emu: &mut Emu, words: usize, text: Result<String, u64>) -> ApiResult {
+    let locale = automation::argument_at(emu, 1, words)?;
+    let flags = automation::argument_at(emu, 2, words + 1)?;
+    let output = automation::argument_at(emu, 3, words + 2)?;
     if !english_number_format(locale, flags) {
-        unsupported(emu, "oleaut32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    log_red!(
-        emu,
-        "oleaut32!{api} text={text:?} locale={locale:#x} output={output:#x}"
-    );
+    log_api!(emu, "text={text:?} locale={locale:#x} output={output:#x}");
     let result = text.and_then(|text| {
         if !memory::writable_pointer(emu, output) {
             return Err(E_POINTER);
@@ -159,51 +134,45 @@ fn to_bstr(emu: &mut Emu, api: &str, words: usize, text: Result<String, u64>) {
         memory::write_pointer(emu, output, address);
         Ok(())
     });
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, words + 3);
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
 
 macro_rules! integer_strings {
-    ($($name:ident => $arg:ident, $words:literal),+ $(,)?) => {
-        $(pub fn $name(emu: &mut Emu) {
-            let call = WinApi(Stdcall);
-            let value = api_try!(emu, call.$arg(emu, 0));
-            to_bstr(emu, stringify!($name), $words, Ok(value.to_string()));
-        })+
+    ($($name:ident => $arg:ident),+ $(,)?) => {
+        $(pub(crate) fn $name(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+                let value = call.$arg(emu, 0)?;
+                to_bstr(emu, const { OleAut32::$name.layout().expect("conversion requires a call layout").words } - 3, Ok(value.to_string()))
+            })+
     };
 }
 integer_strings!(
-    VarBstrFromI1 => arg_i8, 1, VarBstrFromUI1 => arg_u8, 1,
-    VarBstrFromI2 => arg_i16, 1, VarBstrFromUI2 => arg_u16, 1,
-    VarBstrFromI4 => arg_i32, 1, VarBstrFromUI4 => arg_u32, 1,
-    VarBstrFromI8 => arg_i64, 2, VarBstrFromUI8 => arg_u64, 2,
+    VarBstrFromI1 => arg_i8, VarBstrFromUI1 => arg_u8,
+    VarBstrFromI2 => arg_i16, VarBstrFromUI2 => arg_u16,
+    VarBstrFromI4 => arg_i32, VarBstrFromUI4 => arg_u32,
+    VarBstrFromI8 => arg_i64, VarBstrFromUI8 => arg_u64,
 );
 
-pub fn VarBstrFromBool(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, call.arg_i16(emu, 0));
+pub fn VarBstrFromBool(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let value = call.arg_i16(emu, 0)?;
     to_bstr(
         emu,
-        "VarBstrFromBool",
         1,
         Ok(if value == 0 { "False" } else { "True" }.to_owned()),
-    );
+    )
 }
 
-pub fn VarBstrFromCy(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, call.arg_i64(emu, 0));
+pub fn VarBstrFromCy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let value = call.arg_i64(emu, 0)?;
     let text = format_fixed(Decimal {
         magnitude: u128::from(value.unsigned_abs()),
         scale: 4,
         negative: value < 0,
     });
-    to_bstr(emu, "VarBstrFromCy", 2, Ok(text));
+    to_bstr(emu, 2, Ok(text))
 }
 
-pub fn VarBstrFromDec(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let decimal = api_try!(emu, call.arg(emu, 0));
+pub fn VarBstrFromDec(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let decimal = call.arg(emu, 0)?;
     let text = Decimal::read(emu, decimal).map(format_fixed);
-    to_bstr(emu, "VarBstrFromDec", 1, text);
+    to_bstr(emu, 1, text)
 }

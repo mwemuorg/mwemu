@@ -1,8 +1,8 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::{buffers, memory, strings, trace};
 use crate::winapi::environment_store::{Encoding, PROFILE};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::MAX_PATH;
 use crate::windows::constants::shell::*;
@@ -14,50 +14,32 @@ const PUBLIC_PROFILE: &str = r"C:\Users\Public";
 const PROGRAM_FILES: &str = r"C:\Program Files";
 const PROGRAM_FILES_X86: &str = r"C:\Program Files (x86)";
 
-pub fn SHGetFolderPathA(emu: &mut Emu) {
-    get_folder_path(emu, "SHGetFolderPathA", false);
-}
-
-pub fn SHGetFolderPathW(emu: &mut Emu) {
-    get_folder_path(emu, "SHGetFolderPathW", true);
-}
-
-fn get_folder_path(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let _owner = api_try!(emu, call.arg(emu, 0));
-    let folder = api_try!(emu, call.arg_u32(emu, 1));
-    let token = api_try!(emu, call.arg(emu, 2));
-    let kind = api_try!(emu, call.arg_u32(emu, 3));
-    let output = api_try!(emu, call.arg(emu, 4));
+pub(crate) fn get_folder_path(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let _owner = call.arg(emu, 0)?;
+    let folder = call.arg_u32(emu, 1)?;
+    let token = call.arg(emu, 2)?;
+    let kind = call.arg_u32(emu, 3)?;
+    let output = call.arg(emu, 4)?;
     let path = folder_path(emu, folder, token, kind);
     let status = write_folder_path(emu, output, path, wide);
-    log_red!(
+    log_api!(
         emu,
-        "{api} folder={folder:#x} token={token:#x} kind={kind} status={status:#x}"
+        "folder={folder:#x} token={token:#x} kind={kind} status={status:#x}"
     );
-    call.cleanup_args(emu, 5);
-    call.set_return(emu, status);
+
+    Ok(ApiExit::Return(status))
 }
 
-pub fn SHGetSpecialFolderPathA(emu: &mut Emu) {
-    get_special_folder_path(emu, "SHGetSpecialFolderPathA", false);
-}
-
-pub fn SHGetSpecialFolderPathW(emu: &mut Emu) {
-    get_special_folder_path(emu, "SHGetSpecialFolderPathW", true);
-}
-
-fn get_special_folder_path(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let _owner = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let folder = api_try!(emu, call.arg_u32(emu, 2));
-    let _create = api_try!(emu, call.arg_u32(emu, 3));
+pub(crate) fn get_special_folder_path(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let _owner = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let folder = call.arg_u32(emu, 2)?;
+    let _create = call.arg_u32(emu, 3)?;
     let path = folder_path(emu, folder, 0, SHGFP_TYPE_CURRENT);
     let status = write_folder_path(emu, output, path, wide);
-    log_red!(emu, "{api} folder={folder:#x} status={status:#x}");
-    call.cleanup_args(emu, 4);
-    call.set_return(emu, u64::from(status == S_OK));
+    log_api!(emu, "folder={folder:#x} status={status:#x}");
+
+    Ok(ApiExit::Return(u64::from(status == S_OK)))
 }
 
 fn write_folder_path(emu: &mut Emu, output: u64, path: Result<String, u64>, wide: bool) -> u64 {
@@ -218,9 +200,8 @@ fn known_folder(emu: &Emu, id: u64, flags: u32, token: u64) -> Result<String, u6
     folder_path(emu, csidl, token, kind)
 }
 
-pub fn SHGetKnownFolderPath(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [id, flags, token, output] = api_try!(emu, call.args(emu));
+pub fn SHGetKnownFolderPath(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [id, flags, token, output] = call.args(emu)?;
     let status = if output == 0 || !memory::write_pointer(emu, output, 0) {
         E_POINTER
     } else {
@@ -233,17 +214,15 @@ pub fn SHGetKnownFolderPath(emu: &mut Emu) {
             Err(status) => status,
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "shell32!SHGetKnownFolderPath folder_id={id:#x} flags={flags:#x} token={token:#x} path_out={output:#x} status={status:#x}"
+        "folder_id={id:#x} flags={flags:#x} token={token:#x} path_out={output:#x} status={status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
-pub fn SHGetFolderPathEx(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [id, flags, token, output, capacity] = api_try!(emu, call.args(emu));
+pub fn SHGetFolderPathEx(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [id, flags, token, output, capacity] = call.args(emu)?;
     let status = match known_folder(emu, id, flags as u32, token) {
         Err(status) => status,
         Ok(_) if output == 0 => E_POINTER,
@@ -258,17 +237,15 @@ pub fn SHGetFolderPathEx(emu: &mut Emu) {
             }
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "shell32!SHGetFolderPathEx folder_id={id:#x} flags={flags:#x} token={token:#x} path={output:#x} capacity={capacity} status={status:#x}"
+        "folder_id={id:#x} flags={flags:#x} token={token:#x} path={output:#x} capacity={capacity} status={status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(status))
 }
 
-fn subdirectory(emu: &mut Emu, api: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
-    let [_owner, id, token, kind, subdir, output] = api_try!(emu, call.args(emu));
+pub(crate) fn subdirectory(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    let [_owner, id, token, kind, subdir, output] = call.args(emu)?;
     let path = folder_path(emu, id as u32, token, kind as u32).and_then(|mut base| {
         if subdir != 0 {
             let units = encoding.read(emu, subdir).map_err(|_| E_POINTER)?;
@@ -281,19 +258,10 @@ fn subdirectory(emu: &mut Emu, api: &str, encoding: Encoding) {
         Ok(base)
     });
     let status = write_folder_path(emu, output, path, matches!(encoding, Encoding::Wide));
-    log_red!(
+    log_api!(
         emu,
-        "shell32!{api} folder={id:#x} token={token:#x} kind={kind} subdirectory={subdirectory} status={status:#x}",
+        "folder={id:#x} token={token:#x} kind={kind} subdirectory={subdirectory} status={status:#x}",
         subdirectory = trace::input_string(emu, subdir, encoding)
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 6);
-}
-
-pub fn SHGetFolderPathAndSubDirA(emu: &mut Emu) {
-    subdirectory(emu, "SHGetFolderPathAndSubDirA", Encoding::Ansi);
-}
-
-pub fn SHGetFolderPathAndSubDirW(emu: &mut Emu) {
-    subdirectory(emu, "SHGetFolderPathAndSubDirW", Encoding::Wide);
+    Ok(ApiExit::Return(status))
 }

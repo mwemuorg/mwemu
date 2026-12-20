@@ -271,3 +271,4 @@ pub const LOCALE_INVARIANT: u64 = 0x007f;
 
 pub const MB_PRECOMPOSED: u32 = 0x1;
 pub const MB_ERR_INVALID_CHARS: u32 = 0x8;
+pub const WC_ERR_INVALID_CHARS: u32 = 0x80;

@@ -3,17 +3,16 @@ use std::{env, fs};
 use itertools::iproduct;
 use serde_json::{from_value, to_value};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{MemoryError, PAGE_SIZE, PageState};
 use crate::serialization::Serialization;
 use crate::tests::helpers::{
-    self, call_winapi_export, call_winapi32, call_winapi64, prepare_winapi, roundtrip_snapshot,
+    self, call_winapi, call_winapi_export, prepare_winapi, roundtrip_snapshot,
 };
+use crate::winapi::catalog::Kernel32;
 use crate::winapi::common::memory;
-use crate::winapi::{winapi32, winapi64};
+use crate::winapi::common::nt_api::NtApi;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
@@ -37,42 +36,14 @@ fn prepare(is64: bool) -> Emu {
     emu
 }
 
-fn call(emu: &mut Emu, function: fn(&mut Emu), args: &[u64]) -> u64 {
-    let stack = emu.regs().rsp;
-    let result = if emu.cfg.arch.is_64bits() {
-        call_winapi64(emu, function, args)
-    } else {
-        let args: Vec<_> = args.iter().map(|&value| value as u32).collect();
-        call_winapi32(emu, function, &args) as u64
-    };
-    assert_eq!(emu.regs().rsp, stack);
-    result
-}
-
-fn allocate(emu: &mut Emu) {
-    memory::virtual_alloc(emu, false, false);
-}
-
-fn free(emu: &mut Emu) {
-    memory::virtual_free(emu, false);
-}
-
-fn query(emu: &mut Emu) {
-    memory::virtual_query(emu, false);
-}
-
-fn nt_allocate(emu: &mut Emu) {
-    memory::nt_allocate(emu, WinApi(Stdcall), false);
-}
-
 #[test]
 fn reserve_commit_decommit_release_preserves_identity_and_resets_bytes() {
     for is64 in [false, true] {
         let mut emu = prepare(is64);
         assert_eq!(
-            call(
+            call_winapi(
                 &mut emu,
-                allocate,
+                Kernel32::VirtualAlloc,
                 &[
                     BASE,
                     3 * PAGE_SIZE,
@@ -85,9 +56,9 @@ fn reserve_commit_decommit_release_preserves_identity_and_resets_bytes() {
         assert!(!emu.maps.write_byte(BASE, 1));
         assert!(!emu.maps.query_memory(BASE).state.unwrap().committed);
         assert_eq!(
-            call(
+            call_winapi(
                 &mut emu,
-                allocate,
+                Kernel32::VirtualAlloc,
                 &[
                     BASE + PAGE_SIZE + 3,
                     2,
@@ -100,9 +71,9 @@ fn reserve_commit_decommit_release_preserves_identity_and_resets_bytes() {
         assert_eq!(emu.maps.read_dword(BASE + PAGE_SIZE), Some(0));
         assert!(emu.maps.write_dword(BASE + PAGE_SIZE, 0x12345678));
         assert_eq!(
-            call(
+            call_winapi(
                 &mut emu,
-                allocate,
+                Kernel32::VirtualAlloc,
                 &[
                     BASE + PAGE_SIZE,
                     PAGE_SIZE,
@@ -119,18 +90,18 @@ fn reserve_commit_decommit_release_preserves_identity_and_resets_bytes() {
             BASE
         );
         assert_eq!(
-            call(
+            call_winapi(
                 &mut emu,
-                free,
+                Kernel32::VirtualFree,
                 &[BASE + PAGE_SIZE, PAGE_SIZE, MEM_DECOMMIT as u64]
             ),
             1
         );
         assert_eq!(emu.maps.read_byte(BASE + PAGE_SIZE), None);
         assert_eq!(
-            call(
+            call_winapi(
                 &mut emu,
-                allocate,
+                Kernel32::VirtualAlloc,
                 &[
                     BASE + PAGE_SIZE,
                     PAGE_SIZE,
@@ -142,14 +113,29 @@ fn reserve_commit_decommit_release_preserves_identity_and_resets_bytes() {
         );
         assert_eq!(emu.maps.read_dword(BASE + PAGE_SIZE), Some(0));
         assert_eq!(
-            call(&mut emu, free, &[BASE + PAGE_SIZE, 0, MEM_RELEASE as u64]),
+            call_winapi(
+                &mut emu,
+                Kernel32::VirtualFree,
+                &[BASE + PAGE_SIZE, 0, MEM_RELEASE as u64]
+            ),
             0
         );
         assert_eq!(
-            call(&mut emu, free, &[BASE, PAGE_SIZE, MEM_RELEASE as u64]),
+            call_winapi(
+                &mut emu,
+                Kernel32::VirtualFree,
+                &[BASE, PAGE_SIZE, MEM_RELEASE as u64]
+            ),
             0
         );
-        assert_eq!(call(&mut emu, free, &[BASE, 0, MEM_RELEASE as u64]), 1);
+        assert_eq!(
+            call_winapi(
+                &mut emu,
+                Kernel32::VirtualFree,
+                &[BASE, 0, MEM_RELEASE as u64]
+            ),
+            1
+        );
         assert!(!emu.maps.is_mapped(BASE));
         assert!(emu.maps.query_memory(BASE).state.is_none());
     }
@@ -163,9 +149,9 @@ fn nt_allocate_rounds_pointer_outputs_and_cleans_x86_stack_on_error() {
         emu.maps.write_qword(OUTPUT + 8, 0xffff_ffff_0000_0000);
         memory::write_pointer(&mut emu, OUTPUT, BASE + 0x123);
         memory::write_pointer(&mut emu, OUTPUT + 8, 0x1000);
-        let result = call(
+        let result = call_winapi(
             &mut emu,
-            nt_allocate,
+            NtApi::NtAllocateVirtualMemory.export(),
             &[
                 u64::MAX,
                 OUTPUT,
@@ -222,7 +208,11 @@ fn query_reports_page_state_in_the_guest_layout() {
         ] {
             emu.maps.fill_range(OUTPUT, 0xcc, 64);
             assert_eq!(
-                call(&mut emu, query, &[BASE + offset + 7, OUTPUT, length]),
+                call_winapi(
+                    &mut emu,
+                    Kernel32::VirtualQuery,
+                    &[BASE + offset + 7, OUTPUT, length]
+                ),
                 length
             );
             assert_eq!(memory::read_pointer(&emu, OUTPUT), Some(BASE + offset));
@@ -482,21 +472,21 @@ fn virtual_alloc_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let base = helpers::call_winapi32(
+    let base = helpers::call_winapi(
         &mut emu,
-        winapi32::kernel32::VirtualAlloc,
+        Kernel32::VirtualAlloc,
         &[
             0,
-            PAGE_SIZE as u32,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_EXECUTE_READWRITE,
+            PAGE_SIZE,
+            (MEM_COMMIT | MEM_RESERVE) as u64,
+            PAGE_EXECUTE_READWRITE as u64,
         ],
     );
     assert!(base != 0, "VirtualAlloc 32-bit failed");
 
     // Verify memory and write
-    emu.maps.write_dword(base as u64, 0x11223344);
-    let val = emu.maps.read_dword(base as u64).unwrap();
+    emu.maps.write_dword(base, 0x11223344);
+    let val = emu.maps.read_dword(base).unwrap();
     assert_eq!(val, 0x11223344);
 }
 
@@ -505,9 +495,9 @@ fn virtual_alloc() {
     helpers::setup();
     let mut emu = emu64();
 
-    let base = helpers::call_winapi64(
+    let base = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
+        Kernel32::VirtualAlloc,
         &[
             0,
             PAGE_SIZE,
@@ -528,9 +518,9 @@ fn nt_free_virtual_memory_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let base = helpers::call_winapi64(
+    let base = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
+        Kernel32::VirtualAlloc,
         &[
             0,
             PAGE_SIZE,
@@ -548,9 +538,9 @@ fn nt_free_virtual_memory_64() {
     emu.maps.write_qword(base_ptr, base);
     emu.maps.write_qword(base_ptr + 8, 0);
 
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtFreeVirtualMemory,
+        NtApi::NtFreeVirtualMemory.export(),
         &[
             NT_CURRENT_PROCESS,
             base_ptr,
@@ -571,9 +561,9 @@ fn nt_free_virtual_memory() {
     let mut emu = emu64();
 
     // First allocate some virtual memory
-    let base = helpers::call_winapi64(
+    let base = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
+        Kernel32::VirtualAlloc,
         &[
             0,
             PAGE_SIZE,
@@ -591,9 +581,9 @@ fn nt_free_virtual_memory() {
     emu.maps.write_qword(base_ptr_addr, base);
     emu.maps.write_qword(base_ptr_addr + 8, 0);
 
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtFreeVirtualMemory,
+        NtApi::NtFreeVirtualMemory.export(),
         &[
             NT_CURRENT_PROCESS,
             base_ptr_addr,

@@ -3,10 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::{State, return_win};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::threads;
-use crate::winapi::policy::{api_try, invoke_callback};
+use crate::winapi::policy::invoke_callback;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::THREAD_SET_CONTEXT;
 use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED};
@@ -54,9 +55,8 @@ fn enqueue(emu: &mut Emu, handle: u64, apc: UserApc) -> Result<(), u64> {
     Ok(())
 }
 
-pub(super) fn queue(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let [routine, thread, data] = api_try!(emu, call.args(emu));
+pub(crate) fn queue(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [routine, thread, data] = call.args(emu)?;
     let result = enqueue(
         emu,
         thread,
@@ -66,15 +66,15 @@ pub(super) fn queue(emu: &mut Emu, library: &str) {
             args: ApcArguments::Win32(data),
         },
     );
-    log_red!(
+    log_api!(
         emu,
-        "{library}!QueueUserAPC routine={routine:#x} thread={thread:#x} data={data:#x}"
+        "routine={routine:#x} thread={thread:#x} data={data:#x}"
     );
-    return_win(emu, 3, result.map(|()| 1), 0);
+    return_win(emu, result.map(|()| 1), 0)
 }
 
-pub(super) fn queue_nt(emu: &mut Emu, api: &str, call: WindowsAbi) {
-    let [thread, routine, context, status, reserved] = api_try!(emu, call.args(emu));
+pub(crate) fn queue_nt(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [thread, routine, context, status, reserved] = call.args(emu)?;
     let status = match enqueue(
         emu,
         thread,
@@ -90,12 +90,11 @@ pub(super) fn queue_nt(emu: &mut Emu, api: &str, call: WindowsAbi) {
         Err(ERROR_INVALID_PARAMETER) => STATUS_INVALID_PARAMETER,
         Err(_) => STATUS_INVALID_HANDLE,
     };
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!{api} thread={thread:#x} routine={routine:#x} context={context:#x} => {status:#x}"
+        "thread={thread:#x} routine={routine:#x} context={context:#x} => {status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(status))
 }
 
 pub(super) fn next_deadline(emu: &Emu, owner: u64) -> Option<u64> {

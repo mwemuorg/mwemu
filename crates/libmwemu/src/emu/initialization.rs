@@ -212,8 +212,6 @@ impl Emu {
             syscall_number_map: HashMap::new(),
             syscall_name_by_real: HashMap::new(),
             known_dll_dir_handles: HashSet::new(),
-            api_resolve_cache: HashMap::new(),
-            api_addr_name_cache: HashMap::new(),
             export_indexes: ExportIndexRegistry::new(),
             guest_dlls: Default::default(),
             symbolic_link_targets: HashMap::new(),

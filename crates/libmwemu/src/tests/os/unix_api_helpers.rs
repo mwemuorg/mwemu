@@ -1,5 +1,9 @@
 //! Helpers for calling Linux and macOS API handlers after the gateway consumes the return address.
 
+use std::collections::HashSet;
+
+use crate::api::unix::{HOOK_STRIDE, UnixExport};
+use crate::api::{linux::libc, macos::libsystem};
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
@@ -100,4 +104,22 @@ pub fn ret(emu: &Emu) -> u64 {
 
 pub fn stdout_text(emu: &Emu) -> String {
     String::from_utf8_lossy(&emu.emulated_stdout).into_owned()
+}
+
+#[test]
+fn unix_hook_slots_identify_unique_exports_and_reject_interior_addresses() {
+    fn check(exports: impl Iterator<Item = &'static str>, at: fn(u64) -> Option<UnixExport>) {
+        let mut names = HashSet::new();
+        for (i, name) in exports.enumerate() {
+            assert!(names.insert(name), "duplicate Unix export {name}");
+            let offset = i as u64 * HOOK_STRIDE;
+            assert_eq!(at(offset).unwrap().name, name);
+            assert!(at(offset + 1).is_none());
+        }
+        assert!(!names.is_empty());
+        assert!(at(names.len() as u64 * HOOK_STRIDE).is_none());
+    }
+
+    check(libc::exports(), libc::export_at);
+    check(libsystem::exports(), libsystem::export_at);
 }

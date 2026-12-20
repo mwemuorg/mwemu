@@ -1,7 +1,8 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::OleAut32;
 use crate::winapi::common::automation::{self, Number};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{DISP_E_OVERFLOW, S_OK};
 
 enum Output {
@@ -57,20 +58,18 @@ fn convert_integer(
 }
 
 macro_rules! integer_conversions {
-    ($read:ident, $words:expr, $from_bool:expr; $($name:ident => $target:expr),+ $(,)?) => {
-        $(pub fn $name(emu: &mut Emu) {
-            let call = WinApi(Stdcall);
-            let input = api_try!(emu, call.$read(emu, 0));
-            let out = api_try!(emu, automation::argument_at(emu, 1, $words));
-            let result = convert_integer(emu,out,i128::from(input),$from_bool,$target);
-            log_red!(emu, "oleaut32!{} input={input} output={out:#x} result={result:?}", stringify!($name));
-            call.set_return(emu, result.err().unwrap_or(S_OK));
-            call.cleanup_args(emu, $words + 1);
-        })+
+    ($read:ident, $from_bool:expr; $($name:ident => $target:expr),+ $(,)?) => {
+        $(pub(crate) fn $name(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+                let input = call.$read(emu, 0)?;
+                let out = automation::argument_at(emu, 1, const { OleAut32::$name.layout().expect("conversion requires a call layout").words } - 1)?;
+                let result = convert_integer(emu, out, i128::from(input), $from_bool, $target);
+                log_api!(emu, "input={input} output={out:#x} result={result:?}");
+                Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
+            })+
     };
 }
 
-integer_conversions!(arg_i16, 1, true;
+integer_conversions!(arg_i16, true;
     VarCyFromBool => Output::Number(Number::Currency),
     VarDateFromBool => Output::Number(Number::Date),
     VarDecFromBool => Output::Decimal,
@@ -86,7 +85,7 @@ integer_conversions!(arg_i16, 1, true;
     VarUI8FromBool => Output::Number(Number::Unsigned(u64::BITS)),
 );
 
-integer_conversions!(arg_i8, 1, false;
+integer_conversions!(arg_i8, false;
     VarBoolFromI1 => Output::Number(Number::Bool),
     VarCyFromI1 => Output::Number(Number::Currency),
     VarDateFromI1 => Output::Number(Number::Date),
@@ -102,7 +101,7 @@ integer_conversions!(arg_i8, 1, false;
     VarUI8FromI1 => Output::Number(Number::Unsigned(u64::BITS)),
 );
 
-integer_conversions!(arg_i16, 1, false;
+integer_conversions!(arg_i16, false;
     VarBoolFromI2 => Output::Number(Number::Bool),
     VarCyFromI2 => Output::Number(Number::Currency),
     VarDateFromI2 => Output::Number(Number::Date),
@@ -118,7 +117,7 @@ integer_conversions!(arg_i16, 1, false;
     VarUI8FromI2 => Output::Number(Number::Unsigned(u64::BITS)),
 );
 
-integer_conversions!(arg_i32, 1, false;
+integer_conversions!(arg_i32, false;
     VarBoolFromI4 => Output::Number(Number::Bool),
     VarCyFromI4 => Output::Number(Number::Currency),
     VarDateFromI4 => Output::Number(Number::Date),
@@ -132,7 +131,7 @@ integer_conversions!(arg_i32, 1, false;
     VarUI4FromI4 => Output::Number(Number::Unsigned(u32::BITS)),
 );
 
-integer_conversions!(arg_i64, 2, false;
+integer_conversions!(arg_i64, false;
     VarBoolFromI8 => Output::Number(Number::Bool),
     VarCyFromI8 => Output::Number(Number::Currency),
     VarDateFromI8 => Output::Number(Number::Date),
@@ -148,7 +147,7 @@ integer_conversions!(arg_i64, 2, false;
     VarUI8FromI8 => Output::Number(Number::Unsigned(u64::BITS)),
 );
 
-integer_conversions!(arg_u8, 1, false;
+integer_conversions!(arg_u8, false;
     VarBoolFromUI1 => Output::Number(Number::Bool),
     VarCyFromUI1 => Output::Number(Number::Currency),
     VarDateFromUI1 => Output::Number(Number::Date),
@@ -164,7 +163,7 @@ integer_conversions!(arg_u8, 1, false;
     VarUI8FromUI1 => Output::Number(Number::Unsigned(u64::BITS)),
 );
 
-integer_conversions!(arg_u16, 1, false;
+integer_conversions!(arg_u16, false;
     VarBoolFromUI2 => Output::Number(Number::Bool),
     VarCyFromUI2 => Output::Number(Number::Currency),
     VarDateFromUI2 => Output::Number(Number::Date),
@@ -180,7 +179,7 @@ integer_conversions!(arg_u16, 1, false;
     VarUI8FromUI2 => Output::Number(Number::Unsigned(u64::BITS)),
 );
 
-integer_conversions!(arg_u32, 1, false;
+integer_conversions!(arg_u32, false;
     VarBoolFromUI4 => Output::Number(Number::Bool),
     VarCyFromUI4 => Output::Number(Number::Currency),
     VarDateFromUI4 => Output::Number(Number::Date),
@@ -196,7 +195,7 @@ integer_conversions!(arg_u32, 1, false;
     VarUI8FromUI4 => Output::Number(Number::Unsigned(u64::BITS)),
 );
 
-integer_conversions!(arg_u64, 2, false;
+integer_conversions!(arg_u64, false;
     VarBoolFromUI8 => Output::Number(Number::Bool),
     VarCyFromUI8 => Output::Number(Number::Currency),
     VarDateFromUI8 => Output::Number(Number::Date),

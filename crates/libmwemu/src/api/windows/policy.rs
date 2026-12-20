@@ -1,6 +1,5 @@
+use std::mem;
 use std::sync::atomic::Ordering;
-
-use serde::{Deserialize, Serialize};
 
 use crate::api::abi::take_return_address;
 use crate::api::abi::windows::{
@@ -16,10 +15,13 @@ use crate::arch::Arch;
 use crate::config::Config;
 use crate::emu::Emu;
 use crate::serialization::Serialization;
+#[cfg(any(test, debug_assertions))]
+use crate::winapi::catalog::{Library, WindowsApi};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::{INVALID_SOCKET, SOCKET_ERROR};
 use crate::windows::constants::system::{FALSE, TRUE};
 use crate::windows::constants::time::TIMERR_NOCANDO;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApiMode {
@@ -89,9 +91,34 @@ pub struct ApiPolicy {
     pub simulation_count: u64,
     #[serde(skip)]
     pub(crate) entry: Option<ApiCall>,
+    /// Reuse the two owned strings after a completed call. Outcomes own their copies.
+    #[serde(skip)]
+    spare_names: (String, String),
+    /// Direct Rust calls can run inside another guest import.
+    #[serde(skip)]
+    pub(crate) direct_export: Option<trace::Export<'static>>,
+    /// Post-return-address SP until a library adapter or simulation claims the call.
+    #[cfg(any(test, debug_assertions))]
+    #[serde(skip)]
+    pub(crate) pending_frame: Option<u64>,
 }
 
 impl ApiPolicy {
+    pub(crate) fn take_names(&mut self, library: &str, name: &str) -> (String, String) {
+        let (mut dll, mut api) = mem::take(&mut self.spare_names);
+        library.clone_into(&mut dll);
+        name.clone_into(&mut api);
+        (dll, api)
+    }
+
+    pub(crate) fn begin(&mut self, entry: ApiCall) {
+        #[cfg(any(test, debug_assertions))]
+        {
+            self.pending_frame = None;
+        }
+        self.entry = Some(entry);
+    }
+
     pub fn effective_mode(&self, cfg: &Config) -> ApiMode {
         if cfg.stop_on_unimplemented {
             ApiMode::Strict
@@ -110,6 +137,10 @@ impl ApiPolicy {
     pub fn clear_outcome(&mut self) {
         self.last_outcome = None;
         self.entry = None;
+        #[cfg(any(test, debug_assertions))]
+        {
+            self.pending_frame = None;
+        }
     }
 }
 
@@ -126,6 +157,9 @@ impl Emu {
 
 /// PE map names concatenate the library and section. The fothk section has no leading dot.
 pub(crate) fn library_from_map(name: &str) -> &str {
+    if name == "ntoskrnlPAGE" {
+        return "ntoskrnl";
+    }
     if let Some((library, _)) = name.split_once('.') {
         return library;
     }
@@ -140,20 +174,79 @@ pub(crate) fn begin_call(emu: &mut Emu, library: &str, name: &str, address: u64,
     } else {
         name
     };
-    emu.api_policy.entry = Some(ApiCall {
-        library: library.to_string(),
-        name: name.to_string(),
-        address,
-        route,
-        pc: emu.pc(),
-        stack_pointer: emu.sp(),
-        thread_id: emu.current_thread_id,
-    });
+    let (library, name) = emu.api_policy.take_names(library, name);
+    let entry = ApiCall::new(emu, library, name, address, route);
+    emu.api_policy.begin(entry);
 }
 
-/// Complete diagnostic bookkeeping; handlers retain ownership of ABI cleanup.
+impl ApiCall {
+    pub(crate) fn at_address(emu: &mut Emu, address: u64) -> Self {
+        let library = emu
+            .maps
+            .get_addr_name(address)
+            .map(library_from_map)
+            .unwrap_or("unknown");
+        let name = emu
+            .export_indexes
+            .resolve_address_module(library, address)
+            .unwrap_or("");
+        let (library, name) = emu.api_policy.take_names(library, name);
+        Self::new(emu, library, name, address, ApiRoute::Address)
+    }
+
+    pub(crate) fn new(
+        emu: &Emu,
+        library: impl Into<String>,
+        name: impl Into<String>,
+        address: u64,
+        route: ApiRoute,
+    ) -> Self {
+        Self {
+            library: library.into(),
+            name: name.into(),
+            address,
+            route,
+            pc: emu.pc(),
+            stack_pointer: emu.sp(),
+            thread_id: emu.current_thread_id,
+        }
+    }
+}
+
+/// Cross-check hook declarations without using simulation policy to adjust SP.
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn expected_stack_words(emu: &Emu) -> Option<usize> {
+    let entry = emu.api_policy.entry.as_ref()?;
+    if matches!(entry.route, ApiRoute::Kernel | ApiRoute::Syscall) {
+        return None;
+    }
+    let library = library_from_map(&entry.library);
+    if let Some(layout) = Library::from_name(library)
+        .and_then(|provider| provider.resolve(&entry.name, emu.cfg.arch))
+        .and_then(WindowsApi::layout)
+    {
+        return Some(layout.words);
+    }
+    signatures::lookup(library, &entry.name).map(|signature| signature.x86_words as usize)
+}
+
+/// The registered adapter owns the frame. Only retire diagnostic state here.
 pub(crate) fn finish_call(emu: &mut Emu) {
     if !emu.api_policy.stopped() {
+        #[cfg(any(test, debug_assertions))]
+        if let Some(sp) = emu.api_policy.pending_frame.take()
+            && let Some(words) = expected_stack_words(emu)
+            && words != 0
+            && let Some(call) = &emu.api_policy.entry
+            && call.thread_id == emu.current_thread_id
+        {
+            frame_error(format!(
+                "{}!{}: no registered handler claimed {words} x86 words, SP {sp:#x} -> {:#x}",
+                call.library,
+                call.name,
+                emu.sp()
+            ));
+        }
         if emu.cfg.arch.is_x86()
             && !emu
                 .api_policy
@@ -163,7 +256,9 @@ pub(crate) fn finish_call(emu: &mut Emu) {
         {
             emu.call_stack_mut().pop();
         }
-        emu.api_policy.entry = None;
+        if let Some(entry) = emu.api_policy.entry.take() {
+            emu.api_policy.spare_names = (entry.library, entry.name);
+        }
     }
 }
 
@@ -177,6 +272,18 @@ pub(crate) fn enter_gateway(
     if emu.api_policy.entry.is_none() {
         begin_call(emu, library, name, address, route);
     }
+    #[cfg(any(test, debug_assertions))]
+    {
+        emu.api_policy.pending_frame = Some(emu.sp());
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn frame_error(message: String) {
+    #[cfg(test)]
+    panic!("{message}");
+    #[cfg(not(test))]
+    log::error!("{message}");
 }
 
 fn call_context(emu: &Emu, library: &str, name: &str, address: u64) -> ApiCall {
@@ -187,15 +294,7 @@ fn call_context(emu: &Emu, library: &str, name: &str, address: u64) -> ApiCall {
         }
         return call;
     }
-    ApiCall {
-        library: library.to_string(),
-        name: name.to_string(),
-        address,
-        route: ApiRoute::Gateway,
-        pc: emu.pc(),
-        stack_pointer: emu.sp(),
-        thread_id: emu.current_thread_id,
-    }
+    ApiCall::new(emu, library, name, address, ApiRoute::Gateway)
 }
 
 fn stop(emu: &mut Emu, call: ApiCall, reason: ApiStopReason) {
@@ -237,16 +336,23 @@ pub(crate) fn invoke_callback<const N: usize>(
     args: [u64; N],
 ) -> Option<u64> {
     let outer_entry = emu.api_policy.entry.take();
+    #[cfg(any(test, debug_assertions))]
+    let outer_frame = emu.api_policy.pending_frame.take();
     let outer_return = emu.gateway_return;
     let result = call_guest(emu, callback, args);
     match result {
         Ok(value) => {
             emu.gateway_return = outer_return;
             emu.api_policy.entry = outer_entry;
+            #[cfg(any(test, debug_assertions))]
+            {
+                emu.api_policy.pending_frame = outer_frame;
+            }
             Some(value)
         }
         Err(error) => {
-            log::warn!("{library}!{api} callback={callback:#x} failed: {error}");
+            let export = trace::Export { library, name: api };
+            log::warn!("{export} callback={callback:#x} failed: {error}");
             callback_failed(emu, library, api);
             None
         }
@@ -317,6 +423,7 @@ enum Simulation {
     KernelBoolean(bool),
     Win32Failure,
     Win32Success,
+    WinExec(bool),
     HresultFailure,
     HresultSuccess,
     GenericZero,
@@ -336,6 +443,7 @@ pub(super) enum ReturnType {
     WinsockStatus,
     Hresult,
     Win32Bool,
+    WinExec,
     NtStatus,
 }
 
@@ -914,6 +1022,8 @@ fn simulated_recipe(
         (ApiMode::SimulateSuccess, ReturnType::Handle) => Simulation::GenericZero,
         (ApiMode::SimulateFail, ReturnType::Hresult) => Simulation::HresultFailure,
         (ApiMode::SimulateSuccess, ReturnType::Hresult) => Simulation::HresultSuccess,
+        (ApiMode::SimulateFail, ReturnType::WinExec) => Simulation::WinExec(false),
+        (ApiMode::SimulateSuccess, ReturnType::WinExec) => Simulation::WinExec(true),
         (ApiMode::SimulateFail, ReturnType::Win32Bool) => Simulation::Win32Failure,
         (ApiMode::SimulateSuccess, ReturnType::Win32Bool) => Simulation::Win32Success,
         (ApiMode::SimulateFail, ReturnType::NtStatus) => Simulation::NtFailure,
@@ -1089,9 +1199,17 @@ fn kernel_contract(name: &str) -> Option<(u32, u32, ReturnType)> {
     })
 }
 
-fn generic_recipe(emu: &mut Emu, name: &str, call: WindowsAbi) -> Result<Recipe, ApiStopReason> {
+fn generic_recipe(
+    emu: &mut Emu,
+    name: &str,
+    call: WindowsAbi,
+    registered_words: Option<usize>,
+) -> Result<Recipe, ApiStopReason> {
     let x86_words = if emu.cfg.arch.is_64bits() || !matches!(call, WinApi(Stdcall | Thiscall)) {
         0
+    } else if let Some(words) = registered_words {
+        // A partial model still owns a known ABI, even without a result recipe.
+        u32::try_from(words).map_err(|_| ApiStopReason::InvalidFrame)?
     } else if name.starts_with("Nt") || name.starts_with("Zw") {
         // Fallback metadata cannot override the subsystem's signature checks.
         nt_api::signature(name)
@@ -1174,6 +1292,10 @@ impl Simulation {
             Self::KernelBoolean(value) => (u64::from(value), None),
             Self::Win32Failure => (FALSE, Some(ERROR_CALL_NOT_IMPLEMENTED)),
             Self::Win32Success => (TRUE, None),
+            Self::WinExec(success) => {
+                const WINEXEC_MIN_SUCCESS: u64 = 32;
+                (if success { WINEXEC_MIN_SUCCESS } else { 0 }, None)
+            }
             Self::MessageUnavailable => (u32::MAX as u64, Some(ERROR_CALL_NOT_IMPLEMENTED)),
             Self::HresultFailure => (E_NOTIMPL, None),
             Self::HresultSuccess => (S_OK, None),
@@ -1188,6 +1310,20 @@ impl Simulation {
         };
         (Some(result), last_error)
     }
+}
+
+pub(crate) fn unsupported_current(emu: &mut Emu, call: WindowsAbi, x86_words: usize) {
+    let context = if let Some(export) = emu.api_policy.direct_export {
+        let (address, route) = if matches!(call, WinApi(_)) {
+            (emu.pc(), ApiRoute::Gateway)
+        } else {
+            (emu.regs().get_eax(), ApiRoute::Syscall)
+        };
+        ApiCall::new(emu, export.library, export.name, address, route)
+    } else {
+        call_context(emu, "unknown", "direct handler", emu.pc())
+    };
+    apply_unsupported(emu, context, call, Some(x86_words));
 }
 
 pub(crate) fn unsupported(emu: &mut Emu, library: &str, name: &str, address: u64) {
@@ -1205,6 +1341,15 @@ pub(crate) fn unsupported_with_abi(
         return;
     }
     let context = call_context(emu, library, name, address);
+    apply_unsupported(emu, context, call, None);
+}
+
+fn apply_unsupported(
+    emu: &mut Emu,
+    context: ApiCall,
+    call: WindowsAbi,
+    registered_words: Option<usize>,
+) {
     let mode = emu.api_mode();
     let library = context.library.to_ascii_lowercase();
     let trace_inputs = log::log_enabled!(log::Level::Trace)
@@ -1234,7 +1379,7 @@ pub(crate) fn unsupported_with_abi(
     let declared = signature.is_some();
     let recipe = signature
         .map(Ok)
-        .unwrap_or_else(|| generic_recipe(emu, &context.name, call));
+        .unwrap_or_else(|| generic_recipe(emu, &context.name, call, registered_words));
     let recipe = match recipe {
         Ok(recipe) => recipe,
         Err(reason) => {
@@ -1252,6 +1397,10 @@ pub(crate) fn unsupported_with_abi(
     let (result, last_error) = recipe.simulation.outcome(emu.cfg.arch.is_64bits());
     if let Some(error) = last_error {
         emu.set_last_error(error);
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        emu.api_policy.pending_frame = None;
     }
     emu.set_sp(next_sp);
     if let Some(result) = result {

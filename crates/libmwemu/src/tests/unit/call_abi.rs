@@ -5,8 +5,13 @@ use crate::api::abi::windows::{
     WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter},
 };
 use crate::api::abi::{ArgumentError, ArgumentFault};
+use crate::api::dispatch::{ApiExit, Handler};
+use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::tests::helpers::with_winapi_args;
+use crate::winapi::catalog::{Kernel32, Libgcc, Library, Msvcrt, Ntdll, User32};
+use crate::winapi::policy::{self, ApiRoute};
 use crate::{emu_aarch64, emu32, emu64};
 
 const STACK: u64 = 0x500003;
@@ -205,6 +210,35 @@ fn floating_arguments_use_their_type_width_and_register_class() {
 }
 
 #[test]
+fn winapi_test_frame_passes_integer_slots_across_the_register_boundary() {
+    let args: [u64; 10] = std::array::from_fn(|i| VALUE + i as u64);
+    for mut emu in [emu32(), emu64(), emu_aarch64()] {
+        let mask = if emu.cfg.arch.is_64bits() {
+            u64::MAX
+        } else {
+            u32::MAX as u64
+        };
+        let result = with_winapi_args(
+            &mut emu,
+            |emu| {
+                let call = WinApi(Stdcall);
+                for (index, &value) in args.iter().enumerate() {
+                    assert_eq!(
+                        call.arg(emu, index),
+                        Ok(value & mask),
+                        "{:?} slot {index}",
+                        emu.cfg.arch
+                    );
+                }
+                call.set_return(emu, VALUE + 10);
+            },
+            &args,
+        );
+        assert_eq!(result, (VALUE + 10) & mask);
+    }
+}
+
+#[test]
 fn arm64_integer_arguments_do_not_use_x64_shadow_space() {
     let mut emu = emu_aarch64();
     emu.set_sp(STACK);
@@ -268,10 +302,10 @@ fn typed_returns_preserve_other_registers_and_the_caller_stack() {
     let mut x86 = emu32();
     x86.set_sp(STACK);
     x86.regs_mut().rbx = VALUE;
-    WinApi(Stdcall).set_return_u64(&mut x86, VALUE);
+    Handler::stdcall(0, |_, _| Ok(ApiExit::Return64(VALUE))).invoke(&mut x86);
     assert_eq!(x86.regs().rax, VALUE as u32 as u64);
     assert_eq!(x86.regs().rdx, VALUE >> u32::BITS);
-    WinApi(Stdcall).set_return_f64(&mut x86, 1.25);
+    Handler::stdcall(0, |_, _| Ok(ApiExit::Float(1.25))).invoke(&mut x86);
     assert_eq!(x86.fpu_mut().peek_st_logical_f64(0), 1.25);
     assert_eq!(x86.regs().rbx, VALUE);
     assert_eq!(x86.sp(), STACK);
@@ -279,18 +313,34 @@ fn typed_returns_preserve_other_registers_and_the_caller_stack() {
     let mut x64 = emu64();
     x64.set_sp(STACK);
     x64.regs_mut().rdx = VALUE + 1;
-    WinApi(Stdcall).set_return_u64(&mut x64, VALUE);
+    Handler::stdcall(0, |_, _| Ok(ApiExit::Return64(VALUE))).invoke(&mut x64);
     assert_eq!(x64.regs().rax, VALUE);
     assert_eq!(x64.regs().rdx, VALUE + 1);
-    WinApi(Stdcall).set_return_f64(&mut x64, 2.5);
+    Handler::stdcall(0, |_, _| Ok(ApiExit::Float(2.5))).invoke(&mut x64);
     assert_eq!(x64.regs().xmm0, 2.5f64.to_bits() as u128);
     assert_eq!(x64.sp(), STACK);
 
     let mut arm = emu_aarch64();
     UnixApi.set_return(&mut arm, VALUE);
-    WinApi(Stdcall).set_return_f64(&mut arm, 3.75);
+    Handler::stdcall(0, |_, _| Ok(ApiExit::Float(3.75))).invoke(&mut arm);
     assert_eq!(arm.regs_aarch64().x[0], VALUE);
     assert_eq!(arm.regs_aarch64().v[0], 3.75f64.to_bits() as u128);
+}
+
+#[test]
+fn unsupported_unix_hooks_preserve_the_callers_stack() {
+    for mut emu in [emu32(), emu64(), emu_aarch64()] {
+        emu.set_sp(STACK);
+        UnixApi.set_return(&mut emu, VALUE);
+        Handler::unix(|_, _| Ok(ApiExit::Unsupported)).invoke(&mut emu);
+        let result = match emu.cfg.arch {
+            Arch::X86 => emu.regs().get_eax(),
+            Arch::X86_64 => emu.regs().rax,
+            Arch::Aarch64 => emu.regs_aarch64().x[0],
+        };
+        assert_eq!(result, 0);
+        assert_eq!(emu.sp(), STACK);
+    }
 }
 
 #[test]
@@ -363,18 +413,18 @@ fn completion_obeys_convention_and_does_not_read_discarded_slots() {
     ] {
         x86.set_sp(STACK);
         x86.regs_mut().rax = VALUE;
-        call.cleanup_args(&mut x86, 2);
+        Handler::windows(call, 2, |_, _| Ok(ApiExit::Void)).invoke(&mut x86);
         assert_eq!(x86.sp(), STACK + delta, "{call:?}");
         assert_eq!(x86.regs().rax, VALUE);
     }
     x86.set_sp(u32::MAX as u64 - 3);
-    WinApi(Stdcall).cleanup_args(&mut x86, 2);
+    Handler::windows(WinApi(Stdcall), 2, |_, _| Ok(ApiExit::Void)).invoke(&mut x86);
     assert_eq!(x86.sp(), DWORD_BYTES);
 
     for mut emu in [emu64(), emu_aarch64()] {
         emu.set_sp(STACK);
         for call in [WinApi(Stdcall), WinApi(Cdecl), WinApi(Thiscall), WinSyscall] {
-            call.cleanup_args(&mut emu, 10);
+            Handler::windows(call, 10, |_, _| Ok(ApiExit::Void)).invoke(&mut emu);
             assert_eq!(emu.sp(), STACK, "{call:?}");
         }
     }
@@ -396,7 +446,7 @@ fn thiscall_keeps_the_implicit_object_out_of_x86_stack_slots() {
         WinApi(Thiscall).arg_f64(&x86, 0, 0).unwrap_err().fault,
         ArgumentFault::UnsupportedConvention
     );
-    WinApi(Thiscall).cleanup_args(&mut x86, 2);
+    Handler::windows(WinApi(Thiscall), 2, |_, _| Ok(ApiExit::Void)).invoke(&mut x86);
     assert_eq!(x86.sp(), STACK + QWORD_BYTES);
 
     let mut x64 = emu64();
@@ -461,7 +511,7 @@ fn sysenter_arguments_use_edx_and_leave_both_return_addresses() {
     assert_eq!(call.arg_u32(&emu, 0), Ok(VALUE as u32));
     assert_eq!(call.arg_u64(&emu, 0), Ok(VALUE));
     let stack = emu.sp();
-    call.cleanup_args(&mut emu, 2);
+    Handler::windows(call, 2, |_, _| Ok(ApiExit::Void)).invoke(&mut emu);
     assert_eq!(emu.sp(), stack);
     assert_eq!(emu.maps.read_dword(STACK), Some(0xcccccccc));
     emu.regs_mut().rdx = u32::MAX as u64;
@@ -476,5 +526,139 @@ fn sysenter_arguments_use_edx_and_leave_both_return_addresses() {
     assert_eq!(
         call.arg(&emu64(), 0).unwrap_err().fault,
         ArgumentFault::UnsupportedConvention
+    );
+}
+
+#[test]
+#[should_panic(expected = "user32!MsgWaitForMultipleObjects: expected 5 x86 words, registered 4")]
+fn a_bad_stdcall_declaration_fails_on_a_64_bit_guest() {
+    let mut emu = emu64();
+    policy::enter_gateway(
+        &mut emu,
+        "user32",
+        "MsgWaitForMultipleObjects",
+        0,
+        ApiRoute::Import,
+    );
+    Handler::stdcall(4, |_, _| Ok(ApiExit::Void)).invoke(&mut emu);
+}
+
+#[test]
+#[should_panic(expected = "user32!MsgWaitForMultipleObjects: no registered handler")]
+fn a_forwarder_cannot_silently_drop_a_known_frame() {
+    let mut emu = emu32();
+    policy::enter_gateway(
+        &mut emu,
+        "user32",
+        "MsgWaitForMultipleObjects",
+        0,
+        ApiRoute::Import,
+    );
+    policy::finish_call(&mut emu);
+}
+
+#[test]
+fn runtime_registration_returns_without_transferring_control() {
+    for (export, args) in [
+        (Msvcrt::_initterm, &[0, 0][..]),
+        (Msvcrt::_cexit, &[]),
+        (Msvcrt::_c_exit, &[]),
+        (Libgcc::__register_frame_info, &[0, 0]),
+    ] {
+        let mut emu = emu32();
+        with_winapi_args(
+            &mut emu,
+            |emu| {
+                assert_eq!(
+                    export.model_exit(emu).unwrap(),
+                    ApiExit::Void,
+                    "{}",
+                    export.name
+                );
+            },
+            args,
+        );
+        assert!(!emu.process_terminated);
+    }
+}
+
+#[test]
+fn normal_returns_faults_and_transfers_have_distinct_frame_ownership() {
+    let mut emu = emu32();
+    emu.set_sp(STACK);
+    emu.regs_mut().rax = VALUE;
+    let handler_sp = STACK + QWORD_BYTES;
+    Handler::stdcall(2, |emu, _| {
+        emu.set_sp(handler_sp);
+        Ok(ApiExit::ControlTransferred)
+    })
+    .invoke(&mut emu);
+    assert_eq!((emu.sp(), emu.regs().rax), (handler_sp, VALUE));
+    emu.set_sp(STACK);
+
+    Handler::stdcall(2, |_, _| Ok(ApiExit::Return(0))).invoke(&mut emu);
+    assert_eq!((emu.sp(), emu.regs().rax), (STACK + QWORD_BYTES, 0));
+
+    emu.set_sp(STACK);
+    emu.regs_mut().rax = VALUE;
+    policy::enter_gateway(
+        &mut emu,
+        "user32",
+        "MsgWaitForMultipleObjects",
+        0,
+        ApiRoute::Import,
+    );
+    Handler::stdcall(5, |emu, call| Ok(ApiExit::Return(call.arg(emu, 0)?))).invoke(&mut emu);
+    assert!(emu.api_stopped());
+    assert_eq!((emu.sp(), emu.regs().rax), (STACK, VALUE));
+}
+
+#[test]
+fn unix_library_returns_keep_the_callers_stack_on_all_architectures() {
+    for mut emu in [emu32(), emu64(), emu_aarch64()] {
+        emu.set_sp(STACK);
+        Handler::unix(|_, _| Ok(ApiExit::Return(VALUE))).invoke(&mut emu);
+        if emu.cfg.arch.is_x86() && !emu.cfg.arch.is_64bits() {
+            assert_eq!(emu.regs().rax, VALUE as u32 as u64);
+        }
+        Handler::unix(|_, _| Ok(ApiExit::Return64(VALUE))).invoke(&mut emu);
+        assert_eq!(emu.sp(), STACK);
+        let value = if emu.cfg.arch.is_aarch64() {
+            emu.regs_aarch64().x[0]
+        } else if emu.cfg.arch.is_x64() {
+            emu.regs().rax
+        } else {
+            emu.regs().get_eax() | emu.regs().get_edx() << u32::BITS
+        };
+        assert_eq!(value, VALUE);
+    }
+}
+
+#[test]
+fn export_layout_selects_the_callee_owned_x86_words() {
+    for (arch, export, convention, words) in [
+        (Arch::X86, Kernel32::GetThreadLocale, Stdcall, 0),
+        (Arch::X86, Kernel32::SetThreadLocale, Stdcall, 1),
+        (Arch::X86, User32::MonitorFromPoint, Stdcall, 3),
+        (Arch::X86, User32::wsprintfW, Cdecl, 0),
+        (Arch::X86, Msvcrt::CopyException, Thiscall, 1),
+        (Arch::X86, Ntdll::NtQuerySystemInformation, Stdcall, 4),
+        (Arch::X86, Ntdll::RtlUnwind32, Stdcall, 4),
+        (Arch::X86_64, Ntdll::RtlUnwindEx, Stdcall, 6),
+    ] {
+        let direct = export.layout().unwrap();
+        assert_eq!(
+            (direct.abi, direct.words),
+            (WinApi(convention), words),
+            "{}",
+            export.name
+        );
+        let resolved = export.library.resolve(export.name, arch).unwrap();
+        assert_eq!(resolved.layout(), Some(direct), "{}", export.name);
+    }
+    assert!(
+        Library::Kernel32
+            .resolve("UnknownExport", Arch::X86)
+            .is_none()
     );
 }

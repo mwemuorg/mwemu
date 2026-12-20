@@ -2,11 +2,11 @@
 
 use std::io::ErrorKind;
 
-use crate::api::dispatch_api;
 use crate::emu;
 use crate::emu::object_handle::FileHandle;
 use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::buffers;
 use crate::winapi::common::crt::{self, Runtime};
 use crate::winapi::common::{file_names, strings};
@@ -16,7 +16,7 @@ use crate::windows::constants::security::*;
 
 mod descriptors;
 mod formatted;
-pub(crate) use formatted::print as formatted_print;
+
 mod stream_objects;
 
 mod clearerr;
@@ -127,50 +127,6 @@ impl Runtime {
             (Self::Ucrt, true) => (UCRT_STREAM_SIZE_64, UCRT_STREAM_FILE_OFFSET_64),
         }
     }
-}
-
-/// Run `api` if it is a CRT stdio API; false otherwise.
-pub(crate) fn gateway(api: &str, emu: &mut emu::Emu, runtime: Runtime) -> bool {
-    dispatch_api!(api, {
-        "__acrt_iob_func" | "__iob_func" => stream_objects::iob(emu, runtime, api),
-        "freopen" | "_wfreopen" => stream_objects::reopen(emu, runtime, api, api == "_wfreopen"),
-        "sprintf" | "vsprintf" | "snprintf" | "_snprintf" | "vsnprintf" | "_vsnprintf" => formatted::buffer(emu,runtime,api),
-        "fprintf" | "vfprintf" | "__stdio_common_vfprintf" | "printf" | "vprintf" => formatted::print(emu, runtime, api),
-        "puts" | "putchar" => stream_objects::standard_output(emu,runtime,api),
-        "putc" | "fputc" | "fputs" => stream_objects::put(emu, runtime, api),
-        "_open" => descriptors::open(emu, runtime, api, false),
-        "_wopen" => descriptors::open(emu, runtime, api, true),
-        "_read" => descriptors::read(emu, runtime),
-        "_write" => descriptors::write(emu, runtime),
-        "_close" => descriptors::close(emu, runtime),
-        "fopen" | "_fsopen" => fopen(emu, runtime, api, false),
-        "_wfopen" | "_wfsopen" => fopen(emu, runtime, api, true),
-        "fopen_s" => fopen_s(emu, runtime, api, false),
-        "_wfopen_s" => fopen_s(emu, runtime, api, true),
-        "fclose" => fclose(emu, runtime),
-        "fread" => fread(emu, runtime),
-        "fwrite" => fwrite(emu, runtime),
-        "fgetc" | "getc" => fgetc(emu, runtime, api),
-        "getchar" | "_fgetchar" => read_stdin(emu, runtime, api),
-        "fgets" => fgets(emu, runtime),
-        "fseek" => fseek(emu, runtime, api, false),
-        "_fseeki64" => fseek(emu, runtime, api, true),
-        "ftell" => ftell(emu, runtime, api, true),
-        "_ftelli64" => ftell(emu, runtime, api, false),
-        "rewind" => rewind(emu, runtime),
-        "feof" => stream_flag(emu, runtime, api, |s| s.eof),
-        "ferror" => stream_flag(emu, runtime, api, |s| s.error),
-        "clearerr" => clearerr(emu, runtime),
-        "setvbuf" => stream_objects::setvbuf(emu, runtime),
-        "fflush" => fflush(emu, runtime),
-        "_fileno" => fileno(emu, runtime),
-        "_filelength" => filelength(emu, runtime, api, true),
-        "_filelengthi64" => filelength(emu, runtime, api, false),
-        "_get_osfhandle" => get_osfhandle(emu, runtime),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
 }
 
 fn set_errno(emu: &mut emu::Emu, runtime: Runtime, value: i32) {
@@ -371,4 +327,62 @@ fn fd_handle(emu: &mut emu::Emu, runtime: Runtime, fd: i32) -> Option<u32> {
         .iter()
         .find(|d| d.fd == fd)
         .map(|d| d.handle)
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        __acrt_iob_func => stream_objects::iob(Runtime::from(library), true),
+        __iob_func => stream_objects::iob(Runtime::from(library), false),
+        freopen => stream_objects::reopen(Runtime::from(library), false),
+        _wfreopen => stream_objects::reopen(Runtime::from(library), true),
+        sprintf => formatted::buffer(formatted::BufferLimit::Unbounded, false),
+        vsprintf => formatted::buffer(formatted::BufferLimit::Unbounded, true),
+        snprintf => formatted::buffer(formatted::BufferLimit::Bounded, false),
+        _snprintf => formatted::buffer(formatted::BufferLimit::Legacy, false),
+        vsnprintf => formatted::buffer(formatted::BufferLimit::Bounded, true),
+        _vsnprintf => formatted::buffer(formatted::BufferLimit::Legacy, true),
+        fprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stream, false),
+        vfprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stream, true),
+        __stdio_common_vfprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Common, true),
+        printf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stdout, false),
+        vprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stdout, true),
+        puts => stream_objects::standard_output(Runtime::from(library), true),
+        putchar => stream_objects::standard_output(Runtime::from(library), false),
+        putc => stream_objects::put(Runtime::from(library), false),
+        fputc => stream_objects::put(Runtime::from(library), false),
+        fputs => stream_objects::put(Runtime::from(library), true),
+        _open => descriptors::open(Runtime::from(library), false),
+        _wopen => descriptors::open(Runtime::from(library), true),
+        _read => descriptors::read(Runtime::from(library)),
+        _write => descriptors::write(Runtime::from(library)),
+        _close => descriptors::close(Runtime::from(library)),
+        fopen => fopen(Runtime::from(library), false, false),
+        _fsopen => fopen(Runtime::from(library), true, false),
+        _wfopen => fopen(Runtime::from(library), false, true),
+        _wfsopen => fopen(Runtime::from(library), true, true),
+        fopen_s => fopen_s(Runtime::from(library), false),
+        _wfopen_s => fopen_s(Runtime::from(library), true),
+        fclose => fclose(Runtime::from(library)),
+        fread => fread(Runtime::from(library)),
+        fwrite => fwrite(Runtime::from(library)),
+        fgetc => fgetc(Runtime::from(library)),
+        getc => fgetc(Runtime::from(library)),
+        getchar => read_stdin(),
+        _fgetchar => read_stdin(),
+        fgets => fgets(Runtime::from(library)),
+        fseek => fseek(Runtime::from(library), false),
+        _fseeki64 => fseek(Runtime::from(library), true),
+        ftell => ftell(Runtime::from(library), true),
+        _ftelli64 => ftell(Runtime::from(library), false),
+        rewind => rewind(Runtime::from(library)),
+        feof => stream_flag(Runtime::from(library), |s| s.eof),
+        ferror => stream_flag(Runtime::from(library), |s| s.error),
+        clearerr => clearerr(Runtime::from(library)),
+        setvbuf => stream_objects::setvbuf(Runtime::from(library)),
+        fflush => fflush(Runtime::from(library)),
+        _fileno => fileno(Runtime::from(library)),
+        _filelength => filelength(Runtime::from(library), true),
+        _filelengthi64 => filelength(Runtime::from(library), false),
+        _get_osfhandle => get_osfhandle(Runtime::from(library)),
+    }
 }

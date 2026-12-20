@@ -434,16 +434,137 @@ fn unmodeled_wdm_and_native_driver_imports_follow_kernel_policy() {
     }
 }
 
+fn invoke(emu: &mut Emu, name: &str, arguments: &[u64]) -> u64 {
+    helpers::with_winapi_args(emu, |emu| assert!(windows::gateway(name, emu)), arguments)
+}
+
+#[test]
+fn kernel_string_search_distinguishes_first_and_last_match() {
+    let mut emu = policy_driver("strchr");
+    let text = alloc_user_buffer(&mut emu, 32, "text");
+    for (first, last, width) in [("strchr", "strrchr", 1), ("wcschr", "wcsrchr", 2)] {
+        if width == 1 {
+            emu.maps.write_string(text, "aba");
+        } else {
+            emu.maps.write_wide_string(text, "aba");
+        }
+        let args = [text, b'a' as u64];
+        assert_eq!(invoke(&mut emu, first, &args), text, "{first}");
+        assert_eq!(invoke(&mut emu, last, &args), text + 2 * width, "{last}");
+    }
+}
+
+#[test]
+fn kernel_bitmap_search_distinguishes_indices_from_run_lengths() {
+    let mut emu = policy_driver("RtlInitializeBitMap");
+    let header = alloc_user_buffer(&mut emu, 32, "bitmap");
+    let buffer = header + 16;
+    let output = buffer + 8;
+    // Clear runs start at bit 1 (two bits) and bit 4 (four bits).
+    assert!(emu.maps.write_byte(buffer, 0b0000_1001));
+    invoke(&mut emu, "RtlInitializeBitMap", &[header, buffer, 8]);
+    for (name, args, index, length) in [
+        ("RtlFindFirstRunClear", &[header, output][..], 1, 2),
+        ("RtlFindNextForwardRunClear", &[header, 5, output], 5, 3),
+        ("RtlFindLongestRunClear", &[header, output], 4, 4),
+    ] {
+        assert!(emu.maps.write_qword(output, u64::MAX));
+        assert_eq!(invoke(&mut emu, name, args), length, "{name}");
+        assert_eq!(emu.maps.read_dword(output), Some(index), "{name}");
+        assert_eq!(emu.maps.read_dword(output + 4), Some(u32::MAX));
+    }
+    assert_eq!(invoke(&mut emu, "RtlFindClearBits", &[header, 2, 4]), 4);
+    assert_eq!(
+        invoke(&mut emu, "RtlFindClearBitsAndSet", &[header, 2, 7]),
+        1
+    );
+    assert_eq!(emu.maps.read_byte(buffer), Some(0b0000_1111));
+    assert_eq!(
+        invoke(&mut emu, "RtlFindSetBitsAndClear", &[header, 2, 2]),
+        2
+    );
+    assert_eq!(emu.maps.read_byte(buffer), Some(0b0000_0011));
+}
+
+#[test]
+fn kernel_timer_variants_read_the_dpc_after_optional_arguments() {
+    use crate::kernel::windows::structs::{KDPC_SIZE, KTIMER_DPC, KTIMER_PERIOD};
+
+    const PERIOD: u64 = 20;
+    const TOLERABLE_DELAY: u64 = 5;
+    let mut emu = policy_driver("KeSetTimer");
+    let dpc = alloc_user_buffer(&mut emu, KDPC_SIZE, "dpc");
+    for (name, args, period) in [
+        ("KeSetTimer", vec![0, dpc], 0),
+        ("KeSetTimerEx", vec![0, PERIOD, dpc], PERIOD),
+        (
+            "KeSetCoalescableTimer",
+            vec![0, PERIOD, TOLERABLE_DELAY, dpc],
+            PERIOD,
+        ),
+    ] {
+        let timer = alloc_user_buffer(&mut emu, KTIMER_PERIOD + size_of::<u32>() as u64, name);
+        let mut frame = vec![timer];
+        frame.extend(args);
+        invoke(&mut emu, name, &frame);
+        assert_eq!(emu.maps.read_qword(timer + KTIMER_DPC), Some(dpc), "{name}");
+        assert_eq!(
+            emu.maps.read_dword(timer + KTIMER_PERIOD),
+            Some(period as u32),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn kernel_token_handles_go_to_the_output_slot() {
+    let mut emu = policy_driver("ZwOpenProcessToken");
+    let handle = alloc_user_buffer(&mut emu, 16, "token_slots");
+    let output = handle + size_of::<u64>() as u64;
+    assert!(emu.maps.write_qword(handle, u64::MAX));
+    for (name, args) in [
+        ("ZwOpenProcessToken", &[handle, 0, output][..]),
+        ("ZwOpenProcessTokenEx", &[handle, 0, 0, output]),
+        ("ZwOpenThreadTokenEx", &[handle, 0, 0, 0, output]),
+    ] {
+        assert!(emu.maps.write_qword(output, 0));
+        assert_eq!(invoke(&mut emu, name, args), STATUS_SUCCESS);
+        assert_eq!(emu.maps.read_qword(handle), Some(u64::MAX), "{name}");
+        assert_ne!(emu.maps.read_qword(output), Some(0), "{name}");
+    }
+}
+
+#[test]
+fn kernel_key_variants_keep_transaction_and_result_slots_separate() {
+    use crate::kernel::windows::structs::REG_CREATED_NEW_KEY;
+    use crate::windows::constants::errors::STATUS_NOT_SUPPORTED;
+
+    let mut emu = policy_driver("ZwCreateKeyTransacted");
+    let handle = alloc_user_buffer(&mut emu, 24, "key_slots");
+    let transaction = handle + size_of::<u64>() as u64;
+    let output = transaction + size_of::<u64>() as u64;
+    assert!(emu.maps.write_qword(transaction, u64::MAX));
+    let args = [handle, 0, 0, 0, 0, 0, transaction, output];
+    assert_eq!(
+        invoke(&mut emu, "ZwCreateKeyTransacted", &args),
+        STATUS_SUCCESS
+    );
+    assert_eq!(emu.maps.read_qword(transaction), Some(u64::MAX));
+    assert_eq!(emu.maps.read_dword(output), Some(REG_CREATED_NEW_KEY));
+    assert_eq!(
+        invoke(&mut emu, "ZwQueryKey", &[0, 0, 0, 0, output]),
+        STATUS_NOT_SUPPORTED
+    );
+    assert_eq!(emu.maps.read_dword(output), Some(0));
+    assert_eq!(emu.maps.read_qword(transaction), Some(u64::MAX));
+}
+
 #[test]
 fn wdm_output_slots_follow_the_driver_registry_and_session_contracts() {
     use crate::kernel::windows::structs::IO_TYPE_IRP;
     use crate::kernel::windows::{
         KernelDevice, STATUS_ACCESS_VIOLATION, STATUS_OBJECT_NAME_NOT_FOUND,
     };
-
-    fn invoke(emu: &mut Emu, name: &str, arguments: &[u64]) -> u64 {
-        helpers::call_winapi64(emu, |emu| assert!(windows::gateway(name, emu)), arguments)
-    }
 
     let mut emu = policy_driver("IoGetRequestorSessionId");
     let base = alloc_user_buffer(&mut emu, 512, "wdm_data");

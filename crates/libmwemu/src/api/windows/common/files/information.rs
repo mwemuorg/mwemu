@@ -5,11 +5,12 @@ use super::{
     BYTES_PER_SECTOR, SECTORS_PER_CLUSTER, attribute_bits, attribute_data, file, file_names,
     io_error, read_array,
 };
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{pointer_size, write_pointer};
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::structures::{FileStandardInformation, Structure};
@@ -70,18 +71,16 @@ fn standard_information(guest: &FileHandle) -> io::Result<FileStandardInformatio
     })
 }
 
-pub(crate) fn native_query_file(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [handle, io, output, capacity, class] = api_try!(emu, call.args(emu));
+pub(crate) fn native_query_file(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, io, output, capacity, class] = call.args(emu)?;
     let class = class as u32;
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!NtQueryInformationFile handle={handle:#x} class={class} capacity={}",
+        "handle={handle:#x} class={class} capacity={}",
         capacity as u32
     );
     if class != FILE_STANDARD_INFORMATION {
-        policy::unsupported(emu, "ntdll", "NtQueryInformationFile", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let size = FileStandardInformation::size();
     let width = pointer_size(emu);
@@ -108,8 +107,7 @@ pub(crate) fn native_query_file(emu: &mut Emu) {
     } else {
         STATUS_INVALID_HANDLE
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(status))
 }
 
 fn information(file: &File, extended: bool) -> io::Result<Option<Vec<u8>>> {
@@ -134,43 +132,23 @@ fn information(file: &File, extended: bool) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(output))
 }
 
-pub(super) fn dispatch(library: &str, api: &str, emu: &mut Emu) -> bool {
-    let extended = match api {
-        "GetFinalPathNameByHandleA" | "GetFinalPathNameByHandleW" => {
-            final_path(emu, library, api);
-            return true;
-        }
-        "SetFileInformationByHandle" => {
-            set_information(emu, library, api);
-            return true;
-        }
-        "GetFileInformationByHandle" => false,
-        "GetFileInformationByHandleEx" => true,
-        _ => return false,
-    };
-    query(emu, library, api, extended);
-    true
-}
-
-fn query(emu: &mut Emu, library: &str, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+fn query(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     if extended {
-        let class = api_try!(emu, call.arg_u32(emu, 1));
+        let class = call.arg_u32(emu, 1)?;
         if class != FILE_ATTRIBUTE_TAG_INFO_CLASS {
-            log_red!(emu, "{library}!{api} unsupported information class {class}");
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
+            log_api!(emu, "unsupported information class {class}");
+            return Ok(ApiExit::Unsupported);
         }
     }
-    let pointer = api_try!(emu, call.arg(emu, if extended { 2 } else { 1 }));
+    let pointer = call.arg(emu, if extended { 2 } else { 1 })?;
     let size = if extended {
         ATTRIBUTE_TAG_SIZE
     } else {
         BY_HANDLE_INFORMATION_SIZE
     };
     let capacity = if extended {
-        api_try!(emu, call.arg_u32(emu, 3)) as usize
+        call.arg_u32(emu, 3)? as usize
     } else {
         size
     };
@@ -186,28 +164,23 @@ fn query(emu: &mut Emu, library: &str, api: &str, extended: bool) {
                 .map_err(|error| io_error(&error, ERROR_READ_FAULT))
         })
     };
-    log_red!(emu, "{library}!{api} handle={handle:#x}");
+    log_api!(emu, "handle={handle:#x}");
     match result {
-        Ok(None) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
-        }
-        Ok(Some(bytes)) if emu.maps.write_bytes(pointer, &bytes) => call.set_return(emu, 1),
+        Ok(None) => Ok(ApiExit::Unsupported),
+        Ok(Some(bytes)) if emu.maps.write_bytes(pointer, &bytes) => Ok(ApiExit::Return(1)),
         result => {
             emu.set_last_error(result.err().unwrap_or(ERROR_NOACCESS));
-            call.set_return(emu, 0);
+            Ok(ApiExit::Return(0))
         }
     }
-    call.cleanup_args(emu, if extended { 4 } else { 2 });
 }
 
-fn final_path(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    let flags = api_try!(emu, call.arg_u32(emu, 3));
-    let codec = file_names::encoding(emu, api.ends_with('W'));
+fn final_path(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)? as usize;
+    let flags = call.arg_u32(emu, 3)?;
+    let codec = file_names::encoding(emu, wide);
     let result = file(emu, handle)
         .and_then(|file| {
             let name = file.guest_name();
@@ -237,28 +210,22 @@ fn final_path(emu: &mut Emu, library: &str, api: &str) {
                 Err(ERROR_NOACCESS)
             }
         });
-    log_red!(
-        emu,
-        "{library}!{api} handle={handle:#x} flags={flags:#x} => {result:?}"
-    );
+    log_api!(emu, "handle={handle:#x} flags={flags:#x} => {result:?}");
     let length = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, length);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(length))
 }
 
-fn set_information(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let class = api_try!(emu, call.arg_u32(emu, 1));
+fn set_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let class = call.arg_u32(emu, 1)?;
     if class != FILE_END_OF_FILE_INFO_CLASS {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    let buffer = api_try!(emu, call.arg(emu, 2));
-    let size = api_try!(emu, call.arg_u32(emu, 3));
+    let buffer = call.arg(emu, 2)?;
+    let size = call.arg_u32(emu, 3)?;
     let result = (|| {
         if size < size_of::<i64>() as u32 {
             return Err(ERROR_BAD_LENGTH);
@@ -272,13 +239,19 @@ fn set_information(emu: &mut Emu, library: &str, api: &str) {
             .set_length(length)
             .map_err(|error| io_error(&error, ERROR_WRITE_FAULT))
     })();
-    log_red!(
-        emu,
-        "{library}!{api} handle={handle:#x} class={class} => {result:?}"
-    );
+    log_api!(emu, "handle={handle:#x} class={class} => {result:?}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetFinalPathNameByHandleA => final_path(false),
+        GetFinalPathNameByHandleW => final_path(true),
+        SetFileInformationByHandle => set_information(),
+        GetFileInformationByHandle => query(false),
+        GetFileInformationByHandleEx => query(true),
+    }
 }

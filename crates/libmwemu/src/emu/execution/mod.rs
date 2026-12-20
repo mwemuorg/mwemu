@@ -286,7 +286,7 @@ impl Emu {
         self.check_execution_stop()?;
         self.apply_cfg_seed();
         if self.cfg.emulate_winapi {
-            self.invalidate_shim_table();
+            self.export_indexes.shim_addresses = None;
         }
         if !self.os.is_linux()
             && self.cfg.arch.is_64bits()

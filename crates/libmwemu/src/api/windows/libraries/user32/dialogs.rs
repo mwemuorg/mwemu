@@ -1,7 +1,7 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::strings;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{ERROR_INVALID_PARAMETER, ERROR_NOACCESS};
 use crate::windows::constants::system::*;
 
@@ -16,14 +16,15 @@ impl Emu {
     }
 }
 
-fn message_box(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let [hwnd, text, caption, style] = api_try!(emu, call.args(emu));
-    let (language, arguments) = if extended {
-        (api_try!(emu, call.arg_u16(emu, 4)), 5)
-    } else {
-        (0, 4)
-    };
+pub(crate) fn message_box(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    api: &str,
+    wide: bool,
+    extended: bool,
+) -> ApiResult {
+    let [hwnd, text, caption, style] = call.args(emu)?;
+    let language = if extended { call.arg_u16(emu, 4)? } else { 0 };
     let message = if text == 0 {
         Some(String::new())
     } else {
@@ -35,10 +36,15 @@ fn message_box(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
         strings::read_text_checked(emu, caption, wide)
     };
     let style = style as u32;
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} hwnd={hwnd:#x} text={message:?} caption={title:?} style={style:#x} language={language}"
+        "hwnd={hwnd:#x} text={message:?} caption={title:?} style={style:#x} language={language}"
     );
+    if emu.cfg.emulate_winapi
+        && let (Some(title), Some(message)) = (&title, &message)
+    {
+        println!("{api}: [{title}] {message}");
+    }
     let buttons: &[u64] = match style & MB_TYPEMASK {
         MB_OK => &[IDOK],
         MB_OKCANCEL => &[IDOK, IDCANCEL],
@@ -65,22 +71,5 @@ fn message_box(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
             buttons.get(default as usize).copied().unwrap_or(buttons[0])
         }
     };
-    call.set_return(emu, button);
-    call.cleanup_args(emu, arguments);
-}
-
-pub fn MessageBoxA(emu: &mut Emu) {
-    message_box(emu, "MessageBoxA", false, false);
-}
-
-pub fn MessageBoxW(emu: &mut Emu) {
-    message_box(emu, "MessageBoxW", true, false);
-}
-
-pub fn MessageBoxExA(emu: &mut Emu) {
-    message_box(emu, "MessageBoxExA", false, true);
-}
-
-pub fn MessageBoxExW(emu: &mut Emu) {
-    message_box(emu, "MessageBoxExW", true, true);
+    Ok(ApiExit::Return(button))
 }

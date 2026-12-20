@@ -1,70 +1,48 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::api::windows::common::{fallback, handles, memory as memory_api, nt_api, process, wait};
-use crate::emu;
-use crate::winapi::registry::native;
-use crate::winapi::winapi64::kernel32;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::emu::Emu;
+use crate::exception::unwind64;
+use crate::winapi::catalog::windows_exports;
 
-mod file;
-mod heap;
-mod loader;
-mod memory;
-mod misc;
-mod string;
-mod sync;
-mod unwind;
-
-#[cfg(test)]
-pub use heap::{RtlAllocateHeap, RtlReAllocateHeap};
-#[cfg(test)]
-pub use memory::{NtCreateSection, NtFreeVirtualMemory, NtMapViewOfSection, NtUnmapViewOfSection};
-#[cfg(test)]
-pub use misc::{NtQuerySystemInformation, RtlDecompressBuffer};
-
-pub fn try_dispatch(api: &str, emu: &mut emu::Emu) -> bool {
-    let call = WinApi(Stdcall);
-    if handles::dispatch_nt(api, emu, call)
-        || memory_api::dispatch_nt(api, emu, call)
-        || process::dispatch_nt(api, emu, call)
-        || wait::dispatch_nt(api, emu, call)
-    {
-        return true;
-    }
-    let normalized = nt_api::normalize(api);
-    let api = normalized.as_ref();
-    native::dispatch(api, emu, call)
-        || file::dispatch(api, emu)
-        || heap::dispatch(api, emu)
-        || loader::dispatch(api, emu)
-        || memory::dispatch(api, emu)
-        || string::dispatch(api, emu)
-        || sync::dispatch(api, emu)
-        || unwind::dispatch(api, emu)
-        || misc::dispatch(api, emu)
+fn RtlAddFunctionTable(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let table = call.arg(emu, 0)?;
+    let count = call.arg_u32(emu, 1)?;
+    let base = call.arg(emu, 2)?;
+    let registered = emu.register_runtime_functions(table, count, base);
+    log_api!(
+        emu,
+        "table={table:#x} count={count} base={base:#x} => {registered}"
+    );
+    Ok(ApiExit::Return(registered.into()))
 }
 
-pub(crate) fn dispatch(addr: u64, api: &str, emu: &mut emu::Emu) -> bool {
-    if try_dispatch(api, emu) {
-        return true;
-    }
-    if nt_api::signature(api).is_some() {
-        fallback::unimplemented(addr, api, emu);
-        return true;
-    }
-    false
+fn RtlDeleteFunctionTable(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let table = call.arg(emu, 0)?;
+    let removed = emu.unregister_runtime_functions(table);
+    log_api!(emu, "table={table:#x} => {removed}");
+    Ok(ApiExit::Return(removed.into()))
 }
 
-pub fn gateway(addr: u64, emu: &mut emu::Emu) -> String {
-    let api = kernel32::guess_api_name(emu, addr);
-    let api = api.rsplit('!').next().unwrap_or(&api);
-    gateway_by_name(addr, api, emu)
+fn RtlLookupFunctionEntry(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [pc, image_base, _history] = call.args(emu)?;
+    let found = emu.runtime_function_entry(pc);
+    log_api!(emu, "pc=0x{:x}", pc);
+    let result = found
+        .and_then(|(base, entry)| emu.maps.write_qword(image_base, base).then_some(entry))
+        .unwrap_or(0);
+    Ok(ApiExit::Return(result))
 }
 
-pub(super) fn gateway_by_name(addr: u64, api: &str, emu: &mut emu::Emu) -> String {
-    if dispatch(addr, api, emu) {
-        return String::new();
+windows_exports! {
+    Ntdll, X64, |library, api| {
+        RtlAddFunctionTable => RtlAddFunctionTable(),
+        RtlDeleteFunctionTable => RtlDeleteFunctionTable(),
+        RtlLookupFunctionEntry => RtlLookupFunctionEntry(),
+        RtlUnwind => unwind64::unwind(library.name(), api, false),
+        RtlUnwindEx => unwind64::unwind(library.name(), api, true),
+        RtlVirtualUnwind => unwind64::virtual_unwind(library.name()),
+        __C_specific_handler => unwind64::c_specific_handler(library.name()),
+        RtlDispatchException => unwind64::dispatch_exception_api(library.name()),
+        RtlRaiseException => unwind64::raise_exception_api(library.name()),
     }
-
-    // Forwarded kernel32 APIs can reside in the ntdll map. Its native fallback
-    // calls dispatch(), not this gateway, so this delegation cannot recurse.
-    kernel32::gateway_by_name(addr, api, emu)
 }

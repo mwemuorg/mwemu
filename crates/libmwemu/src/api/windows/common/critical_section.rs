@@ -1,59 +1,54 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 
-pub(crate) fn critical_section(emu: &mut Emu, api: &str) {
-    section(emu, "ntdll", api);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Initialize,
+    InitializeSpin,
+    InitializeEx,
+    SetSpin,
+    Delete,
+    Enter,
+    TryEnter,
+    Leave,
 }
 
-pub(crate) fn section(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
-    let (words, initialize) = match api {
-        "RtlInitializeCriticalSectionEx" | "InitializeCriticalSectionEx" => (3, true),
-        "RtlInitializeCriticalSectionAndSpinCount" | "InitializeCriticalSectionAndSpinCount" => {
-            (2, true)
-        }
-        "SetCriticalSectionSpinCount" => (2, false),
-        "RtlInitializeCriticalSection" | "InitializeCriticalSection" => (1, true),
-        _ => (1, false),
-    };
-    let spin = if words >= 2 {
-        api_try!(emu, call.arg_u32(emu, 1))
-    } else {
-        0
-    };
-    let flags = if words == 3 {
-        api_try!(emu, call.arg_u32(emu, 2))
+pub(crate) fn section(emu: &mut Emu, call: WindowsAbi, action: Action, native: bool) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
+    let initialize = matches!(
+        action,
+        Action::Initialize | Action::InitializeSpin | Action::InitializeEx
+    );
+    let with_spin = matches!(
+        action,
+        Action::InitializeSpin | Action::InitializeEx | Action::SetSpin
+    );
+    let spin = if with_spin { call.arg_u32(emu, 1)? } else { 0 };
+    let flags = if action == Action::InitializeEx {
+        call.arg_u32(emu, 2)?
     } else {
         0
     };
     let width = pointer_size(emu);
     let size = 4 * width + 8;
-    log_red!(
-        emu,
-        "{library}!{api} section={ptr:#x} spin={spin} flags={flags:#x}"
-    );
-    let native = api.starts_with("Rtl");
+    log_api!(emu, "section={ptr:#x} spin={spin} flags={flags:#x}");
     let mut result = None;
     let status = if ptr == 0 || !emu.maps.validate_write_range(ptr, size) {
         if !native {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         }
         STATUS_ACCESS_VIOLATION
-    } else if api == "SetCriticalSectionSpinCount" {
+    } else if action == Action::SetSpin {
         let spin_address = ptr + size - width;
         result = read_pointer(emu, spin_address);
         write_pointer(emu, spin_address, u64::from(spin));
         STATUS_SUCCESS
     } else if initialize {
         if flags & !RTL_CRITICAL_SECTION_MODELED_FLAGS != 0 {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         } else {
             emu.global_locks.crit_map.remove(&ptr);
             emu.maps.fill_range(ptr, 0, size as usize);
@@ -62,13 +57,13 @@ pub(crate) fn section(emu: &mut Emu, library: &str, api: &str) {
             write_pointer(emu, ptr + size - width, u64::from(spin));
             STATUS_SUCCESS
         }
-    } else if api == "RtlDeleteCriticalSection" || api == "DeleteCriticalSection" {
+    } else if action == Action::Delete {
         emu.global_locks.crit_map.remove(&ptr);
         emu.maps.fill_range(ptr, 0, size as usize);
         STATUS_SUCCESS
     } else {
         let tid = emu.current_thread().id;
-        if api == "TryEnterCriticalSection" {
+        if action == Action::TryEnter {
             let available = emu
                 .global_locks
                 .crit_map
@@ -76,7 +71,7 @@ pub(crate) fn section(emu: &mut Emu, library: &str, api: &str) {
                 .and_then(|cs| cs.owner_tid)
                 .is_none_or(|owner| owner == tid);
             result = Some(u64::from(available && emu.global_locks.enter(ptr, tid)));
-        } else if api == "RtlEnterCriticalSection" || api == "EnterCriticalSection" {
+        } else if action == Action::Enter {
             if !emu.global_locks.enter(ptr, tid) {
                 emu.current_thread_mut().blocked_on_cs = Some(ptr);
             }
@@ -95,13 +90,13 @@ pub(crate) fn section(emu: &mut Emu, library: &str, api: &str) {
         STATUS_SUCCESS
     };
     if native {
-        call.set_return(emu, status);
+        return Ok(ApiExit::Return(status));
     } else if let Some(value) = result {
-        call.set_return(emu, value);
-    } else if initialize && words > 1 {
-        call.set_return(emu, u64::from(status == STATUS_SUCCESS));
+        return Ok(ApiExit::Return(value));
+    } else if initialize && with_spin {
+        return Ok(ApiExit::Return(u64::from(status == STATUS_SUCCESS)));
     }
-    call.cleanup_args(emu, words);
+    Ok(ApiExit::Void)
 }
 
 const RTL_CRITICAL_SECTION_FLAG_NO_DEBUG_INFO: u32 = 0x0100_0000;

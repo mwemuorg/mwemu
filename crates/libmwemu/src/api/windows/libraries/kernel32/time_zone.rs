@@ -1,7 +1,7 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::system::*;
 use crate::windows::constants::time::SYSTEMTIME_BYTES;
@@ -12,10 +12,9 @@ const TIME_ZONE_NAME_UNITS: usize = 32;
 const TIME_ZONE_INFORMATION_BYTES: usize =
     3 * size_of::<i32>() + 2 * (TIME_ZONE_NAME_UNITS * size_of::<u16>() + SYSTEMTIME_BYTES);
 
-fn convert_file_time(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn convert_file_time(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let result = (|| {
         if input == 0 || output == 0 || input == output {
             return Err(ERROR_INVALID_PARAMETER);
@@ -27,23 +26,11 @@ fn convert_file_time(emu: &mut Emu, api: &str) {
         }
         Ok(())
     })();
-    log_red!(
-        emu,
-        "kernel32!{api} input={input:#x} output={output:#x} => {result:?}"
-    );
+    log_api!(emu, "input={input:#x} output={output:#x} => {result:?}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, result.is_ok() as u64);
-    call.cleanup_args(emu, 2);
-}
-
-pub fn FileTimeToLocalFileTime(emu: &mut Emu) {
-    convert_file_time(emu, "FileTimeToLocalFileTime");
-}
-
-pub fn LocalFileTimeToFileTime(emu: &mut Emu) {
-    convert_file_time(emu, "LocalFileTimeToFileTime");
+    Ok(ApiExit::Return(result.is_ok() as u64))
 }
 
 fn utc_information() -> Vec<u8> {
@@ -66,9 +53,8 @@ fn utc_information() -> Vec<u8> {
     data
 }
 
-pub fn GetTimeZoneInformation(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let output = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn GetTimeZoneInformation(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
     let data = utc_information();
     let result = if output == 0 {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
@@ -79,26 +65,20 @@ pub fn GetTimeZoneInformation(emu: &mut Emu) {
     } else {
         TIME_ZONE_ID_UNKNOWN
     };
-    log_red!(
-        emu,
-        "kernel32!GetTimeZoneInformation output={output:#x} => {result}"
-    );
-    call.set_return(emu, result as u64);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "output={output:#x} => {result}");
+    Ok(ApiExit::Return(result as u64))
 }
 
-pub(crate) fn year(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let year = api_try!(emu, call.arg_u16(emu, 0));
-    let dynamic = api_try!(emu, call.arg(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
-    log_red!(
+pub(crate) fn year(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let year = call.arg_u16(emu, 0)?;
+    let dynamic = call.arg(emu, 1)?;
+    let output = call.arg(emu, 2)?;
+    log_api!(
         emu,
-        "{library}!GetTimeZoneInformationForYear year={year} dynamic_zone={dynamic:#x} output={output:#x}"
+        "year={year} dynamic_zone={dynamic:#x} output={output:#x}"
     );
     if dynamic != 0 {
-        policy::unsupported(emu, library, "GetTimeZoneInformationForYear", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let success = if output == 0 {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
@@ -113,24 +93,20 @@ pub(crate) fn year(emu: &mut Emu, library: &str) {
     } else {
         true
     };
-    call.set_return(emu, u64::from(success));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(u64::from(success)))
 }
 
-pub(crate) fn local_system_time(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let [zone, input, output] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn local_system_time(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [zone, input, output] = call.args(emu)?;
+    log_api!(
         emu,
-        "{library}!SystemTimeToTzSpecificLocalTime zone={zone:#x} universal_time={input:#x} local_time={output:#x}"
+        "zone={zone:#x} universal_time={input:#x} local_time={output:#x}"
     );
     let mut bias = 0;
     if zone != 0 {
         let Some(bytes) = read_array::<TIME_ZONE_INFORMATION_BYTES>(emu, zone) else {
             emu.set_last_error(ERROR_NOACCESS);
-            call.set_return(emu, 0);
-            call.cleanup_args(emu, 3);
-            return;
+            return Ok(ApiExit::Return(0));
         };
         const STANDARD_MONTH: usize =
             size_of::<u32>() + TIME_ZONE_NAME_UNITS * size_of::<u16>() + size_of::<u16>();
@@ -141,8 +117,7 @@ pub(crate) fn local_system_time(emu: &mut Emu, library: &str) {
         if bytes[STANDARD_MONTH..STANDARD_MONTH + 2] != [0, 0]
             || bytes[DAYLIGHT_MONTH..DAYLIGHT_MONTH + 2] != [0, 0]
         {
-            policy::unsupported(emu, library, "SystemTimeToTzSpecificLocalTime", emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         bias = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
@@ -167,6 +142,5 @@ pub(crate) fn local_system_time(emu: &mut Emu, library: &str) {
     if let Err(error) = converted {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(converted.is_ok()));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(u64::from(converted.is_ok())))
 }

@@ -1,24 +1,19 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 
-pub fn AreFileApisANSI(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "AreFileApisANSI");
-    call.set_return(emu, u64::from(!emu.oem_file_names));
+pub(crate) fn AreFileApisANSI(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu);
+    Ok(ApiExit::Return(u64::from(!emu.oem_file_names)))
 }
 
-pub fn SetFileApisToANSI(emu: &mut Emu) {
-    log_red!(emu, "SetFileApisToANSI");
-    emu.oem_file_names = false;
-}
-
-pub fn SetFileApisToOEM(emu: &mut Emu) {
-    log_red!(emu, "SetFileApisToOEM");
-    emu.oem_file_names = true;
+pub(crate) fn set_file_encoding(emu: &mut Emu, _call: WindowsAbi, oem: bool) -> ApiResult {
+    log_api!(emu);
+    emu.oem_file_names = oem;
+    Ok(ApiExit::Void)
 }
 
 pub(crate) fn encoding(emu: &Emu, wide: bool) -> Encoding {
@@ -190,12 +185,11 @@ pub(crate) fn native_path(emu: &Emu, path: Vec<u16>) -> Result<(Vec<u16>, Option
     Ok((name, part))
 }
 
-fn get_full_path(emu: &mut Emu, wide: bool) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let capacity = api_try!(emu, call.arg_u32(emu, 1)) as usize;
-    let buffer = api_try!(emu, call.arg(emu, 2));
-    let part = api_try!(emu, call.arg(emu, 3));
+pub(crate) fn get_full_path(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let capacity = call.arg_u32(emu, 1)? as usize;
+    let buffer = call.arg(emu, 2)?;
+    let part = call.arg(emu, 3)?;
     let codec = encoding(emu, wide);
     let result = codec.read(emu, input).and_then(|path| {
         let full = absolute_path(&emu.cfg.cwd_path, path)?;
@@ -224,24 +218,10 @@ fn get_full_path(emu: &mut Emu, wide: bool) {
         }
         Ok(needed - 1)
     });
-    log_red!(
-        emu,
-        "GetFullPathName{} => {:?}",
-        if wide { "W" } else { "A" },
-        result
-    );
+    log_api!(emu, "=> {result:?}");
     let length = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, length as u64);
-    call.cleanup_args(emu, 4);
-}
-
-pub fn GetFullPathNameA(emu: &mut Emu) {
-    get_full_path(emu, false);
-}
-
-pub fn GetFullPathNameW(emu: &mut Emu) {
-    get_full_path(emu, true);
+    Ok(ApiExit::Return(length as u64))
 }

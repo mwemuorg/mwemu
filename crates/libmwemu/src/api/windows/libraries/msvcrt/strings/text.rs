@@ -1,13 +1,14 @@
 use super::bounded::{read, write};
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::strconv::parse_integer;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::maps::{buffers::BufferKind, mem64::Permission};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::buffers;
 use crate::winapi::common::crt::{Runtime, record_errno};
 use crate::winapi::common::memory::read_guest_bytes;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::*;
 
 fn length(emu: &Emu, address: u64, width: usize, capacity: u64) -> Result<Option<u64>, u64> {
@@ -23,17 +24,18 @@ fn length(emu: &Emu, address: u64, width: usize, capacity: u64) -> Result<Option
     Ok(None)
 }
 
-fn change_case(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool, upper: bool) {
-    let call = WinApi(Cdecl);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let secure = api.ends_with("_s");
-    let capacity = if secure {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        u64::MAX
-    };
+fn change_case(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    secure: bool,
+    wide: bool,
+    upper: bool,
+) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let capacity = if secure { call.arg(emu, 1)? } else { u64::MAX };
     let width = if wide { 2 } else { 1 };
-    log_red!(emu, "{}!{api} buffer={address:#x}", runtime.library());
+    log_api!(emu, "buffer={address:#x}");
     let result = (|| {
         if address == 0 || capacity == 0 {
             return Ok(EINVAL);
@@ -62,30 +64,28 @@ fn change_case(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool, upper: bo
     match result {
         Ok(errno) => {
             if errno != 0 && !record_errno(emu, runtime, errno) {
-                return;
+                return Ok(ApiExit::after_exception(emu));
             }
-            call.set_return(emu, if secure { errno as u64 } else { address });
+            return Ok(ApiExit::Return(if secure { errno as u64 } else { address }));
         }
         Err((at, access)) => {
             emu.memory_exception(ExceptionType::BadAddressDereferencing, at, width, access)
         }
     }
+    Ok(ApiExit::after_exception(emu))
 }
 
-fn duplicate(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
-    let call = WinApi(Cdecl);
-    let address = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{}!{api} source={address:#x}", runtime.library());
+fn duplicate(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    log_api!(emu, "source={address:#x}");
     if address == 0 {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let width = if wide { 2 } else { 1 };
     let n = match length(emu, address, width, u64::MAX) {
         Ok(Some(n)) => n,
         Ok(None) => {
-            call.set_return(emu, 0);
-            return;
+            return Ok(ApiExit::Return(0));
         }
         Err(at) => {
             emu.memory_exception(
@@ -94,7 +94,7 @@ fn duplicate(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
                 width,
                 MemoryAccess::Read,
             );
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
     };
     let size = (n + 1) * width as u64;
@@ -103,26 +103,25 @@ fn duplicate(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
         if let Some(bytes) = read_guest_bytes(emu, address, size as usize)
             && emu.maps.write_bytes(out, &bytes)
         {
-            call.set_return(emu, out);
-            return;
+            return Ok(ApiExit::Return(out));
         }
         buffers::free(emu, out, BufferKind::Crt);
     }
     if record_errno(emu, runtime, ENOMEM) {
-        call.set_return(emu, 0);
+        return Ok(ApiExit::Return(0));
     }
+    Ok(ApiExit::after_exception(emu))
 }
 
-fn decimal(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
-    let call = WinApi(Cdecl);
-    let address = api_try!(emu, call.arg(emu, 0));
+fn decimal(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let width = if wide { 2 } else { 1 };
-    log_red!(emu, "{}!{api} source={address:#x}", runtime.library());
+    log_api!(emu, "source={address:#x}");
     if address == 0 {
         if record_errno(emu, runtime, EINVAL) {
-            call.set_return_u64(emu, 0);
+            return Ok(ApiExit::Return64(0));
         }
-        return;
+        return Ok(ApiExit::after_exception(emu));
     }
     let result = parse_integer(
         |i| {
@@ -140,7 +139,7 @@ fn decimal(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
     match result {
         Ok(number) => {
             if !number.overflow || record_errno(emu, runtime, ERANGE) {
-                call.set_return_u64(emu, number.bits);
+                return Ok(ApiExit::Return64(number.bits));
             }
         }
         Err(at) => emu.memory_exception(
@@ -150,11 +149,11 @@ fn decimal(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
             MemoryAccess::Read,
         ),
     }
+    Ok(ApiExit::after_exception(emu))
 }
 
-fn strerror(emu: &mut Emu, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let error = api_try!(emu, call.arg_i32(emu, 0));
+fn strerror(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let error = call.arg_i32(emu, 0)?;
     let message = match error {
         0 => "No error",
         ENOENT => "No such file or directory",
@@ -181,26 +180,29 @@ fn strerror(emu: &mut Emu, runtime: Runtime) {
                 .ok()?;
             Some(at)
         });
-    log_red!(emu, "{}!strerror errno={error}", runtime.library());
+    log_api!(emu, "errno={error}");
     let address = buffer.filter(|&at| {
         emu.maps.write_bytes(at, message.as_bytes())
             && emu.maps.write_byte(at + message.len() as u64, 0)
     });
-    call.set_return(emu, address.unwrap_or(0));
+    Ok(ApiExit::Return(address.unwrap_or(0)))
 }
 
-pub(crate) fn dispatch_text(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    match api {
-        "_strlwr" | "_strlwr_s" => change_case(emu, runtime, api, false, false),
-        "_strupr" | "_strupr_s" => change_case(emu, runtime, api, false, true),
-        "_wcslwr" | "_wcslwr_s" => change_case(emu, runtime, api, true, false),
-        "_wcsupr" | "_wcsupr_s" => change_case(emu, runtime, api, true, true),
-        "strdup" | "_strdup" => duplicate(emu, runtime, api, false),
-        "_wcsdup" => duplicate(emu, runtime, api, true),
-        "_atoi64" => decimal(emu, runtime, api, false),
-        "_wtoi64" => decimal(emu, runtime, api, true),
-        "strerror" => strerror(emu, runtime),
-        _ => return false,
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        _strlwr => change_case(Runtime::from(library), false, false, false),
+        _strlwr_s => change_case(Runtime::from(library), true, false, false),
+        _strupr => change_case(Runtime::from(library), false, false, true),
+        _strupr_s => change_case(Runtime::from(library), true, false, true),
+        _wcslwr => change_case(Runtime::from(library), false, true, false),
+        _wcslwr_s => change_case(Runtime::from(library), true, true, false),
+        _wcsupr => change_case(Runtime::from(library), false, true, true),
+        _wcsupr_s => change_case(Runtime::from(library), true, true, true),
+        strdup => duplicate(Runtime::from(library), false),
+        _strdup => duplicate(Runtime::from(library), false),
+        _wcsdup => duplicate(Runtime::from(library), true),
+        _atoi64 => decimal(Runtime::from(library), false),
+        _wtoi64 => decimal(Runtime::from(library), true),
+        strerror => strerror(Runtime::from(library)),
     }
-    true
 }

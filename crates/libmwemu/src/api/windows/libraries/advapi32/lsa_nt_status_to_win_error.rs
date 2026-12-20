@@ -1,11 +1,10 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 
-pub fn LsaNtStatusToWinError(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let status = u64::from(api_try!(emu, call.arg_u32(emu, 0)));
+pub fn LsaNtStatusToWinError(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let status = u64::from(call.arg_u32(emu, 0)?);
     let value = match status {
         STATUS_SUCCESS => ERROR_SUCCESS,
         STATUS_INVALID_PARAMETER => ERROR_INVALID_PARAMETER,
@@ -16,14 +15,9 @@ pub fn LsaNtStatusToWinError(emu: &mut Emu) {
         STATUS_BUFFER_TOO_SMALL => ERROR_INSUFFICIENT_BUFFER,
         STATUS_NOT_IMPLEMENTED => ERROR_INVALID_FUNCTION,
         _ => {
-            policy::unsupported(emu, "advapi32", "LsaNtStatusToWinError", emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     };
-    log_red!(
-        emu,
-        "advapi32!LsaNtStatusToWinError status={status:#x} error={value}"
-    );
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "status={status:#x} error={value}");
+    Ok(ApiExit::Return(value))
 }

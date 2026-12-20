@@ -3,44 +3,44 @@ use super::REG_OPENED_EXISTING_KEY;
 use super::finish;
 use super::key_path;
 use super::read_name;
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::ApiResult;
 use crate::emu;
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
-use crate::winapi::policy::api_try;
 use crate::winapi::registry::create_path;
 use crate::winapi::registry_store as store;
 use crate::windows::constants::errors::*;
 
-pub(super) fn create_key(emu: &mut emu::Emu, api: &str, wide: bool, ex: bool) {
-    let call = WinApi(Stdcall);
-    let slots = if ex { 9 } else { 3 };
-    let hkey = api_try!(emu, call.arg(emu, 0));
-    let sub = match read_name(emu, api_try!(emu, call.arg(emu, 1)), wide) {
+pub(crate) fn create_registry_key(
+    emu: &mut emu::Emu,
+    call: WindowsAbi,
+    wide: bool,
+    ex: bool,
+) -> ApiResult {
+    let hkey = call.arg(emu, 0)?;
+    let sub = match read_name(emu, call.arg(emu, 1)?, wide) {
         Ok(value) => value.unwrap_or_default(),
-        Err(error) => return finish(emu, slots, api, "", error),
+        Err(error) => return finish(emu, "", error),
     };
     let (result_ptr, disposition_ptr) = if ex {
-        (
-            api_try!(emu, call.arg(emu, 7)),
-            api_try!(emu, call.arg(emu, 8)),
-        )
+        (call.arg(emu, 7)?, call.arg(emu, 8)?)
     } else {
-        (api_try!(emu, call.arg(emu, 2)), 0)
+        (call.arg(emu, 2)?, 0)
     };
 
     let base = match key_path(emu, hkey) {
         Ok(base) => base,
-        Err(err) => return finish(emu, slots, api, &sub, err),
+        Err(err) => return finish(emu, &sub, err),
     };
     let path = store::join(&base, &sub);
     if result_ptr == 0
         || !writable_pointer(emu, result_ptr)
         || (disposition_ptr != 0 && !emu.maps.validate_write_range(disposition_ptr, 4))
     {
-        return finish(emu, slots, api, &path, ERROR_INVALID_PARAMETER);
+        return finish(emu, &path, ERROR_INVALID_PARAMETER);
     }
     let Some(created) = create_path(emu, &path) else {
-        return finish(emu, slots, api, &path, ERROR_ACCESS_DENIED);
+        return finish(emu, &path, ERROR_ACCESS_DENIED);
     };
     let handle = emu.handle_management.open_registry_key(path.clone());
     write_pointer(emu, result_ptr, handle as u64);
@@ -53,5 +53,5 @@ pub(super) fn create_key(emu: &mut emu::Emu, api: &str, wide: bool, ex: bool) {
         emu.maps.write_dword(disposition_ptr, disposition);
     }
     let what = format!("{} created: {}", path, created);
-    finish(emu, slots, api, &what, ERROR_SUCCESS);
+    finish(emu, &what, ERROR_SUCCESS)
 }

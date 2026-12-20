@@ -1,43 +1,31 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::api_try;
+use crate::winapi::policy;
 
-fn enumerate(emu: &mut Emu, api: &str, children: bool) {
-    let call = WinApi(Stdcall);
-    let parent = if children {
-        api_try!(emu, call.arg(emu, 0))
-    } else {
-        0
-    };
-    let callback = api_try!(emu, call.arg(emu, usize::from(children)));
-    let application_data = api_try!(emu, call.arg(emu, usize::from(children) + 1));
-    log_red!(
+pub(crate) fn enumerate(emu: &mut Emu, call: WindowsAbi, api: &str, children: bool) -> ApiResult {
+    let parent = if children { call.arg(emu, 0)? } else { 0 };
+    let callback = call.arg(emu, usize::from(children))?;
+    let application_data = call.arg(emu, usize::from(children) + 1)?;
+    log_api!(
         emu,
-        "user32!{api} parent={parent:#x} callback={callback:#x} application_data={application_data:#x}"
+        "parent={parent:#x} callback={callback:#x} application_data={application_data:#x}"
     );
-    let completed = callback != 0
-        && emu.guest_windows.enumerate(parent).into_iter().all(|hwnd| {
-            if !emu.guest_windows.contains(hwnd) {
-                return true;
-            }
-            let result = if emu.cfg.arch.is_64bits() {
-                emu.call64(callback, &[hwnd, application_data])
-                    .map(|value| value as u32)
-            } else {
-                emu.call32(callback, &[hwnd as u32, application_data as u32])
-            };
-            result.is_ok_and(|more| more != 0)
-        });
-    if !emu.api_policy.stopped() {
-        call.set_return(emu, completed.into());
-        call.cleanup_args(emu, 2 + usize::from(children));
+    if callback == 0 {
+        return Ok(ApiExit::Return(0));
     }
-}
-
-pub fn EnumWindows(emu: &mut Emu) {
-    enumerate(emu, "EnumWindows", false);
-}
-
-pub fn EnumChildWindows(emu: &mut Emu) {
-    enumerate(emu, "EnumChildWindows", true);
+    for hwnd in emu.guest_windows.enumerate(parent) {
+        if !emu.guest_windows.contains(hwnd) {
+            continue;
+        }
+        let Some(more) =
+            policy::invoke_callback(emu, "user32", api, callback, [hwnd, application_data])
+        else {
+            return Ok(ApiExit::Stopped);
+        };
+        if more as u32 == 0 {
+            return Ok(ApiExit::Return(0));
+        }
+    }
+    Ok(ApiExit::Return(1))
 }

@@ -6,12 +6,11 @@ use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{
-    self, call_winapi_export as call, call_winapi64, invoke_winapi_export, prepare_winapi,
-    roundtrip_snapshot,
+    self, call_winapi_export as call, invoke_winapi_export, prepare_winapi, roundtrip_snapshot,
+    with_winapi_args,
 };
+use crate::winapi::catalog::{Crypt32, Gdi32, Ntdll, Ole32, OleAut32, WinHttp, Ws2_32};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-use crate::winapi::libraries::gdi32;
-use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::{
@@ -19,30 +18,7 @@ use crate::windows::constants::exceptions::{
 };
 use crate::windows::constants::network::*;
 use crate::windows::constants::system::*;
-use crate::{emu, emu32, emu64};
-
-/// Call a 64-bit WinAPI that reads stack args at rsp+0x28, rsp+0x30, ...
-/// (the standard x64 convention with shadow space). Args 0-3 go in rcx/rdx/r8/r9,
-/// args 4+ go at rsp+0x28+((i-4)*8).
-fn call_winapi64_stack(emu: &mut emu::Emu, func: fn(&mut emu::Emu), args: &[u64]) -> u64 {
-    // Ensure stack via a no-op call
-    let _ = helpers::call_winapi64(emu, |e| e.regs_mut().rax = 0, &[]);
-    let setters: [fn(&mut emu::Emu, u64); 4] = [
-        |e, v| e.regs_mut().rcx = v,
-        |e, v| e.regs_mut().rdx = v,
-        |e, v| e.regs_mut().r8 = v,
-        |e, v| e.regs_mut().r9 = v,
-    ];
-    for (i, &a) in args.iter().take(4).enumerate() {
-        setters[i](emu, a);
-    }
-    let rsp = emu.regs().rsp;
-    for (i, &a) in args.iter().enumerate().skip(4) {
-        emu.maps.write_qword(rsp + 0x20 + ((i - 4) as u64) * 8, a);
-    }
-    func(emu);
-    emu.regs().rax
-}
+use crate::{emu32, emu64};
 
 // ─── crypt32 64-bit: CryptStringToBinaryA ───
 
@@ -61,9 +37,9 @@ fn crypt_string_to_binary_a_64() {
     let out_sz_ptr = str_addr + 0x200;
     emu.maps.write_dword(out_sz_ptr, 256);
 
-    let ret = call_winapi64_stack(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::crypt32::CryptStringToBinaryA,
+        Crypt32::CryptStringToBinaryA,
         &[str_addr, 8, CRYPT_STRING_BASE64, out_ptr, out_sz_ptr, 0, 0],
     );
     assert_eq!(ret, 1, "CryptStringToBinaryA should return TRUE (success)");
@@ -82,14 +58,14 @@ fn crypt_string_to_binary_a_32() {
         .expect("map");
     emu.maps.write_string(str_addr, "SGVsbG8=");
 
-    let out_ptr = (str_addr + 0x100) as u32;
-    let out_sz_ptr = (str_addr + 0x200) as u32;
-    emu.maps.write_dword(out_sz_ptr as u64, 256);
+    let out_ptr = str_addr + 0x100;
+    let out_sz_ptr = str_addr + 0x200;
+    emu.maps.write_dword(out_sz_ptr, 256);
 
-    let ret = helpers::call_winapi32(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi32::crypt32::CryptStringToBinaryA,
-        &[str_addr as u32, 8, 0x01, out_ptr, out_sz_ptr, 0, 0],
+        Crypt32::CryptStringToBinaryA,
+        &[str_addr, 8, CRYPT_STRING_BASE64, out_ptr, out_sz_ptr, 0, 0],
     );
     assert_eq!(ret, 1, "CryptStringToBinaryA 32-bit TRUE");
 }
@@ -119,9 +95,9 @@ fn rtl_decompress_buffer_empty_stream_64() {
     emu.maps.write_byte(comp_addr, 0x00);
     emu.maps.write_byte(comp_addr + 1, 0x00);
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[0x0002, decomp_addr, 0x1000, comp_addr, 2, final_sz_addr],
     );
     assert_eq!(status, 0, "STATUS_SUCCESS for empty LZNT1 stream");
@@ -162,9 +138,9 @@ fn rtl_decompress_buffer_uncompressed_chunk_64() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
             0x0002,
             decomp_addr,
@@ -217,9 +193,9 @@ fn rtl_decompress_buffer_compressed_literals_64() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
             0x0002,
             decomp_addr,
@@ -260,9 +236,9 @@ fn rtl_decompress_buffer_unknown_format_64() {
         .expect("map");
 
     // Unknown format 0x00FF
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[0x00FF, decomp_addr, 0x1000, comp_addr, 2, final_sz_addr],
     );
     assert_eq!(
@@ -301,16 +277,16 @@ fn rtl_decompress_buffer_uncompressed_chunk_32() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let ret = helpers::call_winapi32(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi32::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
-            COMPRESSION_FORMAT_LZNT1 as u32,
-            decomp_addr as u32,   // uncompressed buffer
-            0x1000,               // uncompressed buffer size
-            comp_addr as u32,     // compressed buffer
-            data.len() as u32,    // compressed buffer size
-            final_sz_addr as u32, // final uncompressed size ptr
+            COMPRESSION_FORMAT_LZNT1 as u64,
+            decomp_addr,       // uncompressed buffer
+            0x1000,            // uncompressed buffer size
+            comp_addr,         // compressed buffer
+            data.len() as u64, // compressed buffer size
+            final_sz_addr,     // final uncompressed size ptr
         ],
     );
     assert_eq!(ret, 0, "STATUS_SUCCESS for 32-bit LZNT1");
@@ -349,16 +325,16 @@ fn rtl_decompress_buffer_xpress_literals_32() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let ret = helpers::call_winapi32(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi32::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
-            0x0003,
-            decomp_addr as u32,
+            COMPRESSION_FORMAT_XPRESS as u64,
+            decomp_addr,
             0x1000,
-            comp_addr as u32,
-            data.len() as u32,
-            final_sz_addr as u32,
+            comp_addr,
+            data.len() as u64,
+            final_sz_addr,
         ],
     );
     assert_eq!(ret, 0, "Xpress 32-bit literals should succeed");
@@ -377,7 +353,7 @@ fn ws2_32_wsa_startup_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::ws2_32::WSAStartup, &[0x0202, 0]);
+    let ret = helpers::call_winapi(&mut emu, Ws2_32::WSAStartup, &[0x0202, 0]);
     assert_eq!(ret, WSAEFAULT, "WSAStartup requires writable WSADATA");
 }
 
@@ -386,7 +362,7 @@ fn ws2_32_htons_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let result = helpers::call_winapi64(&mut emu, winapi64::ws2_32::htons, &[0x5000]);
+    let result = helpers::call_winapi(&mut emu, Ws2_32::htons, &[0x5000]);
     assert_eq!(result, 0x0050, "htons(0x5000) should be 0x0050");
 }
 
@@ -395,7 +371,7 @@ fn ws2_32_htons_443_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let result = helpers::call_winapi64(&mut emu, winapi64::ws2_32::htons, &[443]);
+    let result = helpers::call_winapi(&mut emu, Ws2_32::htons, &[443]);
     let expected = 443u16.to_be() as u64;
     assert_eq!(result, expected, "htons(443) byte swap");
 }
@@ -407,11 +383,8 @@ fn ws2_32_wsa_startup_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let ret = helpers::call_winapi32(&mut emu, winapi32::ws2_32::WSAStartup, &[0x0202, 0]);
-    assert_eq!(
-        ret as u64, WSAEFAULT,
-        "WSAStartup requires writable WSADATA"
-    );
+    let ret = helpers::call_winapi(&mut emu, Ws2_32::WSAStartup, &[0x0202, 0]);
+    assert_eq!(ret, WSAEFAULT, "WSAStartup requires writable WSADATA");
 }
 
 #[test]
@@ -419,8 +392,8 @@ fn ws2_32_htons_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let result = helpers::call_winapi32(&mut emu, winapi32::ws2_32::htons, &[80]);
-    let expected = 80u16.to_be() as u32;
+    let result = helpers::call_winapi(&mut emu, Ws2_32::htons, &[80]);
+    let expected = 80u16.to_be() as u64;
     assert_eq!(result, expected, "htons(80) 32-bit byte swap");
 }
 
@@ -431,9 +404,9 @@ fn co_initialize_ex_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::ole32::CoInitializeEx,
+        Ole32::CoInitializeEx,
         &[0, COINIT_APARTMENTTHREADED as u64],
     );
     assert_eq!(ret, 0, "CoInitializeEx returns S_OK");
@@ -444,14 +417,14 @@ fn co_task_mem_alloc_free_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ptr = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemAlloc, &[0x200]);
+    let ptr = helpers::call_winapi(&mut emu, Ole32::CoTaskMemAlloc, &[0x200]);
     assert_ne!(ptr, 0, "CoTaskMemAlloc returned NULL");
     assert!(emu.maps.is_mapped(ptr), "CoTaskMemAlloc pointer not mapped");
 
     emu.maps.write_dword(ptr, 0xCAFEBABE);
     assert_eq!(emu.maps.read_dword(ptr).unwrap(), 0xCAFEBABE);
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemFree, &[ptr]);
+    let ret = helpers::call_winapi(&mut emu, Ole32::CoTaskMemFree, &[ptr]);
     assert_eq!(ret, 0, "CoTaskMemFree returns 0");
 }
 
@@ -460,8 +433,8 @@ fn co_uninitialize_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    helpers::call_winapi64(&mut emu, winapi64::ole32::CoInitializeEx, &[0, 0]);
-    let ret = helpers::call_winapi64(&mut emu, winapi64::ole32::CoUninitialize, &[]);
+    helpers::call_winapi(&mut emu, Ole32::CoInitializeEx, &[0, 0]);
+    let ret = helpers::call_winapi(&mut emu, Ole32::CoUninitialize, &[]);
     assert_eq!(ret, 0, "CoUninitialize returns 0");
 }
 
@@ -472,9 +445,9 @@ fn sys_alloc_string_len_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let bstr = helpers::call_winapi64(
+    let bstr = helpers::call_winapi(
         &mut emu,
-        winapi64::oleaut32::SysAllocStringLen,
+        OleAut32::SysAllocStringLen,
         &[0, 32], // NULL source, 32 chars
     );
     assert_ne!(bstr, 0, "SysAllocStringLen returned NULL");
@@ -486,10 +459,10 @@ fn sys_free_string_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let bstr = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysAllocStringLen, &[0, 16]);
+    let bstr = helpers::call_winapi(&mut emu, OleAut32::SysAllocStringLen, &[0, 16]);
     assert_ne!(bstr, 0);
 
-    helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysFreeString, &[bstr]);
+    helpers::call_winapi(&mut emu, OleAut32::SysFreeString, &[bstr]);
     // SysFreeString has no meaningful return value to assert, just check it doesn't panic
 }
 
@@ -507,7 +480,7 @@ fn variant_clear_64() {
         emu.maps.write_byte(variant_addr + i, 0);
     }
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::oleaut32::VariantClear, &[variant_addr]);
+    let ret = helpers::call_winapi(&mut emu, OleAut32::VariantClear, &[variant_addr]);
     assert_eq!(ret, 0, "VariantClear returns S_OK");
 }
 
@@ -518,7 +491,7 @@ fn create_compatible_dc_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let hdc = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
     assert_ne!(
         hdc, 0,
         "CreateCompatibleDC should return non-zero DC handle"
@@ -530,11 +503,11 @@ fn select_delete_object_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let hdc = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
-    let prev = helpers::call_winapi64(&mut emu, gdi32::SelectObject, &[hdc, 0xABCD]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
+    let prev = helpers::call_winapi(&mut emu, Gdi32::SelectObject, &[hdc, 0xABCD]);
     assert_eq!(prev, 0);
 
-    let ret = helpers::call_winapi64(&mut emu, gdi32::DeleteObject, &[0xABCD]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::DeleteObject, &[0xABCD]);
     assert_eq!(ret, 0, "DeleteObject rejects an unrelated handle");
 }
 
@@ -543,8 +516,8 @@ fn delete_dc_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let hdc = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
-    let ret = helpers::call_winapi64(&mut emu, gdi32::DeleteDC, &[hdc]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::DeleteDC, &[hdc]);
     assert_eq!(ret, 1, "DeleteDC returns TRUE");
 }
 
@@ -600,9 +573,9 @@ fn rtl_decompress_buffer_lznt1_backreference_64() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
             0x0002,
             decomp_addr,
@@ -651,9 +624,9 @@ fn rtl_decompress_buffer_lznt1_engine_flag_masked_64() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
             (COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_MAXIMUM) as u64,
             decomp_addr,
@@ -699,9 +672,9 @@ fn rtl_decompress_buffer_xpress_literals_64() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
             0x0003,
             decomp_addr,
@@ -751,9 +724,9 @@ fn rtl_decompress_buffer_xpress_backref_64() {
         emu.maps.write_byte(comp_addr + i as u64, b);
     }
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[
             0x0003,
             decomp_addr,
@@ -797,9 +770,9 @@ fn rtl_decompress_buffer_xpress_short_input_64() {
     emu.maps.write_byte(comp_addr, 0x00);
     emu.maps.write_byte(comp_addr + 1, 0x00);
 
-    let status = call_winapi64_stack(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
+        Ntdll::RtlDecompressBuffer,
         &[0x0003, decomp_addr, 0x1000, comp_addr, 2, final_sz_addr],
     );
     assert_eq!(
@@ -834,9 +807,9 @@ fn crypt_string_to_binary_a_base64_real_decode_64() {
     emu.maps.write_bytes(str_addr, b64);
     emu.maps.write_dword(sz_addr, 256);
 
-    let ret = call_winapi64_stack(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::crypt32::CryptStringToBinaryA,
+        Crypt32::CryptStringToBinaryA,
         &[str_addr, 8, CRYPT_STRING_BASE64, out_addr, sz_addr, 0, 0],
     );
     assert_eq!(ret, 1, "CryptStringToBinaryA should succeed");
@@ -876,9 +849,9 @@ fn crypt_string_to_binary_a_hex_decode_64() {
     emu.maps.write_bytes(str_addr, hex);
     emu.maps.write_dword(sz_addr, 256);
 
-    let ret = call_winapi64_stack(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::crypt32::CryptStringToBinaryA,
+        Crypt32::CryptStringToBinaryA,
         &[str_addr, 4, CRYPT_STRING_HEX, out_addr, sz_addr, 0, 0],
     );
     assert_eq!(ret, 1);
@@ -974,17 +947,13 @@ fn winhttp_full_flow_64() {
     }
 
     // WinHttpOpen(agent, accessType, proxy, bypass, flags)
-    let h_session = helpers::call_winapi64(
-        &mut emu,
-        winapi64::winhttp::WinHttpOpen,
-        &[agent_addr, 0, 0, 0, 0],
-    );
+    let h_session = helpers::call_winapi(&mut emu, WinHttp::WinHttpOpen, &[agent_addr, 0, 0, 0, 0]);
     assert_ne!(h_session, 0, "WinHttpOpen must return a session handle");
 
     // WinHttpConnect(session, server, port, reserved)
-    let h_connect = helpers::call_winapi64(
+    let h_connect = helpers::call_winapi(
         &mut emu,
-        winapi64::winhttp::WinHttpConnect,
+        WinHttp::WinHttpConnect,
         &[h_session, server_addr, 443, 0],
     );
     assert_ne!(
@@ -993,9 +962,9 @@ fn winhttp_full_flow_64() {
     );
 
     // WinHttpOpenRequest(connect, verb, objectName, version, referrer, acceptTypes, flags)
-    let h_request = helpers::call_winapi64(
+    let h_request = helpers::call_winapi(
         &mut emu,
-        winapi64::winhttp::WinHttpOpenRequest,
+        WinHttp::WinHttpOpenRequest,
         &[h_connect, verb_addr, path_addr, 0, 0, 0, 0x00800000],
     );
     assert_ne!(
@@ -1005,43 +974,28 @@ fn winhttp_full_flow_64() {
 
     emu.set_api_mode(ApiMode::SimulateFail);
     emu.maps.write_dword(bytes_read_addr, 0x12345678);
-    for (handler, args) in [
+    for (api, args) in [
+        ("WinHttpSendRequest", vec![h_request, 0, 0, 0, 0, 0, 0]),
+        ("WinHttpReceiveResponse", vec![h_request, 0]),
         (
-            winapi64::winhttp::WinHttpSendRequest as fn(&mut Emu),
-            vec![h_request, 0, 0, 0, 0, 0, 0],
-        ),
-        (
-            winapi64::winhttp::WinHttpReceiveResponse,
-            vec![h_request, 0],
-        ),
-        (
-            winapi64::winhttp::WinHttpReadData,
+            "WinHttpReadData",
             vec![h_request, buffer_addr, 0x100, bytes_read_addr],
         ),
     ] {
-        assert_eq!(helpers::call_winapi64(&mut emu, handler, &args), 0);
+        assert_eq!(
+            helpers::call_winapi_import(&mut emu, "winhttp.dll", api, &args),
+            0
+        );
     }
     assert_eq!(emu.maps.read_dword(bytes_read_addr), Some(0x12345678));
     // WinHttpCloseHandle — close all in reverse order
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::winhttp::WinHttpCloseHandle,
-        &[h_request],
-    );
+    let ret = helpers::call_winapi(&mut emu, WinHttp::WinHttpCloseHandle, &[h_request]);
     assert_eq!(ret, 1, "WinHttpCloseHandle(request) must return TRUE");
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::winhttp::WinHttpCloseHandle,
-        &[h_connect],
-    );
+    let ret = helpers::call_winapi(&mut emu, WinHttp::WinHttpCloseHandle, &[h_connect]);
     assert_eq!(ret, 1, "WinHttpCloseHandle(connect) must return TRUE");
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::winhttp::WinHttpCloseHandle,
-        &[h_session],
-    );
+    let ret = helpers::call_winapi(&mut emu, WinHttp::WinHttpCloseHandle, &[h_session]);
     assert_eq!(ret, 1, "WinHttpCloseHandle(session) must return TRUE");
 }
 
@@ -1368,7 +1322,7 @@ fn unwind_ex_calls_the_termination_handler_then_resumes_the_target_frame() {
         let sp = emu.sp();
         let target_sp = sp + 0x48;
         emu.maps.write_qword(sp + 0x40, base + 0x710);
-        let result = call_winapi64(
+        let result = with_winapi_args(
             &mut emu,
             |emu| invoke_winapi_export(emu, dll, "RtlUnwindEx"),
             &[target_sp, target_ip, record, 0x1234, context, 0],
@@ -1397,7 +1351,7 @@ fn unwind_ex_ignores_the_continuation_address_during_exit_unwind() {
     emu.gateway_return = caller;
     emu.maps.write_qword(emu.sp(), 0);
     emu.maps.write_dword(record, STATUS_UNWIND);
-    call_winapi64(
+    with_winapi_args(
         &mut emu,
         |emu| invoke_winapi_export(emu, "ntdll.dll", "RtlUnwindEx"),
         &[0, target, record, 0, context, 0],
@@ -1430,7 +1384,7 @@ fn virtual_unwind_rejects_an_unwritable_output_before_updating_context() {
     emu.maps.write_qword(saved_rsp, sp);
     emu.maps.write_qword(sp, code + 1);
     let invalid_establisher = u64::MAX;
-    call_winapi64(
+    with_winapi_args(
         &mut emu,
         |emu| invoke_winapi_export(emu, "ntdll.dll", "RtlVirtualUnwind"),
         &[0, base, code, entry, context, 0, invalid_establisher, 0],

@@ -1,9 +1,12 @@
 use super::{DispatcherContext, FrameResult, WORD, add, load, target::unwind_to_scope};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::api::windows::Continuation;
 use crate::emu::Emu;
-use crate::exception::{handlers, types::ExceptionRecord};
+use crate::exception::types::ExceptionRecord;
 use crate::maps::mem64::Permission;
-use crate::winapi::policy::{ApiStopReason, api_try, invalid_unwind, invoke_callback};
+use crate::winapi::log_api;
+use crate::winapi::policy::{ApiStopReason, invalid_unwind, invoke_callback};
 use crate::windows::constants::exceptions::{
     EXCEPTION_EXIT_UNWIND, EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWINDING, ExceptionDisposition,
 };
@@ -203,12 +206,11 @@ fn run(
     Ok(Some(ExceptionDisposition::ContinueSearch))
 }
 
-pub(crate) fn c_specific_handler(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let args = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn c_specific_handler(emu: &mut Emu, call: WindowsAbi, library: &str) -> ApiResult {
+    let args = call.args(emu)?;
+    log_api!(
         emu,
-        "{library}!{API} exception_record={:#x} establisher_frame={:#x} context={:#x} dispatcher={:#x}",
+        "exception_record={:#x} establisher_frame={:#x} context={:#x} dispatcher={:#x}",
         args[0],
         args[1],
         args[2],
@@ -216,15 +218,19 @@ pub(crate) fn c_specific_handler(emu: &mut Emu, library: &str) {
     );
     match run(emu, library, args) {
         Ok(Some(disposition)) => {
-            call.set_return(emu, disposition as u64);
             let caller = emu.pc();
             if emu.host_call_return != Some(caller) && emu.eh_ctx() != 0 {
-                handlers::handle_return(emu, caller);
+                return Ok(ApiExit::resume(
+                    Some(disposition as u64),
+                    Continuation::ResumeHandler(caller),
+                ));
             }
+            return Ok(ApiExit::Return(disposition as u64));
         }
         Err(reason) if !emu.api_stopped() && !emu.process_terminated => {
             invalid_unwind(emu, library, API, reason)
         }
         _ => {}
     }
+    Ok(ApiExit::after_exception(emu))
 }

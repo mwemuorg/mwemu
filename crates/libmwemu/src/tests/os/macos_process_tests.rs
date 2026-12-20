@@ -1,7 +1,10 @@
 //! macOS fork/wait/pthread APIs, called directly through the libsystem gateway.
 
 use super::unix_api_helpers::{aarch64_env, ret, set_args};
+use crate::api::abi::unix::UnixApi;
+use crate::api::dispatch::ApiExit;
 use crate::api::macos::libsystem::gateway;
+use crate::api::unix::LibSystem;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::syscall::macos::{syscall_aarch64, syscall_x86_64};
@@ -78,6 +81,46 @@ fn abort_in_child_reports_sigabrt() {
 }
 
 #[test]
+fn process_exit_transfers_only_when_a_parent_can_resume() {
+    let (mut emu, _) = aarch64_env();
+    let parent = emu.processes.pid;
+    let child = emu.fork_begin().unwrap();
+    set_args(&mut emu, &[0]);
+    assert_eq!(
+        (LibSystem::exit.body)(&mut emu, UnixApi).ok(),
+        Some(ApiExit::ControlTransferred)
+    );
+    assert_eq!(emu.processes.pid, parent);
+    assert_eq!(ret(&emu), child);
+    assert!(!emu.process_terminated);
+
+    set_args(&mut emu, &[0]);
+    assert_eq!(
+        (LibSystem::exit.body)(&mut emu, UnixApi).ok(),
+        Some(ApiExit::Stopped)
+    );
+    assert!(emu.process_terminated);
+}
+
+#[test]
+fn failed_parent_callback_does_not_publish_a_fork_result() {
+    let (mut emu, callback) = aarch64_env();
+    set_args(&mut emu, &[0, callback, 0]);
+    gateway("_pthread_atfork", &mut emu);
+    let parent = emu.processes.pid;
+    let child = emu.fork_begin().unwrap();
+
+    // Reject the parent's callback before it executes.
+    emu.call_depth = u32::MAX;
+    set_args(&mut emu, &[0]);
+    let exit = (LibSystem::exit.body)(&mut emu, UnixApi).ok();
+    assert_eq!(emu.processes.pid, parent);
+    assert_eq!(exit, Some(ApiExit::Stopped));
+    assert_ne!(ret(&emu), child);
+    assert!(emu.process_terminated);
+}
+
+#[test]
 fn root_exit_records_status_and_stops() {
     let (mut emu, _) = aarch64_env();
     set_args(&mut emu, &[3]);
@@ -108,6 +151,38 @@ fn second_thread(emu: &mut Emu) -> usize {
     let t = ThreadContext::new(0x1001, emu.cfg.arch);
     emu.threads.push(t);
     emu.threads.len() - 1
+}
+
+#[test]
+fn unfair_lock_transfers_control_only_when_contended() {
+    for export in [
+        LibSystem::os_unfair_lock_lock,
+        LibSystem::os_unfair_lock_lock_with_options,
+    ] {
+        let (mut emu, lock) = aarch64_env();
+        set_args(&mut emu, &[lock, 0]);
+        let acquired = (export.body)(&mut emu, UnixApi).ok();
+        assert_eq!(acquired, Some(ApiExit::Void));
+        assert_eq!(emu.current_thread().blocked_on_lock, None);
+        assert_eq!(
+            emu.maps.read_dword(lock),
+            Some(emu.current_thread().id as u32)
+        );
+        let waiter = second_thread(&mut emu);
+        emu.current_thread_id = waiter;
+        set_args(&mut emu, &[lock, 0]);
+        let waiting = (export.body)(&mut emu, UnixApi).ok();
+        assert_eq!(waiting, Some(ApiExit::ControlTransferred));
+        assert_eq!(emu.current_thread().blocked_on_lock, Some(lock));
+        emu.current_thread_id = 0;
+        set_args(&mut emu, &[lock]);
+        gateway("_os_unfair_lock_unlock", &mut emu);
+        assert!(emu.threads[waiter].is_runnable(emu.tick));
+        assert_eq!(
+            emu.maps.read_dword(lock),
+            Some(emu.threads[waiter].id as u32)
+        );
+    }
 }
 
 #[test]

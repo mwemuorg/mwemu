@@ -241,25 +241,24 @@ impl Encoding {
             return value.iter().flat_map(|unit| unit.to_le_bytes()).collect();
         }
         char::decode_utf16(value.iter().copied())
-            .map(|ch| {
-                let scalar = ch.map(u32::from).unwrap_or(u32::MAX);
-                if scalar < 0x80 {
-                    scalar as u8
-                } else if matches!(self, Self::Oem) {
-                    IBM_437_HIGH
-                        .iter()
-                        .position(|&unit| unit as u32 == scalar)
-                        .map_or(b'?', |i| i as u8 + 0x80)
-                } else if (0xa0..=0xff).contains(&scalar) {
-                    scalar as u8
-                } else {
-                    WINDOWS_1252_HIGH
-                        .iter()
-                        .position(|&unit| unit as u32 == scalar)
-                        .map_or(b'?', |i| i as u8 + 0x80)
-                }
-            })
+            .map(|ch| ch.ok().and_then(|ch| self.encode_byte(ch)).unwrap_or(b'?'))
             .collect()
+    }
+
+    pub(crate) fn encode_byte(self, ch: char) -> Option<u8> {
+        let scalar = ch as u32;
+        if ch.is_ascii() || (matches!(self, Self::Ansi) && (0xa0..=0xff).contains(&scalar)) {
+            return Some(scalar as u8);
+        }
+        let table: &[u16] = match self {
+            Self::Oem => &IBM_437_HIGH,
+            Self::Ansi => &WINDOWS_1252_HIGH,
+            Self::Wide => return None,
+        };
+        table
+            .iter()
+            .position(|&unit| unit as u32 == scalar)
+            .map(|i| i as u8 + 0x80)
     }
 
     pub(crate) fn terminated(self, value: &[u16]) -> Vec<u8> {

@@ -1,9 +1,11 @@
-use super::{absolute_guest_path, io_error};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::emu::Emu;
-use crate::winapi::policy::{self, api_try};
-use crate::windows::constants::{errors::*, files::*};
 use std::{fs, io, path::Path};
+
+use super::{absolute_guest_path, io_error};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
+use crate::windows::constants::{errors::*, files::*};
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -39,6 +41,12 @@ fn copy(source: &Path, dest: &Path, replace: bool) -> io::Result<()> {
     }
     .map_err(|e| e.error)?;
     Ok(())
+}
+
+pub(crate) fn rename(emu: &Emu, from: u64, to: u64) -> Result<(), u64> {
+    let source = absolute_guest_path(emu, from, true)?;
+    let destination = absolute_guest_path(emu, to, true)?;
+    mutate(emu, Operation::Move, &source, Some(&destination), false)
 }
 
 fn mutate(
@@ -80,68 +88,75 @@ fn mutate(
     })
 }
 
-fn run(emu: &mut Emu, library: &str, api: &str, op: Operation) {
-    let call = WinApi(Stdcall);
-    let wide = api.ends_with('W');
-    let from = api_try!(emu, call.arg(emu, 0));
+fn mutate_file(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    extended: bool,
+    op: Operation,
+) -> ApiResult {
+    let from = call.arg(emu, 0)?;
     let mut to = None;
     let mut replace = false;
-    let slots = match op {
-        Operation::CreateDirectory => 2,
-        Operation::DeleteFile | Operation::RemoveDirectory => 1,
+    match op {
+        Operation::CreateDirectory => {}
+        Operation::DeleteFile | Operation::RemoveDirectory => {}
         Operation::Copy | Operation::Move => {
-            let dest = api_try!(emu, call.arg(emu, 1));
+            let dest = call.arg(emu, 1)?;
             to = Some(absolute_guest_path(emu, dest, wide));
-            if api.starts_with("CopyFileEx") {
-                let callback = api_try!(emu, call.arg(emu, 2));
-                let cancel = api_try!(emu, call.arg(emu, 4));
-                let flags = api_try!(emu, call.arg_u32(emu, 5));
+            if extended && matches!(op, Operation::Copy) {
+                let callback = call.arg(emu, 2)?;
+                let cancel = call.arg(emu, 4)?;
+                let flags = call.arg_u32(emu, 5)?;
                 if callback != 0 || cancel != 0 || flags & !COPY_FILE_FAIL_IF_EXISTS != 0 {
-                    policy::unsupported(emu, library, api, emu.pc());
-                    return;
+                    return Ok(ApiExit::Unsupported);
                 }
                 replace = flags & COPY_FILE_FAIL_IF_EXISTS == 0;
-                6
             } else if matches!(op, Operation::Copy) {
-                replace = api_try!(emu, call.arg_u32(emu, 2)) == 0;
-                3
-            } else if api.starts_with("MoveFileEx") {
-                let flags = api_try!(emu, call.arg_u32(emu, 2));
+                replace = call.arg_u32(emu, 2)? == 0;
+            } else if extended {
+                let flags = call.arg_u32(emu, 2)?;
                 if flags & !MOVEFILE_REPLACE_EXISTING != 0 {
-                    policy::unsupported(emu, library, api, emu.pc());
-                    return;
+                    return Ok(ApiExit::Unsupported);
                 }
                 replace = flags & MOVEFILE_REPLACE_EXISTING != 0;
-                3
-            } else {
-                2
             }
         }
     };
     let result = absolute_guest_path(emu, from, wide)
         .and_then(|from| mutate(emu, op, &from, to.transpose()?.as_deref(), replace));
-    log_red!(emu, "{library}!{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     if let Err(e) = result {
         emu.set_last_error(e);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub(super) fn dispatch(library: &str, api: &str, emu: &mut Emu) -> bool {
-    let op = match api {
-        "CreateDirectoryA" | "CreateDirectoryW" => Operation::CreateDirectory,
-        "RemoveDirectoryA" | "RemoveDirectoryW" => Operation::RemoveDirectory,
-        "DeleteFileA" | "DeleteFileW" => Operation::DeleteFile,
-        "CopyFileA" | "CopyFileW" | "CopyFileExA" | "CopyFileExW" => Operation::Copy,
-        "MoveFileA" | "MoveFileW" | "MoveFileExA" | "MoveFileExW" => Operation::Move,
-        "CreateDirectoryFromAppW" if library == "kernelbase" => Operation::CreateDirectory,
-        "RemoveDirectoryFromAppW" if library == "kernelbase" => Operation::RemoveDirectory,
-        "DeleteFileFromAppW" if library == "kernelbase" => Operation::DeleteFile,
-        "CopyFileFromAppW" if library == "kernelbase" => Operation::Copy,
-        "MoveFileFromAppW" if library == "kernelbase" => Operation::Move,
-        _ => return false,
-    };
-    run(emu, library, api, op);
-    true
+windows_exports! {
+    Kernel32, EXPORTS, {
+        CreateDirectoryA => mutate_file(false, false, Operation::CreateDirectory),
+        CreateDirectoryW => mutate_file(true, false, Operation::CreateDirectory),
+        RemoveDirectoryA => mutate_file(false, false, Operation::RemoveDirectory),
+        RemoveDirectoryW => mutate_file(true, false, Operation::RemoveDirectory),
+        DeleteFileA => mutate_file(false, false, Operation::DeleteFile),
+        DeleteFileW => mutate_file(true, false, Operation::DeleteFile),
+        CopyFileA => mutate_file(false, false, Operation::Copy),
+        CopyFileW => mutate_file(true, false, Operation::Copy),
+        CopyFileExA => mutate_file(false, true, Operation::Copy),
+        CopyFileExW => mutate_file(true, true, Operation::Copy),
+        MoveFileA => mutate_file(false, false, Operation::Move),
+        MoveFileW => mutate_file(true, false, Operation::Move),
+        MoveFileExA => mutate_file(false, true, Operation::Move),
+        MoveFileExW => mutate_file(true, true, Operation::Move),
+    }
+}
+
+windows_exports! {
+    Kernel32, BASE_ONLY, {
+        CreateDirectoryFromAppW => mutate_file(true, false, Operation::CreateDirectory),
+        RemoveDirectoryFromAppW => mutate_file(true, false, Operation::RemoveDirectory),
+        DeleteFileFromAppW => mutate_file(true, false, Operation::DeleteFile),
+        CopyFileFromAppW => mutate_file(true, false, Operation::Copy),
+        MoveFileFromAppW => mutate_file(true, false, Operation::Move),
+    }
 }

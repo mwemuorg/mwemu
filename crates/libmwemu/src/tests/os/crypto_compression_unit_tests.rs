@@ -1,18 +1,19 @@
 use crate::api::windows::common::crypto_state::CryptoStore;
 use crate::api::windows::common::ntdll as ntdll_common;
 use crate::emu::Emu;
-use crate::emu64;
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::{Advapi32, Ntdll};
+use crate::{emu32, emu64};
+
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
 use crate::winapi::common::heap::heap_allocation_size;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::common::{memory, strings};
 use crate::winapi::policy::ApiMode;
-use crate::winapi::winapi64;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::{
     ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, NTE_BAD_HASH, NTE_BAD_KEY, NTE_BAD_KEY_STATE,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 use crate::windows::constants::memory::*;
 
@@ -928,9 +929,9 @@ fn crypt_lifecycle_64() {
         .create_map("crypt_io", 0x100000, 0x1000, Permission::READ_WRITE)
         .unwrap();
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptAcquireContextA,
+        Advapi32::CryptAcquireContextA,
         &[
             prov_addr,
             0,
@@ -947,19 +948,11 @@ fn crypt_lifecycle_64() {
     for i in 0..16u64 {
         emu.maps.write_byte(buf_addr + i, 0);
     }
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::advapi32::CryptGenRandom,
-        &[hprov, 16, buf_addr],
-    );
+    let ret = helpers::call_winapi(&mut emu, Advapi32::CryptGenRandom, &[hprov, 16, buf_addr]);
     assert_eq!(ret, 1, "CryptGenRandom must return TRUE");
 
     // CryptReleaseContext(hProv, dwFlags)
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::advapi32::CryptReleaseContext,
-        &[hprov, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, Advapi32::CryptReleaseContext, &[hprov, 0]);
     assert_eq!(ret, 1, "CryptReleaseContext must return TRUE");
 }
 
@@ -975,9 +968,9 @@ fn crypt_hash_64() {
         .create_map("hash_io", 0x100000, 0x1000, Permission::READ_WRITE)
         .unwrap();
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptAcquireContextA,
+        Advapi32::CryptAcquireContextA,
         &[
             prov_addr,
             0,
@@ -989,9 +982,9 @@ fn crypt_hash_64() {
     assert_eq!(ret, 1);
     let hprov = emu.maps.read_qword(prov_addr).unwrap();
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptCreateHash,
+        Advapi32::CryptCreateHash,
         &[hprov, CALG_MD5 as u64, 0, 0, hash_addr],
     );
     assert_eq!(ret, 1, "CryptCreateHash must return TRUE");
@@ -1000,29 +993,25 @@ fn crypt_hash_64() {
 
     // CryptHashData(hHash, pbData, dwDataLen, dwFlags)
     emu.maps.write_string(data_addr, "hello world");
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptHashData,
+        Advapi32::CryptHashData,
         &[hhash, data_addr, 11, 0],
     );
     assert_eq!(ret, 1, "CryptHashData must return TRUE");
 }
 
 #[test]
-fn rtl_decompress_buffer() {
+fn rtl_decompress_buffer_rejects_null_buffers() {
     helpers::setup();
-    let mut emu = emu64();
-
-    // LZNT1 with null/empty compressed buffer returns STATUS_BAD_COMPRESSION_BUFFER
-    let status = helpers::call_winapi64(
-        &mut emu,
-        winapi64::ntdll::RtlDecompressBuffer,
-        &[COMPRESSION_FORMAT_LZNT1 as u64, 0, 0, 0],
-    );
-    assert_ne!(
-        status, 0,
-        "RtlDecompressBuffer with null buffers should not succeed"
-    );
+    for mut emu in [emu32(), emu64()] {
+        let status = helpers::call_winapi(
+            &mut emu,
+            Ntdll::RtlDecompressBuffer,
+            &[COMPRESSION_FORMAT_LZNT1 as u64, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(status, STATUS_ACCESS_VIOLATION);
+    }
 }
 
 #[test]
@@ -1035,9 +1024,9 @@ fn crypt_acquire_release_context() {
         .create_map("crypt", out_addr, 0x1000, Permission::READ_WRITE)
         .unwrap();
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptAcquireContextA,
+        Advapi32::CryptAcquireContextA,
         &[
             out_addr,
             0,
@@ -1051,11 +1040,7 @@ fn crypt_acquire_release_context() {
     let handle = emu.maps.read_qword(out_addr).unwrap();
     assert_ne!(handle, 0, "crypto handle should be non-zero");
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::advapi32::CryptReleaseContext,
-        &[handle, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, Advapi32::CryptReleaseContext, &[handle, 0]);
     assert_eq!(ret, 1, "CryptReleaseContext should return TRUE");
 }
 
@@ -1091,17 +1076,17 @@ fn crypt_gen_key() {
     // phKey is r9 (4th arg)
     let provider_out = key_out + 16;
     assert_eq!(
-        helpers::call_winapi64(
+        helpers::call_winapi(
             &mut emu,
-            winapi64::advapi32::CryptAcquireContextW,
+            Advapi32::CryptAcquireContextW,
             &[provider_out, 0, 0, 1, 0]
         ),
         1
     );
     let provider = emu.maps.read_qword(provider_out).unwrap();
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptGenKey,
+        Advapi32::CryptGenKey,
         &[provider, CALG_RC4 as u64, 0, key_out],
     );
     assert_eq!(ret, 1, "CryptGenKey should return TRUE");

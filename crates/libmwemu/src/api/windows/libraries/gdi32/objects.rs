@@ -2,11 +2,10 @@ use std::array;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::{memory, strings};
-use crate::winapi::policy::api_try;
 
 const OBJ_PEN: u32 = 1;
 const OBJ_BRUSH: u32 = 2;
@@ -269,9 +268,8 @@ pub(super) fn current_font(emu: &mut Emu, dc: u64) -> Option<u64> {
     selected(emu, dc, OBJ_FONT)
 }
 
-pub fn GetObjectType(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let object = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn GetObjectType(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let object = call.arg(emu, 0)?;
     let kind = if let Some(dc) = emu.handle_management.dc(object) {
         if dc.memory { OBJ_MEMDC } else { OBJ_DC }
     } else {
@@ -279,40 +277,31 @@ pub fn GetObjectType(emu: &mut Emu) {
             .graphic(object)
             .map_or(0, |entry| entry.object.kind())
     };
-    log_red!(emu, "gdi32!GetObjectType object={object:#x} kind={kind}");
-    call.set_return(emu, kind.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "object={object:#x} kind={kind}");
+    Ok(ApiExit::Return(kind.into()))
 }
 
-pub fn GetStockObject(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let index = api_try!(emu, call.arg_i32(emu, 0));
+pub(crate) fn GetStockObject(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let index = call.arg_i32(emu, 0)?;
     let result = if index < 0 {
         0
     } else {
         stock_object(emu, index)
     };
-    log_red!(emu, "gdi32!GetStockObject index={index} object={result:#x}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "index={index} object={result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub fn GetCurrentObject(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let dc = api_try!(emu, call.arg(emu, 0));
-    let kind = api_try!(emu, call.arg_u32(emu, 1));
+pub fn GetCurrentObject(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let dc = call.arg(emu, 0)?;
+    let kind = call.arg_u32(emu, 1)?;
     let object = selected(emu, dc, kind).unwrap_or(0);
-    log_red!(
-        emu,
-        "gdi32!GetCurrentObject dc={dc:#x} kind={kind} object={object:#x}"
-    );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "dc={dc:#x} kind={kind} object={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
-pub fn SelectObject(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [dc, object] = api_try!(emu, call.args(emu));
+pub(crate) fn SelectObject(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [dc, object] = call.args(emu)?;
     let kind = emu
         .handle_management
         .graphic(object)
@@ -348,29 +337,19 @@ pub fn SelectObject(emu: &mut Emu) {
             .unwrap_or(0),
         _ => 0,
     };
-    log_red!(
-        emu,
-        "gdi32!SelectObject dc={dc:#x} object={object:#x} previous={previous:#x}"
-    );
-    call.set_return(emu, previous);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "dc={dc:#x} object={object:#x} previous={previous:#x}");
+    Ok(ApiExit::Return(previous))
 }
 
-pub fn DeleteObject(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let object = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn DeleteObject(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let object = call.arg(emu, 0)?;
     let removed = emu.handle_management.delete_graphic(object);
-    log_red!(
-        emu,
-        "gdi32!DeleteObject object={object:#x} success={removed}"
-    );
-    call.set_return(emu, removed.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "object={object:#x} success={removed}");
+    Ok(ApiExit::Return(removed.into()))
 }
 
-pub fn CreateSolidBrush(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let color = api_try!(emu, call.arg_u32(emu, 0));
+pub(crate) fn CreateSolidBrush(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let color = call.arg_u32(emu, 0)?;
     let object = create(
         emu,
         Some(GraphicObject::Brush {
@@ -379,18 +358,13 @@ pub fn CreateSolidBrush(emu: &mut Emu) {
             hatch: 0,
         }),
     );
-    log_red!(
-        emu,
-        "gdi32!CreateSolidBrush color={color:#x} brush={object:#x}"
-    );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "color={color:#x} brush={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
-pub fn CreateHatchBrush(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hatch = api_try!(emu, call.arg_u32(emu, 0));
-    let color = api_try!(emu, call.arg_u32(emu, 1));
+pub fn CreateHatchBrush(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hatch = call.arg_u32(emu, 0)?;
+    let color = call.arg_u32(emu, 1)?;
     let object = create(
         emu,
         (hatch <= HS_DIAGCROSS).then_some(GraphicObject::Brush {
@@ -399,17 +373,12 @@ pub fn CreateHatchBrush(emu: &mut Emu) {
             hatch: hatch.into(),
         }),
     );
-    log_red!(
-        emu,
-        "gdi32!CreateHatchBrush hatch={hatch} color={color:#x} brush={object:#x}"
-    );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "hatch={hatch} color={color:#x} brush={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
-pub fn CreatePatternBrush(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let bitmap = api_try!(emu, call.arg(emu, 0));
+pub fn CreatePatternBrush(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let bitmap = call.arg(emu, 0)?;
     let valid = emu
         .handle_management
         .graphic(bitmap)
@@ -422,17 +391,12 @@ pub fn CreatePatternBrush(emu: &mut Emu) {
             hatch: bitmap,
         }),
     );
-    log_red!(
-        emu,
-        "gdi32!CreatePatternBrush bitmap={bitmap:#x} brush={object:#x}"
-    );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "bitmap={bitmap:#x} brush={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
-pub fn CreateBrushIndirect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub fn CreateBrushIndirect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let source = call.arg(emu, 0)?;
     let brush = (|| {
         let style = emu.maps.read_dword(source)?;
         let color = emu.maps.read_dword(source.checked_add(4)?)?;
@@ -464,12 +428,8 @@ pub fn CreateBrushIndirect(emu: &mut Emu) {
         }
     })();
     let object = create(emu, brush);
-    log_red!(
-        emu,
-        "gdi32!CreateBrushIndirect logbrush={source:#x} brush={object:#x}"
-    );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "logbrush={source:#x} brush={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
 fn pen(style: u32, width: i32, color: u32) -> Option<GraphicObject> {
@@ -489,23 +449,20 @@ fn pen(style: u32, width: i32, color: u32) -> Option<GraphicObject> {
     })
 }
 
-pub fn CreatePen(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let style = api_try!(emu, call.arg_u32(emu, 0));
-    let width = api_try!(emu, call.arg_i32(emu, 1));
-    let color = api_try!(emu, call.arg_u32(emu, 2));
+pub(crate) fn CreatePen(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let style = call.arg_u32(emu, 0)?;
+    let width = call.arg_i32(emu, 1)?;
+    let color = call.arg_u32(emu, 2)?;
     let object = create(emu, pen(style, width, color));
-    log_red!(
+    log_api!(
         emu,
-        "gdi32!CreatePen style={style} width={width} color={color:#x} pen={object:#x}"
+        "style={style} width={width} color={color:#x} pen={object:#x}"
     );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(object))
 }
 
-pub fn CreatePenIndirect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub fn CreatePenIndirect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let source = call.arg(emu, 0)?;
     let description = memory::read_array::<LOGPEN_SIZE>(emu, source).and_then(|bytes| {
         let field = |offset: usize| {
             u32::from_le_bytes([
@@ -518,19 +475,14 @@ pub fn CreatePenIndirect(emu: &mut Emu) {
         pen(field(0), field(4) as i32, field(12))
     });
     let object = create(emu, description);
-    log_red!(
-        emu,
-        "gdi32!CreatePenIndirect logpen={source:#x} pen={object:#x}"
-    );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "logpen={source:#x} pen={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
-pub fn CreateCompatibleBitmap(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let dc = api_try!(emu, call.arg(emu, 0));
-    let width = api_try!(emu, call.arg_i32(emu, 1));
-    let height = api_try!(emu, call.arg_i32(emu, 2));
+pub(crate) fn CreateCompatibleBitmap(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let dc = call.arg(emu, 0)?;
+    let width = call.arg_i32(emu, 1)?;
+    let height = call.arg_i32(emu, 2)?;
     let bitmap = (|| {
         let memory = emu.handle_management.dc(dc)?.memory;
         if width < 0 || height < 0 {
@@ -562,18 +514,16 @@ pub fn CreateCompatibleBitmap(emu: &mut Emu) {
         })
     })();
     let object = create(emu, bitmap);
-    log_red!(
+    log_api!(
         emu,
-        "gdi32!CreateCompatibleBitmap dc={dc:#x} width={width} height={height} bitmap={object:#x}"
+        "dc={dc:#x} width={width} height={height} bitmap={object:#x}"
     );
-    call.set_return(emu, object);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(object))
 }
 
-fn rectangle(emu: &mut Emu, api: &str, indirect: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn rectangle(emu: &mut Emu, call: WindowsAbi, indirect: bool) -> ApiResult {
     let rect = if indirect {
-        let source = api_try!(emu, call.arg(emu, 0));
+        let source = call.arg(emu, 0)?;
         memory::read_array::<16>(emu, source).map(|bytes| {
             array::from_fn(|index| {
                 let at = index * size_of::<i32>();
@@ -581,26 +531,21 @@ fn rectangle(emu: &mut Emu, api: &str, indirect: bool) {
             })
         })
     } else {
-        Some(api_try!(emu, call.args::<4>(emu)).map(|coord| coord as i32))
+        Some(call.args::<4>(emu)?.map(|coord| coord as i32))
     };
     let object = create(emu, rect.map(GraphicObject::Region));
-    log_red!(emu, "gdi32!{api} bounds={rect:?} region={object:#x}");
-    call.set_return(emu, object);
-    call.cleanup_args(emu, if indirect { 1 } else { 4 });
+    log_api!(emu, "bounds={rect:?} region={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
-pub fn CreateRectRgn(emu: &mut Emu) {
-    rectangle(emu, "CreateRectRgn", false);
-}
-
-pub fn CreateRectRgnIndirect(emu: &mut Emu) {
-    rectangle(emu, "CreateRectRgnIndirect", true);
-}
-
-fn create_font(emu: &mut Emu, api: &str, wide: bool, indirect: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn create_font(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    indirect: bool,
+) -> ApiResult {
     let font = if indirect {
-        let source = api_try!(emu, call.arg(emu, 0));
+        let source = call.arg(emu, 0)?;
         let unit = if wide { 2 } else { 1 };
         emu.maps
             .try_read_bytes(source, LOGFONT_HEADER + LF_FACESIZE * unit)
@@ -624,7 +569,7 @@ fn create_font(emu: &mut Emu, api: &str, wide: bool, indirect: bool) {
                 GraphicObject::Font { header, face }
             })
     } else {
-        let fields = api_try!(emu, call.args::<14>(emu));
+        let fields = call.args::<14>(emu)?;
         let face = if fields[13] == 0 {
             Some(String::new())
         } else {
@@ -647,32 +592,14 @@ fn create_font(emu: &mut Emu, api: &str, wide: bool, indirect: bool) {
         })
     };
     let object = create(emu, font);
-    log_red!(emu, "gdi32!{api} font={object:#x}");
-    call.set_return(emu, object);
-    call.cleanup_args(emu, if indirect { 1 } else { 14 });
+    log_api!(emu, "font={object:#x}");
+    Ok(ApiExit::Return(object))
 }
 
-pub fn CreateFontA(emu: &mut Emu) {
-    create_font(emu, "CreateFontA", false, false);
-}
-
-pub fn CreateFontW(emu: &mut Emu) {
-    create_font(emu, "CreateFontW", true, false);
-}
-
-pub fn CreateFontIndirectA(emu: &mut Emu) {
-    create_font(emu, "CreateFontIndirectA", false, true);
-}
-
-pub fn CreateFontIndirectW(emu: &mut Emu) {
-    create_font(emu, "CreateFontIndirectW", true, true);
-}
-
-fn get_object(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let object = api_try!(emu, call.arg(emu, 0));
-    let capacity = api_try!(emu, call.arg_i32(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn get_object(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let object = call.arg(emu, 0)?;
+    let capacity = call.arg_i32(emu, 1)?;
+    let output = call.arg(emu, 2)?;
     let count = (|| {
         let entry = emu.handle_management.graphic(object)?;
         let mut bytes = entry.object.bytes(emu.cfg.arch.is_64bits(), wide)?;
@@ -689,27 +616,17 @@ fn get_object(emu: &mut Emu, api: &str, wide: bool) {
         emu.maps.write_bytes(output, &bytes).then_some(bytes.len())
     })()
     .unwrap_or(0);
-    log_red!(
+    log_api!(
         emu,
-        "gdi32!{api} object={object:#x} capacity={capacity} output={output:#x} bytes={count}"
+        "object={object:#x} capacity={capacity} output={output:#x} bytes={count}"
     );
-    call.set_return(emu, count as u64);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(count as u64))
 }
 
-pub fn GetObjectA(emu: &mut Emu) {
-    get_object(emu, "GetObjectA", false);
-}
-
-pub fn GetObjectW(emu: &mut Emu) {
-    get_object(emu, "GetObjectW", true);
-}
-
-fn text_face(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let dc = api_try!(emu, call.arg(emu, 0));
-    let capacity = api_try!(emu, call.arg_i32(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn text_face(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let dc = call.arg(emu, 0)?;
+    let capacity = call.arg_i32(emu, 1)?;
+    let output = call.arg(emu, 2)?;
     let count = (|| {
         let font = selected(emu, dc, OBJ_FONT)?;
         let GraphicObject::Font { face, .. } = &emu.handle_management.graphic(font)?.object else {
@@ -732,18 +649,9 @@ fn text_face(emu: &mut Emu, api: &str, wide: bool) {
             .then_some(bytes.len() / unit)
     })()
     .unwrap_or(0);
-    log_red!(
+    log_api!(
         emu,
-        "gdi32!{api} dc={dc:#x} capacity={capacity} output={output:#x} length={count}"
+        "dc={dc:#x} capacity={capacity} output={output:#x} length={count}"
     );
-    call.set_return(emu, count as u64);
-    call.cleanup_args(emu, 3);
-}
-
-pub fn GetTextFaceA(emu: &mut Emu) {
-    text_face(emu, "GetTextFaceA", false);
-}
-
-pub fn GetTextFaceW(emu: &mut Emu) {
-    text_face(emu, "GetTextFaceW", true);
+    Ok(ApiExit::Return(count as u64))
 }

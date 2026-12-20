@@ -1,34 +1,25 @@
-mod dispatch;
-pub(crate) use dispatch::dispatch;
-pub mod exports;
+pub(crate) mod dispatch;
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::{crypto_state, memory, strings};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 
-pub fn ProcessPrng(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [buffer, size] = api_try!(emu, call.args(emu));
+pub(crate) fn ProcessPrng(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [buffer, size] = call.args(emu)?;
     let ok = emu.fill_random(buffer, size);
-    log_red!(
-        emu,
-        "bcryptprimitives!ProcessPrng buffer={buffer:#x} size={size} success={ok}"
-    );
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "buffer={buffer:#x} size={size} success={ok}");
+    Ok(ApiExit::Return(ok.into()))
 }
 
-pub fn BCryptGenRandom(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let provider = api_try!(emu, call.arg(emu, 0));
-    let buffer = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, call.arg_u32(emu, 2));
-    let flags = api_try!(emu, call.arg_u32(emu, 3));
+pub fn BCryptGenRandom(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let provider = call.arg(emu, 0)?;
+    let buffer = call.arg(emu, 1)?;
+    let size = call.arg_u32(emu, 2)?;
+    let flags = call.arg_u32(emu, 3)?;
     let system = flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG != 0;
     let status = if flags & !(BCRYPT_USE_SYSTEM_PREFERRED_RNG | BCRYPT_RNG_USE_ENTROPY_IN_BUFFER)
         != 0
@@ -48,12 +39,11 @@ pub fn BCryptGenRandom(emu: &mut Emu) {
     } else {
         STATUS_SUCCESS
     };
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!BCryptGenRandom provider={provider:#x} buffer={buffer:#x} size={size} flags={flags:#x} status={status:#x}"
+        "provider={provider:#x} buffer={buffer:#x} size={size} flags={flags:#x} status={status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
 fn hash_algorithm(emu: &Emu, provider: u64) -> Result<(&'static str, u32), u64> {
@@ -140,8 +130,7 @@ fn finish_hash(emu: &mut Emu, handle: u64, output: u64, size: u32) -> Result<(),
     }
 }
 
-pub fn BCryptCreateHash(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn BCryptCreateHash(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [
         provider,
         output,
@@ -150,7 +139,7 @@ pub fn BCryptCreateHash(emu: &mut Emu) {
         secret,
         secret_size,
         flags,
-    ] = api_try!(emu, call.args(emu));
+    ] = call.args(emu)?;
     let result =
         if !memory::writable_pointer(emu, output) || (object == 0 && object_size as u32 != 0) {
             Err(STATUS_INVALID_PARAMETER)
@@ -166,50 +155,43 @@ pub fn BCryptCreateHash(emu: &mut Emu) {
                 }
             })
         };
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!BCryptCreateHash provider={provider:#x} output={output:#x} flags={flags:#x}"
+        "provider={provider:#x} output={output:#x} flags={flags:#x}"
     );
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptHashData(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [handle, input, size, flags] = api_try!(emu, call.args(emu));
+pub fn BCryptHashData(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, input, size, flags] = call.args(emu)?;
     let result = if flags as u32 == 0 {
         update_hash(emu, handle, input, size as u32 as usize)
     } else {
         Err(STATUS_INVALID_PARAMETER)
     };
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!BCryptHashData hash={handle:#x} input={input:#x} size={size} flags={flags:#x}"
+        "hash={handle:#x} input={input:#x} size={size} flags={flags:#x}"
     );
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptFinishHash(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [handle, output, size, flags] = api_try!(emu, call.args(emu));
+pub fn BCryptFinishHash(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, output, size, flags] = call.args(emu)?;
     let result = if flags as u32 == 0 {
         finish_hash(emu, handle, output, size as u32)
     } else {
         Err(STATUS_INVALID_PARAMETER)
     };
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!BCryptFinishHash hash={handle:#x} output={output:#x} size={size} flags={flags:#x}"
+        "hash={handle:#x} output={output:#x} size={size} flags={flags:#x}"
     );
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptHash(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [provider, secret, secret_size, input, size, output, capacity] =
-        api_try!(emu, call.args(emu));
+pub fn BCryptHash(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, secret, secret_size, input, size, output, capacity] = call.args(emu)?;
     let result = if secret != 0 || secret_size as u32 != 0 {
         Err(STATUS_NOT_SUPPORTED)
     } else {
@@ -220,30 +202,26 @@ pub fn BCryptHash(emu: &mut Emu) {
             result
         })
     };
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!BCryptHash provider={provider:#x} input_size={size} output_size={capacity}"
+        "provider={provider:#x} input_size={size} output_size={capacity}"
     );
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptDestroyHash(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hash = api_try!(emu, call.arg(emu, 0));
+pub fn BCryptDestroyHash(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hash = call.arg(emu, 0)?;
     let status = if release_hash(emu, hash) {
         STATUS_SUCCESS
     } else {
         STATUS_INVALID_HANDLE
     };
-    log_red!(emu, "bcrypt!BCryptDestroyHash hash={hash:#x}");
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "hash={hash:#x}");
+    Ok(ApiExit::Return(status))
 }
 
-pub fn BCryptOpenAlgorithmProvider(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [output, algorithm, implementation, flags] = api_try!(emu, call.args(emu));
+pub fn BCryptOpenAlgorithmProvider(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [output, algorithm, implementation, flags] = call.args(emu)?;
     let name = strings::read_text_checked(emu, algorithm, true);
     let provider = if implementation == 0 {
         None
@@ -282,17 +260,15 @@ pub fn BCryptOpenAlgorithmProvider(emu: &mut Emu) {
             _ => Err(STATUS_NOT_SUPPORTED),
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!BCryptOpenAlgorithmProvider algorithm={name:?} implementation={provider:?} flags={flags:#x}"
+        "algorithm={name:?} implementation={provider:?} flags={flags:#x}"
     );
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptCloseAlgorithmProvider(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [provider, flags] = api_try!(emu, call.args(emu));
+pub fn BCryptCloseAlgorithmProvider(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, flags] = call.args(emu)?;
     let uri = emu.crypto.name(provider);
     let status = if flags as u32 != 0 {
         STATUS_INVALID_PARAMETER
@@ -302,12 +278,8 @@ pub fn BCryptCloseAlgorithmProvider(emu: &mut Emu) {
     } else {
         STATUS_INVALID_HANDLE
     };
-    log_red!(
-        emu,
-        "bcrypt!BCryptCloseAlgorithmProvider provider={provider:#x} flags={flags:#x}"
-    );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "provider={provider:#x} flags={flags:#x}");
+    Ok(ApiExit::Return(status))
 }
 
 fn cng_input(emu: &Emu, address: u64, length: u32) -> Result<Vec<u8>, u64> {
@@ -320,18 +292,18 @@ fn cng_input(emu: &Emu, address: u64, length: u32) -> Result<Vec<u8>, u64> {
     memory::read_guest_bytes(emu, address, length as usize).ok_or(STATUS_INVALID_PARAMETER)
 }
 
-pub fn BCryptDeriveKeyPBKDF2(emu: &mut Emu) {
+pub fn BCryptDeriveKeyPBKDF2(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const MAX_HMAC_OPERATIONS: u64 = 1_000_000;
-    let call = WinApi(Stdcall);
-    let [provider, password, password_size, salt, salt_size] = api_try!(emu, call.args(emu));
-    let iterations = api_try!(emu, call.arg_u64(emu, 5));
+
+    let [provider, password, password_size, salt, salt_size] = call.args(emu)?;
+    let iterations = call.arg_u64(emu, 5)?;
     let next = if emu.cfg.arch.is_64bits() { 6 } else { 7 };
-    let output = api_try!(emu, call.arg(emu, next));
-    let size = api_try!(emu, call.arg_u32(emu, next + 1));
-    let flags = api_try!(emu, call.arg_u32(emu, next + 2));
-    log_red!(
+    let output = call.arg(emu, next)?;
+    let size = call.arg_u32(emu, next + 1)?;
+    let flags = call.arg_u32(emu, next + 2)?;
+    log_api!(
         emu,
-        "bcrypt!BCryptDeriveKeyPBKDF2 provider={provider:#x} password_size={password_size} salt_size={salt_size} iterations={iterations} output_size={size}"
+        "provider={provider:#x} password_size={password_size} salt_size={salt_size} iterations={iterations} output_size={size}"
     );
     let result = (|| {
         let uri = emu.crypto.name(provider);
@@ -363,12 +335,10 @@ pub fn BCryptDeriveKeyPBKDF2(emu: &mut Emu) {
             Err(STATUS_INVALID_PARAMETER)
         }
     })();
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 10);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptGenerateSymmetricKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn BCryptGenerateSymmetricKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [
         provider,
         output,
@@ -377,10 +347,10 @@ pub fn BCryptGenerateSymmetricKey(emu: &mut Emu) {
         secret,
         secret_size,
         flags,
-    ] = api_try!(emu, call.args(emu));
-    log_red!(
+    ] = call.args(emu)?;
+    log_api!(
         emu,
-        "bcrypt!BCryptGenerateSymmetricKey provider={provider:#x} secret_size={secret_size} output={output:#x}"
+        "provider={provider:#x} secret_size={secret_size} output={output:#x}"
     );
     let result = (|| {
         let length = secret_size as u32;
@@ -417,31 +387,24 @@ pub fn BCryptGenerateSymmetricKey(emu: &mut Emu) {
             Err(STATUS_INVALID_PARAMETER)
         }
     })();
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptDestroyKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let key = api_try!(emu, call.arg(emu, 0));
+pub fn BCryptDestroyKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let key = call.arg(emu, 0)?;
     let ok = emu.crypto.name(key).starts_with("bcryptkey://") && emu.crypto.destroy_key(key);
     if ok {
         emu.crypto.close(key);
     }
-    log_red!(emu, "bcrypt!BCryptDestroyKey key={key:#x}");
-    call.set_return(
-        emu,
-        if ok {
-            STATUS_SUCCESS
-        } else {
-            STATUS_INVALID_HANDLE
-        },
-    );
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "key={key:#x}");
+    Ok(ApiExit::Return(if ok {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_HANDLE
+    }))
 }
 
-fn cipher(emu: &mut Emu, name: &str, decrypt: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn cipher(emu: &mut Emu, call: WindowsAbi, decrypt: bool) -> ApiResult {
     let [
         key,
         input,
@@ -453,12 +416,12 @@ fn cipher(emu: &mut Emu, name: &str, decrypt: bool) {
         capacity,
         written,
         flags,
-    ] = api_try!(emu, call.args(emu));
+    ] = call.args(emu)?;
     let length = input_len as u32 as usize;
     let flags = flags as u32;
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!{name} key={key:#x} input_size={length} iv_size={iv_len} output_size={capacity} flags={flags:#x}"
+        "key={key:#x} input_size={length} iv_size={iv_len} output_size={capacity} flags={flags:#x}"
     );
     let result = (|| {
         let block: usize = match emu.crypto.name(key) {
@@ -563,26 +526,17 @@ fn cipher(emu: &mut Emu, name: &str, decrypt: bool) {
         emu.maps.write_dword(written, data.len() as u32);
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 10);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub fn BCryptEncrypt(emu: &mut Emu) {
-    cipher(emu, "BCryptEncrypt", false);
-}
-
-pub fn BCryptDecrypt(emu: &mut Emu) {
-    cipher(emu, "BCryptDecrypt", true);
-}
-
-pub fn BCryptGetProperty(emu: &mut Emu) {
+pub fn BCryptGetProperty(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const HASH_OBJECT_BYTES: u32 = 128;
-    let call = WinApi(Stdcall);
-    let [object, property, output, capacity, written, flags] = api_try!(emu, call.args(emu));
+
+    let [object, property, output, capacity, written, flags] = call.args(emu)?;
     let name = strings::read_text_checked(emu, property, true);
-    log_red!(
+    log_api!(
         emu,
-        "bcrypt!BCryptGetProperty object={object:#x} property={name:?} output={output:#x} capacity={capacity}"
+        "object={object:#x} property={name:?} output={output:#x} capacity={capacity}"
     );
     let result = (|| {
         if flags as u32 != 0 || written == 0 || !emu.maps.validate_write_range(written, 4) {
@@ -620,6 +574,5 @@ pub fn BCryptGetProperty(emu: &mut Emu) {
         }
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 6);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }

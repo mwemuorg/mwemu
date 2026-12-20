@@ -1,448 +1,241 @@
-use super::{Parameter, ReturnType, Signature, kernel32};
+use super::{CallingConvention, Contract, Kernel32, Layout, Parameter, ReturnType, Signature};
 
-pub(super) fn lookup(name: &str) -> Option<Signature> {
-    match name {
-        "DeviceIoControl" => kernel32::lookup(name),
-        "SetThreadAffinityMask" => kernel32::lookup(name),
-        "SetProcessAffinityMask" => kernel32::lookup(name),
-        "FreeLibraryWhenCallbackReturns" => kernel32::lookup(name),
-        "DeleteProcThreadAttributeList" => kernel32::lookup(name),
-        "CloseThreadpoolWork" => kernel32::lookup(name),
-        "CloseThreadpoolIo" => kernel32::lookup(name),
-        "CloseThreadpoolCleanupGroupMembers" => kernel32::lookup(name),
-        "CloseThreadpoolCleanupGroup" => kernel32::lookup(name),
-        "CloseThreadpool" => kernel32::lookup(name),
-        "CloseState" => kernel32::lookup(name),
-        "ClosePackageInfo" => kernel32::lookup(name),
-        "CloseIoRing" => kernel32::lookup(name),
-        "WakeConditionVariable" => kernel32::lookup(name),
-        "WakeAllConditionVariable" => kernel32::lookup(name),
-        "TryAcquireSRWLockShared" => kernel32::lookup(name),
-        "TryAcquireSRWLockExclusive" => kernel32::lookup(name),
-        "Sleep" => kernel32::lookup(name),
-        "ReleaseSRWLockShared" => kernel32::lookup(name),
-        "ReleaseSRWLockExclusive" => kernel32::lookup(name),
-        "LoadLibraryExW" => kernel32::lookup(name),
-        "LoadLibraryExA" => kernel32::lookup(name),
-        "InitializeSRWLock" => kernel32::lookup(name),
-        "InitializeConditionVariable" => kernel32::lookup(name),
-        "InitOnceInitialize" => kernel32::lookup(name),
-        "CreateRemoteThreadEx" => kernel32::lookup(name),
-        "AcquireSRWLockShared" => kernel32::lookup(name),
-        "AcquireSRWLockExclusive" => kernel32::lookup(name),
-        "_local_unwind" => kernel32::lookup(name),
-        "__C_specific_handler" => kernel32::lookup(name),
-        "UpdateResourceW" => kernel32::lookup(name),
-        "UpdateResourceA" => kernel32::lookup(name),
-        "SetConsoleInputExeNameW" => kernel32::lookup(name),
-        "SetConsoleInputExeNameA" => kernel32::lookup(name),
-        "ReadConsoleInputExW" => kernel32::lookup(name),
-        "ReadConsoleInputExA" => kernel32::lookup(name),
-        "OpenPackageInfoByFullName" => kernel32::lookup(name),
-        "IsThreadpoolTimerSet" => kernel32::lookup(name),
-        "InterlockedPushListSList" => kernel32::lookup(name),
-        "InterlockedPopEntrySList" => kernel32::lookup(name),
-        "InterlockedFlushSList" => kernel32::lookup(name),
-        "GetConsoleInputExeNameW" => kernel32::lookup(name),
-        "GetConsoleInputExeNameA" => kernel32::lookup(name),
-        "FindActCtxSectionStringA" => kernel32::lookup(name),
-        "EndUpdateResourceW" => kernel32::lookup(name),
-        "EndUpdateResourceA" => kernel32::lookup(name),
-        "DuplicateHandle" => kernel32::lookup(name),
-        "CreateProcessW" => kernel32::lookup(name),
-        "CreateProcessA" => kernel32::lookup(name),
-        "CreateIoRing" => kernel32::lookup(name),
-        "CreateEnclave" => kernel32::lookup(name),
-        "CloseThreadpoolWait" => kernel32::lookup(name),
-        "CloseThreadpoolTimer" => kernel32::lookup(name),
-        "BeginUpdateResourceW" => kernel32::lookup(name),
-        "BeginUpdateResourceA" => kernel32::lookup(name),
-        "MultiByteToWideChar"
-        | "CompareStringA"
-        | "CompareStringOrdinal"
-        | "CompareStringW"
-        | "GetStringTypeA"
-        | "GetStringTypeW"
-        | "GetStringTypeExA"
-        | "GetStringTypeExW"
-        | "GetLocaleInfoA"
-        | "GetLocaleInfoEx"
-        | "GetLocaleInfoW"
-        | "LCMapStringA"
-        | "LCMapStringW"
-        | "CreateActCtxA"
-        | "CreateActCtxW" => kernel32::lookup(name),
-        "ActivateActCtx" => signature!(Generic, 2, 2; Pointer(h_act_ctx), Pointer(lp_cookie)),
-        "AddDllDirectory" => signature!(Generic, 1, 1; WideString(new_directory)),
-        "AddVectoredContinueHandler" => signature!(Generic, 2, 2; Dword(first), Pointer(handler)),
-        "AppPolicyGetClrCompat"
-        | "AppPolicyGetCreateFileAccess"
-        | "AppPolicyGetLifecycleManagement"
-        | "AppPolicyGetMediaFoundationCodecLoading"
-        | "AppPolicyGetShowDeveloperDiagnostic"
-        | "AppPolicyGetThreadInitializationType"
-        | "AppPolicyGetWindowingModel" => {
-            signature!(Win32Status, 2, 2; Pointer(process_token), Pointer(policy))
-        }
-        "Beep" => signature!(Generic, 2, 2; Dword(dw_freq), Dword(dw_duration)),
-        "BuildIoRingCancelRequest" => signature!(Hresult, 4, 5),
-        "BuildIoRingFlushFile" => signature!(Hresult, 5, 6),
-        "BuildIoRingReadFile" => signature!(Hresult, 7, 11),
-        "BuildIoRingRegisterBuffers" => {
-            signature!(Hresult, 4, 4; Pointer(io_ring), Dword(count), Pointer(buffers), Pointer(user_data))
-        }
-        "BuildIoRingRegisterFileHandles" => {
-            signature!(Hresult, 4, 4; Pointer(io_ring), Dword(count), Pointer(handles), Pointer(user_data))
-        }
-        "BuildIoRingWriteFile" => signature!(Hresult, 8, 12),
-        "CancelThreadpoolIo" | "StartThreadpoolIo" => signature!(Void, 1, 1; Pointer(pio)),
-        "CeipIsOptedIn"
-        | "GetConsoleCP"
-        | "GetConsoleOutputCP"
-        | "GetCurrentProcessorNumber"
-        | "GetUserDefaultLangID"
-        | "GetUserDefaultUILanguage"
-        | "GetVersion" => signature!(Generic, 0, 0; ),
-        "CheckRemoteDebuggerPresent" => {
-            signature!(Generic, 2, 2; Pointer(h_process), Pointer(pb_debugger_present))
-        }
-        "CreateRemoteThread" => {
-            signature!(Generic, 7, 7; Pointer(h_process), Pointer(lp_thread_attributes), Pointer(dw_stack_size), Pointer(lp_start_address), Pointer(lp_parameter), Dword(dw_creation_flags), Pointer(lp_thread_id))
-        }
-        "DecodeRemotePointer" => {
-            signature!(Hresult, 3, 3; Pointer(process_handle), Pointer(ptr), Pointer(decoded_ptr))
-        }
-        "DecodeSystemPointer" | "EncodeSystemPointer" => signature!(Generic, 1, 1; Pointer(ptr)),
-
-        "DisassociateCurrentThreadFromCallback" => signature!(Void, 1, 1; Pointer(pci)),
-        "DiscardVirtualMemory" | "ReclaimVirtualMemory" => {
-            signature!(Generic, 2, 2; Pointer(virtual_address), Pointer(size))
-        }
-        "EncodeRemotePointer" => {
-            signature!(Hresult, 3, 3; Pointer(process_handle), Pointer(ptr), Pointer(encoded_ptr))
-        }
-        "EventActivityIdControl" => {
-            signature!(Generic, 2, 2; Dword(control_code), Pointer(activity_id))
-        }
-        "EventProviderEnabled" => {
-            signature!(Generic, 3, 5; Qword(reg_handle), Byte(level), Qword(keyword))
-        }
-        "EventWrite" => {
-            signature!(Generic, 4, 5; Qword(reg_handle), Pointer(event_descriptor), Dword(user_data_count), Pointer(user_data))
-        }
-        "EventWriteEx" => {
-            signature!(Generic, 8, 10; Qword(reg_handle), Pointer(event_descriptor), Qword(filter), Dword(flags), Pointer(activity_id), Pointer(related_activity_id), Dword(user_data_count), Pointer(user_data))
-        }
-        "EventWriteString" => {
-            signature!(Generic, 4, 6; Qword(reg_handle), Byte(level), Qword(keyword), WideString(string))
-        }
-        "FindActCtxSectionStringW" => {
-            signature!(Generic, 5, 5; Dword(dw_flags), Pointer(lp_extension_guid), Dword(ul_section_id), WideString(lp_string_to_find), Pointer(returned_data))
-        }
-        "FindPackagesByPackageFamily" => {
-            signature!(Win32Status, 7, 7; WideString(package_family_name), Dword(package_filters), Pointer(count), Pointer(package_full_names), Pointer(buffer_length), Pointer(buffer), Pointer(package_properties))
-        }
-        "FlsAlloc" => signature!(Generic, 1, 1; Pointer(lp_callback)),
-        "FlsFree" | "FlsGetValue" => signature!(Generic, 1, 1; Dword(dw_fls_index)),
-        "FlsSetValue" => signature!(Generic, 2, 2; Dword(dw_fls_index), Pointer(lp_fls_data)),
-        "FlushProcessWriteBuffers" => signature!(Void, 0, 0; ),
-        "FormatApplicationUserModelId" => {
-            signature!(Win32Status, 4, 4; WideString(package_family_name), WideString(package_relative_application_id), Pointer(application_user_model_id_length), Pointer(application_user_model_id))
-        }
-        "GetApplicationUserModelId" => {
-            signature!(Win32Status, 3, 3; Pointer(h_process), Pointer(application_user_model_id_length), Pointer(application_user_model_id))
-        }
-        "GetCurrentApplicationUserModelId" => {
-            signature!(Win32Status, 2, 2; Pointer(application_user_model_id_length), Pointer(application_user_model_id))
-        }
-        "GetCurrentPackageFamilyName" => {
-            signature!(Win32Status, 2, 2; Pointer(package_family_name_length), Pointer(package_family_name))
-        }
-        "GetCurrentPackageFullName" => {
-            signature!(Win32Status, 2, 2; Pointer(package_full_name_length), Pointer(package_full_name))
-        }
-        "GetCurrentPackageId" => {
-            signature!(Win32Status, 2, 2; Pointer(buffer_length), Pointer(buffer))
-        }
-        "GetCurrentPackageInfo" => {
-            signature!(Win32Status, 4, 4; Dword(flags), Pointer(buffer_length), Pointer(buffer), Pointer(count))
-        }
-        "GetCurrentPackagePath" => {
-            signature!(Win32Status, 2, 2; Pointer(path_length), Pointer(path))
-        }
-        "GetCurrentProcessorNumberEx" => signature!(Void, 1, 1; Pointer(proc_number)),
-        "GetCurrentThreadStackLimits" => {
-            signature!(Void, 2, 2; Pointer(low_limit), Pointer(high_limit))
-        }
-        "GetIoRingInfo" => signature!(Hresult, 2, 2; Pointer(io_ring), Pointer(info)),
-        "GetLogicalProcessorInformationEx" => {
-            signature!(Generic, 3, 3; Dword(relationship_type), Pointer(buffer), Pointer(returned_length))
-        }
-        "GetMachineTypeAttributes" => {
-            signature!(Hresult, 2, 2; Word(machine), Pointer(machine_type_attributes))
-        }
-        "GetNativeSystemInfo" | "GetSystemInfo" => signature!(Void, 1, 1; Pointer(lp_system_info)),
-        "GetNumaNodeProcessorMask2" => {
-            signature!(Generic, 4, 4; Word(node_number), Pointer(processor_masks), Word(processor_mask_count), Pointer(required_mask_count))
-        }
-        "GetPackageApplicationIds" => {
-            signature!(Win32Status, 4, 4; Pointer(package_info_reference), Pointer(buffer_length), Pointer(buffer), Pointer(count))
-        }
-        "GetPackageFamilyName" => {
-            signature!(Win32Status, 3, 3; Pointer(h_process), Pointer(package_family_name_length), Pointer(package_family_name))
-        }
-        "GetPackageFullName" => {
-            signature!(Win32Status, 3, 3; Pointer(h_process), Pointer(package_full_name_length), Pointer(package_full_name))
-        }
-        "GetPackageId" => {
-            signature!(Win32Status, 3, 3; Pointer(h_process), Pointer(buffer_length), Pointer(buffer))
-        }
-        "GetPackageInfo" => {
-            signature!(Win32Status, 5, 5; Pointer(package_info_reference), Dword(flags), Pointer(buffer_length), Pointer(buffer), Pointer(count))
-        }
-        "GetPackagePath" => {
-            signature!(Win32Status, 4, 4; Pointer(package_id), Dword(reserved), Pointer(path_length), Pointer(path))
-        }
-        "GetPackagePathByFullName" | "GetStagedPackagePathByFullName" => {
-            signature!(Win32Status, 3, 3; WideString(package_full_name), Pointer(path_length), Pointer(path))
-        }
-        "GetPackagesByPackageFamily" => {
-            signature!(Win32Status, 5, 5; WideString(package_family_name), Pointer(count), Pointer(package_full_names), Pointer(buffer_length), Pointer(buffer))
-        }
-        "GetProcessDefaultCpuSetMasks" => {
-            signature!(Generic, 4, 4; Pointer(process), Pointer(cpu_set_masks), Word(cpu_set_mask_count), Pointer(required_mask_count))
-        }
-        "GetProcessDefaultCpuSets" => {
-            signature!(Generic, 4, 4; Pointer(process), Pointer(cpu_set_ids), Dword(cpu_set_id_count), Pointer(required_id_count))
-        }
-        "GetProcessMitigationPolicy" => {
-            signature!(Generic, 4, 4; Pointer(h_process), Dword(mitigation_policy), Pointer(lp_buffer), Pointer(dw_length))
-        }
-        "GetProcessorSystemCycleTime" => {
-            signature!(Generic, 3, 3; Word(group), Pointer(buffer), Pointer(returned_length))
-        }
-        "GetSystemCpuSetInformation" => {
-            signature!(Generic, 5, 5; Pointer(information), Dword(buffer_length), Pointer(returned_length), Pointer(process), Dword(flags))
-        }
-        "GetSystemFirmwareTable" => {
-            signature!(Generic, 4, 4; Dword(firmware_table_provider_signature), Dword(firmware_table_id), Pointer(p_firmware_table_buffer), Dword(buffer_size))
-        }
-        "GetThreadDescription" => {
-            signature!(Hresult, 2, 2; Pointer(h_thread), Pointer(ppsz_thread_description))
-        }
-        "GetThreadSelectedCpuSetMasks" => {
-            signature!(Generic, 4, 4; Pointer(thread), Pointer(cpu_set_masks), Word(cpu_set_mask_count), Pointer(required_mask_count))
-        }
-        "GetThreadSelectedCpuSets" => {
-            signature!(Generic, 4, 4; Pointer(thread), Pointer(cpu_set_ids), Dword(cpu_set_id_count), Pointer(required_id_count))
-        }
-        "GetTimeZoneInformationForYear" => {
-            signature!(Generic, 3, 3; Word(w_year), Pointer(pdtzi), Pointer(ptzi))
-        }
-        "GetTraceEnableFlags" | "GetTraceEnableLevel" => {
-            signature!(Generic, 1, 2; Qword(trace_handle))
-        }
-        "GetTraceLoggerHandle" => signature!(Generic, 1, 1; Pointer(buffer)),
-        "HeapSetInformation" => {
-            signature!(Generic, 4, 4; Pointer(heap_handle), Dword(heap_information_class), Pointer(heap_information), Pointer(heap_information_length))
-        }
-        "InitOnceBeginInitialize" => {
-            signature!(Generic, 4, 4; Pointer(lp_init_once), Dword(dw_flags), Pointer(f_pending), Pointer(lp_context))
-        }
-        "InitOnceComplete" => {
-            signature!(Generic, 3, 3; Pointer(lp_init_once), Dword(dw_flags), Pointer(lp_context))
-        }
-        "InitOnceExecuteOnce" => {
-            signature!(Generic, 4, 4; Pointer(init_once), Pointer(init_fn), Pointer(parameter), Pointer(context))
-        }
-        "InitializeCriticalSectionAndSpinCount" | "SetCriticalSectionSpinCount" => {
-            signature!(Generic, 2, 2; Pointer(lp_critical_section), Dword(dw_spin_count))
-        }
-        "InitializeEnclave" => {
-            signature!(Generic, 5, 5; Pointer(h_process), Pointer(lp_address), Pointer(lp_enclave_information), Dword(dw_info_length), Pointer(lp_enclave_error))
-        }
-        "InitializeProcThreadAttributeList" => {
-            signature!(Generic, 4, 4; Pointer(lp_attribute_list), Dword(dw_attribute_count), Dword(dw_flags), Pointer(lp_size))
-        }
-        "InitializeSListHead" => signature!(Void, 1, 1; Pointer(list_head)),
-        "InstallELAMCertificateInfo" => signature!(Generic, 1, 1; Pointer(elam_file)),
-        "InterlockedPushEntrySList" => {
-            signature!(Generic, 2, 2; Pointer(list_head), Pointer(list_entry))
-        }
-        "InterlockedPushListSListEx" => {
-            signature!(Generic, 4, 4; Pointer(list_head), Pointer(list), Pointer(list_end), Dword(count))
-        }
-        "IsIoRingOpSupported" => signature!(Generic, 2, 2; Pointer(io_ring), Dword(op)),
-        "IsProcessCritical" => signature!(Generic, 2, 2; Pointer(h_process), Pointer(critical)),
-        "IsWow64GuestMachineSupported" => {
-            signature!(Hresult, 2, 2; Word(wow_guest_machine), Pointer(machine_is_supported))
-        }
-        "IsWow64Process2" => {
-            signature!(Generic, 3, 3; Pointer(h_process), Pointer(p_process_machine), Pointer(p_native_machine))
-        }
-        "LeaveCriticalSectionWhenCallbackReturns" => {
-            signature!(Void, 2, 2; Pointer(pci), Pointer(pcs))
-        }
-        "LoadEnclaveData" => {
-            signature!(Generic, 9, 9; Pointer(h_process), Pointer(lp_address), Pointer(lp_buffer), Pointer(n_size), Dword(fl_protect), Pointer(lp_page_information), Dword(dw_info_length), Pointer(lp_number_of_bytes_written), Pointer(lp_enclave_error))
-        }
-        "LoadStringA" => {
-            signature!(Generic, 4, 4; Pointer(h_instance), Dword(u_id), Pointer(lp_buffer), Dword(cch_buffer_max))
-        }
-        "LocalFileTimeToLocalSystemTime" => {
-            signature!(Generic, 3, 3; Pointer(time_zone_information), Pointer(local_file_time), Pointer(local_system_time))
-        }
-        "LocalSystemTimeToLocalFileTime" => {
-            signature!(Generic, 3, 3; Pointer(time_zone_information), Pointer(local_system_time), Pointer(local_file_time))
-        }
-        "OfferVirtualMemory" => {
-            signature!(Generic, 3, 3; Pointer(virtual_address), Pointer(size), Dword(priority))
-        }
-        "OutputDebugStringA" => signature!(Void, 1, 1; AnsiString(lp_output_string)),
-        "OutputDebugStringW" => signature!(Void, 1, 1; WideString(lp_output_string)),
-        "PackageFamilyNameFromFullName" => {
-            signature!(Win32Status, 3, 3; WideString(package_full_name), Pointer(package_family_name_length), Pointer(package_family_name))
-        }
-        "PackageFamilyNameFromId" => {
-            signature!(Win32Status, 3, 3; Pointer(package_id), Pointer(package_family_name_length), Pointer(package_family_name))
-        }
-        "PackageFullNameFromId" => {
-            signature!(Win32Status, 3, 3; Pointer(package_id), Pointer(package_full_name_length), Pointer(package_full_name))
-        }
-        "PackageIdFromFullName" => {
-            signature!(Win32Status, 4, 4; WideString(package_full_name), Dword(flags), Pointer(buffer_length), Pointer(buffer))
-        }
-        "PackageNameAndPublisherIdFromFamilyName" => {
-            signature!(Win32Status, 5, 5; WideString(package_family_name), Pointer(package_name_length), Pointer(package_name), Pointer(package_publisher_id_length), Pointer(package_publisher_id))
-        }
-        "ParseApplicationUserModelId" => {
-            signature!(Win32Status, 5, 5; WideString(application_user_model_id), Pointer(package_family_name_length), Pointer(package_family_name), Pointer(package_relative_application_id_length), Pointer(package_relative_application_id))
-        }
-        "PopIoRingCompletion" => signature!(Hresult, 2, 2; Pointer(io_ring), Pointer(cqe)),
-        "PrefetchVirtualMemory" => {
-            signature!(Generic, 4, 4; Pointer(h_process), Pointer(number_of_entries), Pointer(virtual_addresses), Dword(flags))
-        }
-        "QueryDepthSList" => signature!(Generic, 1, 1; Pointer(list_head)),
-        "QueryIoRingCapabilities" => signature!(Hresult, 1, 1; Pointer(capabilities)),
-        "QueryProtectedPolicy" => {
-            signature!(Generic, 2, 2; Pointer(policy_guid), Pointer(policy_value))
-        }
-        "QueueUserAPC2" => {
-            signature!(Generic, 4, 4; Pointer(apc_routine), Pointer(thread), Pointer(data), Dword(flags))
-        }
-        "RaiseException" => {
-            signature!(Void, 4, 4; Dword(dw_exception_code), Dword(dw_exception_flags), Dword(n_number_of_arguments), Pointer(lp_arguments))
-        }
-        "RaiseFailFastException" => {
-            signature!(Void, 3, 3; Pointer(p_exception_record), Pointer(p_context_record), Dword(dw_flags))
-        }
-        "RegisterTraceGuidsW" => {
-            signature!(Generic, 8, 8; Pointer(request_address), Pointer(request_context), Pointer(control_guid), Dword(guid_count), Pointer(trace_guid_reg), WideString(mof_image_path), WideString(mof_resource_name), Pointer(registration_handle))
-        }
-        "RemoveDllDirectory" => signature!(Generic, 1, 1; Pointer(cookie)),
-        "RemoveVectoredContinueHandler" => signature!(Generic, 1, 1; Pointer(handle)),
-        "SetDefaultDllDirectories" => signature!(Generic, 1, 1; Dword(directory_flags)),
-        "SetEventWhenCallbackReturns" => signature!(Void, 2, 2; Pointer(pci), Pointer(evt)),
-        "SetHandleCount" => signature!(Generic, 1, 1; Dword(u_number)),
-        "SetIoRingCompletionEvent" => signature!(Hresult, 2, 2; Pointer(io_ring), Pointer(h_event)),
-        "SetLocaleInfoW" => {
-            signature!(Generic, 3, 3; Dword(locale), Dword(lc_type), WideString(lp_lc_data))
-        }
-        "SetProcessDefaultCpuSetMasks" => {
-            signature!(Generic, 3, 3; Pointer(process), Pointer(cpu_set_masks), Word(cpu_set_mask_count))
-        }
-        "SetProcessDefaultCpuSets" => {
-            signature!(Generic, 3, 3; Pointer(process), Pointer(cpu_set_ids), Dword(cpu_set_id_count))
-        }
-        "SetProcessDynamicEHContinuationTargets" => {
-            signature!(Generic, 3, 3; Pointer(process), Word(number_of_targets), Pointer(targets))
-        }
-        "SetProcessDynamicEnforcedCetCompatibleRanges" => {
-            signature!(Generic, 3, 3; Pointer(process), Word(number_of_ranges), Pointer(ranges))
-        }
-        "SetProcessMitigationPolicy" => {
-            signature!(Generic, 3, 3; Dword(mitigation_policy), Pointer(lp_buffer), Pointer(dw_length))
-        }
-        "SetProcessWorkingSetSize" => {
-            signature!(Generic, 3, 3; Pointer(h_process), Pointer(dw_minimum_working_set_size), Pointer(dw_maximum_working_set_size))
-        }
-        "SetProtectedPolicy" => {
-            signature!(Generic, 3, 3; Pointer(policy_guid), Pointer(policy_value), Pointer(old_policy_value))
-        }
-        "SetThreadDescription" => {
-            signature!(Hresult, 2, 2; Pointer(h_thread), WideString(lp_thread_description))
-        }
-        "SetThreadLocale" => signature!(Generic, 1, 1; Dword(locale)),
-        "SetThreadSelectedCpuSetMasks" => {
-            signature!(Generic, 3, 3; Pointer(thread), Pointer(cpu_set_masks), Word(cpu_set_mask_count))
-        }
-        "SetThreadSelectedCpuSets" => {
-            signature!(Generic, 3, 3; Pointer(thread), Pointer(cpu_set_ids), Dword(cpu_set_id_count))
-        }
-        "SetThreadStackGuarantee" => signature!(Generic, 1, 1; Pointer(stack_size_in_bytes)),
-        "SetThreadToken" => signature!(Generic, 2, 2; Pointer(thread), Pointer(token)),
-        "SetThreadpoolThreadMaximum" => signature!(Void, 2, 2; Pointer(ptpp), Dword(cthrd_most)),
-        "SetThreadpoolTimer" => {
-            signature!(Void, 4, 4; Pointer(pti), Pointer(pft_due_time), Dword(ms_period), Dword(ms_window_length))
-        }
-        "SetThreadpoolTimerEx" => {
-            signature!(Generic, 4, 4; Pointer(pti), Pointer(pft_due_time), Dword(ms_period), Dword(ms_window_length))
-        }
-        "SetThreadpoolWait" => {
-            signature!(Void, 3, 3; Pointer(pwa), Pointer(h), Pointer(pft_timeout))
-        }
-        "SetThreadpoolWaitEx" => {
-            signature!(Generic, 4, 4; Pointer(pwa), Pointer(h), Pointer(pft_timeout), Pointer(reserved))
-        }
-        "SleepConditionVariableCS" => {
-            signature!(Generic, 3, 3; Pointer(condition_variable), Pointer(critical_section), Dword(dw_milliseconds))
-        }
-        "SleepConditionVariableSRW" => {
-            signature!(Generic, 4, 4; Pointer(condition_variable), Pointer(srw_lock), Dword(dw_milliseconds), Dword(flags))
-        }
-        "SleepEx" => signature!(Generic, 2, 2; Dword(dw_milliseconds), Dword(b_alertable)),
-        "SubmitIoRing" => {
-            signature!(Hresult, 4, 4; Pointer(io_ring), Dword(wait_operations), Dword(milliseconds), Pointer(submitted_entries))
-        }
-        "SubmitThreadpoolWork" => signature!(Void, 1, 1; Pointer(pwk)),
-        "SystemTimeToTzSpecificLocalTime" | "SystemTimeToTzSpecificLocalTimeEx" => {
-            signature!(Generic, 3, 3; Pointer(lp_time_zone_information), Pointer(lp_universal_time), Pointer(lp_local_time))
-        }
-        "TerminateProcess" => signature!(Generic, 2, 2; Pointer(h_process), Dword(u_exit_code)),
-        "TraceEvent" => signature!(Win32Status, 2, 3; Qword(trace_handle), Pointer(event_trace)),
-        "TraceMessage" => {
-            signature!(Win32Status, 4, 5; Qword(logger_handle), Dword(message_flags), Pointer(message_guid), Word(message_number))
-        }
-        "TraceMessageVa" => {
-            signature!(Win32Status, 5, 6; Qword(logger_handle), Dword(message_flags), Pointer(message_guid), Word(message_number), Pointer(message_arg_list))
-        }
-        "TzSpecificLocalTimeToSystemTimeEx" => {
-            signature!(Generic, 3, 3; Pointer(lp_time_zone_information), Pointer(lp_local_time), Pointer(lp_universal_time))
-        }
-        "UnhandledExceptionFilter" => signature!(Generic, 1, 1; Pointer(exception_info)),
-        "UnregisterTraceGuids" => signature!(Generic, 1, 2; Qword(registration_handle)),
-        "UpdateProcThreadAttribute" => {
-            signature!(Generic, 7, 7; Pointer(lp_attribute_list), Dword(dw_flags), Pointer(attribute), Pointer(lp_value), Pointer(cb_size), Pointer(lp_previous_value), Pointer(lp_return_size))
-        }
-        "VirtualLock" => signature!(Generic, 2, 2; Pointer(lp_address), Pointer(dw_size)),
-        "WaitForDebugEventEx" => {
-            signature!(Generic, 2, 2; Pointer(lp_debug_event), Dword(dw_milliseconds))
-        }
-        "WaitForThreadpoolIoCallbacks" => {
-            signature!(Void, 2, 2; Pointer(pio), Dword(f_cancel_pending_callbacks))
-        }
-        "WaitForThreadpoolTimerCallbacks" => {
-            signature!(Void, 2, 2; Pointer(pti), Dword(f_cancel_pending_callbacks))
-        }
-        "WaitForThreadpoolWaitCallbacks" => {
-            signature!(Void, 2, 2; Pointer(pwa), Dword(f_cancel_pending_callbacks))
-        }
-        "WaitForThreadpoolWorkCallbacks" => {
-            signature!(Void, 2, 2; Pointer(pwk), Dword(f_cancel_pending_callbacks))
-        }
-        "WriteConsoleA" | "WriteConsoleW" => {
-            signature!(Generic, 5, 5; Pointer(h_console_output), Pointer(lp_buffer), Dword(n_number_of_chars_to_write), Pointer(lp_number_of_chars_written), Pointer(lp_reserved))
-        }
-        _ => None,
+contracts! {
+    KernelBase prototypes {
+        DeviceIoControl => Kernel32::DeviceIoControl.contract(),
+        SetThreadAffinityMask => Kernel32::SetThreadAffinityMask.contract(),
+        SetProcessAffinityMask => Kernel32::SetProcessAffinityMask.contract(),
+        FreeLibraryWhenCallbackReturns => Kernel32::FreeLibraryWhenCallbackReturns.contract(),
+        DeleteProcThreadAttributeList => Kernel32::DeleteProcThreadAttributeList.contract(),
+        CloseThreadpoolWork => Kernel32::CloseThreadpoolWork.contract(),
+        CloseThreadpoolIo => Kernel32::CloseThreadpoolIo.contract(),
+        CloseThreadpoolCleanupGroupMembers => Kernel32::CloseThreadpoolCleanupGroupMembers.contract(),
+        CloseThreadpoolCleanupGroup => Kernel32::CloseThreadpoolCleanupGroup.contract(),
+        CloseThreadpool => Kernel32::CloseThreadpool.contract(),
+        CloseState => Kernel32::CloseState.contract(),
+        ClosePackageInfo => Kernel32::ClosePackageInfo.contract(),
+        CloseIoRing => Kernel32::CloseIoRing.contract(),
+        WakeConditionVariable => Kernel32::WakeConditionVariable.contract(),
+        WakeAllConditionVariable => Kernel32::WakeAllConditionVariable.contract(),
+        TryAcquireSRWLockShared => Kernel32::TryAcquireSRWLockShared.contract(),
+        TryAcquireSRWLockExclusive => Kernel32::TryAcquireSRWLockExclusive.contract(),
+        Sleep => Kernel32::Sleep.contract(),
+        ReleaseSRWLockShared => Kernel32::ReleaseSRWLockShared.contract(),
+        ReleaseSRWLockExclusive => Kernel32::ReleaseSRWLockExclusive.contract(),
+        LoadLibraryExW => Kernel32::LoadLibraryExW.contract(),
+        LoadLibraryExA => Kernel32::LoadLibraryExA.contract(),
+        InitializeSRWLock => Kernel32::InitializeSRWLock.contract(),
+        InitializeConditionVariable => Kernel32::InitializeConditionVariable.contract(),
+        InitOnceInitialize => Kernel32::InitOnceInitialize.contract(),
+        CreateRemoteThreadEx => Kernel32::CreateRemoteThreadEx.contract(),
+        AcquireSRWLockShared => Kernel32::AcquireSRWLockShared.contract(),
+        AcquireSRWLockExclusive => Kernel32::AcquireSRWLockExclusive.contract(),
+        _local_unwind => Kernel32::_local_unwind.contract(),
+        __C_specific_handler => Kernel32::__C_specific_handler.contract(),
+        UpdateResourceW => Kernel32::UpdateResourceW.contract(),
+        UpdateResourceA => Kernel32::UpdateResourceA.contract(),
+        SetConsoleInputExeNameW => Kernel32::SetConsoleInputExeNameW.contract(),
+        SetConsoleInputExeNameA => Kernel32::SetConsoleInputExeNameA.contract(),
+        ReadConsoleInputExW => Kernel32::ReadConsoleInputExW.contract(),
+        ReadConsoleInputExA => Kernel32::ReadConsoleInputExA.contract(),
+        OpenPackageInfoByFullName => Kernel32::OpenPackageInfoByFullName.contract(),
+        IsThreadpoolTimerSet => Kernel32::IsThreadpoolTimerSet.contract(),
+        InterlockedPushListSList => Kernel32::InterlockedPushListSList.contract(),
+        InterlockedPopEntrySList => Kernel32::InterlockedPopEntrySList.contract(),
+        InterlockedFlushSList => Kernel32::InterlockedFlushSList.contract(),
+        GetConsoleInputExeNameW => Kernel32::GetConsoleInputExeNameW.contract(),
+        GetConsoleInputExeNameA => Kernel32::GetConsoleInputExeNameA.contract(),
+        FindActCtxSectionStringA => Kernel32::FindActCtxSectionStringA.contract(),
+        EndUpdateResourceW => Kernel32::EndUpdateResourceW.contract(),
+        EndUpdateResourceA => Kernel32::EndUpdateResourceA.contract(),
+        DuplicateHandle => Kernel32::DuplicateHandle.contract(),
+        CreateProcessW => Kernel32::CreateProcessW.contract(),
+        CreateProcessA => Kernel32::CreateProcessA.contract(),
+        CreateIoRing => Kernel32::CreateIoRing.contract(),
+        CreateEnclave => Kernel32::CreateEnclave.contract(),
+        CloseThreadpoolWait => Kernel32::CloseThreadpoolWait.contract(),
+        CloseThreadpoolTimer => Kernel32::CloseThreadpoolTimer.contract(),
+        BeginUpdateResourceW => Kernel32::BeginUpdateResourceW.contract(),
+        BeginUpdateResourceA => Kernel32::BeginUpdateResourceA.contract(),
+        MultiByteToWideChar => Kernel32::MultiByteToWideChar.contract(),
+        CompareStringA => Kernel32::CompareStringA.contract(),
+        CompareStringOrdinal => Kernel32::CompareStringOrdinal.contract(),
+        CompareStringW => Kernel32::CompareStringW.contract(),
+        GetStringTypeA => Kernel32::GetStringTypeA.contract(),
+        GetStringTypeW => Kernel32::GetStringTypeW.contract(),
+        GetStringTypeExA => Kernel32::GetStringTypeExA.contract(),
+        GetStringTypeExW => Kernel32::GetStringTypeExW.contract(),
+        GetLocaleInfoA => Kernel32::GetLocaleInfoA.contract(),
+        GetLocaleInfoEx => Kernel32::GetLocaleInfoEx.contract(),
+        GetLocaleInfoW => Kernel32::GetLocaleInfoW.contract(),
+        LCMapStringA => Kernel32::LCMapStringA.contract(),
+        LCMapStringW => Kernel32::LCMapStringW.contract(),
+        CreateActCtxA => Kernel32::CreateActCtxA.contract(),
+        CreateActCtxW => Kernel32::CreateActCtxW.contract(),
+        ActivateActCtx => signature!(Stdcall, Generic, 2; Pointer(h_act_ctx), Pointer(lp_cookie)),
+        AddDllDirectory => signature!(Stdcall, Generic, 1; WideString(new_directory)),
+        AddVectoredContinueHandler => signature!(Stdcall, Generic, 2; Dword(first), Pointer(handler)),
+        AppPolicyGetClrCompat | AppPolicyGetCreateFileAccess | AppPolicyGetLifecycleManagement
+        | AppPolicyGetMediaFoundationCodecLoading | AppPolicyGetShowDeveloperDiagnostic
+        | AppPolicyGetThreadInitializationType | AppPolicyGetWindowingModel => signature!(Stdcall, Win32Status, 2; Pointer(process_token), Pointer(policy)),
+        Beep => signature!(Stdcall, Generic, 2; Dword(dw_freq), Dword(dw_duration)),
+        BuildIoRingCancelRequest => signature!(Stdcall, Hresult, 4, words = 5),
+        BuildIoRingFlushFile => signature!(Stdcall, Hresult, 5, words = 6),
+        BuildIoRingReadFile => signature!(Stdcall, Hresult, 7, words = 11),
+        BuildIoRingRegisterBuffers => signature!(Stdcall, Hresult, 4; Pointer(io_ring), Dword(count), Pointer(buffers), Pointer(user_data)),
+        BuildIoRingRegisterFileHandles => signature!(Stdcall, Hresult, 4; Pointer(io_ring), Dword(count), Pointer(handles), Pointer(user_data)),
+        BuildIoRingWriteFile => signature!(Stdcall, Hresult, 8, words = 12),
+        CancelThreadpoolIo | StartThreadpoolIo => signature!(Stdcall, Void, 1; Pointer(pio)),
+        CeipIsOptedIn | GetConsoleCP | GetConsoleOutputCP | GetCurrentProcessorNumber
+        | GetUserDefaultLangID | GetUserDefaultUILanguage | GetVersion => signature!(Stdcall, Generic, 0; ),
+        CheckRemoteDebuggerPresent => signature!(Stdcall, Generic, 2; Pointer(h_process), Pointer(pb_debugger_present)),
+        CreateRemoteThread => signature!(Stdcall, Generic, 7; Pointer(h_process), Pointer(lp_thread_attributes), Pointer(dw_stack_size), Pointer(lp_start_address), Pointer(lp_parameter), Dword(dw_creation_flags), Pointer(lp_thread_id)),
+        DecodeRemotePointer => signature!(Stdcall, Hresult, 3; Pointer(process_handle), Pointer(ptr), Pointer(decoded_ptr)),
+        DecodeSystemPointer | EncodeSystemPointer => signature!(Stdcall, Generic, 1; Pointer(ptr)),
+        DisassociateCurrentThreadFromCallback => signature!(Stdcall, Void, 1; Pointer(pci)),
+        DiscardVirtualMemory | ReclaimVirtualMemory => signature!(Stdcall, Generic, 2; Pointer(virtual_address), Pointer(size)),
+        EncodeRemotePointer => signature!(Stdcall, Hresult, 3; Pointer(process_handle), Pointer(ptr), Pointer(encoded_ptr)),
+        EventActivityIdControl => signature!(Stdcall, Generic, 2; Dword(control_code), Pointer(activity_id)),
+        EventProviderEnabled => signature!(Stdcall, Generic, 3, words = 5; Qword(reg_handle), Byte(level), Qword(keyword)),
+        EventWrite => signature!(Stdcall, Generic, 4, words = 5; Qword(reg_handle), Pointer(event_descriptor), Dword(user_data_count), Pointer(user_data)),
+        EventWriteEx => signature!(Stdcall, Generic, 8, words = 10; Qword(reg_handle), Pointer(event_descriptor), Qword(filter), Dword(flags), Pointer(activity_id), Pointer(related_activity_id), Dword(user_data_count), Pointer(user_data)),
+        EventWriteString => signature!(Stdcall, Generic, 4, words = 6; Qword(reg_handle), Byte(level), Qword(keyword), WideString(string)),
+        FindActCtxSectionStringW => signature!(Stdcall, Generic, 5; Dword(dw_flags), Pointer(lp_extension_guid), Dword(ul_section_id), WideString(lp_string_to_find), Pointer(returned_data)),
+        FindPackagesByPackageFamily => signature!(Stdcall, Win32Status, 7; WideString(package_family_name), Dword(package_filters), Pointer(count), Pointer(package_full_names), Pointer(buffer_length), Pointer(buffer), Pointer(package_properties)),
+        FlsAlloc => signature!(Stdcall, Generic, 1; Pointer(lp_callback)),
+        FlsFree | FlsGetValue => signature!(Stdcall, Generic, 1; Dword(dw_fls_index)),
+        FlsSetValue => signature!(Stdcall, Generic, 2; Dword(dw_fls_index), Pointer(lp_fls_data)),
+        FlushProcessWriteBuffers => signature!(Stdcall, Void, 0; ),
+        FormatApplicationUserModelId => signature!(Stdcall, Win32Status, 4; WideString(package_family_name), WideString(package_relative_application_id), Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
+        GetApplicationUserModelId => signature!(Stdcall, Win32Status, 3; Pointer(h_process), Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
+        GetCurrentApplicationUserModelId => signature!(Stdcall, Win32Status, 2; Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
+        GetCurrentPackageFamilyName => signature!(Stdcall, Win32Status, 2; Pointer(package_family_name_length), Pointer(package_family_name)),
+        GetCurrentPackageFullName => signature!(Stdcall, Win32Status, 2; Pointer(package_full_name_length), Pointer(package_full_name)),
+        GetCurrentPackageId => signature!(Stdcall, Win32Status, 2; Pointer(buffer_length), Pointer(buffer)),
+        GetCurrentPackageInfo => signature!(Stdcall, Win32Status, 4; Dword(flags), Pointer(buffer_length), Pointer(buffer), Pointer(count)),
+        GetCurrentPackagePath => signature!(Stdcall, Win32Status, 2; Pointer(path_length), Pointer(path)),
+        GetCurrentProcessorNumberEx => signature!(Stdcall, Void, 1; Pointer(proc_number)),
+        GetCurrentThreadStackLimits => signature!(Stdcall, Void, 2; Pointer(low_limit), Pointer(high_limit)),
+        GetIoRingInfo => signature!(Stdcall, Hresult, 2; Pointer(io_ring), Pointer(info)),
+        GetLogicalProcessorInformationEx => signature!(Stdcall, Generic, 3; Dword(relationship_type), Pointer(buffer), Pointer(returned_length)),
+        GetMachineTypeAttributes => signature!(Stdcall, Hresult, 2; Word(machine), Pointer(machine_type_attributes)),
+        GetNativeSystemInfo | GetSystemInfo => signature!(Stdcall, Void, 1; Pointer(lp_system_info)),
+        GetNumaNodeProcessorMask2 => signature!(Stdcall, Generic, 4; Word(node_number), Pointer(processor_masks), Word(processor_mask_count), Pointer(required_mask_count)),
+        GetPackageApplicationIds => signature!(Stdcall, Win32Status, 4; Pointer(package_info_reference), Pointer(buffer_length), Pointer(buffer), Pointer(count)),
+        GetPackageFamilyName => signature!(Stdcall, Win32Status, 3; Pointer(h_process), Pointer(package_family_name_length), Pointer(package_family_name)),
+        GetPackageFullName => signature!(Stdcall, Win32Status, 3; Pointer(h_process), Pointer(package_full_name_length), Pointer(package_full_name)),
+        GetPackageId => signature!(Stdcall, Win32Status, 3; Pointer(h_process), Pointer(buffer_length), Pointer(buffer)),
+        GetPackageInfo => signature!(Stdcall, Win32Status, 5; Pointer(package_info_reference), Dword(flags), Pointer(buffer_length), Pointer(buffer), Pointer(count)),
+        GetPackagePath => signature!(Stdcall, Win32Status, 4; Pointer(package_id), Dword(reserved), Pointer(path_length), Pointer(path)),
+        GetPackagePathByFullName | GetStagedPackagePathByFullName => signature!(Stdcall, Win32Status, 3; WideString(package_full_name), Pointer(path_length), Pointer(path)),
+        GetPackagesByPackageFamily => signature!(Stdcall, Win32Status, 5; WideString(package_family_name), Pointer(count), Pointer(package_full_names), Pointer(buffer_length), Pointer(buffer)),
+        GetProcessDefaultCpuSetMasks => signature!(Stdcall, Generic, 4; Pointer(process), Pointer(cpu_set_masks), Word(cpu_set_mask_count), Pointer(required_mask_count)),
+        GetProcessDefaultCpuSets => signature!(Stdcall, Generic, 4; Pointer(process), Pointer(cpu_set_ids), Dword(cpu_set_id_count), Pointer(required_id_count)),
+        GetProcessMitigationPolicy => signature!(Stdcall, Generic, 4; Pointer(h_process), Dword(mitigation_policy), Pointer(lp_buffer), Pointer(dw_length)),
+        GetProcessorSystemCycleTime => signature!(Stdcall, Generic, 3; Word(group), Pointer(buffer), Pointer(returned_length)),
+        GetSystemCpuSetInformation => signature!(Stdcall, Generic, 5; Pointer(information), Dword(buffer_length), Pointer(returned_length), Pointer(process), Dword(flags)),
+        GetSystemFirmwareTable => signature!(Stdcall, Generic, 4; Dword(firmware_table_provider_signature), Dword(firmware_table_id), Pointer(p_firmware_table_buffer), Dword(buffer_size)),
+        GetThreadDescription => signature!(Stdcall, Hresult, 2; Pointer(h_thread), Pointer(ppsz_thread_description)),
+        GetThreadSelectedCpuSetMasks => signature!(Stdcall, Generic, 4; Pointer(thread), Pointer(cpu_set_masks), Word(cpu_set_mask_count), Pointer(required_mask_count)),
+        GetThreadSelectedCpuSets => signature!(Stdcall, Generic, 4; Pointer(thread), Pointer(cpu_set_ids), Dword(cpu_set_id_count), Pointer(required_id_count)),
+        GetTimeZoneInformationForYear => signature!(Stdcall, Generic, 3; Word(w_year), Pointer(pdtzi), Pointer(ptzi)),
+        GetTraceEnableFlags | GetTraceEnableLevel => signature!(Stdcall, Generic, 1, words = 2; Qword(trace_handle)),
+        GetTraceLoggerHandle => signature!(Stdcall, Generic, 1; Pointer(buffer)),
+        HeapSetInformation => signature!(Stdcall, Generic, 4; Pointer(heap_handle), Dword(heap_information_class), Pointer(heap_information), Pointer(heap_information_length)),
+        InitOnceBeginInitialize => signature!(Stdcall, Generic, 4; Pointer(lp_init_once), Dword(dw_flags), Pointer(f_pending), Pointer(lp_context)),
+        InitOnceComplete => signature!(Stdcall, Generic, 3; Pointer(lp_init_once), Dword(dw_flags), Pointer(lp_context)),
+        InitOnceExecuteOnce => signature!(Stdcall, Generic, 4; Pointer(init_once), Pointer(init_fn), Pointer(parameter), Pointer(context)),
+        InitializeCriticalSectionAndSpinCount | SetCriticalSectionSpinCount => signature!(Stdcall, Generic, 2; Pointer(lp_critical_section), Dword(dw_spin_count)),
+        InitializeEnclave => signature!(Stdcall, Generic, 5; Pointer(h_process), Pointer(lp_address), Pointer(lp_enclave_information), Dword(dw_info_length), Pointer(lp_enclave_error)),
+        InitializeProcThreadAttributeList => signature!(Stdcall, Generic, 4; Pointer(lp_attribute_list), Dword(dw_attribute_count), Dword(dw_flags), Pointer(lp_size)),
+        InitializeSListHead => signature!(Stdcall, Void, 1; Pointer(list_head)),
+        InstallELAMCertificateInfo => signature!(Stdcall, Generic, 1; Pointer(elam_file)),
+        InterlockedPushEntrySList => signature!(Stdcall, Generic, 2; Pointer(list_head), Pointer(list_entry)),
+        InterlockedPushListSListEx => signature!(Stdcall, Generic, 4; Pointer(list_head), Pointer(list), Pointer(list_end), Dword(count)),
+        IsIoRingOpSupported => signature!(Stdcall, Generic, 2; Pointer(io_ring), Dword(op)),
+        IsProcessCritical => signature!(Stdcall, Generic, 2; Pointer(h_process), Pointer(critical)),
+        IsWow64GuestMachineSupported => signature!(Stdcall, Hresult, 2; Word(wow_guest_machine), Pointer(machine_is_supported)),
+        IsWow64Process2 => signature!(Stdcall, Generic, 3; Pointer(h_process), Pointer(p_process_machine), Pointer(p_native_machine)),
+        LeaveCriticalSectionWhenCallbackReturns => signature!(Stdcall, Void, 2; Pointer(pci), Pointer(pcs)),
+        LoadEnclaveData => signature!(Stdcall, Generic, 9; Pointer(h_process), Pointer(lp_address), Pointer(lp_buffer), Pointer(n_size), Dword(fl_protect), Pointer(lp_page_information), Dword(dw_info_length), Pointer(lp_number_of_bytes_written), Pointer(lp_enclave_error)),
+        LoadStringA => signature!(Stdcall, Generic, 4; Pointer(h_instance), Dword(u_id), Pointer(lp_buffer), Dword(cch_buffer_max)),
+        LocalFileTimeToLocalSystemTime => signature!(Stdcall, Generic, 3; Pointer(time_zone_information), Pointer(local_file_time), Pointer(local_system_time)),
+        LocalSystemTimeToLocalFileTime => signature!(Stdcall, Generic, 3; Pointer(time_zone_information), Pointer(local_system_time), Pointer(local_file_time)),
+        OfferVirtualMemory => signature!(Stdcall, Generic, 3; Pointer(virtual_address), Pointer(size), Dword(priority)),
+        OutputDebugStringA => signature!(Stdcall, Void, 1; AnsiString(lp_output_string)),
+        OutputDebugStringW => signature!(Stdcall, Void, 1; WideString(lp_output_string)),
+        PackageFamilyNameFromFullName => signature!(Stdcall, Win32Status, 3; WideString(package_full_name), Pointer(package_family_name_length), Pointer(package_family_name)),
+        PackageFamilyNameFromId => signature!(Stdcall, Win32Status, 3; Pointer(package_id), Pointer(package_family_name_length), Pointer(package_family_name)),
+        PackageFullNameFromId => signature!(Stdcall, Win32Status, 3; Pointer(package_id), Pointer(package_full_name_length), Pointer(package_full_name)),
+        PackageIdFromFullName => signature!(Stdcall, Win32Status, 4; WideString(package_full_name), Dword(flags), Pointer(buffer_length), Pointer(buffer)),
+        PackageNameAndPublisherIdFromFamilyName => signature!(Stdcall, Win32Status, 5; WideString(package_family_name), Pointer(package_name_length), Pointer(package_name), Pointer(package_publisher_id_length), Pointer(package_publisher_id)),
+        ParseApplicationUserModelId => signature!(Stdcall, Win32Status, 5; WideString(application_user_model_id), Pointer(package_family_name_length), Pointer(package_family_name), Pointer(package_relative_application_id_length), Pointer(package_relative_application_id)),
+        PopIoRingCompletion => signature!(Stdcall, Hresult, 2; Pointer(io_ring), Pointer(cqe)),
+        PrefetchVirtualMemory => signature!(Stdcall, Generic, 4; Pointer(h_process), Pointer(number_of_entries), Pointer(virtual_addresses), Dword(flags)),
+        QueryDepthSList => signature!(Stdcall, Generic, 1; Pointer(list_head)),
+        QueryIoRingCapabilities => signature!(Stdcall, Hresult, 1; Pointer(capabilities)),
+        QueryProtectedPolicy => signature!(Stdcall, Generic, 2; Pointer(policy_guid), Pointer(policy_value)),
+        QueueUserAPC2 => signature!(Stdcall, Generic, 4; Pointer(apc_routine), Pointer(thread), Pointer(data), Dword(flags)),
+        RaiseException => signature!(Stdcall, Void, 4; Dword(dw_exception_code), Dword(dw_exception_flags), Dword(n_number_of_arguments), Pointer(lp_arguments)),
+        RaiseFailFastException => signature!(Stdcall, Void, 3; Pointer(p_exception_record), Pointer(p_context_record), Dword(dw_flags)),
+        RegisterTraceGuidsW => signature!(Stdcall, Generic, 8; Pointer(request_address), Pointer(request_context), Pointer(control_guid), Dword(guid_count), Pointer(trace_guid_reg), WideString(mof_image_path), WideString(mof_resource_name), Pointer(registration_handle)),
+        RemoveDllDirectory => signature!(Stdcall, Generic, 1; Pointer(cookie)),
+        RemoveVectoredContinueHandler => signature!(Stdcall, Generic, 1; Pointer(handle)),
+        SetDefaultDllDirectories => signature!(Stdcall, Generic, 1; Dword(directory_flags)),
+        SetEventWhenCallbackReturns => signature!(Stdcall, Void, 2; Pointer(pci), Pointer(evt)),
+        SetHandleCount => signature!(Stdcall, Generic, 1; Dword(u_number)),
+        SetIoRingCompletionEvent => signature!(Stdcall, Hresult, 2; Pointer(io_ring), Pointer(h_event)),
+        SetLocaleInfoW => signature!(Stdcall, Generic, 3; Dword(locale), Dword(lc_type), WideString(lp_lc_data)),
+        SetProcessDefaultCpuSetMasks => signature!(Stdcall, Generic, 3; Pointer(process), Pointer(cpu_set_masks), Word(cpu_set_mask_count)),
+        SetProcessDefaultCpuSets => signature!(Stdcall, Generic, 3; Pointer(process), Pointer(cpu_set_ids), Dword(cpu_set_id_count)),
+        SetProcessDynamicEHContinuationTargets => signature!(Stdcall, Generic, 3; Pointer(process), Word(number_of_targets), Pointer(targets)),
+        SetProcessDynamicEnforcedCetCompatibleRanges => signature!(Stdcall, Generic, 3; Pointer(process), Word(number_of_ranges), Pointer(ranges)),
+        SetProcessMitigationPolicy => signature!(Stdcall, Generic, 3; Dword(mitigation_policy), Pointer(lp_buffer), Pointer(dw_length)),
+        SetProcessWorkingSetSize => signature!(Stdcall, Generic, 3; Pointer(h_process), Pointer(dw_minimum_working_set_size), Pointer(dw_maximum_working_set_size)),
+        SetProtectedPolicy => signature!(Stdcall, Generic, 3; Pointer(policy_guid), Pointer(policy_value), Pointer(old_policy_value)),
+        SetThreadDescription => signature!(Stdcall, Hresult, 2; Pointer(h_thread), WideString(lp_thread_description)),
+        SetThreadLocale => signature!(Stdcall, Generic, 1; Dword(locale)),
+        SetThreadSelectedCpuSetMasks => signature!(Stdcall, Generic, 3; Pointer(thread), Pointer(cpu_set_masks), Word(cpu_set_mask_count)),
+        SetThreadSelectedCpuSets => signature!(Stdcall, Generic, 3; Pointer(thread), Pointer(cpu_set_ids), Dword(cpu_set_id_count)),
+        SetThreadStackGuarantee => signature!(Stdcall, Generic, 1; Pointer(stack_size_in_bytes)),
+        SetThreadToken => signature!(Stdcall, Generic, 2; Pointer(thread), Pointer(token)),
+        SetThreadpoolThreadMaximum => signature!(Stdcall, Void, 2; Pointer(ptpp), Dword(cthrd_most)),
+        SetThreadpoolTimer => signature!(Stdcall, Void, 4; Pointer(pti), Pointer(pft_due_time), Dword(ms_period), Dword(ms_window_length)),
+        SetThreadpoolTimerEx => signature!(Stdcall, Generic, 4; Pointer(pti), Pointer(pft_due_time), Dword(ms_period), Dword(ms_window_length)),
+        SetThreadpoolWait => signature!(Stdcall, Void, 3; Pointer(pwa), Pointer(h), Pointer(pft_timeout)),
+        SetThreadpoolWaitEx => signature!(Stdcall, Generic, 4; Pointer(pwa), Pointer(h), Pointer(pft_timeout), Pointer(reserved)),
+        SleepConditionVariableCS => signature!(Stdcall, Generic, 3; Pointer(condition_variable), Pointer(critical_section), Dword(dw_milliseconds)),
+        SleepConditionVariableSRW => signature!(Stdcall, Generic, 4; Pointer(condition_variable), Pointer(srw_lock), Dword(dw_milliseconds), Dword(flags)),
+        SleepEx => signature!(Stdcall, Generic, 2; Dword(dw_milliseconds), Dword(b_alertable)),
+        SubmitIoRing => signature!(Stdcall, Hresult, 4; Pointer(io_ring), Dword(wait_operations), Dword(milliseconds), Pointer(submitted_entries)),
+        SubmitThreadpoolWork => signature!(Stdcall, Void, 1; Pointer(pwk)),
+        SystemTimeToTzSpecificLocalTime | SystemTimeToTzSpecificLocalTimeEx => signature!(Stdcall, Generic, 3; Pointer(lp_time_zone_information), Pointer(lp_universal_time), Pointer(lp_local_time)),
+        TerminateProcess => signature!(Stdcall, Generic, 2; Pointer(h_process), Dword(u_exit_code)),
+        TraceEvent => signature!(Stdcall, Win32Status, 2, words = 3; Qword(trace_handle), Pointer(event_trace)),
+        TraceMessage => signature!(Cdecl, Win32Status, 4, words = 5; Qword(logger_handle), Dword(message_flags), Pointer(message_guid), Word(message_number)),
+        TraceMessageVa => signature!(Stdcall, Win32Status, 5, words = 6; Qword(logger_handle), Dword(message_flags), Pointer(message_guid), Word(message_number), Pointer(message_arg_list)),
+        TzSpecificLocalTimeToSystemTimeEx => signature!(Stdcall, Generic, 3; Pointer(lp_time_zone_information), Pointer(lp_local_time), Pointer(lp_universal_time)),
+        UnhandledExceptionFilter => signature!(Stdcall, Generic, 1; Pointer(exception_info)),
+        UnregisterTraceGuids => signature!(Stdcall, Generic, 1, words = 2; Qword(registration_handle)),
+        UpdateProcThreadAttribute => signature!(Stdcall, Generic, 7; Pointer(lp_attribute_list), Dword(dw_flags), Pointer(attribute), Pointer(lp_value), Pointer(cb_size), Pointer(lp_previous_value), Pointer(lp_return_size)),
+        VirtualLock => signature!(Stdcall, Generic, 2; Pointer(lp_address), Pointer(dw_size)),
+        WaitForDebugEventEx => signature!(Stdcall, Generic, 2; Pointer(lp_debug_event), Dword(dw_milliseconds)),
+        WaitForThreadpoolIoCallbacks => signature!(Stdcall, Void, 2; Pointer(pio), Dword(f_cancel_pending_callbacks)),
+        WaitForThreadpoolTimerCallbacks => signature!(Stdcall, Void, 2; Pointer(pti), Dword(f_cancel_pending_callbacks)),
+        WaitForThreadpoolWaitCallbacks => signature!(Stdcall, Void, 2; Pointer(pwa), Dword(f_cancel_pending_callbacks)),
+        WaitForThreadpoolWorkCallbacks => signature!(Stdcall, Void, 2; Pointer(pwk), Dword(f_cancel_pending_callbacks)),
+        WriteConsoleA | WriteConsoleW => signature!(Stdcall, Generic, 5; Pointer(h_console_output), Pointer(lp_buffer), Dword(n_number_of_chars_to_write), Pointer(lp_number_of_chars_written), Pointer(lp_reserved)),
+    } frames {
+        PathCchIsRoot => Layout::stdcall(1),
+        AreAllAccessesGranted | AreAnyAccessesGranted | MapGenericMask | PathCchAdd
+        | PathCchAddBackslash | PathCchRemoveBackslash | PathCchRemoveExtension
+        | PathCchRemoveFileSpec | PathCchSkipRoot | PathCchStripPrefix | PathCchStripToRoot
+        | PathIsUNCEx => Layout::stdcall(2),
+        GetAce | GetProcAddressForCaller | InitializeAcl | PathCchAddExtension | PathCchAppend
+        | PathCchCanonicalize | PathCchFindExtension | PathCchRenameExtension => Layout::stdcall(3),
+        GetAclInformation | PathCchAddBackslashEx | PathCchAppendEx | PathCchCanonicalizeEx
+        | PathCchCombine | PathCchRemoveBackslashEx => Layout::stdcall(4),
+        GetTokenInformation | PathCchCombineEx => Layout::stdcall(5),
+        _exit | exit => Layout::CRT,
     }
 }

@@ -1,12 +1,11 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
 
-pub fn GetProcAddress(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let module = api_try!(emu, call.arg(emu, 0));
-    let symbol = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn GetProcAddress(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let module = call.arg(emu, 0)?;
+    let symbol = call.arg(emu, 1)?;
     let ordinal = symbol <= u16::MAX as u64;
     let name = if ordinal {
         format!("#{symbol}")
@@ -27,13 +26,7 @@ pub fn GetProcAddress(emu: &mut Emu) {
         };
         emu.set_last_error(error);
     }
-    log_red!(
-        emu,
-        "kernel32!GetProcAddress module=0x{:x} name={} => 0x{:x}",
-        module,
-        name,
-        result
-    );
-    call.cleanup_args(emu, 2);
-    call.set_return(emu, result);
+    log_api!(emu, "module=0x{:x} name={} => 0x{:x}", module, name, result);
+
+    Ok(ApiExit::Return(result))
 }

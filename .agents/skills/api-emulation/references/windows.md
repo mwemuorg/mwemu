@@ -8,18 +8,21 @@ Apply these checks alongside the shared [API emulation guidance](../SKILL.md).
 - Check ordinary and irregular encoded pairs, such as `getnameinfo` / `GetNameInfoW`, and applicable Nt/Zw aliases. A user-mode Nt/Zw mapping does not establish equivalent kernel-mode behavior. Preserve handler precedence and distinguish mapped DLL execution from Rust interception.
 - Compare static import diagnostics with dynamic lookup for the same name. On Windows a missing driver import can reach fallback even when dynamic lookup returns `NULL`.
 - When checking local DLL exports, presence can establish a name. Absence on one host does not prove absence on every supported target. Confirm aliases and signatures before adding a variant.
+- Add ordinary Windows exports to the shared DLL dispatcher. Check earlier routes and forwarders before adding a handler. Keep width-dependent data layouts in the shared model unless the execution mechanism itself differs.
+- Use `call_winapi` for typed exports. Use `with_winapi_args` when the test needs to inspect caller cleanup, a stop or a control transfer.
+- Use `call_winapi_import` for named imports and `call_winapi_export` for mapped exports. Check the return value, output buffers and `LastError` separately when a native export shares state with a Win32 API.
 
 ## Windows calling conventions
 
 | Boundary | Check |
 | --- | --- |
 | x86 arguments | Count DWORD slots. A by-value `POINT`, wide integer, or `double` can consume two. A pointer to that value consumes one. Account for implicit objects and register arguments in `thiscall` or `fastcall`. |
-| x86 return and cleanup | Verify callee-owned `stdcall` or caller-owned `cdecl` slots on each exit. Cross-check by-value arguments against a decorated import when available. Variadic functions normally leave cleanup to the caller. Check register pairs, x87 and intrinsic returns separately. |
+| x86 return and cleanup | Check the catalog against decorated names and SDK signatures. Record slots in DWORDs and exclude the implicit `this`. Check ESP through the real export on every normal exit, including failure. The caller releases `cdecl` arguments. |
 | Windows x64 hooks | Integer/pointer positions use `RCX`, `RDX`, `R8`, `R9`, then stack slots after shadow space. Floating-point positions and varargs need their own checks. Account for the engine's interception point. |
 | Windows syscall entry | Use the guest build's service mapping when available. Check the raw service number and entry PC on a miss. Use the ABI for the actual trap and leave the guest stub to return and clean its arguments. |
 | Other guests and drivers | Use the supported guest's own ABI and privilege boundary. Sharing pointer width does not make Windows ARM64, x64, and driver calls interchangeable. |
 
-Check public bindings and callbacks when changing an ABI helper. Do not migrate a CPU-context operation as if it were ordinary argument decoding.
+Declare each export in `windows_exports!` and include its group in the library catalog. Use the same identifier in the DLL signature enum. Reuse an existing prototype or frame for a shared ABI. Put policy-only names in `unsupported`. Check the layout of each alias even if several exports share one function. Use the typed export for known Rust calls and a real gateway for guest calls. Verify cache invalidation when changing module registration. Use the existing `NtApi` prototype for a native service and preserve the incoming ABI. For a partial handler, test `ApiExit::Unsupported` in strict mode and in simulation with Banzai disabled. Verify that simulation uses the registered x86 frame exactly once and preserves the guest alias.
 
 ## Return values, error state, and ownership
 

@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 
@@ -78,38 +78,46 @@ fn bounded(emu: &Emu, address: u64, count: u32, codec: Encoding) -> Option<Vec<u
     Some(text)
 }
 
-pub(crate) fn compare_bounded(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let [left, right, count] = api_try!(emu, call.args(emu));
+pub(crate) fn compare_bounded(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    codec: Encoding,
+    ignore: bool,
+) -> ApiResult {
+    let [left, right, count] = call.args(emu)?;
     let count = count as i32;
-    let codec = Encoding::from_wide(api.ends_with('W'));
     let order = u32::try_from(count).ok().and_then(|limit| {
         let first = bounded(emu, left, limit, codec)?;
         let second = bounded(emu, right, limit, codec)?;
-        compare_units(
-            &first,
-            &second,
-            false,
-            api.ends_with("IA") || api.ends_with("IW"),
-        )
+        compare_units(&first, &second, false, ignore)
     });
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{api} left={left:#x} right={right:#x} count={count} order={order:?}"
+        "left={left:#x} right={right:#x} count={count} order={order:?}"
     );
     let Some(order) = order else {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     };
-    call.set_return(emu, order as i32 as u32 as u64);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(order as i32 as u32 as u64))
 }
 
-pub(crate) fn reverse_search(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [base, end, match_value] = api_try!(emu, call.args(emu));
-    let codec = Encoding::from_wide(api.ends_with('W'));
-    let ignore = api.ends_with("IA") || api.ends_with("IW");
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Search {
+    Character,
+    Substring,
+    AnyOf,
+    Span,
+    ComplementSpan,
+}
+
+pub(crate) fn reverse_search(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    codec: Encoding,
+    ignore: bool,
+    kind: Search,
+) -> ApiResult {
+    let [base, end, match_value] = call.args(emu)?;
     let index = codec.read(emu, base).ok().and_then(|text| {
         let bound = if end == 0 {
             text.len()
@@ -118,7 +126,7 @@ pub(crate) fn reverse_search(emu: &mut Emu, api: &str) {
                 .ok()?
                 .min(text.len())
         };
-        if api.starts_with("StrRChr") {
+        if kind == Search::Character {
             let unit = if codec.width() == 1 {
                 codec.decode_byte(match_value as u8)
             } else {
@@ -141,22 +149,23 @@ pub(crate) fn reverse_search(emu: &mut Emu, api: &str) {
     let result = index
         .and_then(|offset| base.checked_add(offset as u64 * codec.width() as u64))
         .unwrap_or(0);
-    log_red!(
+    log_api!(
         emu,
-        "{api} start={base:#x} end={end:#x} match_value={match_value:#x} result={result:#x}"
+        "start={base:#x} end={end:#x} match_value={match_value:#x} result={result:#x}"
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn search(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [base, argument] = api_try!(emu, call.args(emu));
-    let codec = Encoding::from_wide(api.ends_with('W'));
-    let ignore = api.ends_with("IA") || api.ends_with("IW");
-    let is_char = api.starts_with("StrChr");
+pub(crate) fn search(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    codec: Encoding,
+    ignore: bool,
+    kind: Search,
+) -> ApiResult {
+    let [base, argument] = call.args(emu)?;
     let index = codec.read(emu, base).ok().and_then(|text| {
-        if is_char {
+        if kind == Search::Character {
             let unit = if codec.width() == 1 {
                 codec.decode_byte(argument as u8)
             } else {
@@ -167,8 +176,8 @@ pub(crate) fn search(emu: &mut Emu, api: &str) {
                 .position(|&c| folded(c, ignore) == folded(unit, ignore));
         }
         let needle = codec.read(emu, argument).ok()?;
-        match api.trim_end_matches(['A', 'W']).trim_end_matches('I') {
-            "StrStr" => {
+        match kind {
+            Search::Substring => {
                 if needle.is_empty() {
                     None
                 } else {
@@ -179,9 +188,9 @@ pub(crate) fn search(emu: &mut Emu, api: &str) {
                     })
                 }
             }
-            "StrPBrk" => text.iter().position(|c| needle.contains(c)),
-            "StrSpn" => Some(text.iter().take_while(|c| needle.contains(c)).count()),
-            "StrCSpn" => Some(
+            Search::AnyOf => text.iter().position(|c| needle.contains(c)),
+            Search::Span => Some(text.iter().take_while(|c| needle.contains(c)).count()),
+            Search::ComplementSpan => Some(
                 text.iter()
                     .take_while(|&&c| {
                         !needle
@@ -190,25 +199,23 @@ pub(crate) fn search(emu: &mut Emu, api: &str) {
                     })
                     .count(),
             ),
-            _ => None,
+            Search::Character => None,
         }
     });
-    let result = if api.starts_with("StrSpn") || api.starts_with("StrCSpn") {
+    let result = if matches!(kind, Search::Span | Search::ComplementSpan) {
         index.unwrap_or(0) as u64
     } else {
         index
             .and_then(|i| base.checked_add((i * codec.width()) as u64))
             .unwrap_or(0)
     };
-    log_red!(emu, "{api} => {result:#x}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "=> {result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn trim(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [base, chars] = api_try!(emu, call.args(emu));
-    let codec = Encoding::from_wide(api.ends_with('W'));
+pub(crate) fn trim(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [base, chars] = call.args(emu)?;
+    let codec = Encoding::from_wide(wide);
     let changed = codec
         .read(emu, base)
         .ok()
@@ -229,9 +236,8 @@ pub(crate) fn trim(emu: &mut Emu, api: &str) {
             emu.maps.validate_write_range(base, bytes.len() as u64)
                 && emu.maps.write_bytes(base, &bytes)
         });
-    log_red!(emu, "{api} changed={changed}");
-    call.set_return(emu, u64::from(changed));
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "changed={changed}");
+    Ok(ApiExit::Return(u64::from(changed)))
 }
 
 fn convert(unit: u16, upper: bool) -> u16 {
@@ -250,15 +256,18 @@ fn convert(unit: u16, upper: bool) -> u16 {
         .unwrap_or(unit)
 }
 
-pub(crate) fn char_case(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
-    let wide = api.ends_with('W');
+fn map_character_case(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    upper: bool,
+    counted: bool,
+) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
     let codec = Encoding::from_wide(wide);
-    let upper = api.starts_with("CharUpper");
-    let counted = api.contains("Buff");
+
     let capacity = if counted {
-        Some(api_try!(emu, call.arg_u32(emu, 1)))
+        Some(call.arg_u32(emu, 1)?)
     } else {
         None
     };
@@ -313,9 +322,8 @@ pub(crate) fn char_case(emu: &mut Emu, api: &str) {
         }
         Some(if counted { units.len() as u64 } else { ptr })
     })();
-    log_red!(emu, "{api} buffer={ptr:#x}");
-    call.set_return(emu, result.unwrap_or(0));
-    call.cleanup_args(emu, 1 + usize::from(counted));
+    log_api!(emu, "buffer={ptr:#x}");
+    Ok(ApiExit::Return(result.unwrap_or(0)))
 }
 
 fn wide_slice(emu: &Emu, ptr: u64, length: i32) -> Result<Vec<u16>, u64> {
@@ -340,14 +348,13 @@ fn wide_slice(emu: &Emu, ptr: u64, length: i32) -> Result<Vec<u16>, u64> {
         .collect())
 }
 
-pub(crate) fn find_ordinal(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let flags = api_try!(emu, call.arg_u32(emu, 0));
-    let ptr = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg_i32(emu, 2));
-    let needle = api_try!(emu, call.arg(emu, 3));
-    let len = api_try!(emu, call.arg_i32(emu, 4));
-    let ignore = api_try!(emu, call.arg_u32(emu, 5)) != 0;
+pub(crate) fn find_ordinal(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
+    let ptr = call.arg(emu, 1)?;
+    let count = call.arg_i32(emu, 2)?;
+    let needle = call.arg(emu, 3)?;
+    let len = call.arg_i32(emu, 4)?;
+    let ignore = call.arg_u32(emu, 5)? != 0;
     let result = (|| {
         if !matches!(
             flags,
@@ -395,23 +402,20 @@ pub(crate) fn find_ordinal(emu: &mut Emu) {
             u32::MAX
         }
     };
-    log_red!(emu, "FindStringOrdinal => {value:#x}");
-    call.set_return(emu, u64::from(value));
-    call.cleanup_args(emu, 6);
+    log_api!(emu, "=> {value:#x}");
+    Ok(ApiExit::Return(u64::from(value)))
 }
 
-pub(crate) fn map_locale_case(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let [locale, flags, src, count, dest, capacity] = api_try!(emu, call.args(emu));
+fn map_locale_string(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> ApiResult {
+    let [locale, flags, src, count, dest, capacity] = call.args(emu)?;
     let flags = flags as u32;
     let count = count as i32;
     let capacity = capacity as i32;
-    let ex = api == "LCMapStringEx";
-    let wide = ex || api.ends_with('W');
+
     let supported = if ex {
-        let version = api_try!(emu, call.arg(emu, 6));
-        let reserved = api_try!(emu, call.arg(emu, 7));
-        let sort = api_try!(emu, call.arg(emu, 8));
+        let version = call.arg(emu, 6)?;
+        let reserved = call.arg(emu, 7)?;
+        let sort = call.arg(emu, 8)?;
         version == 0
             && reserved == 0
             && sort == 0
@@ -430,8 +434,7 @@ pub(crate) fn map_locale_case(emu: &mut Emu, library: &str, api: &str) {
         .contains(&locale)
     };
     if !supported || !matches!(flags, LCMAP_UPPERCASE | LCMAP_LOWERCASE) {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         if count == 0 || capacity < 0 {
@@ -471,20 +474,18 @@ pub(crate) fn map_locale_case(emu: &mut Emu, library: &str, api: &str) {
     let value = match result {
         Ok(Some(n)) => n,
         Ok(None) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => {
             emu.set_last_error(error);
             0
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{api} flags={flags:#x} source={src:#x} length={count} output={dest:#x} capacity={capacity}"
+        "flags={flags:#x} source={src:#x} length={count} output={dest:#x} capacity={capacity}"
     );
-    call.set_return(emu, value);
-    call.cleanup_args(emu, if ex { 9 } else { 6 });
+    Ok(ApiExit::Return(value))
 }
 
 pub(crate) fn source_units(emu: &Emu, ptr: u64, count: i32, wide: bool) -> Result<Vec<u16>, u64> {
@@ -505,4 +506,53 @@ pub(crate) fn source_units(emu: &Emu, ptr: u64, count: i32, wide: bool) -> Resul
         .iter()
         .map(|&b| Encoding::Ansi.decode_byte(b))
         .collect())
+}
+
+windows_exports! {
+    Kernel32, SYSTEM, {
+        LCMapStringEx => map_locale_string(true, true),
+        LCMapStringA => map_locale_string(false, false),
+        LCMapStringW => map_locale_string(true, false),
+    }
+}
+
+windows_exports! {
+    Kernel32, BASE_ONLY, {
+        StrRChrA => reverse_search(Encoding::Ansi, false, Search::Character),
+        StrRChrW => reverse_search(Encoding::Wide, false, Search::Character),
+        StrRChrIA => reverse_search(Encoding::Ansi, true, Search::Character),
+        StrRChrIW => reverse_search(Encoding::Wide, true, Search::Character),
+        StrRStrIA => reverse_search(Encoding::Ansi, true, Search::Substring),
+        StrRStrIW => reverse_search(Encoding::Wide, true, Search::Substring),
+        StrCmpNA => compare_bounded(Encoding::Ansi, false),
+        StrCmpNW => compare_bounded(Encoding::Wide, false),
+        StrCmpNIA => compare_bounded(Encoding::Ansi, true),
+        StrCmpNIW => compare_bounded(Encoding::Wide, true),
+        StrChrA => search(Encoding::Ansi, false, Search::Character),
+        StrChrW => search(Encoding::Wide, false, Search::Character),
+        StrChrIA => search(Encoding::Ansi, true, Search::Character),
+        StrChrIW => search(Encoding::Wide, true, Search::Character),
+        StrStrA => search(Encoding::Ansi, false, Search::Substring),
+        StrStrW => search(Encoding::Wide, false, Search::Substring),
+        StrStrIA => search(Encoding::Ansi, true, Search::Substring),
+        StrStrIW => search(Encoding::Wide, true, Search::Substring),
+        StrPBrkA => search(Encoding::Ansi, false, Search::AnyOf),
+        StrPBrkW => search(Encoding::Wide, false, Search::AnyOf),
+        StrSpnA => search(Encoding::Ansi, false, Search::Span),
+        StrSpnW => search(Encoding::Wide, false, Search::Span),
+        StrCSpnA => search(Encoding::Ansi, false, Search::ComplementSpan),
+        StrCSpnW => search(Encoding::Wide, false, Search::ComplementSpan),
+        StrCSpnIA => search(Encoding::Ansi, true, Search::ComplementSpan),
+        StrCSpnIW => search(Encoding::Wide, true, Search::ComplementSpan),
+        StrTrimA => trim(false),
+        StrTrimW => trim(true),
+        CharLowerA => map_character_case(false, false, false),
+        CharLowerW => map_character_case(true, false, false),
+        CharLowerBuffA => map_character_case(false, false, true),
+        CharLowerBuffW => map_character_case(true, false, true),
+        CharUpperA => map_character_case(false, true, false),
+        CharUpperW => map_character_case(true, true, false),
+        CharUpperBuffA => map_character_case(false, true, true),
+        CharUpperBuffW => map_character_case(true, true, true),
+    }
 }

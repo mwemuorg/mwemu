@@ -1,9 +1,8 @@
 //! Guest registry operations shared by Windows library gateways.
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
-use crate::api::dispatch_api;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::registry_store::{self as store, Value};
 use crate::windows::constants::errors::*;
@@ -12,37 +11,32 @@ mod close_key;
 mod create_key;
 mod delete_key;
 mod delete_value;
-mod enum_key;
+pub(crate) mod enum_key;
 mod enum_value;
 mod flush_key;
 mod get_value;
 pub(crate) mod native;
 mod open_key;
 mod query_info_key;
-mod query_value;
-mod remote;
-mod set_value;
+pub(crate) mod query_value;
+pub(crate) mod remote;
+pub(crate) mod set_value;
 
-use close_key::close_key;
-use create_key::create_key;
-use delete_key::delete_key;
-use delete_value::delete_value;
-pub use delete_value::{RegDeleteKeyValueA, RegDeleteKeyValueW};
-use enum_key::enum_key;
-use enum_value::enum_value;
-use flush_key::flush_key;
-use get_value::get_value;
-pub use open_key::RegOpenCurrentUser;
-pub(crate) use open_key::open_current_user;
-use open_key::open_key;
-use query_info_key::query_info_key;
-use query_value::query_value;
+pub(crate) use close_key::close_key;
+pub(crate) use create_key::create_registry_key as create_key;
+pub(crate) use delete_key::delete_registry_key as delete_key;
+pub(crate) use delete_value::delete_registry_value as delete_value;
+pub(crate) use enum_key::enum_key;
+pub(crate) use enum_value::enum_value;
+pub(crate) use flush_key::flush_key;
+pub(crate) use get_value::get_value;
+pub(crate) use open_key::{open_current_user, open_registry_key as open_key};
+pub(crate) use query_info_key::query_info_key;
+pub(crate) use query_value::query_value;
 pub use remote::{
     BaseRegCloseKey, BaseRegDeleteKeyEx, BaseRegDeleteValue, BaseRegFlushKey, BaseRegOpenKey,
-    RegConnectRegistryA, RegConnectRegistryW,
 };
-use set_value::set_value;
-pub use set_value::{RegSetKeyValueA, RegSetKeyValueW, RegSetValueA, RegSetValueW};
+pub(crate) use set_value::set_value;
 
 pub(crate) fn create_path(emu: &mut emu::Emu, path: &str) -> Option<bool> {
     let mut parent = path;
@@ -58,178 +52,6 @@ pub(crate) fn create_path(emu: &mut emu::Emu, path: &str) -> Option<bool> {
 
 const REG_CREATED_NEW_KEY: u32 = 1;
 const REG_OPENED_EXISTING_KEY: u32 = 2;
-
-/// Run `api` if it is a registry API; false otherwise.
-pub fn gateway(api: &str, emu: &mut emu::Emu) -> bool {
-    dispatch_api!(api, {
-        "RegCloseKey" => RegCloseKey(emu),
-        "RegCreateKeyA" => RegCreateKeyA(emu),
-        "RegCreateKeyExA" => RegCreateKeyExA(emu),
-        "RegCreateKeyExW" => RegCreateKeyExW(emu),
-        "RegCreateKeyW" => RegCreateKeyW(emu),
-        "RegDeleteKeyA" => RegDeleteKeyA(emu),
-        "RegDeleteKeyExA" => RegDeleteKeyExA(emu),
-        "RegDeleteKeyExW" => RegDeleteKeyExW(emu),
-        "RegDeleteKeyW" => RegDeleteKeyW(emu),
-        "RegDeleteTreeA" => RegDeleteTreeA(emu),
-        "RegDeleteTreeW" => RegDeleteTreeW(emu),
-        "RegDeleteValueA" => RegDeleteValueA(emu),
-        "RegDeleteValueW" => RegDeleteValueW(emu),
-        "RegEnumKeyExA" => RegEnumKeyExA(emu),
-        "RegEnumKeyExW" => RegEnumKeyExW(emu),
-        "RegEnumValueA" => RegEnumValueA(emu),
-        "RegEnumValueW" => RegEnumValueW(emu),
-        "RegFlushKey" => RegFlushKey(emu),
-        "RegGetValueA" => RegGetValueA(emu),
-        "RegGetValueW" => RegGetValueW(emu),
-        "RegOpenCurrentUser" => RegOpenCurrentUser(emu),
-        "RegOpenKeyA" => RegOpenKeyA(emu),
-        "RegOpenKeyExA" => RegOpenKeyExA(emu),
-        "RegOpenKeyExW" => RegOpenKeyExW(emu),
-        "RegOpenKeyW" => RegOpenKeyW(emu),
-        "RegQueryInfoKeyA" => RegQueryInfoKeyA(emu),
-        "RegQueryInfoKeyW" => RegQueryInfoKeyW(emu),
-        "RegQueryValueExA" => RegQueryValueExA(emu),
-        "RegQueryValueExW" => RegQueryValueExW(emu),
-        "RegSetValueExA" => RegSetValueExA(emu),
-        "RegSetValueExW" => RegSetValueExW(emu),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
-}
-
-pub(crate) fn kernel_gateway(api: &str, emu: &mut emu::Emu) -> bool {
-    !matches!(
-        api,
-        "RegCreateKeyA"
-            | "RegCreateKeyW"
-            | "RegDeleteKeyA"
-            | "RegDeleteKeyW"
-            | "RegOpenKeyA"
-            | "RegOpenKeyW"
-    ) && gateway(api, emu)
-}
-
-pub fn RegCloseKey(emu: &mut emu::Emu) {
-    close_key(emu);
-}
-
-pub fn RegCreateKeyA(emu: &mut emu::Emu) {
-    create_key(emu, "RegCreateKeyA", false, false);
-}
-
-pub fn RegCreateKeyExA(emu: &mut emu::Emu) {
-    create_key(emu, "RegCreateKeyExA", false, true);
-}
-
-pub fn RegCreateKeyExW(emu: &mut emu::Emu) {
-    create_key(emu, "RegCreateKeyExW", true, true);
-}
-
-pub fn RegCreateKeyW(emu: &mut emu::Emu) {
-    create_key(emu, "RegCreateKeyW", true, false);
-}
-
-pub fn RegDeleteKeyA(emu: &mut emu::Emu) {
-    delete_key(emu, "RegDeleteKeyA", false, false);
-}
-
-pub fn RegDeleteKeyExA(emu: &mut emu::Emu) {
-    delete_key(emu, "RegDeleteKeyExA", false, false);
-}
-
-pub fn RegDeleteKeyExW(emu: &mut emu::Emu) {
-    delete_key(emu, "RegDeleteKeyExW", true, false);
-}
-
-pub fn RegDeleteKeyW(emu: &mut emu::Emu) {
-    delete_key(emu, "RegDeleteKeyW", true, false);
-}
-
-pub fn RegDeleteTreeA(emu: &mut emu::Emu) {
-    delete_key(emu, "RegDeleteTreeA", false, true);
-}
-
-pub fn RegDeleteTreeW(emu: &mut emu::Emu) {
-    delete_key(emu, "RegDeleteTreeW", true, true);
-}
-
-pub fn RegDeleteValueA(emu: &mut emu::Emu) {
-    delete_value(emu, "RegDeleteValueA", false);
-}
-
-pub fn RegDeleteValueW(emu: &mut emu::Emu) {
-    delete_value(emu, "RegDeleteValueW", true);
-}
-
-pub fn RegEnumKeyExA(emu: &mut emu::Emu) {
-    enum_key(emu, "RegEnumKeyExA", false);
-}
-
-pub fn RegEnumKeyExW(emu: &mut emu::Emu) {
-    enum_key(emu, "RegEnumKeyExW", true);
-}
-
-pub fn RegEnumValueA(emu: &mut emu::Emu) {
-    enum_value(emu, "RegEnumValueA", false);
-}
-
-pub fn RegEnumValueW(emu: &mut emu::Emu) {
-    enum_value(emu, "RegEnumValueW", true);
-}
-
-pub fn RegFlushKey(emu: &mut emu::Emu) {
-    flush_key(emu);
-}
-
-pub fn RegGetValueA(emu: &mut emu::Emu) {
-    get_value(emu, "RegGetValueA", false);
-}
-
-pub fn RegGetValueW(emu: &mut emu::Emu) {
-    get_value(emu, "RegGetValueW", true);
-}
-
-pub fn RegOpenKeyA(emu: &mut emu::Emu) {
-    open_key(emu, "RegOpenKeyA", false, false);
-}
-
-pub fn RegOpenKeyExA(emu: &mut emu::Emu) {
-    open_key(emu, "RegOpenKeyExA", false, true);
-}
-
-pub fn RegOpenKeyExW(emu: &mut emu::Emu) {
-    open_key(emu, "RegOpenKeyExW", true, true);
-}
-
-pub fn RegOpenKeyW(emu: &mut emu::Emu) {
-    open_key(emu, "RegOpenKeyW", true, false);
-}
-
-pub fn RegQueryInfoKeyA(emu: &mut emu::Emu) {
-    query_info_key(emu, "RegQueryInfoKeyA");
-}
-
-pub fn RegQueryInfoKeyW(emu: &mut emu::Emu) {
-    query_info_key(emu, "RegQueryInfoKeyW");
-}
-
-pub fn RegQueryValueExA(emu: &mut emu::Emu) {
-    query_value(emu, "RegQueryValueExA", false);
-}
-
-pub fn RegQueryValueExW(emu: &mut emu::Emu) {
-    query_value(emu, "RegQueryValueExW", true);
-}
-
-pub fn RegSetValueExA(emu: &mut emu::Emu) {
-    set_value(emu, "RegSetValueExA", false);
-}
-
-pub fn RegSetValueExW(emu: &mut emu::Emu) {
-    set_value(emu, "RegSetValueExW", true);
-}
 
 fn read_name(emu: &emu::Emu, ptr: u64, wide: bool) -> Result<Option<String>, u64> {
     if ptr == 0 {
@@ -256,11 +78,9 @@ fn key_path(emu: &emu::Emu, hkey: u64) -> Result<String, u64> {
     }
 }
 
-fn finish(emu: &mut emu::Emu, slots: usize, api: &str, what: &str, err: u64) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "advapi32!{} {} = {}", api, what, err);
-    call.set_return(emu, err);
-    call.cleanup_args(emu, slots);
+fn finish(emu: &mut emu::Emu, what: &str, err: u64) -> ApiResult {
+    log_api!(emu, "{} = {}", what, err);
+    Ok(ApiExit::Return(err))
 }
 
 fn is_string(kind: u32) -> bool {
@@ -360,5 +180,45 @@ fn type_flag(kind: u32) -> u32 {
     }
 }
 
-pub use enum_key::{RegEnumKeyA, RegEnumKeyW};
-pub use query_value::{RegQueryValueA, RegQueryValueW};
+windows_exports! {
+    Advapi32, EXPORTS, {
+        RegCloseKey => close_key(),
+        RegEnumKeyExA => enum_key(false),
+        RegEnumKeyExW => enum_key(true),
+        RegEnumValueA => enum_value(false),
+        RegEnumValueW => enum_value(true),
+        RegFlushKey => flush_key(),
+        RegGetValueA => get_value(false),
+        RegGetValueW => get_value(true),
+        RegOpenCurrentUser => open_current_user(false),
+        RegQueryInfoKeyA => query_info_key(false),
+        RegQueryInfoKeyW => query_info_key(true),
+        RegQueryValueExA => query_value(false),
+        RegQueryValueExW => query_value(true),
+        RegSetValueExA => set_value(false),
+        RegSetValueExW => set_value(true),
+        RegCreateKeyExA => create_key(false, true),
+        RegCreateKeyExW => create_key(true, true),
+        RegDeleteKeyExA => delete_key(false, false),
+        RegDeleteKeyExW => delete_key(true, false),
+        RegDeleteTreeA => delete_key(false, true),
+        RegDeleteTreeW => delete_key(true, true),
+        RegDeleteValueA => delete_value(false, false),
+        RegDeleteValueW => delete_value(true, false),
+        RegOpenKeyExA => open_key(false, true),
+        RegOpenKeyExW => open_key(true, true),
+    }
+}
+
+windows_exports! {
+    Advapi32, ADVAPI_ONLY, {
+        RegCreateKeyA => create_key(false, false),
+        RegCreateKeyW => create_key(true, false),
+        RegDeleteKeyA => delete_key(false, false),
+        RegDeleteKeyW => delete_key(true, false),
+        RegDeleteKeyValueA => delete_value(false, true),
+        RegDeleteKeyValueW => delete_value(true, true),
+        RegOpenKeyA => open_key(false, false),
+        RegOpenKeyW => open_key(true, false),
+    }
+}

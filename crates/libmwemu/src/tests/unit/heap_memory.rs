@@ -8,9 +8,9 @@ use crate::kernel::heap::{KernelHeap, Region};
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::serialization::Serialization;
-use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
+use crate::tests::helpers::{self, roundtrip_snapshot};
+use crate::winapi::catalog::{Kernel32, Library};
 use crate::winapi::common::heap;
-use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::memory::*;
 use crate::windows::structures::{heap32, heap64};
 use crate::{emu32, emu64};
@@ -108,7 +108,7 @@ fn process_heap_can_retry_after_guest_memory_limit() {
     for mut emu in [emu32(), emu64()] {
         let used = emu.maps.backing_bytes_used();
         emu.maps.set_guest_memory_limit(Some(used + 1)).unwrap();
-        heap::GetProcessHeap(&mut emu);
+        Kernel32::GetProcessHeap.invoke(&mut emu);
         assert_eq!(emu.regs().rax, 0);
         assert!(emu.handle_management.heap_handle_keys().is_empty());
         assert!(emu.heap_arena_mut(0).is_none());
@@ -117,7 +117,7 @@ fn process_heap_can_retry_after_guest_memory_limit() {
         assert_eq!(emu.maps.backing_bytes_used(), used);
 
         emu.maps.set_guest_memory_limit(None).unwrap();
-        heap::GetProcessHeap(&mut emu);
+        Kernel32::GetProcessHeap.invoke(&mut emu);
         let base = emu.heap_arena_mut(0).unwrap().base();
         assert_eq!(emu.regs().rax, base);
         assert!(emu.maps.is_mapped(base));
@@ -262,14 +262,7 @@ fn heap_destroy_dispatch_releases_owned_blocks_in_both_modes() {
     for (is64, guard) in iproduct!([false, true], [false, true]) {
         let (mut emu, handle, _) = prepare(is64, guard);
         let address = heap::allocate(&mut emu, handle, 257, 0).unwrap();
-        let destroy = |emu: &mut Emu| {
-            assert!(heap::dispatch("HeapDestroy", emu));
-        };
-        let result = if is64 {
-            call_winapi64(&mut emu, destroy, &[handle])
-        } else {
-            call_winapi32(&mut emu, destroy, &[handle as u32]) as u64
-        };
+        let result = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[handle]);
         assert_eq!(result, 1);
         assert_eq!(heap::owned_size(&emu, handle, address), None);
         assert!(heap::allocate(&mut emu, handle, 32, 0).is_none());
@@ -283,15 +276,15 @@ fn heap_destroy_dispatch_releases_owned_blocks_in_both_modes() {
 fn heap_alloc_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
     // HeapAlloc(hHeap, dwFlags, dwBytes) via the stdcall calling convention.
     // Small allocation → managed heap path (< 0x8000).
-    let p1 = helpers::call_winapi32(
+    let p1 = helpers::call_winapi(
         &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[heap, HEAP_ZERO_MEMORY as u32, 0x100],
-    ) as u64;
+        Kernel32::HeapAlloc,
+        &[heap, HEAP_ZERO_MEMORY, 0x100],
+    );
     assert!(p1 != 0, "HeapAlloc(0x100) returned NULL");
     assert!(
         emu.maps.is_mapped(p1),
@@ -301,14 +294,12 @@ fn heap_alloc_32() {
     assert_eq!(emu.maps.read_dword(p1).unwrap(), 0xcafebabe);
 
     // A second allocation must land somewhere else.
-    let p2 =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x100]) as u64;
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p2 != 0, "second HeapAlloc returned NULL");
     assert!(p2 != p1, "two allocations returned the same pointer");
 
     // Large allocation → dedicated map path (>= 0x8000).
-    let big =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x20000]) as u64;
+    let big = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x20000]);
     assert!(big != 0, "large HeapAlloc returned NULL");
     assert!(emu.maps.is_mapped(big), "large HeapAlloc not mapped");
 }
@@ -317,18 +308,13 @@ fn heap_alloc_32() {
 fn heap_realloc_small_to_small_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x100]) as u64;
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
     emu.maps.write_dword(p1, 0xdeadbeef);
 
-    let p2 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, 0, p1 as u32, 0x400],
-    ) as u64;
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, p1, 0x400]);
     assert!(p2 != 0, "HeapReAlloc returned NULL");
     assert_eq!(emu.maps.read_dword(p2).unwrap(), 0xdeadbeef);
 }
@@ -337,18 +323,13 @@ fn heap_realloc_small_to_small_32() {
 fn heap_realloc_small_to_large_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x100]) as u64;
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
     emu.maps.write_dword(p1, 0x11223344);
 
-    let p2 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, 0, p1 as u32, 0x20000],
-    ) as u64;
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, p1, 0x20000]);
     assert!(p2 != 0);
     assert_eq!(emu.maps.read_dword(p2).unwrap(), 0x11223344);
 }
@@ -357,18 +338,13 @@ fn heap_realloc_small_to_large_32() {
 fn heap_realloc_large_to_large_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x20000]) as u64;
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x20000]);
     assert!(p1 != 0);
     emu.maps.write_dword(p1 + 0x100, 0xaabbccdd);
 
-    let p2 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, 0, p1 as u32, 0x30000],
-    ) as u64;
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, p1, 0x30000]);
     assert!(p2 != 0);
     assert_eq!(emu.maps.read_dword(p2 + 0x100).unwrap(), 0xaabbccdd);
 }
@@ -377,20 +353,19 @@ fn heap_realloc_large_to_large_32() {
 fn heap_realloc_zero_memory_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x100]) as u64;
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
     for i in 0..0x100 {
         emu.maps.write_byte(p1 + i, 0xab);
     }
 
-    let p2 = helpers::call_winapi32(
+    let p2 = helpers::call_winapi(
         &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, HEAP_ZERO_MEMORY as u32, p1 as u32, 0x20000],
-    ) as u64;
+        Kernel32::HeapReAlloc,
+        &[heap, HEAP_ZERO_MEMORY, p1, 0x20000],
+    );
     assert!(p2 != 0);
     assert_eq!(emu.maps.read_byte(p2).unwrap(), 0xab);
     for i in 0x100..0x200 {
@@ -402,13 +377,9 @@ fn heap_realloc_zero_memory_32() {
 fn heap_realloc_invalid_pointer_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ret = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, 0, 0xdead, 0x100],
-    );
+    let ret = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, 0xdead, 0x100]);
     assert_eq!(ret, 0);
 }
 
@@ -416,17 +387,16 @@ fn heap_realloc_invalid_pointer_32() {
 fn heap_realloc_in_place_shrink_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x20000]) as u64;
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x20000]);
     assert!(p1 != 0);
 
-    let p2 = helpers::call_winapi32(
+    let p2 = helpers::call_winapi(
         &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, HEAP_REALLOC_IN_PLACE_ONLY as u32, p1 as u32, 0x100],
-    ) as u64;
+        Kernel32::HeapReAlloc,
+        &[heap, HEAP_REALLOC_IN_PLACE_ONLY, p1, 0x100],
+    );
     assert_eq!(p1, p2);
 }
 
@@ -434,18 +404,16 @@ fn heap_realloc_in_place_shrink_32() {
 fn heap_realloc_in_place_grow_fails_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x100]) as u64;
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
-    let _blocker =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let _blocker = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
 
-    let ret = helpers::call_winapi32(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, HEAP_REALLOC_IN_PLACE_ONLY as u32, p1 as u32, 0x20000],
+        Kernel32::HeapReAlloc,
+        &[heap, HEAP_REALLOC_IN_PLACE_ONLY, p1, 0x20000],
     );
     assert_eq!(ret, 0);
 }
@@ -454,13 +422,9 @@ fn heap_realloc_in_place_grow_fails_32() {
 fn heap_realloc_zero_size_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ret = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, 0, 0x1000, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, 0x1000, 0]);
     assert_eq!(ret, 0);
 }
 
@@ -468,44 +432,34 @@ fn heap_realloc_zero_size_32() {
 fn heap_realloc_null_ptr_32() {
     helpers::setup();
     let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ret = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[heap, 0, 0, 0x100],
-    );
+    let ret = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, 0, 0x100]);
     assert_eq!(ret, 0);
 }
 
 #[test]
-fn ntdll_rtl_realloc_32() {
+fn ntdll_reallocation_preserves_contents_and_rejects_unknown_pointers() {
     helpers::setup();
-    let mut emu = emu32();
-    let heap = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]);
+    let allocate = Kernel32::RtlAllocateHeap.with_library(Library::Ntdll);
+    let reallocate = Kernel32::RtlReAllocateHeap.with_library(Library::Ntdll);
+    let marker = 0x9988_7766_5544_3322;
 
-    let p1 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::ntdll::RtlAllocateHeap,
-        &[heap, 0, 0x100],
-    ) as u64;
-    assert!(p1 != 0, "RtlAllocateHeap returned NULL");
-    emu.maps.write_dword(p1, 0x99887766);
+    for mut emu in [emu32(), emu64()] {
+        let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
+        let original = helpers::call_winapi(&mut emu, allocate, &[heap, 0, 0x100]);
+        assert_ne!(original, 0);
+        assert!(emu.maps.write_qword(original, marker));
 
-    let p2 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::ntdll::RtlReAllocateHeap,
-        &[heap, 0, p1 as u32, 0x400],
-    ) as u64;
-    assert!(p2 != 0, "RtlReAllocateHeap returned NULL");
-    assert_eq!(emu.maps.read_dword(p2).unwrap(), 0x99887766);
-
-    let ret = helpers::call_winapi32(
-        &mut emu,
-        winapi32::ntdll::RtlReAllocateHeap,
-        &[heap, 0, 0xdead, 0x100],
-    );
-    assert_eq!(ret, 0);
+        let resized = helpers::call_winapi(&mut emu, reallocate, &[heap, 0, original, 0x400]);
+        assert_ne!(resized, 0);
+        assert_eq!(emu.maps.read_qword(resized), Some(marker));
+        assert_eq!(
+            helpers::call_winapi(&mut emu, reallocate, &[heap, 0, 0xdead, 0x100]),
+            0
+        );
+        assert_eq!(emu.maps.read_qword(resized), Some(marker));
+    }
 }
 
 // GetProcessHeap must return a non-zero handle (the slab slot 0 is
@@ -515,15 +469,10 @@ fn get_process_heap_returns_handle_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let proc_heap =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]) as u64;
+    let proc_heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc_heap, 0, "GetProcessHeap returned NULL");
 
-    let p = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[proc_heap as u32, 0, 0x100],
-    ) as u64;
+    let p = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc_heap, 0, 0x100]);
     assert_ne!(p, 0, "HeapAlloc via GetProcessHeap returned NULL");
 }
 
@@ -534,46 +483,27 @@ fn heap_lifecycle_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let heap = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapCreate,
-        &[0, 0x1000, 0x10000],
-    ) as u64;
+    let heap = helpers::call_winapi(&mut emu, Kernel32::HeapCreate, &[0, 0x1000, 0x10000]);
     assert_ne!(heap, 0, "HeapCreate returned NULL");
 
-    let p1 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[heap as u32, 0, 0x100],
-    ) as u64;
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert_ne!(p1, 0, "HeapAlloc on private heap returned NULL");
     emu.maps.write_dword(p1, 0xfeedface);
 
-    let freed = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapFree,
-        &[heap as u32, 0, p1 as u32],
-    ) as u64;
+    let freed = helpers::call_winapi(&mut emu, Kernel32::HeapFree, &[heap, 0, p1]);
     assert_eq!(freed, 1, "HeapFree on private heap failed");
 
-    let p2 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[heap as u32, 0, 0x100],
-    ) as u64;
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert_ne!(p2, 0, "HeapAlloc after free on private heap returned NULL");
 
-    let destroyed =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapDestroy, &[heap as u32]) as u64;
+    let destroyed = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[heap]);
     assert_eq!(destroyed, 1, "HeapDestroy failed");
-    let again =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapDestroy, &[heap as u32]) as u64;
+    let again = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[heap]);
     assert_eq!(again, 0, "second HeapDestroy must fail");
 
-    let zero = helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapCreate, &[0, 0, 0]) as u64;
+    let zero = helpers::call_winapi(&mut emu, Kernel32::HeapCreate, &[0, 0, 0]);
     assert_ne!(zero, 0, "HeapCreate(0,0,0) must clamp and succeed");
-    let destroyed =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapDestroy, &[zero as u32]) as u64;
+    let destroyed = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[zero]);
     assert_eq!(destroyed, 1, "HeapDestroy of clamped heap failed");
 }
 
@@ -584,39 +514,19 @@ fn heap_realloc_backward_move_preserves_data_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let proc = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]) as u64;
+    let proc = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc, 0);
 
-    let a = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[proc as u32, 0, 0x8000],
-    ) as u64;
-    let b = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[proc as u32, 0, 0x100],
-    ) as u64;
-    let _c = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[proc as u32, 0, 0x100],
-    ) as u64;
+    let a = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x8000]);
+    let b = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
+    let _c = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
     assert!(a != 0 && b != 0);
 
     emu.maps.write_dword(b, 0xabcd1234);
-    let freed = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapFree,
-        &[proc as u32, 0, a as u32],
-    ) as u64;
+    let freed = helpers::call_winapi(&mut emu, Kernel32::HeapFree, &[proc, 0, a]);
     assert_eq!(freed, 1);
 
-    let p2 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[proc as u32, 0, b as u32, 0x4000],
-    ) as u64;
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[proc, 0, b, 0x4000]);
     assert_eq!(
         p2, a,
         "backward expansion must reuse the freed predecessor address"
@@ -635,32 +545,16 @@ fn heap_realloc_fallback_move_preserves_data_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let proc = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]) as u64;
+    let proc = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc, 0);
 
-    let _a = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[proc as u32, 0, 0x100],
-    ) as u64;
-    let b = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[proc as u32, 0, 0x100],
-    ) as u64;
-    let _big = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[proc as u32, 0, 0x8000],
-    ) as u64;
+    let _a = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
+    let b = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
+    let _big = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x8000]);
     assert_ne!(b, 0);
 
     emu.maps.write_dword(b, 0x55667788);
-    let p2 = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapReAlloc,
-        &[proc as u32, 0, b as u32, 0x4000],
-    ) as u64;
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[proc, 0, b, 0x4000]);
     assert_ne!(p2, b, "fallback must relocate the block");
     assert_eq!(
         emu.maps.read_dword(p2).unwrap(),
@@ -674,7 +568,7 @@ fn heap_handle_is_real_address_32() {
     helpers::setup();
     let mut emu = emu32();
 
-    let proc = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]) as u64;
+    let proc = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc, 0, "GetProcessHeap must not return NULL");
     assert!(
         proc > 0xFFFF,
@@ -687,14 +581,10 @@ fn heap_handle_is_real_address_32() {
         proc
     );
 
-    let proc2 = helpers::call_winapi32(&mut emu, winapi32::kernel32::GetProcessHeap, &[]) as u64;
+    let proc2 = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_eq!(proc, proc2, "GetProcessHeap must be stable across calls");
 
-    let heap = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapCreate,
-        &[0, 0x1000, 0x10000],
-    ) as u64;
+    let heap = helpers::call_winapi(&mut emu, Kernel32::HeapCreate, &[0, 0x1000, 0x10000]);
     assert_ne!(heap, 0, "HeapCreate must not return NULL");
     assert!(
         heap > 0xFFFF,
@@ -711,15 +601,10 @@ fn heap_handle_is_real_address_32() {
         "HeapCreate must return a different address than the process heap"
     );
 
-    let p = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::HeapAlloc,
-        &[heap as u32, 0, 0x100],
-    ) as u64;
+    let p = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert_ne!(p, 0, "HeapAlloc with real-address handle must work");
 
-    let destroyed =
-        helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapDestroy, &[heap as u32]);
+    let destroyed = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[heap]);
     assert_eq!(
         destroyed, 1,
         "HeapDestroy with real-address handle must work"
@@ -733,11 +618,11 @@ fn global_alloc_free_32() {
     let mut emu = emu32();
 
     // GlobalAlloc(GMEM_ZEROINIT, 0x80)
-    let p = helpers::call_winapi32(
+    let p = helpers::call_winapi(
         &mut emu,
-        winapi32::kernel32::GlobalAlloc,
-        &[GMEM_ZEROINIT, 0x80],
-    ) as u64;
+        Kernel32::GlobalAlloc,
+        &[GMEM_ZEROINIT as u64, 0x80],
+    );
     assert!(
         p != 0 && emu.maps.is_mapped(p),
         "GlobalAlloc returned an unmapped pointer"
@@ -749,10 +634,10 @@ fn global_alloc_free_32() {
     );
 
     // HeapSize(heap, 0, p) reports the managed size.
-    let sz = helpers::call_winapi32(&mut emu, winapi32::kernel32::HeapSize, &[0, 0, p as u32]);
+    let sz = helpers::call_winapi(&mut emu, Kernel32::HeapSize, &[0, 0, p]);
     assert!(sz >= 0x80, "HeapSize {} smaller than the request", sz);
 
-    let r = helpers::call_winapi32(&mut emu, winapi32::kernel32::GlobalFree, &[p as u32]);
+    let r = helpers::call_winapi(&mut emu, Kernel32::GlobalFree, &[p]);
     assert_eq!(r, 0, "GlobalFree should return NULL on success");
 }
 
@@ -765,13 +650,13 @@ fn global_alloc_free_32() {
 fn heap_alloc_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
     // HeapAlloc(hHeap, dwFlags, dwBytes) via the x64 calling convention.
     // Small allocation → managed heap path (< 0x8000).
-    let p1 = helpers::call_winapi64(
+    let p1 = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::HeapAlloc,
+        Kernel32::HeapAlloc,
         &[heap, HEAP_ZERO_MEMORY, 0x100],
     );
     assert!(p1 != 0, "HeapAlloc(0x100) returned NULL");
@@ -783,12 +668,12 @@ fn heap_alloc_64() {
     assert_eq!(emu.maps.read_qword(p1).unwrap(), 0xdead_beef_cafe_babe);
 
     // Second small allocation must not overlap the first.
-    let p2 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p2 != 0, "second HeapAlloc returned NULL");
     assert!(p2 != p1, "two allocations returned the same pointer");
 
     // Large allocation → dedicated map path (>= 0x8000).
-    let big = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x20000]);
+    let big = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x20000]);
     assert!(big != 0, "large HeapAlloc returned NULL");
     assert!(emu.maps.is_mapped(big), "large HeapAlloc not mapped");
     emu.maps.write_dword(big + 0x1fff0, 0x11223344);
@@ -799,18 +684,14 @@ fn heap_alloc_64() {
 fn heap_realloc_small_to_small_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
     emu.maps.write_qword(p1, 0xdead_beef_cafe_babe);
 
     // Grow inside the small/arena path.
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[heap, 0, p1, 0x400],
-    );
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, p1, 0x400]);
     assert!(p2 != 0, "HeapReAlloc returned NULL");
     assert_eq!(
         emu.maps.read_qword(p2).unwrap(),
@@ -823,18 +704,14 @@ fn heap_realloc_small_to_small_64() {
 fn heap_realloc_small_to_large_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
     emu.maps.write_qword(p1, 0x1122_3344_5566_7788);
 
     // Grow beyond the small/arena threshold to force a dedicated map.
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[heap, 0, p1, 0x20000],
-    );
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, p1, 0x20000]);
     assert!(p2 != 0);
     assert_eq!(emu.maps.read_qword(p2).unwrap(), 0x1122_3344_5566_7788);
 }
@@ -843,17 +720,13 @@ fn heap_realloc_small_to_large_64() {
 fn heap_realloc_large_to_large_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x20000]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x20000]);
     assert!(p1 != 0);
     emu.maps.write_dword(p1 + 0x100, 0xaabbccdd);
 
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[heap, 0, p1, 0x30000],
-    );
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, p1, 0x30000]);
     assert!(p2 != 0);
     assert_eq!(emu.maps.read_dword(p2 + 0x100).unwrap(), 0xaabbccdd);
 }
@@ -862,18 +735,14 @@ fn heap_realloc_large_to_large_64() {
 fn heap_realloc_shrink_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x20000]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x20000]);
     assert!(p1 != 0);
     emu.maps.write_qword(p1, 0xfeed_face_dead_beef);
     emu.maps.write_qword(p1 + 0x10000, 0x0011_2233_4455_6677);
 
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[heap, 0, p1, 0x200],
-    );
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, p1, 0x200]);
     assert!(p2 != 0);
     assert_eq!(emu.maps.read_qword(p2).unwrap(), 0xfeed_face_dead_beef);
 }
@@ -882,17 +751,17 @@ fn heap_realloc_shrink_64() {
 fn heap_realloc_zero_memory_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
     for i in 0..0x100 {
         emu.maps.write_byte(p1 + i, 0xab);
     }
 
-    let p2 = helpers::call_winapi64(
+    let p2 = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::HeapReAlloc,
+        Kernel32::HeapReAlloc,
         &[heap, HEAP_ZERO_MEMORY, p1, 0x20000],
     );
     assert!(p2 != 0);
@@ -907,14 +776,10 @@ fn heap_realloc_zero_memory_64() {
 fn heap_realloc_invalid_pointer_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
     // 0xdead is unmapped.
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[heap, 0, 0xdead, 0x100],
-    );
+    let ret = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, 0xdead, 0x100]);
     assert_eq!(ret, 0);
 }
 
@@ -922,14 +787,14 @@ fn heap_realloc_invalid_pointer_64() {
 fn heap_realloc_in_place_shrink_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x20000]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x20000]);
     assert!(p1 != 0);
 
-    let p2 = helpers::call_winapi64(
+    let p2 = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::HeapReAlloc,
+        Kernel32::HeapReAlloc,
         &[heap, HEAP_REALLOC_IN_PLACE_ONLY, p1, 0x100],
     );
     assert_eq!(p1, p2, "in-place shrink should return the same pointer");
@@ -939,16 +804,15 @@ fn heap_realloc_in_place_shrink_64() {
 fn heap_realloc_in_place_grow_fails_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert!(p1 != 0);
-    let _blocker =
-        helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let _blocker = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::HeapReAlloc,
+        Kernel32::HeapReAlloc,
         &[heap, HEAP_REALLOC_IN_PLACE_ONLY, p1, 0x20000],
     );
     assert_eq!(ret, 0, "in-place grow should fail");
@@ -958,13 +822,9 @@ fn heap_realloc_in_place_grow_fails_64() {
 fn heap_realloc_zero_size_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[heap, 0, 0x1000, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, 0x1000, 0]);
     assert_eq!(ret, 0);
 }
 
@@ -972,45 +832,9 @@ fn heap_realloc_zero_size_64() {
 fn heap_realloc_null_ptr_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[heap, 0, 0, 0x100],
-    );
-    assert_eq!(ret, 0);
-}
-
-#[test]
-fn ntdll_rtl_realloc_64() {
-    helpers::setup();
-    let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
-
-    // RtlAllocateHeap always bumps the requested size up to 1024.
-    let p1 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::ntdll::RtlAllocateHeap,
-        &[heap, 0, 0x100],
-    );
-    assert!(p1 != 0, "RtlAllocateHeap returned NULL");
-    emu.maps.write_qword(p1, 0x9988_7766_5544_3322);
-
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::ntdll::RtlReAllocateHeap,
-        &[heap, 0, p1, 0x400],
-    );
-    assert!(p2 != 0, "RtlReAllocateHeap returned NULL");
-    assert_eq!(emu.maps.read_qword(p2).unwrap(), 0x9988_7766_5544_3322);
-
-    // Invalid pointer must return 0 and not free a real allocation.
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::ntdll::RtlReAllocateHeap,
-        &[heap, 0, 0xdead, 0x100],
-    );
+    let ret = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[heap, 0, 0, 0x100]);
     assert_eq!(ret, 0);
 }
 
@@ -1021,15 +845,11 @@ fn get_process_heap_returns_handle_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let proc_heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let proc_heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc_heap, 0, "GetProcessHeap returned NULL");
 
     // The returned handle must be a usable heap handle.
-    let p = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapAlloc,
-        &[proc_heap, 0, 0x100],
-    );
+    let p = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc_heap, 0, 0x100]);
     assert_ne!(p, 0, "HeapAlloc via GetProcessHeap returned NULL");
 }
 
@@ -1040,31 +860,27 @@ fn heap_lifecycle_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let heap = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapCreate,
-        &[0, 0x1000, 0x10000],
-    );
+    let heap = helpers::call_winapi(&mut emu, Kernel32::HeapCreate, &[0, 0x1000, 0x10000]);
     assert_ne!(heap, 0, "HeapCreate returned NULL");
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert_ne!(p1, 0, "HeapAlloc on private heap returned NULL");
     emu.maps.write_dword(p1, 0xfeedface);
 
-    let freed = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapFree, &[heap, 0, p1]);
+    let freed = helpers::call_winapi(&mut emu, Kernel32::HeapFree, &[heap, 0, p1]);
     assert_eq!(freed, 1, "HeapFree on private heap failed");
 
-    let p2 = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert_ne!(p2, 0, "HeapAlloc after free on private heap returned NULL");
 
-    let destroyed = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapDestroy, &[heap]);
+    let destroyed = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[heap]);
     assert_eq!(destroyed, 1, "HeapDestroy failed");
-    let again = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapDestroy, &[heap]);
+    let again = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[heap]);
     assert_eq!(again, 0, "second HeapDestroy must fail");
 
-    let zero = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapCreate, &[0, 0, 0]);
+    let zero = helpers::call_winapi(&mut emu, Kernel32::HeapCreate, &[0, 0, 0]);
     assert_ne!(zero, 0, "HeapCreate(0,0,0) must clamp and succeed");
-    let destroyed = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapDestroy, &[zero]);
+    let destroyed = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[zero]);
     assert_eq!(destroyed, 1, "HeapDestroy of clamped heap failed");
 }
 
@@ -1075,23 +891,19 @@ fn heap_realloc_backward_move_preserves_data_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let proc = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let proc = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc, 0);
 
-    let a = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x8000]);
-    let b = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x100]);
-    let _c = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x100]);
+    let a = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x8000]);
+    let b = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
+    let _c = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
     assert!(a != 0 && b != 0);
 
     emu.maps.write_dword(b, 0xabcd1234);
-    let freed = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapFree, &[proc, 0, a]);
+    let freed = helpers::call_winapi(&mut emu, Kernel32::HeapFree, &[proc, 0, a]);
     assert_eq!(freed, 1);
 
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[proc, 0, b, 0x4000],
-    );
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[proc, 0, b, 0x4000]);
     assert_eq!(
         p2, a,
         "backward expansion must reuse the freed predecessor address"
@@ -1110,20 +922,16 @@ fn heap_realloc_fallback_move_preserves_data_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let proc = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let proc = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc, 0);
 
-    let _a = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x100]);
-    let b = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x100]);
-    let _big = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x8000]);
+    let _a = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
+    let b = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
+    let _big = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x8000]);
     assert_ne!(b, 0);
 
     emu.maps.write_dword(b, 0x55667788);
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapReAlloc,
-        &[proc, 0, b, 0x4000],
-    );
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapReAlloc, &[proc, 0, b, 0x4000]);
     assert_ne!(p2, b, "fallback must relocate the block");
     assert_eq!(
         emu.maps.read_dword(p2).unwrap(),
@@ -1146,20 +954,18 @@ fn heap_after_deserialize_64() {
         .spawn(|| {
             let mut emu = emu64();
 
-            let proc = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+            let proc = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
             assert_ne!(proc, 0);
-            let p =
-                helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc, 0, 0x100]);
+            let p = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc, 0, 0x100]);
             assert_ne!(p, 0);
 
             let serialized = Serialization::serialize(&emu).expect("serialize test snapshot");
             let mut emu: Emu =
                 Serialization::deserialize(&serialized).expect("restore test snapshot");
 
-            let proc2 = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+            let proc2 = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
             assert_ne!(proc2, 0);
-            let p2 =
-                helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[proc2, 0, 0x100]);
+            let p2 = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[proc2, 0, 0x100]);
             assert_ne!(p2, 0, "HeapAlloc after deserialize must succeed");
         })
         .unwrap();
@@ -1172,7 +978,7 @@ fn heap_handle_is_real_address_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let proc = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let proc = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_ne!(proc, 0, "GetProcessHeap must not return NULL");
     assert!(
         proc > 0xFFFF,
@@ -1185,14 +991,10 @@ fn heap_handle_is_real_address_64() {
         proc
     );
 
-    let proc2 = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let proc2 = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
     assert_eq!(proc, proc2, "GetProcessHeap must be stable across calls");
 
-    let heap = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::HeapCreate,
-        &[0, 0x1000, 0x10000],
-    );
+    let heap = helpers::call_winapi(&mut emu, Kernel32::HeapCreate, &[0, 0x1000, 0x10000]);
     assert_ne!(heap, 0, "HeapCreate must not return NULL");
     assert!(
         heap > 0xFFFF,
@@ -1209,10 +1011,10 @@ fn heap_handle_is_real_address_64() {
         "HeapCreate must return a different address than the process heap"
     );
 
-    let p = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let p = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert_ne!(p, 0, "HeapAlloc with real-address handle must work");
 
-    let destroyed = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapDestroy, &[heap]);
+    let destroyed = helpers::call_winapi(&mut emu, Kernel32::HeapDestroy, &[heap]);
     assert_eq!(
         destroyed, 1,
         "HeapDestroy with real-address handle must work"
@@ -1224,15 +1026,11 @@ fn global_realloc_preserves_contents_and_maps_the_result() {
     helpers::setup();
     let mut emu = emu64();
     let flags = GMEM_ZEROINIT as u64;
-    let original = call_winapi64(&mut emu, winapi64::kernel32::GlobalAlloc, &[flags, 8]);
+    let original = helpers::call_winapi(&mut emu, Kernel32::GlobalAlloc, &[flags, 8]);
     assert!(emu.maps.write_byte(original, b'A'));
 
     let size = PAGE_SIZE * 2;
-    let resized = call_winapi64(
-        &mut emu,
-        |emu| winapi64::kernel32::GlobalReAlloc(emu, 0),
-        &[original, size, flags],
-    );
+    let resized = helpers::call_winapi(&mut emu, Kernel32::GlobalReAlloc, &[original, size, flags]);
     assert_ne!(resized, 0);
     assert_eq!(emu.maps.read_byte(resized), Some(b'A'));
     assert_eq!(emu.maps.read_byte(resized + size - 1), Some(0));
@@ -1243,9 +1041,9 @@ fn global_alloc_free_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ptr = helpers::call_winapi64(
+    let ptr = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::GlobalAlloc,
+        Kernel32::GlobalAlloc,
         &[GMEM_ZEROINIT as u64, 0x200],
     );
     assert_ne!(ptr, 0, "GlobalAlloc returned NULL");
@@ -1256,13 +1054,13 @@ fn global_alloc_free_64() {
         "GMEM_ZEROINIT memory not zeroed"
     );
 
-    let locked = helpers::call_winapi64(&mut emu, winapi64::kernel32::GlobalLock, &[ptr]);
+    let locked = helpers::call_winapi(&mut emu, Kernel32::GlobalLock, &[ptr]);
     assert_eq!(locked, ptr, "GlobalLock must return the pointer itself");
 
-    let unlocked = helpers::call_winapi64(&mut emu, winapi64::kernel32::GlobalUnlock, &[ptr]);
+    let unlocked = helpers::call_winapi(&mut emu, Kernel32::GlobalUnlock, &[ptr]);
     assert_eq!(unlocked, 1, "GlobalUnlock must return TRUE");
 
-    let freed = helpers::call_winapi64(&mut emu, winapi64::kernel32::GlobalFree, &[ptr]);
+    let freed = helpers::call_winapi(&mut emu, Kernel32::GlobalFree, &[ptr]);
     assert_eq!(freed, 0, "GlobalFree must return NULL on success");
 }
 
@@ -1270,12 +1068,12 @@ fn global_alloc_free_64() {
 fn heap_size_64() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ptr = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x100]);
+    let ptr = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x100]);
     assert_ne!(ptr, 0);
 
-    let sz = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapSize, &[heap, 0, ptr]);
+    let sz = helpers::call_winapi(&mut emu, Kernel32::HeapSize, &[heap, 0, ptr]);
     assert!(
         sz >= 0x100,
         "HeapSize returned {:#x}, expected >= 0x100",
@@ -1289,11 +1087,7 @@ fn global_alloc_basic() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ptr = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::GlobalAlloc,
-        &[GMEM_FIXED as u64, 0x200],
-    );
+    let ptr = helpers::call_winapi(&mut emu, Kernel32::GlobalAlloc, &[GMEM_FIXED as u64, 0x200]);
     assert_ne!(ptr, 0, "GlobalAlloc returned NULL");
     assert!(emu.maps.is_mapped(ptr), "GlobalAlloc pointer not mapped");
 
@@ -1306,9 +1100,9 @@ fn global_alloc_zeroinit() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ptr = helpers::call_winapi64(
+    let ptr = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::GlobalAlloc,
+        Kernel32::GlobalAlloc,
         &[GMEM_ZEROINIT as u64, 0x100],
     );
     assert_ne!(ptr, 0, "GlobalAlloc(GPTR) returned NULL");
@@ -1328,14 +1122,10 @@ fn global_free() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ptr = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::GlobalAlloc,
-        &[GMEM_FIXED as u64, 0x100],
-    );
+    let ptr = helpers::call_winapi(&mut emu, Kernel32::GlobalAlloc, &[GMEM_FIXED as u64, 0x100]);
     assert_ne!(ptr, 0);
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::kernel32::GlobalFree, &[ptr]);
+    let ret = helpers::call_winapi(&mut emu, Kernel32::GlobalFree, &[ptr]);
     assert_eq!(ret, 0, "GlobalFree should return NULL on success");
 }
 
@@ -1344,20 +1134,16 @@ fn global_lock_unlock() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ptr = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::GlobalAlloc,
-        &[GMEM_FIXED as u64, 0x100],
-    );
+    let ptr = helpers::call_winapi(&mut emu, Kernel32::GlobalAlloc, &[GMEM_FIXED as u64, 0x100]);
     assert_ne!(ptr, 0);
 
-    let locked = helpers::call_winapi64(&mut emu, winapi64::kernel32::GlobalLock, &[ptr]);
+    let locked = helpers::call_winapi(&mut emu, Kernel32::GlobalLock, &[ptr]);
     assert_eq!(
         locked, ptr,
         "GlobalLock should return the same pointer for GMEM_FIXED"
     );
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::kernel32::GlobalUnlock, &[ptr]);
+    let ret = helpers::call_winapi(&mut emu, Kernel32::GlobalUnlock, &[ptr]);
     assert_eq!(ret, 1, "GlobalUnlock returns TRUE");
 }
 
@@ -1365,12 +1151,12 @@ fn global_lock_unlock() {
 fn heap_size() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ptr = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapAlloc, &[heap, 0, 0x200]);
+    let ptr = helpers::call_winapi(&mut emu, Kernel32::HeapAlloc, &[heap, 0, 0x200]);
     assert_ne!(ptr, 0);
 
-    let size = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapSize, &[heap, 0, ptr]);
+    let size = helpers::call_winapi(&mut emu, Kernel32::HeapSize, &[heap, 0, ptr]);
     assert!(
         size >= 0x200,
         "HeapSize should be >= requested (got {})",
@@ -1382,9 +1168,9 @@ fn heap_size() {
 fn heap_size_invalid_ptr() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let size = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapSize, &[heap, 0, 0xDEAD]);
+    let size = helpers::call_winapi(&mut emu, Kernel32::HeapSize, &[heap, 0, 0xDEAD]);
     assert_eq!(
         size, HEAP_SIZE_ERROR,
         "HeapSize of invalid ptr should return -1"
@@ -1395,16 +1181,12 @@ fn heap_size_invalid_ptr() {
 fn global_alloc_heap_size_integration() {
     helpers::setup();
     let mut emu = emu64();
-    let heap = helpers::call_winapi64(&mut emu, winapi64::kernel32::GetProcessHeap, &[]);
+    let heap = helpers::call_winapi(&mut emu, Kernel32::GetProcessHeap, &[]);
 
-    let ptr = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::GlobalAlloc,
-        &[GMEM_FIXED as u64, 0x300],
-    );
+    let ptr = helpers::call_winapi(&mut emu, Kernel32::GlobalAlloc, &[GMEM_FIXED as u64, 0x300]);
     assert_ne!(ptr, 0);
 
-    let size = helpers::call_winapi64(&mut emu, winapi64::kernel32::HeapSize, &[heap, 0, ptr]);
+    let size = helpers::call_winapi(&mut emu, Kernel32::HeapSize, &[heap, 0, ptr]);
     assert!(
         size >= 0x300,
         "HeapSize of GlobalAlloc'd memory should be >= requested (got {})",
@@ -1417,16 +1199,8 @@ fn global_alloc_no_overlap() {
     helpers::setup();
     let mut emu = emu64();
 
-    let p1 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::GlobalAlloc,
-        &[GMEM_FIXED as u64, 0x200],
-    );
-    let p2 = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::GlobalAlloc,
-        &[GMEM_FIXED as u64, 0x200],
-    );
+    let p1 = helpers::call_winapi(&mut emu, Kernel32::GlobalAlloc, &[GMEM_FIXED as u64, 0x200]);
+    let p2 = helpers::call_winapi(&mut emu, Kernel32::GlobalAlloc, &[GMEM_FIXED as u64, 0x200]);
     assert_ne!(p1, 0);
     assert_ne!(p2, 0);
     assert_ne!(

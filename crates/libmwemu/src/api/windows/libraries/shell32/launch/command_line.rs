@@ -1,10 +1,10 @@
 use std::iter::repeat_n;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::{heap, memory};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 
 const QUOTE: u16 = b'"' as u16;
@@ -94,9 +94,8 @@ fn allocate(emu: &mut Emu, arguments: &[Vec<u16>]) -> Option<u64> {
     Some(array)
 }
 
-pub fn CommandLineToArgvW(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [command, count] = api_try!(emu, call.args(emu));
+pub fn CommandLineToArgvW(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [command, count] = call.args(emu)?;
     let result = (|| {
         if count == 0 || !emu.maps.validate_write_range(count, 4) {
             return Err(ERROR_INVALID_PARAMETER);
@@ -116,14 +115,13 @@ pub fn CommandLineToArgvW(emu: &mut Emu) {
         emu.maps.write_dword(count, arguments.len() as u32);
         Ok(argv)
     })();
-    log_red!(
+    log_api!(
         emu,
-        "shell32!CommandLineToArgvW command_line={command:#x} argument_count={count:#x} result={result:?}"
+        "command_line={command:#x} argument_count={count:#x} result={result:?}"
     );
     let argv = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, argv);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(argv))
 }

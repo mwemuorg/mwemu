@@ -1,28 +1,26 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::{
     heap,
     memory::{writable_pointer, write_pointer},
 };
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::{errors::*, nls::EN_US_LOCALE, system::*};
 
 const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 
-pub(crate) fn format_message(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let flags = api_try!(emu, call.arg_u32(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let id = api_try!(emu, call.arg_u32(emu, 2));
-    let language = api_try!(emu, call.arg_u32(emu, 3));
-    let output = api_try!(emu, call.arg(emu, 4));
-    let capacity = api_try!(emu, call.arg_u32(emu, 5));
-    let arguments = api_try!(emu, call.arg(emu, 6));
-    let codec = Encoding::from_wide(api.ends_with('W'));
-    log_red!(
+pub(crate) fn format_message(emu: &mut Emu, call: WindowsAbi, codec: Encoding) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let id = call.arg_u32(emu, 2)?;
+    let language = call.arg_u32(emu, 3)?;
+    let output = call.arg(emu, 4)?;
+    let capacity = call.arg_u32(emu, 5)?;
+    let arguments = call.arg(emu, 6)?;
+    log_api!(
         emu,
-        "{library}!{api} flags={flags:#x} source={source:#x} message_id={id} language={language:#x} buffer={output:#x} size={capacity} arguments={arguments:#x}"
+        "flags={flags:#x} source={source:#x} message_id={id} language={language:#x} buffer={output:#x} size={capacity} arguments={arguments:#x}"
     );
     let from = flags
         & (FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_FROM_HMODULE);
@@ -33,8 +31,7 @@ pub(crate) fn format_message(emu: &mut Emu, library: &str, api: &str) {
         Err(ERROR_INVALID_PARAMETER)
     } else if from & FORMAT_MESSAGE_FROM_HMODULE != 0 || flags & FORMAT_MESSAGE_MAX_WIDTH_MASK != 0
     {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     } else if from == FORMAT_MESSAGE_FROM_STRING {
         codec.read(emu, source)
     } else if language != 0 && language != EN_US_LOCALE {
@@ -42,16 +39,14 @@ pub(crate) fn format_message(emu: &mut Emu, library: &str, api: &str) {
     } else if let Some(message) = system_message(u64::from(id)) {
         Ok(message.encode_utf16().collect())
     } else {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     };
     let result = match message {
         Err(error) => Err(error),
         Ok(message) => {
             let Some(text) = literal_message(&message, flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0)
             else {
-                policy::unsupported(emu, library, api, emu.pc());
-                return;
+                return Ok(ApiExit::Unsupported);
             };
             copy_message(
                 emu,
@@ -67,8 +62,7 @@ pub(crate) fn format_message(emu: &mut Emu, library: &str, api: &str) {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, length);
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(length))
 }
 
 fn literal_message(message: &[u16], ignore_inserts: bool) -> Option<Vec<u16>> {

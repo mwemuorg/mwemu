@@ -1,52 +1,42 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use super::bounded::{read, write};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::strconv::parse_integer_with_limit;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::{
     crt::{Runtime, record_errno},
     memory::write_pointer,
 };
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::{EINVAL, ERANGE};
 
-use super::bounded::{read, write};
-
-pub(crate) fn dispatch(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    match api {
-        "atoi" | "atol" | "_wtoi" | "_wtol" | "strtol" | "strtoul" | "wcstol" | "wcstoul" => {
-            number(emu, api, runtime)
-        }
-        "_itoa" | "_itow" => digits(emu, api, runtime),
-        _ => return false,
-    }
-    true
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberFormat {
+    Decimal,
+    Signed,
+    Unsigned,
 }
 
-fn number(emu: &mut Emu, api: &str, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let start = api_try!(emu, call.arg(emu, 0));
-    let explicit_base = api.starts_with("str") || api.starts_with("wcs");
+fn number(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    format: NumberFormat,
+    wide: bool,
+    runtime: Runtime,
+) -> ApiResult {
+    let start = call.arg(emu, 0)?;
+    let explicit_base = format != NumberFormat::Decimal;
     let (end, base) = if explicit_base {
-        (
-            api_try!(emu, call.arg(emu, 1)),
-            api_try!(emu, call.arg_u32(emu, 2)),
-        )
+        (call.arg(emu, 1)?, call.arg_u32(emu, 2)?)
     } else {
         (0, 10)
     };
-    log_red!(
-        emu,
-        "{}!{api} source={start:#x} base={base}",
-        runtime.library()
-    );
-    let width = if api.contains('w') {
-        size_of::<u16>()
-    } else {
-        1
-    };
+    log_api!(emu, "source={start:#x} base={base}");
+    let width = if wide { size_of::<u16>() } else { 1 };
     let value = if start == 0 || (base != 0 && !(2..=36).contains(&base)) {
         if !record_errno(emu, runtime, EINVAL) {
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
         Default::default()
     } else {
@@ -59,7 +49,12 @@ fn number(emu: &mut Emu, api: &str, runtime: Runtime) {
                 .map(|v| u8::try_from(v).unwrap_or(0))
                 .map_err(|fault| fault.0)
         };
-        match parse_integer_with_limit(read_unit, base, api.ends_with("toul"), u32::MAX as u64) {
+        match parse_integer_with_limit(
+            read_unit,
+            base,
+            format == NumberFormat::Unsigned,
+            u32::MAX as u64,
+        ) {
             Ok(integer) => integer,
             Err(address) => {
                 emu.memory_exception(
@@ -68,35 +63,30 @@ fn number(emu: &mut Emu, api: &str, runtime: Runtime) {
                     width,
                     MemoryAccess::Read,
                 );
-                return;
+                return Ok(ApiExit::after_exception(emu));
             }
         }
     };
     if end != 0 && !write_pointer(emu, end, start + value.consumed * width as u64) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     if !value.overflow || record_errno(emu, runtime, ERANGE) {
-        call.set_return(emu, u64::from(value.bits as u32));
+        return Ok(ApiExit::Return(u64::from(value.bits as u32)));
     }
+    Ok(ApiExit::after_exception(emu))
 }
 
-fn digits(emu: &mut Emu, api: &str, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let input = api_try!(emu, call.arg_i32(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let radix = api_try!(emu, call.arg_u32(emu, 2));
-    let width = if api == "_itow" { 2 } else { 1 };
-    log_red!(
-        emu,
-        "{}!{api} value={input} radix={radix}",
-        runtime.library()
-    );
+fn digits(emu: &mut Emu, call: WindowsAbi, wide: bool, runtime: Runtime) -> ApiResult {
+    let input = call.arg_i32(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let radix = call.arg_u32(emu, 2)?;
+    let width = if wide { 2 } else { 1 };
+    log_api!(emu, "value={input} radix={radix}");
     if output == 0 || !(2..=36).contains(&radix) {
         if record_errno(emu, runtime, EINVAL) {
-            call.set_return(emu, 0);
+            return Ok(ApiExit::Return(0));
         }
-        return;
+        return Ok(ApiExit::after_exception(emu));
     }
     let signed = input < 0 && radix == 10;
     let mut n = if signed {
@@ -117,8 +107,7 @@ fn digits(emu: &mut Emu, api: &str, runtime: Runtime) {
     }
     for (index, b) in buffer.into_iter().rev().chain([0]).enumerate() {
         let Some(address) = output.checked_add((index * width) as u64) else {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         };
         if write(emu, address, u16::from(b), width).is_err() {
             emu.memory_exception(
@@ -127,14 +116,23 @@ fn digits(emu: &mut Emu, api: &str, runtime: Runtime) {
                 width,
                 MemoryAccess::Write,
             );
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
     }
-    call.set_return(emu, output);
+    Ok(ApiExit::Return(output))
 }
 
-pub fn _itoa(emu: &mut Emu, api: &str) {
-    digits(emu, api, Runtime::Msvcrt);
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        atoi => number(NumberFormat::Decimal, false, Runtime::from(library)),
+        atol => number(NumberFormat::Decimal, false, Runtime::from(library)),
+        _wtoi => number(NumberFormat::Decimal, true, Runtime::from(library)),
+        _wtol => number(NumberFormat::Decimal, true, Runtime::from(library)),
+        strtol => number(NumberFormat::Signed, false, Runtime::from(library)),
+        strtoul => number(NumberFormat::Unsigned, false, Runtime::from(library)),
+        wcstol => number(NumberFormat::Signed, true, Runtime::from(library)),
+        wcstoul => number(NumberFormat::Unsigned, true, Runtime::from(library)),
+        _itoa => digits(false, Runtime::from(library)),
+        _itow => digits(true, Runtime::from(library)),
+    }
 }
-
-msvcrt_exports!(_wtoi, _wtol, atoi, atol, strtol, strtoul);

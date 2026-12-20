@@ -1,11 +1,11 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::common::{buffers, memory};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 
 const PREFIX: u64 = 4;
 const TERMINATOR: u64 = 2;
@@ -50,66 +50,58 @@ pub(crate) fn allocate(emu: &mut Emu, source: u64, bytes: u64) -> Option<u64> {
     Some(address)
 }
 
-fn alloc_api(emu: &mut Emu, api: &str, explicit_length: bool, byte_length: bool) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn alloc_api(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    explicit_length: bool,
+    byte_length: bool,
+) -> ApiResult {
+    let source = call.arg(emu, 0)?;
     let bytes = if explicit_length {
-        let count = api_try!(emu, call.arg_u32(emu, 1)) as u64;
+        let count = call.arg_u32(emu, 1)? as u64;
         count.checked_mul(if byte_length { 1 } else { 2 })
     } else {
         string_bytes(emu, source)
     };
     if explicit_length {
-        log_red!(emu, "oleaut32!{api} source={source:#x} bytes={bytes:?}");
+        log_api!(emu, "source={source:#x} bytes={bytes:?}");
     } else {
-        log_red!(
-            emu,
-            "oleaut32!{api} source={}",
-            input_string(emu, source, Encoding::Wide)
-        );
+        log_api!(emu, "source={}", input_string(emu, source, Encoding::Wide));
     }
     let value = if !explicit_length && source == 0 {
         0
     } else {
         bytes.and_then(|n| allocate(emu, source, n)).unwrap_or(0)
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, if explicit_length { 2 } else { 1 });
+    Ok(ApiExit::Return(value))
 }
 
-pub fn SysFreeString(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "oleaut32!SysFreeString bstr={address:#x}");
+pub(crate) fn SysFreeString(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    log_api!(emu, "bstr={address:#x}");
     buffers::free(emu, address, BufferKind::Bstr);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
-fn length_api(emu: &mut Emu, api: &str, bytes: bool) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn length(emu: &mut Emu, call: WindowsAbi, bytes: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let size = address
         .checked_sub(PREFIX)
         .and_then(|p| emu.maps.read_dword(p))
         .unwrap_or(0) as u64;
-    log_red!(emu, "oleaut32!{api} bstr={address:#x} byte_length={size}");
-    call.set_return(emu, if bytes { size } else { size / 2 });
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "bstr={address:#x} byte_length={size}");
+    Ok(ApiExit::Return(if bytes { size } else { size / 2 }))
 }
 
-fn realloc_api(emu: &mut Emu, api: &str, explicit_length: bool) {
-    let call = WinApi(Stdcall);
-    let output = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn realloc_api(emu: &mut Emu, call: WindowsAbi, explicit_length: bool) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
     let bytes = if explicit_length {
-        (api_try!(emu, call.arg_u32(emu, 2)) as u64).checked_mul(2)
+        (call.arg_u32(emu, 2)? as u64).checked_mul(2)
     } else {
         string_bytes(emu, source)
     };
-    log_red!(
-        emu,
-        "oleaut32!{api} output={output:#x} source={source:#x} bytes={bytes:?}"
-    );
+    log_api!(emu, "output={output:#x} source={source:#x} bytes={bytes:?}");
     let value = (|| {
         if !memory::writable_pointer(emu, output) {
             return None;
@@ -131,34 +123,5 @@ fn realloc_api(emu: &mut Emu, api: &str, explicit_length: bool) {
         Some(1)
     })()
     .unwrap_or(0);
-    call.set_return(emu, value);
-    call.cleanup_args(emu, if explicit_length { 3 } else { 2 });
-}
-
-pub fn SysAllocString(emu: &mut Emu) {
-    alloc_api(emu, "SysAllocString", false, false);
-}
-
-pub fn SysAllocStringByteLen(emu: &mut Emu) {
-    alloc_api(emu, "SysAllocStringByteLen", true, true);
-}
-
-pub fn SysAllocStringLen(emu: &mut Emu) {
-    alloc_api(emu, "SysAllocStringLen", true, false);
-}
-
-pub fn SysReAllocString(emu: &mut Emu) {
-    realloc_api(emu, "SysReAllocString", false);
-}
-
-pub fn SysReAllocStringLen(emu: &mut Emu) {
-    realloc_api(emu, "SysReAllocStringLen", true);
-}
-
-pub fn SysStringByteLen(emu: &mut Emu) {
-    length_api(emu, "SysStringByteLen", true);
-}
-
-pub fn SysStringLen(emu: &mut Emu) {
-    length_api(emu, "SysStringLen", false);
+    Ok(ApiExit::Return(value))
 }

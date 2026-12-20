@@ -1,35 +1,51 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::file_names::absolute_path;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 use crate::winapi::profile_store::WIN_INI;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::system::WINDOWS_DIRECTORY;
 
-pub(crate) fn profile(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let codec = Encoding::from_wide(api.ends_with('W'));
-    let private = api.contains("PrivateProfile");
-    let writing = api.starts_with("Write");
-    let integer = api.contains("ProfileInt");
-    let section = api_try!(emu, call.arg(emu, 0));
-    let key = api_try!(emu, call.arg(emu, 1));
-    let value = api_try!(emu, call.arg(emu, 2));
-    let string_output = !writing && !integer;
-    let output = if string_output {
-        api_try!(emu, call.arg(emu, 3))
-    } else {
-        0
-    };
+#[derive(Clone, Copy)]
+enum ProfileOperation {
+    Write,
+    ReadInteger,
+    ReadString,
+}
+
+impl ProfileOperation {
+    fn file_index(self) -> usize {
+        match self {
+            Self::Write | Self::ReadInteger => 3,
+            Self::ReadString => 5,
+        }
+    }
+}
+
+fn profile_operation(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    codec: Encoding,
+    private: bool,
+    operation: ProfileOperation,
+) -> ApiResult {
+    let string_output = matches!(operation, ProfileOperation::ReadString);
+
+    let section = call.arg(emu, 0)?;
+    let key = call.arg(emu, 1)?;
+    let value = call.arg(emu, 2)?;
+
+    let output = if string_output { call.arg(emu, 3)? } else { 0 };
     let capacity = if string_output {
-        api_try!(emu, call.arg_u32(emu, 4)) as usize
+        call.arg_u32(emu, 4)? as usize
     } else {
         0
     };
-    let file_index = if string_output { 5 } else { 3 };
+
     let file = if private {
-        api_try!(emu, call.arg(emu, file_index))
+        call.arg(emu, operation.file_index())?
     } else {
         0
     };
@@ -43,11 +59,8 @@ pub(crate) fn profile(emu: &mut Emu, library: &str, api: &str) {
         };
         let file = String::from_utf16(&absolute_path(WINDOWS_DIRECTORY, path)?)
             .map_err(|_| ERROR_INVALID_PARAMETER)?;
-        log_red!(
-            emu,
-            "{library}!{api} file={file:?} section={section:?} key={key:?}"
-        );
-        if writing {
+        log_api!(emu, "file={file:?} section={section:?} key={key:?}");
+        if matches!(operation, ProfileOperation::Write) {
             let value = optional_string(emu, codec, value)?;
             if let Some(section) = section {
                 emu.profiles
@@ -60,7 +73,7 @@ pub(crate) fn profile(emu: &mut Emu, library: &str, api: &str) {
             .as_ref()
             .zip(key.as_ref())
             .and_then(|(s, k)| emu.profiles.read(&file, s, k));
-        if integer {
+        if matches!(operation, ProfileOperation::ReadInteger) {
             return Ok(u64::from(entry.map_or(value as u32, profile_integer)));
         }
         if capacity == 0 {
@@ -105,8 +118,7 @@ pub(crate) fn profile(emu: &mut Emu, library: &str, api: &str) {
         emu.set_last_error(err);
         0
     });
-    call.set_return(emu, result);
-    call.cleanup_args(emu, file_index + usize::from(private));
+    Ok(ApiExit::Return(result))
 }
 
 fn optional_string(emu: &Emu, codec: Encoding, ptr: u64) -> Result<Option<String>, u64> {
@@ -167,5 +179,22 @@ fn profile_integer(text: &str) -> u32 {
         parsed.wrapping_neg()
     } else {
         parsed
+    }
+}
+
+windows_exports! {
+    Kernel32, SYSTEM, {
+        GetPrivateProfileIntA => profile_operation(Encoding::Ansi, true, ProfileOperation::ReadInteger),
+        GetPrivateProfileIntW => profile_operation(Encoding::Wide, true, ProfileOperation::ReadInteger),
+        GetPrivateProfileStringA => profile_operation(Encoding::Ansi, true, ProfileOperation::ReadString),
+        GetPrivateProfileStringW => profile_operation(Encoding::Wide, true, ProfileOperation::ReadString),
+        GetProfileIntA => profile_operation(Encoding::Ansi, false, ProfileOperation::ReadInteger),
+        GetProfileIntW => profile_operation(Encoding::Wide, false, ProfileOperation::ReadInteger),
+        GetProfileStringA => profile_operation(Encoding::Ansi, false, ProfileOperation::ReadString),
+        GetProfileStringW => profile_operation(Encoding::Wide, false, ProfileOperation::ReadString),
+        WritePrivateProfileStringA => profile_operation(Encoding::Ansi, true, ProfileOperation::Write),
+        WritePrivateProfileStringW => profile_operation(Encoding::Wide, true, ProfileOperation::Write),
+        WriteProfileStringA => profile_operation(Encoding::Ansi, false, ProfileOperation::Write),
+        WriteProfileStringW => profile_operation(Encoding::Wide, false, ProfileOperation::Write),
     }
 }

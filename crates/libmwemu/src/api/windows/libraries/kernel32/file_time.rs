@@ -3,15 +3,14 @@ use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, Timelike};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::{self, WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::common::strings::write_text;
 use crate::winapi::common::wait;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::{
     DATE_SHORTDATE, EN_US_LOCALE, LOCALE_SYSTEM_DEFAULT, LOCALE_USER_DEFAULT,
@@ -39,20 +38,17 @@ fn write_time(emu: &mut Emu, output: u64, bytes: &[u8]) -> Result<(), u64> {
         .ok_or(ERROR_NOACCESS)
 }
 
-fn return_conversion(emu: &mut Emu, api: &str, words: usize, result: Result<(), u64>) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "kernel32!{api} => {result:?}");
+fn return_conversion(emu: &mut Emu, result: Result<(), u64>) -> ApiResult {
+    log_api!(emu, "=> {result:?}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, result.is_ok() as u64);
-    call.cleanup_args(emu, words);
+    Ok(ApiExit::Return(result.is_ok() as u64))
 }
 
-pub fn FileTimeToSystemTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn FileTimeToSystemTime(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let result = (|| {
         let value = read_file_time(emu, input)?;
         let date = SystemTime::from_file_time(value).ok_or(ERROR_INVALID_PARAMETER)?;
@@ -61,13 +57,12 @@ pub fn FileTimeToSystemTime(emu: &mut Emu) {
         }
         date.save(output, &mut emu.maps).map_err(|_| ERROR_NOACCESS)
     })();
-    return_conversion(emu, "FileTimeToSystemTime", 2, result);
+    return_conversion(emu, result)
 }
 
-pub fn SystemTimeToFileTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn SystemTimeToFileTime(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let result = (|| {
         if input == 0 {
             return Err(ERROR_INVALID_PARAMETER);
@@ -76,14 +71,13 @@ pub fn SystemTimeToFileTime(emu: &mut Emu) {
         let value = date.file_time().ok_or(ERROR_INVALID_PARAMETER)?;
         write_time(emu, output, &value.to_le_bytes())
     })();
-    return_conversion(emu, "SystemTimeToFileTime", 2, result);
+    return_conversion(emu, result)
 }
 
-pub fn FileTimeToDosDateTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let date_output = api_try!(emu, call.arg(emu, 1));
-    let time_output = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn FileTimeToDosDateTime(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let date_output = call.arg(emu, 1)?;
+    let time_output = call.arg(emu, 2)?;
     let result = (|| {
         let value = read_file_time(emu, input)?;
         // FAT timestamps round upward to the next two-second boundary, including subsecond ticks.
@@ -119,14 +113,13 @@ pub fn FileTimeToDosDateTime(emu: &mut Emu) {
         write_time(emu, date_output, &fat_date.to_le_bytes())?;
         write_time(emu, time_output, &fat_time.to_le_bytes())
     })();
-    return_conversion(emu, "FileTimeToDosDateTime", 3, result);
+    return_conversion(emu, result)
 }
 
-pub fn DosDateTimeToFileTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let date = api_try!(emu, call.arg_u16(emu, 0));
-    let time = api_try!(emu, call.arg_u16(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn DosDateTimeToFileTime(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let date = call.arg_u16(emu, 0)?;
+    let time = call.arg_u16(emu, 1)?;
+    let output = call.arg(emu, 2)?;
     let result = (|| {
         let year = DOS_YEAR_START + (date >> DOS_DATE_YEAR_SHIFT) as i32;
         let month = ((date >> DOS_DATE_MONTH_SHIFT) & DOS_DATE_MONTH_MASK) as u32;
@@ -142,33 +135,26 @@ pub fn DosDateTimeToFileTime(emu: &mut Emu) {
             .ok_or(ERROR_INVALID_PARAMETER)?;
         write_time(emu, output, &value.to_le_bytes())
     })();
-    return_conversion(emu, "DosDateTimeToFileTime", 3, result);
+    return_conversion(emu, result)
 }
 
-pub fn CompareFileTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
-    log_red!(
-        emu,
-        "kernel32!CompareFileTime left={left:#x} right={right:#x}"
-    );
+pub(crate) fn CompareFileTime(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
+    log_api!(emu, "left={left:#x} right={right:#x}");
     let (Ok(left), Ok(right)) = (read_file_time(emu, left), read_file_time(emu, right)) else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     };
     let result = match left.cmp(&right) {
         Ordering::Less => -1i32,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
     };
-    call.set_return(emu, result as u32 as u64);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result as u32 as u64))
 }
 
-fn clock_output(emu: &mut Emu, api: &str, structure: bool) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn clock_output(emu: &mut Emu, call: WindowsAbi, structure: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let value = guest_file_time(emu);
     let written = if structure {
         SystemTime::from_file_time(value)
@@ -176,32 +162,15 @@ fn clock_output(emu: &mut Emu, api: &str, structure: bool) {
     } else {
         emu.maps.write_bytes(address, &value.to_le_bytes())
     };
-    log_red!(emu, "{api} output={address:#x}");
+    log_api!(emu, "output={address:#x}");
     if !written {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
-pub fn GetLocalTime(emu: &mut Emu) {
-    clock_output(emu, "GetLocalTime", true);
-}
-
-pub fn GetSystemTime(emu: &mut Emu) {
-    clock_output(emu, "GetSystemTime", true);
-}
-
-pub fn GetSystemTimeAsFileTime(emu: &mut Emu) {
-    clock_output(emu, "GetSystemTimeAsFileTime", false);
-}
-
-pub fn GetSystemTimePreciseAsFileTime(emu: &mut Emu) {
-    clock_output(emu, "GetSystemTimePreciseAsFileTime", false);
-}
-
-pub(crate) fn nt_performance(emu: &mut Emu, call: WindowsAbi) {
-    let [counter, frequency] = api_try!(emu, call.args(emu));
+pub(crate) fn nt_performance(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [counter, frequency] = call.args(emu)?;
     let size = size_of::<u64>() as u64;
     let status = if counter == 0 {
         STATUS_INVALID_PARAMETER
@@ -217,53 +186,39 @@ pub(crate) fn nt_performance(emu: &mut Emu, call: WindowsAbi) {
         }
         STATUS_SUCCESS
     };
-    log_red!(
-        emu,
-        "NtQueryPerformanceCounter counter={counter:#x} frequency={frequency:#x}"
-    );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "counter={counter:#x} frequency={frequency:#x}");
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn win_performance(emu: &mut Emu, frequency: bool) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
-    let (name, value) = if frequency {
-        ("QueryPerformanceFrequency", FILETIME_TICKS_PER_SECOND)
+pub(crate) fn win_performance(emu: &mut Emu, call: WindowsAbi, frequency: bool) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
+    let value = if frequency {
+        FILETIME_TICKS_PER_SECOND
     } else {
-        ("QueryPerformanceCounter", performance_count(emu))
+        performance_count(emu)
     };
-    log_red!(emu, "{name} out={ptr:#x}");
+    log_api!(emu, "out={ptr:#x}");
     let ok = ptr != 0 && emu.maps.write_qword(ptr, value);
     if !ok {
         emu.set_last_error(ERROR_NOACCESS);
     }
-    call.set_return(emu, u64::from(ok));
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(u64::from(ok)))
 }
 
-pub(crate) fn native_delay(emu: &mut Emu, call: WindowsAbi) {
-    let alertable = api_try!(emu, call.arg_u8(emu, 0)) != 0;
-    let pointer = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn native_delay(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let alertable = call.arg_u8(emu, 0)? != 0;
+    let pointer = call.arg(emu, 1)?;
     let status = if let Some(raw) = emu.maps.read_qword(pointer) {
         let interval = raw as i64;
         if alertable {
             let timeout = wait::timeout_ms(emu, interval);
             match wait::alertable_delay(emu, Some(timeout)) {
-                Ok(Some(status)) => call.set_return(emu, status),
+                Ok(Some(status)) => return Ok(ApiExit::Return(status)),
                 Ok(None) => {}
-                Err(wait::WaitError::Interrupted) => return,
-                Err(_) => {
-                    return policy::unsupported_with_abi(
-                        emu,
-                        "ntdll",
-                        "NtDelayExecution",
-                        emu.pc(),
-                        call,
-                    );
-                }
+                Err(wait::WaitError::Interrupted) => return Ok(ApiExit::Stopped),
+                Err(_) => return Ok(ApiExit::Unsupported),
             }
-            return call.cleanup_args(emu, 2);
+            return Ok(ApiExit::Void);
         }
         let duration = if interval < 0 {
             interval.unsigned_abs()
@@ -281,43 +236,37 @@ pub(crate) fn native_delay(emu: &mut Emu, call: WindowsAbi) {
     } else {
         STATUS_ACCESS_VIOLATION
     };
-    log_red!(
-        emu,
-        "NtDelayExecution interval={pointer:#x} status={status:#x}"
-    );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "interval={pointer:#x} status={status:#x}");
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn interrupt_time(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn interrupt_time(emu: &mut Emu, call: WindowsAbi, returns_status: bool) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
     let time = performance_count(emu);
     let written =
         ptr != 0 && emu.maps.validate_write_range(ptr, 8) && emu.maps.write_qword(ptr, time);
-    log_red!(emu, "{api} => {time}");
-    if api == "QueryUnbiasedInterruptTime" {
+    log_api!(emu, "=> {time}");
+    if returns_status {
         if !written {
             emu.set_last_error(ERROR_INVALID_PARAMETER);
         }
-        call.set_return(emu, u64::from(written));
+        return Ok(ApiExit::Return(u64::from(written)));
     } else if !written {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
-pub(crate) fn format_local(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let [locale, flags, ptr, pattern, out, capacity] = api_try!(emu, call.args(emu));
-    let date = api.starts_with("GetDateFormat");
-    let ex = api.ends_with("Ex");
-    let calendar = if date && ex {
-        api_try!(emu, call.arg(emu, 6))
-    } else {
-        0
-    };
+fn format_date_or_time(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    date: bool,
+    ex: bool,
+) -> ApiResult {
+    let [locale, flags, ptr, pattern, out, capacity] = call.args(emu)?;
+
+    let calendar = if date && ex { call.arg(emu, 6)? } else { 0 };
     let locale_known = if ex {
         locale == 0
             || Encoding::Wide
@@ -336,8 +285,7 @@ pub(crate) fn format_local(emu: &mut Emu, library: &str, api: &str) {
         || calendar != 0
         || !(flags as u32 == 0 || date && flags as u32 == DATE_SHORTDATE)
     {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         let SystemTime {
@@ -371,13 +319,23 @@ pub(crate) fn format_local(emu: &mut Emu, library: &str, api: &str) {
         }
     })();
     let length = match result {
-        Ok(text) => write_text(emu, out, capacity as i32, &text, ex || api.ends_with('W')),
+        Ok(text) => write_text(emu, out, capacity as i32, &text, wide),
         Err(error) => {
             emu.set_last_error(error);
             0
         }
     };
-    log_red!(emu, "{api} result={length}");
-    call.set_return(emu, length);
-    call.cleanup_args(emu, 6 + usize::from(date && ex));
+    log_api!(emu, "result={length}");
+    Ok(ApiExit::Return(length))
+}
+
+windows_exports! {
+    Kernel32, SYSTEM, {
+        GetDateFormatA => format_date_or_time(false, true, false),
+        GetDateFormatW => format_date_or_time(true, true, false),
+        GetDateFormatEx => format_date_or_time(true, true, true),
+        GetTimeFormatA => format_date_or_time(false, false, false),
+        GetTimeFormatW => format_date_or_time(true, false, false),
+        GetTimeFormatEx => format_date_or_time(true, false, true),
+    }
 }

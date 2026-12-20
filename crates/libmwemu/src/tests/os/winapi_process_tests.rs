@@ -2,7 +2,7 @@ use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
 use itertools::iproduct;
 use rs_header::pe::pe32::PE32;
 
-use crate::api::windows::common::memory::{read_pointer, write_pointer};
+use crate::api::windows::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::emu::Emu;
 use crate::emu::object_handle::ServiceObject;
 use crate::exception::types::ExceptionType;
@@ -15,8 +15,8 @@ use crate::syscall::windows::ntapi::ntapi32;
 use crate::syscall::windows::syscall64;
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
 use crate::threading::context::ThreadContext;
+use crate::winapi::catalog::Kernel32;
 use crate::winapi::common::strings;
-use crate::winapi::winapi64;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::{
     EXCEPTION_CONTINUE_EXECUTION32, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER,
@@ -33,7 +33,8 @@ use crate::windows::structures::{
 };
 use crate::{emu_aarch64, emu64};
 
-const SYSTEM_BASIC_INFORMATION_SIZE: u64 = 64;
+const SYSTEM_BASIC_INFORMATION_SIZE_32: u64 = 44;
+const SYSTEM_BASIC_INFORMATION_SIZE_64: u64 = 64;
 
 #[test]
 fn process_dep_policy_tracks_opt_in_and_permanent_settings() {
@@ -222,10 +223,10 @@ fn process_dep_policy_checks_image_process_and_outputs() {
         1
     );
     emu.set_hook_on_exception(|_, _, _| false);
-    helpers::call_winapi32(
+    helpers::with_winapi_args(
         &mut emu,
         |emu| helpers::invoke_winapi_export(emu, dll, "GetProcessDEPPolicy"),
-        &[NT_CURRENT_PROCESS as u32, out as u32, 0],
+        &[NT_CURRENT_PROCESS, out, 0],
     );
     assert_eq!(emu.fault_count, 1);
     assert_eq!(emu.maps.read_dword(out), Some(both));
@@ -369,42 +370,43 @@ fn output_debug_string_a() {
         .unwrap();
     emu.maps.write_string(msg_addr, "Debug message");
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::kernel32::OutputDebugStringA,
-        &[msg_addr],
-    );
+    let ret = helpers::call_winapi(&mut emu, Kernel32::OutputDebugStringA, &[msg_addr]);
     assert_eq!(ret, 0);
 }
 
 #[test]
 fn nt_query_system_information() {
-    helpers::setup();
-    let mut emu = emu64();
-
-    let buf_addr = 0x100000u64;
-    let ret_len_addr = 0x100100u64;
-    emu.maps
-        .create_map("qsi", buf_addr, 0x1000, Permission::READ_WRITE)
-        .unwrap();
-
-    let status = helpers::call_winapi64(
-        &mut emu,
-        winapi64::ntdll::NtQuerySystemInformation,
-        &[
-            SYSTEM_BASIC_INFORMATION,
-            buf_addr,
-            SYSTEM_BASIC_INFORMATION_SIZE,
-            ret_len_addr,
-        ],
-    );
-    assert_eq!(
-        status, STATUS_SUCCESS,
-        "NtQuerySystemInformation should return STATUS_SUCCESS"
-    );
-
-    let ret_len = emu.maps.read_dword(ret_len_addr).unwrap();
-    assert_eq!(ret_len as u64, SYSTEM_BASIC_INFORMATION_SIZE);
+    for (is64, api) in iproduct!(
+        [false, true],
+        ["NtQuerySystemInformation", "ZwQuerySystemInformation"]
+    ) {
+        let (mut emu, output) = prepare_winapi(is64);
+        let returned = output + 128;
+        let size = if is64 {
+            SYSTEM_BASIC_INFORMATION_SIZE_64
+        } else {
+            SYSTEM_BASIC_INFORMATION_SIZE_32
+        };
+        let pointer = pointer_size(&emu);
+        let minimum = output + size - 4 * pointer;
+        for invoke in [helpers::call_winapi_import, helpers::call_winapi_export] {
+            emu.maps.memset(output, 0xa5, size as usize + 1);
+            let mut args = [SYSTEM_BASIC_INFORMATION, output, size - 1, returned];
+            assert_eq!(
+                invoke(&mut emu, "ntdll.dll", api, &args),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(emu.maps.read_dword(returned), Some(size as u32));
+            assert_eq!(emu.maps.read_byte(output), Some(0xa5));
+            args[2] = size;
+            assert_eq!(invoke(&mut emu, "ntdll.dll", api, &args), STATUS_SUCCESS);
+            assert_eq!(emu.maps.read_dword(returned), Some(size as u32));
+            assert_eq!(read_pointer(&emu, minimum), Some(ALLOCATION_GRANULARITY));
+            assert_eq!(read_pointer(&emu, minimum + 2 * pointer), Some(1));
+            assert_eq!(emu.maps.read_byte(minimum + 3 * pointer), Some(1));
+            assert_eq!(emu.maps.read_byte(output + size), Some(0xa5));
+        }
+    }
 }
 
 #[test]

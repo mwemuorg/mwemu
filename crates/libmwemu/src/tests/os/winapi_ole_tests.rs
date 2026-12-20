@@ -2,9 +2,11 @@ use crate::api::windows::common::memory::{read_pointer, write_pointer};
 use crate::emu64;
 use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::{Ole32, OleAut32};
+
 use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::winapi::common::{buffers, memory};
-use crate::winapi::{registry_store as registry, winapi64};
+use crate::winapi::registry_store as registry;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::system::*;
 
@@ -14,7 +16,7 @@ use crate::windows::constants::system::*;
 fn co_initialize_ex_64() {
     helpers::setup();
     let mut emu = emu64();
-    let ret = helpers::call_winapi64(&mut emu, winapi64::ole32::CoInitializeEx, &[0, 0]);
+    let ret = helpers::call_winapi(&mut emu, Ole32::CoInitializeEx, &[0, 0]);
     assert_eq!(ret, 0, "CoInitializeEx should return S_OK (0)");
 }
 
@@ -22,7 +24,7 @@ fn co_initialize_ex_64() {
 fn co_task_mem_alloc_64() {
     helpers::setup();
     let mut emu = emu64();
-    let ptr = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemAlloc, &[0x200]);
+    let ptr = helpers::call_winapi(&mut emu, Ole32::CoTaskMemAlloc, &[0x200]);
     assert_ne!(ptr, 0, "CoTaskMemAlloc should return non-zero pointer");
     assert!(
         emu.maps.is_mapped(ptr),
@@ -34,9 +36,9 @@ fn co_task_mem_alloc_64() {
 fn co_task_mem_free_64() {
     helpers::setup();
     let mut emu = emu64();
-    let ptr = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemAlloc, &[0x100]);
+    let ptr = helpers::call_winapi(&mut emu, Ole32::CoTaskMemAlloc, &[0x100]);
     assert_ne!(ptr, 0);
-    let ret = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemFree, &[ptr]);
+    let ret = helpers::call_winapi(&mut emu, Ole32::CoTaskMemFree, &[ptr]);
     assert_eq!(ret, 0, "CoTaskMemFree should return 0");
 }
 
@@ -44,7 +46,7 @@ fn co_task_mem_free_64() {
 fn co_task_mem_free_null_64() {
     helpers::setup();
     let mut emu = emu64();
-    let ret = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemFree, &[0]);
+    let ret = helpers::call_winapi(&mut emu, Ole32::CoTaskMemFree, &[0]);
     assert_eq!(ret, 0, "CoTaskMemFree(NULL) should not crash");
 }
 
@@ -91,8 +93,8 @@ fn co_task_mem_alloc_free_cycle_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let p1 = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemAlloc, &[0x100]);
-    let p2 = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemAlloc, &[0x200]);
+    let p1 = helpers::call_winapi(&mut emu, Ole32::CoTaskMemAlloc, &[0x100]);
+    let p2 = helpers::call_winapi(&mut emu, Ole32::CoTaskMemAlloc, &[0x200]);
     assert_ne!(p1, 0);
     assert_ne!(p2, 0);
     assert_ne!(p1, p2, "two allocations should differ");
@@ -100,8 +102,8 @@ fn co_task_mem_alloc_free_cycle_64() {
     emu.maps.write_dword(p1, 0xCAFEBABE);
     assert_eq!(emu.maps.read_dword(p1).unwrap(), 0xCAFEBABE);
 
-    helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemFree, &[p1]);
-    helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemFree, &[p2]);
+    helpers::call_winapi(&mut emu, Ole32::CoTaskMemFree, &[p1]);
+    helpers::call_winapi(&mut emu, Ole32::CoTaskMemFree, &[p2]);
 }
 
 // ─── oleaut32 64-bit ───
@@ -110,7 +112,7 @@ fn co_task_mem_alloc_free_cycle_64() {
 fn sys_alloc_string_len_64() {
     helpers::setup();
     let mut emu = emu64();
-    let bstr = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysAllocStringLen, &[0, 32]);
+    let bstr = helpers::call_winapi(&mut emu, OleAut32::SysAllocStringLen, &[0, 32]);
     assert_ne!(bstr, 0, "SysAllocStringLen should return non-zero BSTR");
     assert!(emu.maps.is_mapped(bstr), "BSTR pointer should be mapped");
 }
@@ -119,9 +121,9 @@ fn sys_alloc_string_len_64() {
 fn sys_free_string_64() {
     helpers::setup();
     let mut emu = emu64();
-    let bstr = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysAllocStringLen, &[0, 16]);
+    let bstr = helpers::call_winapi(&mut emu, OleAut32::SysAllocStringLen, &[0, 16]);
     assert_ne!(bstr, 0);
-    helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysFreeString, &[bstr]);
+    helpers::call_winapi(&mut emu, OleAut32::SysFreeString, &[bstr]);
 }
 
 #[test]
@@ -137,7 +139,7 @@ fn variant_clear_64() {
     emu.maps.write_word(variant, VT_UI4);
     emu.maps.write_qword(variant + 8, 0xCAFEBABE);
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::oleaut32::VariantClear, &[variant]);
+    let ret = helpers::call_winapi(&mut emu, OleAut32::VariantClear, &[variant]);
     assert_eq!(ret, 0, "VariantClear should return S_OK (0)");
 
     let vt = emu.maps.read_word(variant).unwrap();
@@ -160,7 +162,7 @@ fn sys_alloc_string_64() {
     emu.maps.write_word(buf + 2, 0x69);
     emu.maps.write_word(buf + 4, 0x00);
 
-    let bstr = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysAllocString, &[buf]);
+    let bstr = helpers::call_winapi(&mut emu, OleAut32::SysAllocString, &[buf]);
     assert_ne!(bstr, 0, "SysAllocString should return non-zero BSTR");
 
     // Read length prefix (4 bytes before BSTR pointer)
@@ -177,11 +179,11 @@ fn sys_string_len_64() {
     let mut emu = emu64();
 
     // First allocate a BSTR with SysAllocStringLen (known to work)
-    let bstr = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysAllocStringLen, &[0, 10]);
+    let bstr = helpers::call_winapi(&mut emu, OleAut32::SysAllocStringLen, &[0, 10]);
     assert_ne!(bstr, 0);
 
     // Now read the length back
-    let len = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysStringLen, &[bstr]);
+    let len = helpers::call_winapi(&mut emu, OleAut32::SysStringLen, &[bstr]);
     assert_eq!(len, 10, "SysStringLen should return 10");
 }
 
@@ -190,10 +192,10 @@ fn sys_string_byte_len_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let bstr = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysAllocStringLen, &[0, 10]);
+    let bstr = helpers::call_winapi(&mut emu, OleAut32::SysAllocStringLen, &[0, 10]);
     assert_ne!(bstr, 0);
 
-    let byte_len = helpers::call_winapi64(&mut emu, winapi64::oleaut32::SysStringByteLen, &[bstr]);
+    let byte_len = helpers::call_winapi(&mut emu, OleAut32::SysStringByteLen, &[bstr]);
     assert_eq!(
         byte_len, 20,
         "SysStringByteLen should return 20 (10 chars * 2)"
@@ -214,7 +216,7 @@ fn variant_init_64() {
         emu.maps.write_byte(variant + i, 0xFF);
     }
 
-    helpers::call_winapi64(&mut emu, winapi64::oleaut32::VariantInit, &[variant]);
+    helpers::call_winapi(&mut emu, OleAut32::VariantInit, &[variant]);
 
     // All 16 bytes should be zero
     for i in 0..16u64 {
@@ -228,23 +230,23 @@ fn com_lifecycle_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::ole32::CoInitializeEx,
+        Ole32::CoInitializeEx,
         &[0, COINIT_APARTMENTTHREADED as u64],
     );
     assert_eq!(ret, 0, "CoInitializeEx must return S_OK");
 
-    let ptr = helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemAlloc, &[0x200]);
+    let ptr = helpers::call_winapi(&mut emu, Ole32::CoTaskMemAlloc, &[0x200]);
     assert_ne!(ptr, 0, "CoTaskMemAlloc returned NULL");
     assert!(emu.maps.is_mapped(ptr), "CoTaskMemAlloc pointer not mapped");
 
     emu.maps.write_dword(ptr, 0xBAADF00D);
     assert_eq!(emu.maps.read_dword(ptr).unwrap(), 0xBAADF00D);
 
-    helpers::call_winapi64(&mut emu, winapi64::ole32::CoTaskMemFree, &[ptr]);
+    helpers::call_winapi(&mut emu, Ole32::CoTaskMemFree, &[ptr]);
 
-    helpers::call_winapi64(&mut emu, winapi64::ole32::CoUninitialize, &[]);
+    helpers::call_winapi(&mut emu, Ole32::CoUninitialize, &[]);
 }
 
 #[test]
@@ -322,10 +324,7 @@ fn automation_conversions_use_typed_arguments_and_exact_output_widths() {
                 let mut words: Vec<u64> = if case.single {
                     vec![(case.value as f32).to_bits() as u64]
                 } else {
-                    helpers::f64_arguments32(&[case.value])
-                        .into_iter()
-                        .map(u64::from)
-                        .collect()
+                    helpers::x86_f64_words(&[case.value])
                 };
                 words.push(data);
                 words
@@ -356,10 +355,7 @@ fn automation_conversions_use_typed_arguments_and_exact_output_widths() {
             emu.regs_mut().xmm0 = f64::NAN.to_bits() as u128;
             vec![0, data]
         } else {
-            let mut words: Vec<u64> = helpers::f64_arguments32(&[f64::NAN])
-                .into_iter()
-                .map(u64::from)
-                .collect();
+            let mut words = helpers::x86_f64_words(&[f64::NAN]);
             words.push(data);
             words
         };
@@ -384,10 +380,7 @@ fn automation_mixed_fp_arguments_math_and_dates() {
             emu.regs_mut().xmm1 = 5.0f64.to_bits() as u128;
             vec![0, 0, data]
         } else {
-            let mut words: Vec<u64> = helpers::f64_arguments32(&[2.0, 5.0])
-                .into_iter()
-                .map(u64::from)
-                .collect();
+            let mut words = helpers::x86_f64_words(&[2.0, 5.0]);
             words.push(data);
             words
         };
@@ -402,7 +395,7 @@ fn automation_mixed_fp_arguments_math_and_dates() {
             vec![0, 0]
         } else {
             let mut words = vec![1.5f32.to_bits() as u64];
-            words.extend(helpers::f64_arguments32(&[2.5]).into_iter().map(u64::from));
+            words.extend(helpers::x86_f64_words(&[2.5]));
             words
         };
         assert_eq!(
@@ -415,10 +408,7 @@ fn automation_mixed_fp_arguments_math_and_dates() {
                 emu.regs_mut().xmm0 = f64::to_bits(value) as u128;
                 vec![0, data]
             } else {
-                let mut words: Vec<u64> = helpers::f64_arguments32(&[value])
-                    .into_iter()
-                    .map(u64::from)
-                    .collect();
+                let mut words = helpers::x86_f64_words(&[value]);
                 words.push(data);
                 words
             };

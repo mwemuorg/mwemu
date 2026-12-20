@@ -1,10 +1,10 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_pointer;
 use crate::winapi::common::process::current_process_id;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::winapi::window_table::{UnregisterError, Window};
 use crate::windows::constants::controls::{WS_CHILD, WS_DISABLED};
 use crate::windows::constants::errors::*;
@@ -34,9 +34,8 @@ fn class(emu: &Emu, address: u64, wide: bool) -> Result<String, u64> {
     string(emu, address, wide)
 }
 
-fn register(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let record = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn register(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
+    let record = call.arg(emu, 0)?;
     let is64 = emu.cfg.arch.is_64bits();
     let offset = if is64 {
         WNDCLASS64_NAME
@@ -62,7 +61,7 @@ fn register(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
             .and_then(|p| read_pointer(emu, p))
             .ok_or(ERROR_NOACCESS)?;
         let name = string(emu, ptr, wide)?;
-        log_red!(emu, "user32!{api} class_name={name:?}");
+        log_api!(emu, "class_name={name:?}");
         if name.is_empty() {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -75,17 +74,12 @@ fn register(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
         emu.set_last_error(e);
         0
     });
-    call.set_return(emu, atom);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(atom))
 }
 
-fn unregister(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [name, instance] = api_try!(emu, call.args(emu));
-    log_red!(
-        emu,
-        "user32!{api} class_identifier={name:#x} instance={instance:#x}"
-    );
+pub(crate) fn unregister(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [name, instance] = call.args(emu)?;
+    log_api!(emu, "class_identifier={name:#x} instance={instance:#x}");
     let name = class(emu, name, wide);
     let result = name.and_then(|n| {
         emu.guest_windows
@@ -98,12 +92,10 @@ fn unregister(emu: &mut Emu, api: &str, wide: bool) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, result.is_ok().into());
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result.is_ok().into()))
 }
 
-fn create(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn create(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     let [
         extended_style,
         class_ptr,
@@ -117,11 +109,10 @@ fn create(emu: &mut Emu, api: &str, wide: bool) {
         menu,
         instance,
         _parameter,
-    ] = api_try!(emu, call.args(emu));
+    ] = call.args(emu)?;
     if parent != 0 && style as u32 & WS_CHILD == 0 {
         // A top-level owner has separate lifetime and enumeration rules.
-        policy::unsupported(emu, "user32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         let class = class(emu, class_ptr, wide)?;
@@ -130,9 +121,9 @@ fn create(emu: &mut Emu, api: &str, wide: bool) {
         } else {
             string(emu, title_ptr, wide)?
         };
-        log_red!(
+        log_api!(
             emu,
-            "user32!{api} class_name={class:?} window_name={title:?} parent={parent:#x} style={:#x}",
+            "class_name={class:?} window_name={title:?} parent={parent:#x} style={:#x}",
             style as u32
         );
         if (parent != 0 || style as u32 & WS_CHILD != 0) && !emu.guest_windows.contains(parent) {
@@ -173,17 +164,15 @@ fn create(emu: &mut Emu, api: &str, wide: bool) {
         emu.set_last_error(e);
         0
     });
-    call.set_return(emu, handle);
-    call.cleanup_args(emu, 12);
+    Ok(ApiExit::Return(handle))
 }
 
-fn find(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn find(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
     let (parent, after, class_ptr, title_ptr) = if extended {
-        let [p, a, c, t] = api_try!(emu, call.args(emu));
+        let [p, a, c, t] = call.args(emu)?;
         (p, a, c, t)
     } else {
-        let [c, t] = api_try!(emu, call.args(emu));
+        let [c, t] = call.args(emu)?;
         (0, 0, c, t)
     };
     let class = (class_ptr != 0)
@@ -192,9 +181,9 @@ fn find(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
     let title = (title_ptr != 0)
         .then(|| string(emu, title_ptr, wide))
         .transpose();
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} parent={parent:#x} after={after:#x} class_identifier={class_ptr:#x} window_name={}",
+        "parent={parent:#x} after={after:#x} class_identifier={class_ptr:#x} window_name={}",
         input_string(emu, title_ptr, Encoding::from_wide(wide))
     );
     let hwnd = match (class, title) {
@@ -204,68 +193,17 @@ fn find(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
         }
         _ => 0,
     };
-    call.set_return(emu, hwnd);
-    call.cleanup_args(emu, if extended { 4 } else { 2 });
+    Ok(ApiExit::Return(hwnd))
 }
 
-pub fn DestroyWindow(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hwnd = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "user32!DestroyWindow hwnd={hwnd:#x}");
+pub fn DestroyWindow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
+    log_api!(emu, "hwnd={hwnd:#x}");
     let success = emu.guest_windows.destroy(hwnd);
     if success {
         emu.user_timers.remove_destroyed_windows(&emu.guest_windows);
     } else {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     }
-    call.set_return(emu, success.into());
-    call.cleanup_args(emu, 1);
-}
-
-pub fn RegisterClassA(emu: &mut Emu) {
-    register(emu, "RegisterClassA", false, false);
-}
-
-pub fn RegisterClassW(emu: &mut Emu) {
-    register(emu, "RegisterClassW", true, false);
-}
-
-pub fn RegisterClassExA(emu: &mut Emu) {
-    register(emu, "RegisterClassExA", false, true);
-}
-
-pub fn RegisterClassExW(emu: &mut Emu) {
-    register(emu, "RegisterClassExW", true, true);
-}
-
-pub fn UnregisterClassA(emu: &mut Emu) {
-    unregister(emu, "UnregisterClassA", false);
-}
-
-pub fn UnregisterClassW(emu: &mut Emu) {
-    unregister(emu, "UnregisterClassW", true);
-}
-
-pub fn CreateWindowExA(emu: &mut Emu) {
-    create(emu, "CreateWindowExA", false);
-}
-
-pub fn CreateWindowExW(emu: &mut Emu) {
-    create(emu, "CreateWindowExW", true);
-}
-
-pub fn FindWindowA(emu: &mut Emu) {
-    find(emu, "FindWindowA", false, false);
-}
-
-pub fn FindWindowW(emu: &mut Emu) {
-    find(emu, "FindWindowW", true, false);
-}
-
-pub fn FindWindowExA(emu: &mut Emu) {
-    find(emu, "FindWindowExA", false, true);
-}
-
-pub fn FindWindowExW(emu: &mut Emu) {
-    find(emu, "FindWindowExW", true, true);
+    Ok(ApiExit::Return(success.into()))
 }

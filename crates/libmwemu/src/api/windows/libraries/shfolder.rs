@@ -1,13 +1,9 @@
-use crate::api::dispatch_api;
-use crate::api::windows::libraries::shell32::filesystem::{SHGetFolderPathA, SHGetFolderPathW};
-use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::libraries::shell32::filesystem::folder_paths;
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    dispatch_api!(api, {
-        "SHGetFolderPathA" => SHGetFolderPathA(emu),
-        "SHGetFolderPathW" => SHGetFolderPathW(emu),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
+windows_exports! {
+    Shfolder, EXPORTS, {
+        SHGetFolderPathA => folder_paths::get_folder_path(false),
+        SHGetFolderPathW => folder_paths::get_folder_path(true),
+    }
 }

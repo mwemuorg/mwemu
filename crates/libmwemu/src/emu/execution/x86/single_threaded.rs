@@ -1,4 +1,3 @@
-use crate::winapi::winapi64::kernel32;
 use crate::windows::constants::memory::*;
 use std::hint::cold_path;
 use std::io::Write as _;
@@ -314,105 +313,10 @@ impl Emu {
                         return Ok(self.pc());
                     }
 
-                    // --- API shims for --ssdt mode ----------------------------------
-                    // When we run under `--ssdt`, kernel32/kernelbase code executes
-                    // real PE bytes — which depends on a fully-initialised loader
-                    // state we don't model perfectly. To unblock the most common
-                    // entry points (LoadLibraryA, GetProcAddress, …) the moment we
-                    // step *into* their first instruction we hand off to the native
-                    // mwemu winapi64 implementation, then synthesise a `ret` so the
-                    // caller proceeds without ever running the kernelbase body.
-                    //
-                    // The cheap pre-filter below avoids paying any per-instruction
-                    // cost for the EXE itself (its PC is well below 0x7ff000000000)
-                    // and lets us skip lookups for the >99% of fetches that don't
-                    // land on a shimmed export.
-                    let pc = self.pc();
-                    if self.cfg.emulate_winapi && pc >= 0x7ff000000000 {
-                        let shims = self.shim_table();
-                        if shims.lla != 0 && pc == shims.lla {
-                            kernel32::LoadLibraryA(self);
-                            let ret_addr = self.stack_pop64(false).ok_or_else(|| {
-                                MwemuError::new(
-                                    "cannot read the return address of a Windows API shim",
-                                )
-                            })?;
-                            if self.cfg.verbose >= 1 {
-                                log::trace!(
-                                    "** {} kernelbase!LoadLibraryA shim → rax=0x{:x} ret=0x{:x}",
-                                    self.pos,
-                                    self.regs().rax,
-                                    ret_addr,
-                                );
-                            }
-                            self.regs_mut().rip = ret_addr;
-                            self.pos += 1;
-                            // Bust the decode cache so the outer loop refetches
-                            // from the new RIP — `continue` alone only advances
-                            // to the next instruction in the current cached
-                            // block (the kernelbase body), which would happily
-                            // run the byte AFTER the function entry.
-                            inner_running = false;
-                            continue;
-                        }
-                        if (shims.lpa != 0 && pc == shims.lpa)
-                            || (shims.lpa2 != 0 && pc == shims.lpa2)
-                        {
-                            kernel32::GetProcAddress(self);
-                            if self.cfg.verbose >= 1 {
-                                log::trace!(
-                                    "** {} kernelbase!GetProcAddress(ForCaller) shim → rax=0x{:x} pc=0x{:x}",
-                                    self.pos,
-                                    self.regs().rax,
-                                    pc,
-                                );
-                            }
-                            let ret_addr = self.stack_pop64(false).ok_or_else(|| {
-                                MwemuError::new(
-                                    "cannot read the return address of a Windows API shim",
-                                )
-                            })?;
-                            self.regs_mut().rip = ret_addr;
-                            self.pos += 1;
-                            inner_running = false;
-                            continue;
-                        }
-                        // user32!MessageBoxA shim — under --ssdt we never run
-                        // user32's DllMain, so its private globals (window
-                        // class atoms, default heap, etc.) stay zeroed. Calling
-                        // the real MessageBoxA body crashes at the first
-                        // RtlAllocateHeap(NULL, …). Print the caption/text and
-                        // return success so the caller proceeds.
-                        if shims.mba != 0 && pc == shims.mba {
-                            let text_ptr = self.regs().rdx;
-                            let caption_ptr = self.regs().r8;
-                            let text = self.maps.read_string(text_ptr);
-                            let caption = self.maps.read_string(caption_ptr);
-                            if self.cfg.verbose >= 1 {
-                                log_red!(
-                                    self,
-                                    "** {} user32!MessageBoxA caption={:?} text={:?}",
-                                    self.pos,
-                                    caption,
-                                    text,
-                                );
-                            }
-                            // Print on the *real* stdout too so the operator
-                            // sees the message even without verbose logging
-                            // — this is the canonical signal that the demo
-                            // shellcode reached its payload.
-                            println!("MessageBoxA: [{}] {}", caption, text);
-                            self.regs_mut().rax = 1; // IDOK
-                            let ret_addr = self.stack_pop64(false).ok_or_else(|| {
-                                MwemuError::new(
-                                    "cannot read the return address of a Windows API shim",
-                                )
-                            })?;
-                            self.regs_mut().rip = ret_addr;
-                            self.pos += 1;
-                            inner_running = false;
-                            continue;
-                        }
+                    if self.cfg.emulate_winapi && self.try_api_shim()? {
+                        // Refetch at the caller instead of advancing within the cached DLL block.
+                        inner_running = false;
+                        continue;
                     }
 
                     // ntdll!RtlRaiseStatus entry. On real Windows an unhandled

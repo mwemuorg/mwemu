@@ -1,4 +1,8 @@
-use std::borrow::Cow;
+use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAbi::WinApi};
+use crate::emu::Emu;
+use crate::winapi::common::{handles, memory, process, trace, wait};
+use crate::winapi::registry::native;
+use crate::winapi::signatures::Layout;
 
 // Both gateways use this catalog. Values count x86 stack DWORDs, not C
 // parameters (ULONGLONG takes two); an optional second count gives native
@@ -8,15 +12,6 @@ use std::borrow::Cow;
 // NtCreateCpuPartition, NtInitializeNlsFiles, NtSetEventEx and
 // NtWaitForWorkViaWorkerFactory are omitted: published declarations disagree
 // with x86 exports. Do not guess a cleanup size for these versioned APIs.
-
-/// Normalize user-mode NT aliases independently of the fallback signature catalog.
-/// Existing handlers may return a type other than NTSTATUS.
-pub(crate) fn normalize(api: &str) -> Cow<'_, str> {
-    match api.strip_prefix("Zw") {
-        Some(name) => Cow::Owned(format!("Nt{name}")),
-        None => Cow::Borrowed(api),
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NtSignature {
@@ -29,30 +24,86 @@ macro_rules! nt_api_signatures {
     (@arguments ($words:literal, $arguments:literal)) => { $arguments };
     (@words $words:literal) => { $words };
     (@words ($words:literal, $arguments:literal)) => { $words };
-    ($($name:ident => $counts:tt),* $(,)?) => {
-        pub(crate) fn signature(api: &str) -> Option<NtSignature> {
-            match normalize(api).as_ref() {
-                $(stringify!($name) => Some(NtSignature {
-                    x86_words: nt_api_signatures!(@words $counts),
-                    arguments: nt_api_signatures!(@arguments $counts),
-                }),)*
-                _ => None,
+    ($($name:ident => $counts:tt $(=> $handler:path)?),* $(,)?) => {
+        // A registered NT call selects its prototype at compile time. Dynamic
+        // Nt/Zw imports use the same declaration after name normalization.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum NtApi {
+            $($name,)*
+        }
+
+        impl NtApi {
+            pub(crate) const fn name(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name),)* }
             }
+
+            // User-mode Nt and Zw aliases share a service. Preserve the actual
+            // spelling in ApiCall for diagnostics.
+            pub(crate) const fn resolve(name: &str) -> Option<Self> {
+                Self::from_bytes(name.as_bytes())
+            }
+
+            #[allow(non_upper_case_globals)]
+            const fn from_bytes(name: &[u8]) -> Option<Self> {
+                $(const $name: &[u8] = stringify!($name).as_bytes().split_at(2).1;)*
+                let suffix = match name {
+                    [b'N', b't', rest @ ..] | [b'Z', b'w', rest @ ..] => rest,
+                    _ => return None,
+                };
+                match suffix { $($name => Some(Self::$name),)* _ => None }
+            }
+
+            pub(crate) fn invoke(self, emu: &mut Emu, abi: WindowsAbi) -> bool {
+                if emu.api_policy.entry.is_none() && emu.api_policy.direct_export.is_none() {
+                    let export = trace::Export { library: "ntdll", name: self.name() };
+                    return trace::with_export(emu, Some(export), |emu| self.dispatch(emu, abi));
+                }
+                self.dispatch(emu, abi)
+            }
+
+            fn dispatch(self, emu: &mut Emu, abi: WindowsAbi) -> bool {
+                match self {
+                    $($(Self::$name => $handler(self, emu, abi),)?)*
+                    _ => false,
+                }
+            }
+
+            pub(crate) const fn signature(self) -> NtSignature {
+                match self {
+                    $(Self::$name => NtSignature {
+                        x86_words: nt_api_signatures!(@words $counts),
+                        arguments: nt_api_signatures!(@arguments $counts),
+                    },)*
+                }
+            }
+
+            pub(crate) const fn layout(self, abi: WindowsAbi) -> Layout {
+                Layout::native(abi, self.words())
+            }
+
+            pub(crate) const fn import(self) -> Layout {
+                self.layout(WinApi(Stdcall))
+            }
+
+            pub(crate) const fn words(self) -> usize {
+                self.signature().x86_words as usize
+            }
+        }
+
+        pub(crate) fn signature(api: &str) -> Option<NtSignature> {
+            NtApi::resolve(api).map(NtApi::signature)
         }
 
         #[cfg(test)]
         pub(crate) const SIGNATURES: &[(&str, NtSignature)] = &[
-            $((stringify!($name), NtSignature {
-                x86_words: nt_api_signatures!(@words $counts),
-                arguments: nt_api_signatures!(@arguments $counts),
-            }),)*
+            $((stringify!($name), NtApi::$name.signature()),)*
         ];
     };
 }
 
 nt_api_signatures! {
     NtAcceptConnectPort => 6,
-    NtAccessCheck => 8,
+    NtAccessCheck => 8 => handles::dispatch_nt,
     NtAccessCheckAndAuditAlarm => 11,
     NtAccessCheckByType => 11,
     NtAccessCheckByTypeAndAuditAlarm => 16,
@@ -79,8 +130,8 @@ nt_api_signatures! {
     NtAllocateUserPhysicalPages => 3,
     NtAllocateUserPhysicalPagesEx => 5,
     NtAllocateUuids => 4,
-    NtAllocateVirtualMemory => 6,
-    NtAllocateVirtualMemoryEx => 7,
+    NtAllocateVirtualMemory => 6 => memory::dispatch_nt,
+    NtAllocateVirtualMemoryEx => 7 => memory::dispatch_nt,
     NtAlpcAcceptConnectPort => 9,
     NtAlpcCancelMessage => 3,
     NtAlpcConnectPort => 11,
@@ -107,19 +158,19 @@ nt_api_signatures! {
     NtApphelpCacheControl => 2,
     NtAreMappedFilesTheSame => 2,
     NtAssignProcessToJobObject => 2,
-    NtAssociateWaitCompletionPacket => 8,
+    NtAssociateWaitCompletionPacket => 8 => wait::dispatch_nt,
     NtCallbackReturn => 3,
     NtCallEnclave => 4,
     NtCancelIoFile => 2,
     NtCancelIoFileEx => 3,
     NtCancelSynchronousIoFile => 3,
-    NtCancelTimer => 2,
+    NtCancelTimer => 2 => wait::dispatch_nt,
     NtCancelTimer2 => 2,
-    NtCancelWaitCompletionPacket => 2,
+    NtCancelWaitCompletionPacket => 2 => wait::dispatch_nt,
     NtChangeProcessState => 6,
     NtChangeThreadState => 6,
-    NtClearEvent => 1,
-    NtClose => 1,
+    NtClearEvent => 1 => wait::dispatch_nt,
+    NtClose => 1 => handles::dispatch_nt,
     NtCloseObjectAuditAlarm => 3,
     NtCommitComplete => 2,
     NtCommitEnlistment => 2,
@@ -143,10 +194,10 @@ nt_api_signatures! {
     NtCreateDirectoryObjectEx => 5,
     NtCreateEnclave => 9,
     NtCreateEnlistment => 8,
-    NtCreateEvent => 5,
+    NtCreateEvent => 5 => wait::dispatch_nt,
     NtCreateEventPair => 3,
     NtCreateFile => 11,
-    NtCreateIoCompletion => 4,
+    NtCreateIoCompletion => 4 => wait::dispatch_nt,
     NtCreateIoRing => 5,
     NtCreateIRTimer => 3,
     NtCreateJobObject => 3,
@@ -156,7 +207,7 @@ nt_api_signatures! {
     NtCreateKeyTransacted => 8,
     NtCreateLowBoxToken => 9,
     NtCreateMailslotFile => 8,
-    NtCreateMutant => 4,
+    NtCreateMutant => 4 => wait::dispatch_nt,
     NtCreateNamedPipeFile => 14,
     NtCreatePagingFile => 4,
     NtCreatePartition => 4,
@@ -169,27 +220,27 @@ nt_api_signatures! {
     NtCreateProfileEx => 10,
     NtCreateRegistryTransaction => 4,
     NtCreateResourceManager => 7,
-    NtCreateSection => 7,
+    NtCreateSection => 7 => memory::dispatch_nt,
     NtCreateSectionEx => 9,
-    NtCreateSemaphore => 5,
+    NtCreateSemaphore => 5 => wait::dispatch_nt,
     NtCreateSymbolicLinkObject => 4,
     NtCreateThread => 8,
     NtCreateThreadEx => 11,
     NtCreateThreadStateChange => 5,
-    NtCreateTimer => 4,
-    NtCreateTimer2 => 5,
+    NtCreateTimer => 4 => wait::dispatch_nt,
+    NtCreateTimer2 => 5 => wait::dispatch_nt,
     NtCreateToken => 13,
     NtCreateTokenEx => 17,
     NtCreateTransaction => 10,
     NtCreateTransactionManager => 6,
     NtCreateUserProcess => 11,
     NtCreateWaitablePort => 5,
-    NtCreateWaitCompletionPacket => 3,
+    NtCreateWaitCompletionPacket => 3 => wait::dispatch_nt,
     NtCreateWnfStateName => 7,
     NtCreateWorkerFactory => 10,
     NtDebugActiveProcess => 2,
     NtDebugContinue => 3,
-    NtDelayExecution => 2,
+    NtDelayExecution => 2 => wait::dispatch_nt,
     NtDeleteAtom => 1,
     NtDeleteBootEntry => 1,
     NtDeleteDriverEntry => 1,
@@ -205,7 +256,7 @@ nt_api_signatures! {
     NtDisableLastKnownGood => 0,
     NtDisplayString => 1,
     NtDrawText => 1,
-    NtDuplicateObject => 7,
+    NtDuplicateObject => 7 => handles::dispatch_nt,
     NtDuplicateToken => 6,
     NtEnableLastKnownGood => 0,
     NtEnumerateBootEntries => 2,
@@ -228,7 +279,7 @@ nt_api_signatures! {
     NtFlushVirtualMemory => 4,
     NtFlushWriteBuffer => 0,
     NtFreeUserPhysicalPages => 3,
-    NtFreeVirtualMemory => 4,
+    NtFreeVirtualMemory => 4 => memory::dispatch_nt,
     NtFreezeRegistry => 1,
     NtFreezeTransactions => 2,
     NtFsControlFile => 10,
@@ -269,45 +320,45 @@ nt_api_signatures! {
     NtMapCMFModule => 6,
     NtMapUserPhysicalPages => 3,
     NtMapUserPhysicalPagesScatter => 3,
-    NtMapViewOfSection => 10,
+    NtMapViewOfSection => 10 => memory::dispatch_nt,
     NtMapViewOfSectionEx => 9,
     NtModifyBootEntry => 1,
     NtModifyDriverEntry => 1,
     NtNotifyChangeDirectoryFile => 9,
     NtNotifyChangeDirectoryFileEx => 10,
-    NtNotifyChangeKey => 10,
+    NtNotifyChangeKey => 10 => native::dispatch,
     NtNotifyChangeMultipleKeys => 12,
     NtNotifyChangeSession => 8,
     NtOpenCpuPartition => 3,
     NtOpenDirectoryObject => 3,
     NtOpenEnlistment => 5,
-    NtOpenEvent => 3,
+    NtOpenEvent => 3 => wait::dispatch_nt,
     NtOpenEventPair => 3,
     NtOpenFile => 6,
     NtOpenIoCompletion => 3,
     NtOpenJobObject => 3,
-    NtOpenKey => 3,
+    NtOpenKey => 3 => native::dispatch,
     NtOpenKeyedEvent => 3,
-    NtOpenKeyEx => 4,
+    NtOpenKeyEx => 4 => native::dispatch,
     NtOpenKeyTransacted => 4,
     NtOpenKeyTransactedEx => 5,
-    NtOpenMutant => 3,
+    NtOpenMutant => 3 => wait::dispatch_nt,
     NtOpenObjectAuditAlarm => 12,
     NtOpenPartition => 3,
     NtOpenPrivateNamespace => 4,
-    NtOpenProcess => 4,
-    NtOpenProcessToken => 3,
+    NtOpenProcess => 4 => handles::dispatch_nt,
+    NtOpenProcessToken => 3 => handles::dispatch_nt,
     NtOpenProcessTokenEx => 4,
     NtOpenRegistryTransaction => 3,
     NtOpenResourceManager => 5,
     NtOpenSection => 3,
-    NtOpenSemaphore => 3,
+    NtOpenSemaphore => 3 => wait::dispatch_nt,
     NtOpenSession => 3,
     NtOpenSymbolicLinkObject => 3,
     NtOpenThread => 4,
     NtOpenThreadToken => 4,
     NtOpenThreadTokenEx => 5,
-    NtOpenTimer => 3,
+    NtOpenTimer => 3 => wait::dispatch_nt,
     NtOpenTransaction => 5,
     NtOpenTransactionManager => 6,
     NtPlugPlayControl => 3,
@@ -321,7 +372,7 @@ nt_api_signatures! {
     NtPrivilegeObjectAuditAlarm => 6,
     NtPropagationComplete => 4,
     NtPropagationFailed => 3,
-    NtProtectVirtualMemory => 5,
+    NtProtectVirtualMemory => 5 => memory::dispatch_nt,
     NtPssCaptureVaSpaceBulk => 5,
     NtPulseEvent => 2,
     NtQueryAttributesFile => 2,
@@ -345,10 +396,10 @@ nt_api_signatures! {
     NtQueryInformationFile => 5,
     NtQueryInformationJobObject => 5,
     NtQueryInformationPort => 5,
-    NtQueryInformationProcess => 5,
+    NtQueryInformationProcess => 5 => process::dispatch_nt,
     NtQueryInformationResourceManager => 5,
-    NtQueryInformationThread => 5,
-    NtQueryInformationToken => 5,
+    NtQueryInformationThread => 5 => process::dispatch_nt,
+    NtQueryInformationToken => 5 => handles::dispatch_nt,
     NtQueryInformationTransaction => 5,
     NtQueryInformationTransactionManager => 5,
     NtQueryInformationWorkerFactory => 5,
@@ -356,11 +407,11 @@ nt_api_signatures! {
     NtQueryIntervalProfile => 2,
     NtQueryIoCompletion => 5,
     NtQueryIoRingCapabilities => 2,
-    NtQueryKey => 5,
+    NtQueryKey => 5 => native::dispatch,
     NtQueryLicenseValue => 5,
     NtQueryMultipleValueKey => 6,
     NtQueryMutant => 5,
-    NtQueryObject => 5,
+    NtQueryObject => 5 => handles::dispatch_nt,
     NtQueryOleDirectoryFile => 11,
     NtQueryOpenSubKeys => 2,
     NtQueryOpenSubKeysEx => 4,
@@ -379,12 +430,12 @@ nt_api_signatures! {
     NtQuerySystemTime => 1,
     NtQueryTimer => 5,
     NtQueryTimerResolution => 3,
-    NtQueryValueKey => 6,
-    NtQueryVirtualMemory => 6,
-    NtQueryVolumeInformationFile => 5,
+    NtQueryValueKey => 6 => native::dispatch,
+    NtQueryVirtualMemory => 6 => memory::dispatch_nt,
+    NtQueryVolumeInformationFile => 5 => handles::dispatch_nt,
     NtQueryWnfStateData => 6,
     NtQueryWnfStateNameInformation => 5,
-    NtQueueApcThread => 5,
+    NtQueueApcThread => 5 => wait::dispatch_nt,
     NtQueueApcThreadEx => 6,
     NtQueueApcThreadEx2 => 7,
     NtRaiseException => 3,
@@ -393,7 +444,7 @@ nt_api_signatures! {
     NtReadFileScatter => 9,
     NtReadOnlyEnlistment => 2,
     NtReadRequestData => 6,
-    NtReadVirtualMemory => 5,
+    NtReadVirtualMemory => 5 => memory::dispatch_nt,
     NtReadVirtualMemoryEx => 6,
     NtRecoverEnlistment => 2,
     NtRecoverResourceManager => 1,
@@ -402,11 +453,11 @@ nt_api_signatures! {
     NtRegisterThreadTerminatePort => 1,
     NtReleaseCMFViewOwnership => 0,
     NtReleaseKeyedEvent => 4,
-    NtReleaseMutant => 2,
-    NtReleaseSemaphore => 3,
+    NtReleaseMutant => 2 => wait::dispatch_nt,
+    NtReleaseSemaphore => 3 => wait::dispatch_nt,
     NtReleaseWorkerFactoryWorker => 1,
-    NtRemoveIoCompletion => 5,
-    NtRemoveIoCompletionEx => 6,
+    NtRemoveIoCompletion => 5 => wait::dispatch_nt,
+    NtRemoveIoCompletionEx => 6 => wait::dispatch_nt,
     NtRemoveProcessDebug => 2,
     NtRenameKey => 2,
     NtRenameTransactionManager => 2,
@@ -419,7 +470,7 @@ nt_api_signatures! {
     NtRequestPort => 2,
     NtRequestWaitReplyPort => 3,
     NtRequestWakeupLatency => 1,
-    NtResetEvent => 2,
+    NtResetEvent => 2 => wait::dispatch_nt,
     NtResetWriteWatch => 3,
     NtRestoreKey => 3,
     NtResumeProcess => 1,
@@ -446,7 +497,7 @@ nt_api_signatures! {
     NtSetDefaultUILanguage => 1,
     NtSetDriverEntryOrder => 2,
     NtSetEaFile => 4,
-    NtSetEvent => 2,
+    NtSetEvent => 2 => wait::dispatch_nt,
     NtSetEventBoostPriority => 1,
     NtSetHighEventPair => 1,
     NtSetHighWaitLowEventPair => 1,
@@ -457,20 +508,20 @@ nt_api_signatures! {
     NtSetInformationFile => 5,
     NtSetInformationIoRing => 4,
     NtSetInformationJobObject => 4,
-    NtSetInformationKey => 4,
+    NtSetInformationKey => 4 => native::dispatch,
     NtSetInformationObject => 4,
-    NtSetInformationProcess => 4,
+    NtSetInformationProcess => 4 => process::dispatch_nt,
     NtSetInformationResourceManager => 4,
     NtSetInformationSymbolicLink => 4,
-    NtSetInformationThread => 4,
+    NtSetInformationThread => 4 => handles::dispatch_nt,
     NtSetInformationToken => 4,
     NtSetInformationTransaction => 4,
     NtSetInformationTransactionManager => 4,
     NtSetInformationVirtualMemory => 6,
     NtSetInformationWorkerFactory => 4,
     NtSetIntervalProfile => 2,
-    NtSetIoCompletion => 5,
-    NtSetIoCompletionEx => 6,
+    NtSetIoCompletion => 5 => wait::dispatch_nt,
+    NtSetIoCompletionEx => 6 => wait::dispatch_nt,
     NtSetIRTimer => 2,
     NtSetLdtEntries => 6,
     NtSetLowEventPair => 1,
@@ -484,14 +535,14 @@ nt_api_signatures! {
     NtSetSystemPowerState => 3,
     NtSetSystemTime => 2,
     NtSetThreadExecutionState => 2,
-    NtSetTimer => 7,
-    NtSetTimer2 => 4,
+    NtSetTimer => 7 => wait::dispatch_nt,
+    NtSetTimer2 => 4 => wait::dispatch_nt,
     NtSetTimerEx => 4,
     NtSetTimerResolution => 3,
     NtSetUuidSeed => 1,
     NtSetValueKey => 6,
     NtSetVolumeInformationFile => 5,
-    NtSetWnfProcessNotificationEvent => 1,
+    NtSetWnfProcessNotificationEvent => 1 => wait::dispatch_nt,
     NtShutdownSystem => 1,
     NtShutdownWorkerFactory => 2,
     NtSignalAndWaitForSingleObject => 4,
@@ -520,7 +571,7 @@ nt_api_signatures! {
     NtUnloadKeyEx => 2,
     NtUnlockFile => 5,
     NtUnlockVirtualMemory => 4,
-    NtUnmapViewOfSection => 2,
+    NtUnmapViewOfSection => 2 => memory::dispatch_nt,
     NtUnmapViewOfSectionEx => 3,
     NtUnsubscribeWnfStateChange => 1,
     NtUpdateWnfStateData => 7,
@@ -528,9 +579,9 @@ nt_api_signatures! {
     NtWaitForAlertByThreadId => 2,
     NtWaitForDebugEvent => 4,
     NtWaitForKeyedEvent => 4,
-    NtWaitForMultipleObjects => 5,
+    NtWaitForMultipleObjects => 5 => wait::dispatch_nt,
     NtWaitForMultipleObjects32 => 5,
-    NtWaitForSingleObject => 3,
+    NtWaitForSingleObject => 3 => wait::dispatch_nt,
     NtWaitHighEventPair => 1,
     NtWaitLowEventPair => 1,
     NtWorkerFactoryWorkerReady => 1,
@@ -542,6 +593,6 @@ nt_api_signatures! {
     NtWriteFile => 9,
     NtWriteFileGather => 9,
     NtWriteRequestData => 6,
-    NtWriteVirtualMemory => 5,
+    NtWriteVirtualMemory => 5 => memory::dispatch_nt,
     NtYieldExecution => 0,
 }

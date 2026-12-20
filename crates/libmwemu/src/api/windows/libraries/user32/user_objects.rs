@@ -1,12 +1,11 @@
 use std::mem::replace;
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::common::resources::numeric_payload;
 use crate::winapi::common::strings;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 
 const WINDOW_STATION: u64 = 0x0001_0002;
@@ -14,9 +13,9 @@ const UOI_FLAGS: u32 = 1;
 const UOI_NAME: u32 = 2;
 const UOI_TYPE: u32 = 3;
 const WSF_VISIBLE: u32 = 1;
-const IMAGE_BITMAP: u32 = 0;
-const IMAGE_ICON: u32 = 1;
-const IMAGE_CURSOR: u32 = 2;
+pub(super) const IMAGE_BITMAP: u32 = 0;
+pub(super) const IMAGE_ICON: u32 = 1;
+pub(super) const IMAGE_CURSOR: u32 = 2;
 const LR_SHARED: u32 = 0x8000;
 const LR_DEFAULTSIZE: u32 = 0x0040;
 const RT_GROUP_CURSOR: u32 = 12;
@@ -44,14 +43,13 @@ fn allocate(emu: &mut Emu, kind: String, shared: bool) -> u64 {
     }
 }
 
-fn system_object(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [object, index, output, capacity, needed] = api_try!(emu, call.args(emu));
+pub(crate) fn system_object(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [object, index, output, capacity, needed] = call.args(emu)?;
     let index = index as u32;
     let capacity = capacity as u32;
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} user_object={object:#x} index={index} output={output:#x} capacity={capacity} needed={needed:#x}"
+        "user_object={object:#x} index={index} output={output:#x} capacity={capacity} needed={needed:#x}"
     );
     let kind = if object == WINDOW_STATION {
         Some(("WindowStation", "WinSta0"))
@@ -100,13 +98,11 @@ fn system_object(emu: &mut Emu, api: &str, wide: bool) {
     if let Err(e) = result {
         emu.set_last_error(e);
     }
-    call.set_return(emu, result.is_ok().into());
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result.is_ok().into()))
 }
 
-fn close_object(emu: &mut Emu, api: &str, prefix: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn close_object(emu: &mut Emu, call: WindowsAbi, prefix: &str) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let entry = emu.guest_windows.user.objects.get(&handle);
     let valid = entry.is_some_and(|(k, _)| {
         k == prefix || k.strip_prefix(prefix).is_some_and(|s| s.starts_with(':'))
@@ -117,12 +113,8 @@ fn close_object(emu: &mut Emu, api: &str, prefix: &str) {
     } else if !valid {
         emu.set_last_error(ERROR_INVALID_HANDLE);
     }
-    log_red!(
-        emu,
-        "user32!{api} handle={handle:#x} owned={owned} valid={valid}"
-    );
-    call.set_return(emu, valid.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "handle={handle:#x} owned={owned} valid={valid}");
+    Ok(ApiExit::Return(valid.into()))
 }
 
 fn stock_image(image_type: u32, id: u64) -> bool {
@@ -133,28 +125,26 @@ fn stock_image(image_type: u32, id: u64) -> bool {
     }
 }
 
-fn image(emu: &mut Emu, api: &str, image_type: Option<u32>) {
-    let call = WinApi(Stdcall);
-    let [module, name] = api_try!(emu, call.args(emu));
-    let general = image_type.is_none();
+pub(crate) fn load_image(emu: &mut Emu, call: WindowsAbi, image_type: Option<u32>) -> ApiResult {
+    let [module, name] = call.args(emu)?;
+
     let (kind, width, height, flags) = if let Some(kind) = image_type {
         (kind, 0, 0, LR_SHARED)
     } else {
         (
-            api_try!(emu, call.arg_u32(emu, 2)),
-            api_try!(emu, call.arg_i32(emu, 3)),
-            api_try!(emu, call.arg_i32(emu, 4)),
-            api_try!(emu, call.arg_u32(emu, 5)),
+            call.arg_u32(emu, 2)?,
+            call.arg_i32(emu, 3)?,
+            call.arg_i32(emu, 4)?,
+            call.arg_u32(emu, 5)?,
         )
     };
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} instance={module:#x} resource={name:#x} image_type={kind} width={width} height={height} flags={flags:#x}"
+        "instance={module:#x} resource={name:#x} image_type={kind} width={width} height={height} flags={flags:#x}"
     );
     if kind == IMAGE_BITMAP || flags & !(LR_SHARED | LR_DEFAULTSIZE) != 0 || name > u16::MAX as u64
     {
-        policy::unsupported(emu, "user32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let class = match kind {
         IMAGE_ICON => "icon",
@@ -201,92 +191,40 @@ fn image(emu: &mut Emu, api: &str, image_type: Option<u32>) {
         emu.set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
         0
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, if general { 6 } else { 2 });
+    Ok(ApiExit::Return(result))
 }
 
-fn new_menu(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
+pub(crate) fn new_menu(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let id = emu.guest_windows.user.allocate().unwrap_or(0);
     if id != 0 {
         emu.guest_windows.user.menus.insert(id);
     } else {
         emu.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     }
-    log_red!(emu, "user32!{api} menu={id:#x}");
-    call.set_return(emu, id);
+    log_api!(emu, "menu={id:#x}");
+    Ok(ApiExit::Return(id))
 }
 
-pub fn GetUserObjectInformationA(emu: &mut Emu) {
-    system_object(emu, "GetUserObjectInformationA", false);
+pub fn GetProcessWindowStation(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu);
+    Ok(ApiExit::Return(WINDOW_STATION))
 }
 
-pub fn GetUserObjectInformationW(emu: &mut Emu) {
-    system_object(emu, "GetUserObjectInformationW", true);
-}
-
-pub fn GetProcessWindowStation(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "user32!GetProcessWindowStation");
-    call.set_return(emu, WINDOW_STATION);
-    call.cleanup_args(emu, 0);
-}
-
-pub fn OpenInputDesktop(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [flags, inherit, access] = api_try!(emu, call.args(emu));
-    log_red!(
+pub fn OpenInputDesktop(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [flags, inherit, access] = call.args(emu)?;
+    log_api!(
         emu,
-        "user32!OpenInputDesktop flags={flags:#x} inherit={inherit} desired_access={access:#x}"
+        "flags={flags:#x} inherit={inherit} desired_access={access:#x}"
     );
     if flags != 0 {
-        policy::unsupported(emu, "user32", "OpenInputDesktop", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let desktop = allocate(emu, "desktop".into(), false);
-    call.set_return(emu, desktop);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(desktop))
 }
 
-pub fn CloseDesktop(emu: &mut Emu) {
-    close_object(emu, "CloseDesktop", "desktop");
-}
-
-pub fn DestroyCursor(emu: &mut Emu) {
-    close_object(emu, "DestroyCursor", "cursor");
-}
-
-pub fn DestroyIcon(emu: &mut Emu) {
-    close_object(emu, "DestroyIcon", "icon");
-}
-
-pub fn LoadIconA(emu: &mut Emu) {
-    image(emu, "LoadIconA", Some(IMAGE_ICON));
-}
-
-pub fn LoadIconW(emu: &mut Emu) {
-    image(emu, "LoadIconW", Some(IMAGE_ICON));
-}
-
-pub fn LoadCursorA(emu: &mut Emu) {
-    image(emu, "LoadCursorA", Some(IMAGE_CURSOR));
-}
-
-pub fn LoadCursorW(emu: &mut Emu) {
-    image(emu, "LoadCursorW", Some(IMAGE_CURSOR));
-}
-
-pub fn LoadImageA(emu: &mut Emu) {
-    image(emu, "LoadImageA", None);
-}
-
-pub fn LoadImageW(emu: &mut Emu) {
-    image(emu, "LoadImageW", None);
-}
-
-pub fn CopyIcon(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub fn CopyIcon(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let source = call.arg(emu, 0)?;
     let key = emu
         .guest_windows
         .user
@@ -300,21 +238,18 @@ pub fn CopyIcon(emu: &mut Emu) {
         emu.set_last_error(ERROR_INVALID_HANDLE);
         0
     };
-    log_red!(emu, "user32!CopyIcon icon={source:#x} copy={result:#x}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "icon={source:#x} copy={result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub fn GetCursor(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn GetCursor(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let cursor = emu.guest_windows.user.cursor;
-    log_red!(emu, "user32!GetCursor cursor={cursor:#x}");
-    call.set_return(emu, cursor);
+    log_api!(emu, "cursor={cursor:#x}");
+    Ok(ApiExit::Return(cursor))
 }
 
-pub fn SetCursor(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let cursor = api_try!(emu, call.arg(emu, 0));
+pub fn SetCursor(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let cursor = call.arg(emu, 0)?;
     let valid = cursor == 0
         || emu
             .guest_windows
@@ -328,27 +263,20 @@ pub fn SetCursor(emu: &mut Emu) {
         emu.set_last_error(ERROR_INVALID_HANDLE);
         0
     };
-    log_red!(
-        emu,
-        "user32!SetCursor cursor={cursor:#x} previous={previous:#x}"
-    );
-    call.set_return(emu, previous);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "cursor={cursor:#x} previous={previous:#x}");
+    Ok(ApiExit::Return(previous))
 }
 
-pub fn SetCursorPos(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let x = api_try!(emu, call.arg_i32(emu, 0));
-    let y = api_try!(emu, call.arg_i32(emu, 1));
+pub fn SetCursorPos(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let x = call.arg_i32(emu, 0)?;
+    let y = call.arg_i32(emu, 1)?;
     emu.guest_windows.user.cursor_position = Some([x, y]);
-    log_red!(emu, "user32!SetCursorPos x={x} y={y}");
-    call.set_return(emu, 1);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "x={x} y={y}");
+    Ok(ApiExit::Return(1))
 }
 
-pub fn ShowCursor(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let show = api_try!(emu, call.arg_i32(emu, 0)) != 0;
+pub fn ShowCursor(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let show = call.arg_i32(emu, 0)? != 0;
     let thread = emu.current_thread().id;
     let count = emu
         .guest_windows
@@ -358,72 +286,50 @@ pub fn ShowCursor(emu: &mut Emu) {
         .or_default();
     *count = count.saturating_add(if show { 1 } else { -1 });
     let count = *count;
-    log_red!(emu, "user32!ShowCursor show={show} count={count}");
-    call.set_return(emu, u64::from(count as u32));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "show={show} count={count}");
+    Ok(ApiExit::Return(u64::from(count as u32)))
 }
 
-pub fn CreateMenu(emu: &mut Emu) {
-    new_menu(emu, "CreateMenu");
-}
-
-pub fn CreatePopupMenu(emu: &mut Emu) {
-    new_menu(emu, "CreatePopupMenu");
-}
-
-pub fn GetMenu(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hwnd = api_try!(emu, call.arg(emu, 0));
+pub fn GetMenu(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
     let menu = emu.guest_windows.get(hwnd).map_or(0, |w| w.menu);
-    log_red!(emu, "user32!GetMenu hwnd={hwnd:#x} menu={menu:#x}");
-    call.set_return(emu, menu);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "hwnd={hwnd:#x} menu={menu:#x}");
+    Ok(ApiExit::Return(menu))
 }
 
-pub fn DestroyMenu(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let menu = api_try!(emu, call.arg(emu, 0));
+pub fn DestroyMenu(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let menu = call.arg(emu, 0)?;
     let ok = emu.guest_windows.user.menus.remove(&menu);
     if !ok {
         emu.set_last_error(ERROR_INVALID_MENU_HANDLE);
     }
-    log_red!(emu, "user32!DestroyMenu menu={menu:#x} success={ok}");
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "menu={menu:#x} success={ok}");
+    Ok(ApiExit::Return(ok.into()))
 }
 
-pub fn GetMenuItemCount(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let menu = api_try!(emu, call.arg(emu, 0));
+pub fn GetMenuItemCount(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let menu = call.arg(emu, 0)?;
     let count = if emu.guest_windows.user.menus.contains(&menu) {
         0
     } else {
         emu.set_last_error(ERROR_INVALID_MENU_HANDLE);
         u32::MAX
     };
-    log_red!(emu, "user32!GetMenuItemCount menu={menu:#x} count={count}");
-    call.set_return(emu, count.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "menu={menu:#x} count={count}");
+    Ok(ApiExit::Return(count.into()))
 }
 
-pub fn GetSubMenu(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [menu, position] = api_try!(emu, call.args(emu));
-    log_red!(emu, "user32!GetSubMenu menu={menu:#x} position={position}");
-    call.set_return(emu, 0);
-    call.cleanup_args(emu, 2);
+pub fn GetSubMenu(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [menu, position] = call.args(emu)?;
+    log_api!(emu, "menu={menu:#x} position={position}");
+    Ok(ApiExit::Return(0))
 }
 
-pub fn DeleteMenu(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [menu, position, flags] = api_try!(emu, call.args(emu));
-    log_red!(
-        emu,
-        "user32!DeleteMenu menu={menu:#x} item={position} flags={flags:#x}"
-    );
+pub fn DeleteMenu(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [menu, position, flags] = call.args(emu)?;
+    log_api!(emu, "menu={menu:#x} item={position} flags={flags:#x}");
     if !emu.guest_windows.user.menus.contains(&menu) {
         emu.set_last_error(ERROR_INVALID_MENU_HANDLE);
     }
-    call.set_return(emu, 0);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(0))
 }

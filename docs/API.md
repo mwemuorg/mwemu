@@ -14,9 +14,39 @@ A Windows import can reach a named handler even when its DLL has no mapped image
 
 ## Handler ABI
 
-Inside `libmwemu`, bind the adapter for the current entry, for example `let call = WinApi(Stdcall);`. Read arguments with methods such as `call.arg_u16(emu, 0)` and write the result with `call.set_return(emu, value)`. These adapters are internal. The former public `Emu::kernel_arg` and `Emu::set_kernel_ret` methods have been removed.
+Windows imports and mapped exports use one catalog. Each declaration defines a typed export and binds its guest name to a handler. The export identifier selects a variant of the DLL's signature enum at compile time. A missing variant fails the build.
 
-For `WinApi`, the function convention is mandatory: `Stdcall`, `Cdecl`, or non-variadic `Thiscall`. Both platforms provide signed/unsigned integer readers from 8 to 64 bits. Windows also provides `arg_f32` and `arg_f64`. Readers return `Result`. The value width does not change the ABI slot stride.
+```rust
+windows_exports! {
+    User32, EXPORTS, {
+        PeekMessageA => messages::receive(true),
+        GetMessageA => messages::receive(false),
+    } unsupported {
+        "MessageBeep",
+    }
+}
+```
+
+Here `PeekMessageA` takes five arguments and `GetMessageA` takes four. Both call the same Rust function. The table selects whether to peek. The handler takes `emu`, a typed `call` and the flag, then returns `ApiResult`. Use the `unsupported` group for exports that always go to the Windows policy.
+
+Use a typed export such as `KernelBase::LoadLibraryA.invoke(emu)` when the target is known in Rust. Guest imports and mapped exports enter through their gateways so hooks, forwarders and policy see the original call. A mapped address can reuse a binding until the module changes. Snapshots contain no host function pointers. Native services use the `NtApi` prototype with the incoming DLL or syscall ABI.
+
+In Windows handlers, use `log_api!(emu, "handle={handle:#x}")` for details or `log_api!(emu)` for the name alone. The dispatcher supplies `library!export`, including the alias the guest called. Pass a typed operation or encoding to shared handlers. Use `|library|` when the provider selects a runtime. Keep export names for diagnostics.
+
+Linux and macOS bind library hooks with `unix_exports!`. The loader assigns each symbol a slot in declaration order. The gateway can invoke a hook by slot without looking up its name again.
+
+```rust
+unix_exports! {
+    Libc, |_name| {
+        puts => put_string(true),
+        fputs => put_string(false),
+    }
+}
+```
+
+Use typed exports such as `Gdi32::SelectObject` in tests of handler behavior. When changing a guest route, test both a named import and a mapped export. Only those paths exercise name resolution and the address cache.
+
+Read arguments with `?` before writing guest state. For example, `call.arg_u16(emu, 0)?` reads a 16-bit value at the first ABI position. An ordinary failure such as `FALSE` with `LastError` still returns through `Ok(ApiExit::Return(0))`. Use `Return64` for a 64-bit integer, `Float` for a floating-point result and `Void` to preserve the result register. An unreadable argument stops the call before completion.
 
 | Entry variant | Use |
 | --- | --- |
@@ -27,9 +57,21 @@ For `WinApi`, the function convention is mandatory: `Stdcall`, `Cdecl`, or non-v
 | `UnixApi` | Linux/macOS function and kernel hooks. Integer arguments use i386 stack slots, System V AMD64 registers and stack slots, or AArch64 argument registers. |
 | `LinuxSyscall` | The trap selects the syscall number, argument registers, return register and word size. `int 0x80` selects i386 even in an x86-64 process. |
 
-Kernel dispatch consumes the x64 return slot or obtains the AArch64 link register before calling the handler. A unit-returning handler uses its platform's `api_try!` to record a fault. Internal helpers propagate errors with `?`. Read required arguments before writing outputs, allocating memory or invoking callbacks.
+Kernel dispatch consumes the x64 return slot or obtains the AArch64 link register before calling the handler. Unit-returning kernel handlers use their platform's `api_try!` to record a fault.
 
-Result setters do not complete calls. `cleanup_args(emu, words)` discards callee-owned x86 DWORD slots without reading them. `set_return(emu, value)` only stores the result. Cleanup leaves the stack unchanged for `Cdecl`, native x64/ARM64, and syscall entries. Count stack slots rather than source parameters: an x86 64-bit integer consumes two slots.
+Use `prototypes` for known signatures and `frames` when only the calling convention and stack layout are known. The default x86 size is one DWORD per argument. Specify `words` when the counts differ. For example, `MonitorFromPoint` has two arguments and takes three DWORDs because the caller passes a `POINT` by value.
+
+Only x86 `stdcall` and non-variadic `thiscall` release callee-owned slots. The adapter never reads discarded slots. Unix hooks, `cdecl`, native x64/ARM64 and syscalls leave stack arguments in place.
+
+| Handler outcome | Who completes the call |
+| --- | --- |
+| `ApiExit::Unsupported` | The platform handles an unmodeled operation on the original frame. Return this before writing output or changing guest state. |
+| `ApiExit::Void` | The adapter releases any callee-owned arguments and leaves the result register alone. A callback that returned normally can still lead to this outcome. |
+| `ApiExit::ControlTransferred` | An exception handler, the scheduler or a restored parent process now controls execution. The adapter leaves the new context intact. |
+| `ApiExit::Stopped` | The call has already stopped or the caller has terminated. The adapter preserves the stopped frame and publishes no result. |
+| `ApiExit::resume(value, continuation)` | The adapter completes the return first, then runs the continuation. |
+
+Tests compare the observed stack with the entry stack after the return address was consumed. They also check known x86 layouts on 64-bit guests. A mismatch fails the test and produces a diagnostic in debug builds outside the test harness.
 
 `Thiscall` exposes the implicit object at argument index zero (ECX on x86). Explicit x86 stack slots start at index one and cleanup excludes the object. Native x64/ARM64 retain their standard layouts regardless of the source-level convention. Raw register access remains appropriate for CPU contexts and special intrinsic conventions.
 
@@ -118,6 +160,7 @@ A subsystem's signature catalog or explicit model supplies ABI information first
 | --- | --- | --- |
 | Any API in `Strict` | Stop | Stop |
 | Known model in either simulation mode | Apply its failure/success semantics and ABI | Same behavior |
+| Partial handler with a registered frame and no result model in either simulation mode | Return zero and apply the registered ABI | Same behavior |
 | x86 call delegated to generic cleanup in either simulation mode | Stop with `BanzaiDisabled` | Use a known cleanup size, otherwise stop with `UnknownCleanup` |
 | Generic x64/AArch64 call in either simulation mode | Return zero without argument cleanup | Same behavior |
 | Windows syscall in either simulation mode | Use its known result model or generic zero, without argument cleanup | Same behavior |

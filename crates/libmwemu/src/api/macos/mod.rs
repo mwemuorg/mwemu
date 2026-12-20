@@ -89,12 +89,11 @@ pub fn gateway(addr: u64, section_name: &str, symbol: &str, emu: &mut Emu) {
 }
 
 fn unsupported_library(emu: &mut Emu, addr: u64, section_name: &str, symbol: &str) {
-    let call = UnixApi;
     log::warn!(
         "macosapi: unhandled call to {} in {} at 0x{:x}",
         symbol,
         section_name,
         addr
     );
-    call.set_return(emu, 0);
+    unix::unsupported(emu);
 }

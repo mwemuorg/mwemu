@@ -1,29 +1,30 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::{ERROR_INVALID_ADDRESS, ERROR_NOACCESS};
 
 const MAX_CONVERSION_UNITS: usize = 1 << 20;
 
-fn convert(emu: &mut Emu, api: &str, from: Encoding, to: Encoding, counted: bool) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
-    let destination = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn convert(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    from: Encoding,
+    to: Encoding,
+    counted: bool,
+) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let destination = call.arg(emu, 1)?;
     let length = if counted {
-        Some(api_try!(emu, call.arg_u32(emu, 2)) as usize)
+        Some(call.arg_u32(emu, 2)? as usize)
     } else {
         None
     };
     if length.is_some_and(|n| n > MAX_CONVERSION_UNITS) {
-        policy::unsupported(emu, "user32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    log_red!(
-        emu,
-        "user32!{api} source={source:#x} destination={destination:#x}"
-    );
+    log_api!(emu, "source={source:#x} destination={destination:#x}");
     let result = (|| {
         if source == 0 || destination == 0 {
             return Err(ERROR_NOACCESS);
@@ -64,38 +65,5 @@ fn convert(emu: &mut Emu, api: &str, from: Encoding, to: Encoding, counted: bool
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, result.is_ok().into());
-    call.cleanup_args(emu, 2 + usize::from(counted));
-}
-
-pub fn CharToOemA(emu: &mut Emu) {
-    convert(emu, "CharToOemA", Encoding::Ansi, Encoding::Oem, false);
-}
-
-pub fn CharToOemW(emu: &mut Emu) {
-    convert(emu, "CharToOemW", Encoding::Wide, Encoding::Oem, false);
-}
-
-pub fn CharToOemBuffA(emu: &mut Emu) {
-    convert(emu, "CharToOemBuffA", Encoding::Ansi, Encoding::Oem, true);
-}
-
-pub fn CharToOemBuffW(emu: &mut Emu) {
-    convert(emu, "CharToOemBuffW", Encoding::Wide, Encoding::Oem, true);
-}
-
-pub fn OemToCharA(emu: &mut Emu) {
-    convert(emu, "OemToCharA", Encoding::Oem, Encoding::Ansi, false);
-}
-
-pub fn OemToCharW(emu: &mut Emu) {
-    convert(emu, "OemToCharW", Encoding::Oem, Encoding::Wide, false);
-}
-
-pub fn OemToCharBuffA(emu: &mut Emu) {
-    convert(emu, "OemToCharBuffA", Encoding::Oem, Encoding::Ansi, true);
-}
-
-pub fn OemToCharBuffW(emu: &mut Emu) {
-    convert(emu, "OemToCharBuffW", Encoding::Oem, Encoding::Wide, true);
+    Ok(ApiExit::Return(result.is_ok().into()))
 }

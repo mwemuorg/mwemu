@@ -469,38 +469,56 @@ fn windows_thread_return_finishes_only_the_child() {
 }
 
 #[test]
-fn ntdll32_tls_gateway_keeps_slot_storage() {
-    const TLS_VALUE: u64 = 0x1234_5678;
-    let (mut emu, _) = helpers::prepare_winapi(false);
-    let first = helpers::call_winapi_export(&mut emu, "ntdll.dll", "RtlTlsAlloc", &[]);
-    let second = helpers::call_winapi_export(&mut emu, "ntdll.dll", "RtlTlsAlloc", &[]);
-    assert_ne!(first, second);
-    assert_ne!(
-        helpers::call_winapi_export(
-            &mut emu,
-            "ntdll.dll",
-            "RtlTlsSetValue",
-            &[second, TLS_VALUE]
-        ),
-        0
-    );
-    assert_eq!(
-        helpers::call_winapi_export(&mut emu, "ntdll.dll", "RtlTlsGetValue", &[second]),
-        TLS_VALUE
-    );
-    assert_eq!(
-        helpers::call_winapi_export(&mut emu, "ntdll.dll", "RtlTlsGetValue", &[first]),
-        0
-    );
-    assert_ne!(
-        helpers::call_winapi_export(&mut emu, "ntdll.dll", "RtlTlsFree", &[second]),
-        0
-    );
-    assert_eq!(
-        helpers::call_winapi_export(&mut emu, "ntdll.dll", "RtlTlsGetValue", &[second]),
-        0
-    );
-    assert!(emu.api_policy.last_outcome.is_none());
+fn native_tls_reports_status_and_shares_slots_with_win32() {
+    use helpers::call_winapi_export as call;
+
+    for is64 in [false, true] {
+        let (mut emu, output) = helpers::prepare_winapi(is64);
+        let value = if is64 { 0x1_1234_5678 } else { 0x1234_5678 };
+        let first = call(&mut emu, "kernel32.dll", "TlsAlloc", &[]);
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+        assert!(emu.maps.write_qword(output, u64::MAX));
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "RtlTlsAlloc", &[output]),
+            STATUS_SUCCESS
+        );
+        let index = emu.maps.read_dword(output).unwrap() as u64;
+        assert_ne!(index, first);
+        assert_eq!(emu.maps.read_dword(output + 4), Some(u32::MAX));
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "RtlTlsSetValue", &[index, value]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "TlsGetValue", &[index]),
+            value
+        );
+        assert_eq!(call(&mut emu, "kernel32.dll", "TlsGetValue", &[first]), 0);
+
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "RtlTlsFree", &[index]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "RtlTlsFree", &[index]),
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlTlsSetValue",
+                &[u32::MAX as u64, value]
+            ),
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(call(&mut emu, "kernel32.dll", "TlsAlloc", &[]), index);
+        assert_eq!(call(&mut emu, "kernel32.dll", "TlsGetValue", &[index]), 0);
+        assert!(emu.api_policy.last_outcome.is_none());
+    }
 }
 
 #[test]
@@ -1213,7 +1231,7 @@ fn zero_tls_cell_clears_dynamic_slots_across_live_threads() {
 fn process_tls_and_vectored_handles_survive_thread_switch_and_snapshot() {
     use helpers::call_winapi_export as call;
     for is64 in [false, true] {
-        let (mut emu, _) = helpers::prepare_winapi(is64);
+        let (mut emu, output) = helpers::prepare_winapi(is64);
         let mut next = emu.current_thread().clone();
         next.id += 1;
         emu.threads.push(next);
@@ -1233,6 +1251,22 @@ fn process_tls_and_vectored_handles_survive_thread_switch_and_snapshot() {
         );
         assert_ne!(first, 0);
         assert_ne!(first, second);
+        let alias = call(
+            &mut emu,
+            "ntdll.dll",
+            "RtlVectoredExceptionHandler",
+            &[0, callback],
+        );
+        assert!(![0, first, second].contains(&alias));
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlRemoveVectoredExceptionHandler",
+                &[alias]
+            ),
+            1
+        );
         assert_eq!(
             call(&mut emu, "kernelbase.dll", "TlsSetValue", &[slot, 0x5678]),
             1
@@ -1275,7 +1309,11 @@ fn process_tls_and_vectored_handles_survive_thread_switch_and_snapshot() {
             0x5678
         );
         assert_eq!(call(&mut emu, "kernel32.dll", "TlsFree", &[slot]), 1);
-        assert_eq!(call(&mut emu, "ntdll.dll", "RtlTlsAlloc", &[]), slot);
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "RtlTlsAlloc", &[output]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_dword(output), Some(slot as u32));
         assert_eq!(call(&mut emu, "kernel32.dll", "TlsGetValue", &[slot]), 0);
         assert_eq!(
             call(
@@ -1491,11 +1529,7 @@ fn fls_callback_failure_preserves_the_guest_fault_and_never_returns_success() {
         let slot = helpers::call_winapi_export(&mut emu, "kernel32.dll", "FlsAlloc", &[missing]);
         helpers::call_winapi_export(&mut emu, "kernel32.dll", "FlsSetValue", &[slot, data]);
         let free = |emu: &mut Emu| helpers::invoke_winapi_export(emu, "kernel32.dll", "FlsFree");
-        if is64 {
-            helpers::call_winapi64(&mut emu, free, &[slot]);
-        } else {
-            helpers::call_winapi32(&mut emu, free, &[slot as u32]);
-        }
+        helpers::with_winapi_args(&mut emu, free, &[slot]);
         assert_eq!(emu.pc(), missing);
         assert!(emu.fault_count > 0);
         assert!(emu.process_terminated);

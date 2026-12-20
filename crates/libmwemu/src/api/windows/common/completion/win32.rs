@@ -1,12 +1,13 @@
 //! Win32 access to the same completion queues as NtSetIoCompletion and NtRemoveIoCompletion.
 
 use super::{EntryFormat, Output, Record, RemoveRequest, create_port, enqueue, verify};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::NativeObject;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
 use crate::winapi::common::{guest_files, wait};
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::*;
 
@@ -46,21 +47,20 @@ impl Output {
     }
 }
 
-fn create(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let [file, existing, key, concurrency] = api_try!(emu, call.args(emu));
+fn create(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [file, existing, key, concurrency] = call.args(emu)?;
     let invalid = if emu.cfg.arch.is_64bits() {
         INVALID_HANDLE_VALUE_64
     } else {
         INVALID_HANDLE_VALUE_32
     };
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{api} file={file:#x} existing={existing:#x} key={key:#x} concurrency={}",
+        "file={file:#x} existing={existing:#x} key={key:#x} concurrency={}",
         concurrency as u32
     );
     if file != invalid {
-        return policy::unsupported(emu, library, api, emu.pc());
+        return Ok(ApiExit::Unsupported);
     }
     let port = if existing == 0 {
         create_port(emu)
@@ -68,19 +68,17 @@ fn create(emu: &mut Emu, library: &str, api: &str) {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     };
-    call.set_return(emu, port);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(port))
 }
 
-fn post(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let port = api_try!(emu, call.arg(emu, 0));
-    let bytes = api_try!(emu, call.arg_u32(emu, 1));
-    let key = api_try!(emu, call.arg(emu, 2));
-    let overlapped = api_try!(emu, call.arg(emu, 3));
-    log_red!(
+fn post(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let port = call.arg(emu, 0)?;
+    let bytes = call.arg_u32(emu, 1)?;
+    let key = call.arg(emu, 2)?;
+    let overlapped = call.arg(emu, 3)?;
+    log_api!(
         emu,
-        "{library}!{api} port={port:#x} bytes={bytes} key={key:#x} overlapped={overlapped:#x}"
+        "port={port:#x} bytes={bytes} key={key:#x} overlapped={overlapped:#x}"
     );
     let status = enqueue(
         emu,
@@ -96,14 +94,12 @@ fn post(emu: &mut Emu, library: &str, api: &str) {
     if status != STATUS_SUCCESS {
         emu.set_last_error(guest_files::win32_error(status));
     }
-    call.set_return(emu, (status == STATUS_SUCCESS) as u64);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return((status == STATUS_SUCCESS) as u64))
 }
 
-fn remove(emu: &mut Emu, library: &str, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
+fn remove(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
     let (port, output, timeout, alertable) = if extended {
-        let [port, entries, capacity, count, timeout, alertable] = api_try!(emu, call.args(emu));
+        let [port, entries, capacity, count, timeout, alertable] = call.args(emu)?;
         (
             port,
             Output::Batch {
@@ -116,7 +112,7 @@ fn remove(emu: &mut Emu, library: &str, api: &str, extended: bool) {
             alertable as u32 != 0,
         )
     } else {
-        let [port, bytes, key, overlapped, timeout] = api_try!(emu, call.args(emu));
+        let [port, bytes, key, overlapped, timeout] = call.args(emu)?;
         (
             port,
             Output::Win32 {
@@ -128,9 +124,9 @@ fn remove(emu: &mut Emu, library: &str, api: &str, extended: bool) {
             false,
         )
     };
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{api} port={port:#x} timeout={timeout} alertable={alertable}"
+        "port={port:#x} timeout={timeout} alertable={alertable}"
     );
     let status = if matches!(output, Output::Batch { capacity: 0, .. }) {
         Some(STATUS_INVALID_PARAMETER)
@@ -146,18 +142,16 @@ fn remove(emu: &mut Emu, library: &str, api: &str, extended: bool) {
     };
     if let Some(status) = status {
         let result = output.win32_result(emu, status);
-        call.set_return(emu, result);
+        return Ok(ApiExit::Return(result));
     }
-    call.cleanup_args(emu, if extended { 6 } else { 5 });
+    Ok(ApiExit::Void)
 }
 
-pub(crate) fn dispatch(library: &str, api: &str, emu: &mut Emu) -> bool {
-    match api {
-        "CreateIoCompletionPort" => create(emu, library, api),
-        "PostQueuedCompletionStatus" => post(emu, library, api),
-        "GetQueuedCompletionStatus" => remove(emu, library, api, false),
-        "GetQueuedCompletionStatusEx" => remove(emu, library, api, true),
-        _ => return false,
+windows_exports! {
+    Kernel32, EXPORTS, {
+        CreateIoCompletionPort => create(),
+        PostQueuedCompletionStatus => post(),
+        GetQueuedCompletionStatus => remove(false),
+        GetQueuedCompletionStatusEx => remove(true),
     }
-    true
 }

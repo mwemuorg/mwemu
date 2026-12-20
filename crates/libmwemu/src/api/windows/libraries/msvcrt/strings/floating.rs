@@ -1,12 +1,13 @@
 use std::slice;
 
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::strconv::parse_c_float;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::crt::{Runtime, record_errno};
 use crate::winapi::common::memory::{pointer_size, read_array, read_pointer};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::EINVAL;
 
 fn decimal_point(emu: &Emu, runtime: Runtime, locale: u64) -> Result<u8, u64> {
@@ -229,32 +230,20 @@ fn number(bytes: &[u8], runtime: Runtime) -> f64 {
     parse_c_float(bytes).0
 }
 
-pub(crate) fn dispatch_float(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    let (wide, localized) = match api {
-        "atof" => (false, false),
-        "_atof_l" => (false, true),
-        "_wtof" => (true, false),
-        "_wtof_l" => (true, true),
-        _ => return false,
-    };
-    log_red!(emu, "{}!{api}", runtime.library());
-    atof(emu, runtime, wide, localized);
-    true
-}
-
-fn atof(emu: &mut Emu, runtime: Runtime, wide: bool, localized: bool) {
-    let call = WinApi(Cdecl);
-    let source = api_try!(emu, call.arg(emu, 0));
-    let locale = if localized {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        0
-    };
+fn atof(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    wide: bool,
+    localized: bool,
+) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let locale = if localized { call.arg(emu, 1)? } else { 0 };
     if source == 0 {
         if record_errno(emu, runtime, EINVAL) {
-            call.set_return_f64(emu, 0.0);
+            return Ok(ApiExit::Float(0.0));
         }
-        return;
+        return Ok(ApiExit::after_exception(emu));
     }
     let result = decimal_point(emu, runtime, locale).and_then(|decimal| {
         Input {
@@ -266,7 +255,7 @@ fn atof(emu: &mut Emu, runtime: Runtime, wide: bool, localized: bool) {
         .token(matches!(runtime, Runtime::Msvcrt))
     });
     match result {
-        Ok(bytes) => call.set_return_f64(emu, number(&bytes, runtime)),
+        Ok(bytes) => return Ok(ApiExit::Float(number(&bytes, runtime))),
         Err(address) => {
             emu.memory_exception(
                 ExceptionType::BadAddressDereferencing,
@@ -275,5 +264,15 @@ fn atof(emu: &mut Emu, runtime: Runtime, wide: bool, localized: bool) {
                 MemoryAccess::Read,
             );
         }
+    }
+    Ok(ApiExit::after_exception(emu))
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        atof => atof(Runtime::from(library), false, false) trace(),
+        _atof_l => atof(Runtime::from(library), false, true) trace(),
+        _wtof => atof(Runtime::from(library), true, false) trace(),
+        _wtof_l => atof(Runtime::from(library), true, true) trace(),
     }
 }

@@ -123,7 +123,9 @@ pub const fn handlers() -> HandlerRegistry {
         // Vendor register access over a control transfer. For USB drivers the
         // chip's registers ARE these messages (not a mapped MMIO window), so a
         // read must return coherent data or device-detection reads 0 and bails.
-        "usb_control_msg" | "usb_control_msg_recv" | "usb_control_msg_send" => usb_control_transfer,
+        "usb_control_msg" => usb_control_transfer(UsbDirection::FromRequest),
+        "usb_control_msg_recv" => usb_control_transfer(UsbDirection::Receive),
+        "usb_control_msg_send" => usb_control_transfer(UsbDirection::Send),
         "usb_deregister"
         | "usb_submit_urb"
         | "usb_kill_urb"
@@ -286,11 +288,18 @@ fn usb_register_driver(emu: &mut Emu, _symbol: &str) {
 
 const USB_DIR_IN: u8 = 0x80;
 
-fn usb_control_transfer(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsbDirection {
+    FromRequest,
+    Receive,
+    Send,
+}
+
+fn usb_control_transfer(emu: &mut Emu, _symbol: &str, direction: UsbDirection) {
     let call = UnixApi;
-    let dir_in = match symbol {
-        "usb_control_msg_recv" => true,
-        "usb_control_msg_send" => false,
+    let dir_in = match direction {
+        UsbDirection::Receive => true,
+        UsbDirection::Send => false,
         _ => api_try!(emu, call.arg_u8(emu, 3)) & USB_DIR_IN != 0,
     };
     let addr = api_try!(emu, call.arg_u16(emu, 4)) as u64;
@@ -300,7 +309,7 @@ fn usb_control_transfer(emu: &mut Emu, symbol: &str) {
         emu,
         emu.try_kernel_usb_register_xfer(addr, data, size, dir_in)
     );
-    let result = if symbol == "usb_control_msg" {
+    let result = if direction == UsbDirection::FromRequest {
         count
     } else {
         0

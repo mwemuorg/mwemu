@@ -1,7 +1,8 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 
 const STRSAFE_MAX_CCH: u64 = i32::MAX as u64;
@@ -12,24 +13,36 @@ fn read_unit(emu: &Emu, text: u64, index: u64) -> Option<u16> {
         .and_then(|at| emu.maps.read_word(at))
 }
 
-pub(crate) fn strsafe(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let mut capacity = api_try!(emu, call.arg(emu, 1));
-    let source = api_try!(emu, call.arg(emu, 2));
-    let bounded = api == "StringCchCopyNW";
-    if api == "StringCbCopyW" {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringOp {
+    CopyBytes,
+    Length,
+    Append,
+    Copy,
+}
+
+fn safe_string_operation(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    operation: StringOp,
+    bounded: bool,
+) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let mut capacity = call.arg(emu, 1)?;
+    let source = call.arg(emu, 2)?;
+
+    if operation == StringOp::CopyBytes {
         capacity /= WIDE_UNIT;
     }
     let limit = if bounded {
-        api_try!(emu, call.arg(emu, 3))
+        call.arg(emu, 3)?
     } else {
         STRSAFE_MAX_CCH
     };
-    let status = if api == "StringCchLengthW" {
-        log_red!(
+    let status = if operation == StringOp::Length {
+        log_api!(
             emu,
-            "{library}!{api} source={destination:#x} max_length={capacity} length={source:#x}"
+            "source={destination:#x} max_length={capacity} length={source:#x}"
         );
         let count = if destination != 0 && capacity <= STRSAFE_MAX_CCH {
             (0..capacity)
@@ -49,9 +62,9 @@ pub(crate) fn strsafe(emu: &mut Emu, library: &str, api: &str) {
             HRESULT_E_INVALID_ARG
         }
     } else {
-        log_red!(
+        log_api!(
             emu,
-            "{library}!{api} destination={destination:#x} capacity={capacity} source={source:#x} max_copy={limit}"
+            "destination={destination:#x} capacity={capacity} source={source:#x} max_copy={limit}"
         );
         copy_wide(
             emu,
@@ -59,11 +72,10 @@ pub(crate) fn strsafe(emu: &mut Emu, library: &str, api: &str) {
             capacity,
             source,
             limit,
-            api == "StringCchCatW",
+            operation == StringOp::Append,
         )
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 3 + usize::from(bounded));
+    Ok(ApiExit::Return(status))
 }
 
 fn copy_wide(
@@ -118,5 +130,15 @@ fn copy_wide(
         status
     } else {
         HRESULT_E_INVALID_ARG
+    }
+}
+
+windows_exports! {
+    Kernel32, SYSTEM, {
+        StringCbCopyW => safe_string_operation(StringOp::CopyBytes, false),
+        StringCchCatW => safe_string_operation(StringOp::Append, false),
+        StringCchCopyNW => safe_string_operation(StringOp::Copy, true),
+        StringCchCopyW => safe_string_operation(StringOp::Copy, false),
+        StringCchLengthW => safe_string_operation(StringOp::Length, false),
     }
 }

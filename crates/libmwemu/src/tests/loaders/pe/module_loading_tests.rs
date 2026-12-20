@@ -511,7 +511,7 @@ fn resource_updates_and_activation_contexts_use_policy() {
         ("BeginUpdateResourceW", &[path, 0][..]),
         ("CreateActCtxW", &[data][..]),
     ] {
-        helpers::call_winapi64(
+        helpers::with_winapi_args(
             &mut emu,
             |emu| helpers::invoke_winapi_export(emu, "kernel32.dll", api),
             args,

@@ -1,12 +1,10 @@
 //! Minimal IP Helper queries for an environment without configured interfaces.
 
-use crate::api::abi::windows::ArgumentError;
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::winapi::common::trace;
-use crate::winapi::policy::api_try;
+use crate::winapi::catalog::windows_exports;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
 
@@ -64,45 +62,41 @@ fn write_sized_buffer(
     ERROR_SUCCESS
 }
 
-fn empty_table(emu: &mut Emu) -> Result<u64, ArgumentError> {
-    let call = WinApi(Stdcall);
+fn empty_table(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let buffer = call.arg(emu, 0)?;
     let size_pointer = call.arg(emu, 1)?;
     // All four MIB tables begin with a DWORD entry count; there are no rows.
-    Ok(write_sized_buffer(
+    Ok(ApiExit::Return(write_sized_buffer(
         emu,
         buffer,
         size_pointer,
         &0u32.to_le_bytes(),
         ERROR_INSUFFICIENT_BUFFER,
-    ))
+    )))
 }
 
-fn adapters_info(emu: &mut Emu) -> Result<u64, ArgumentError> {
-    let call = WinApi(Stdcall);
+fn adapters_info(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let size_pointer = call.arg(emu, 1)?;
-    Ok(match buffer_size(emu, size_pointer) {
+    Ok(ApiExit::Return(match buffer_size(emu, size_pointer) {
         Ok(_) => ERROR_NO_DATA,
         Err(error) => error,
-    })
+    }))
 }
 
-fn adapters_addresses(emu: &mut Emu) -> Result<u64, ArgumentError> {
-    let call = WinApi(Stdcall);
+fn adapters_addresses(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let family = call.arg_u32(emu, 0)?;
     let reserved = call.arg(emu, 2)?;
     let size_pointer = call.arg(emu, 4)?;
     if !matches!(family, AF_UNSPEC | AF_INET | AF_INET6) || reserved != 0 {
-        return Ok(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(ERROR_INVALID_PARAMETER));
     }
-    Ok(match buffer_size(emu, size_pointer) {
+    Ok(ApiExit::Return(match buffer_size(emu, size_pointer) {
         Ok(_) => ERROR_NO_DATA,
         Err(error) => error,
-    })
+    }))
 }
 
-fn network_parameters(emu: &mut Emu) -> Result<u64, ArgumentError> {
-    let call = WinApi(Stdcall);
+fn network_parameters(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let buffer = call.arg(emu, 0)?;
     let size_pointer = call.arg(emu, 1)?;
     let layout = if emu.cfg.is_x64() {
@@ -118,32 +112,23 @@ fn network_parameters(emu: &mut Emu) -> Result<u64, ArgumentError> {
     info[..length].copy_from_slice(&host_name[..length]);
     info[layout.node_type_offset..layout.node_type_offset + ULONG_SIZE]
         .copy_from_slice(&BROADCAST_NODETYPE.to_le_bytes());
-    Ok(write_sized_buffer(
+    Ok(ApiExit::Return(write_sized_buffer(
         emu,
         buffer,
         size_pointer,
         &info,
         ERROR_BUFFER_OVERFLOW,
-    ))
+    )))
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    let call = WinApi(Stdcall);
-    type QueryHandler = fn(&mut Emu) -> Result<u64, ArgumentError>;
-
-    let (parameters, arguments, handler): (&str, usize, QueryHandler) = match api {
-        "GetIfTable" | "GetIpAddrTable" | "GetTcpTable" | "GetUdpTable" => {
-            ("table size order", 3, empty_table)
-        }
-        "GetAdaptersInfo" => ("adapters size", 2, adapters_info),
-        "GetAdaptersAddresses" => ("family flags reserved adapters size", 5, adapters_addresses),
-        "GetNetworkParams" => ("parameters size", 2, network_parameters),
-        _ => return false,
-    };
-    trace::api(emu, &format!("iphlpapi!{api}"), parameters, true, |emu| {
-        let result = api_try!(emu, handler(emu));
-        call.set_return(emu, result);
-        call.cleanup_args(emu, arguments);
-    });
-    true
+windows_exports! {
+    Iphlpapi, EXPORTS, {
+        GetIfTable => empty_table() trace("table size order", true),
+        GetIpAddrTable => empty_table() trace("table size order", true),
+        GetTcpTable => empty_table() trace("table size order", true),
+        GetUdpTable => empty_table() trace("table size order", true),
+        GetAdaptersInfo => adapters_info() trace("adapters size", true),
+        GetAdaptersAddresses => adapters_addresses() trace("family flags reserved adapters size", true),
+        GetNetworkParams => network_parameters() trace("parameters size", true),
+    }
 }

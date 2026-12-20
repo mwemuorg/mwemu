@@ -7,6 +7,7 @@
 //! reaches `IoCreateDevice`. If they returned garbage, DriverEntry would fail
 //! before the device the exploit talks to ever existed.
 
+use crate::winapi::catalog::Library;
 use std::cmp;
 use std::str::from_utf8;
 
@@ -26,7 +27,7 @@ use super::{
 use crate::api::abi::windows::CallingConvention::Stdcall;
 use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
-use crate::api::windows::common::{memory_ops, ntdll};
+use crate::api::windows::common::memory_ops;
 use crate::api::windows::policy::api_try;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
@@ -236,31 +237,38 @@ pub const fn handlers() -> HandlerRegistry {
         // --- counted strings ------------------------------------------------------
         "RtlInitUnicodeString" | "RtlInitUnicodeStringEx" => initialize_counted_string,
         "RtlInitAnsiString" | "RtlInitString" | "RtlInitAnsiStringEx" | "RtlInitUTF8String" => initialize_counted_string,
-        "RtlCopyUnicodeString" | "RtlCopyString" => RtlCopyUnicodeString,
+        "RtlCopyUnicodeString" => RtlCopyUnicodeString(false),
+        "RtlCopyString" => RtlCopyUnicodeString(true),
         "RtlAppendUnicodeStringToString" => RtlAppendUnicodeStringToString,
         "RtlAppendUnicodeToString" => RtlAppendUnicodeToString,
         "RtlAppendStringToString" => RtlAppendStringToString,
-        "RtlCompareUnicodeString" | "RtlCompareString" => RtlCompareUnicodeString,
-        "RtlEqualUnicodeString" | "RtlEqualString" => RtlEqualUnicodeString,
-        "RtlPrefixUnicodeString" | "RtlPrefixString" => RtlPrefixUnicodeString,
-        "RtlUpcaseUnicodeString" | "RtlDowncaseUnicodeString" => RtlUpcaseUnicodeString,
-        "RtlUpcaseUnicodeChar" | "RtlDowncaseUnicodeChar" => RtlUpcaseUnicodeChar,
+        "RtlCompareUnicodeString" => RtlCompareUnicodeString(false),
+        "RtlCompareString" => RtlCompareUnicodeString(true),
+        "RtlEqualUnicodeString" => RtlEqualUnicodeString(false),
+        "RtlEqualString" => RtlEqualUnicodeString(true),
+        "RtlPrefixUnicodeString" => RtlPrefixUnicodeString(false),
+        "RtlPrefixString" => RtlPrefixUnicodeString(true),
+        "RtlUpcaseUnicodeString" => RtlUpcaseUnicodeString(true),
+        "RtlDowncaseUnicodeString" => RtlUpcaseUnicodeString(false),
+        "RtlUpcaseUnicodeChar" => RtlUpcaseUnicodeChar(true),
+        "RtlDowncaseUnicodeChar" => RtlUpcaseUnicodeChar(false),
         "RtlAnsiCharToUnicodeChar" => RtlAnsiCharToUnicodeChar,
         // RtlAnsiStringToUnicodeString(Dest, Source, AllocateDestinationString)
         "RtlAnsiStringToUnicodeString" | "RtlUTF8StringToUnicodeString" => RtlAnsiStringToUnicodeString,
         "RtlUnicodeStringToAnsiString" | "RtlUnicodeStringToUTF8String" => RtlUnicodeStringToAnsiString,
         "RtlFreeUnicodeString" | "RtlFreeAnsiString" | "RtlFreeUTF8String" | "RtlFreeOemString" => RtlFreeUnicodeString,
-        "RtlUnicodeStringToInteger" | "RtlCharToInteger" => RtlUnicodeStringToInteger,
-        "RtlIntegerToUnicodeString" | "RtlInt64ToUnicodeString" => RtlIntegerToUnicodeString,
-        "RtlUnicodeToMultiByteN"
-        | "RtlUpcaseUnicodeToMultiByteN"
-        | "RtlUnicodeToOemN"
-        | "RtlUnicodeToUTF8N" => RtlUnicodeToMultiByteN,
+        "RtlUnicodeStringToInteger" => RtlUnicodeStringToInteger(false),
+        "RtlCharToInteger" => RtlUnicodeStringToInteger(true),
+        "RtlIntegerToUnicodeString" => RtlIntegerToUnicodeString(true),
+        "RtlInt64ToUnicodeString" => RtlIntegerToUnicodeString(false),
+        "RtlUnicodeToMultiByteN" => RtlUnicodeToMultiByteN(false),
+        "RtlUpcaseUnicodeToMultiByteN" => RtlUnicodeToMultiByteN(true),
+        "RtlUnicodeToOemN" | "RtlUnicodeToUTF8N" => RtlUnicodeToMultiByteN(false),
         "RtlMultiByteToUnicodeN" | "RtlOemToUnicodeN" | "RtlUTF8ToUnicodeN" => RtlMultiByteToUnicodeN,
-        "RtlUnicodeToMultiByteSize"
-        | "RtlxUnicodeStringToAnsiSize"
-        | "RtlMultiByteToUnicodeSize"
-        | "RtlxAnsiStringToUnicodeSize" => RtlUnicodeToMultiByteSize,
+        "RtlUnicodeToMultiByteSize" => RtlUnicodeToMultiByteSize(SizeConversion::UnicodeToBytes),
+        "RtlxUnicodeStringToAnsiSize" => RtlUnicodeToMultiByteSize(SizeConversion::UnicodeString),
+        "RtlMultiByteToUnicodeSize" => RtlUnicodeToMultiByteSize(SizeConversion::BytesToUnicode),
+        "RtlxAnsiStringToUnicodeSize" => RtlUnicodeToMultiByteSize(SizeConversion::AnsiString),
         "RtlHashUnicodeString" => RtlHashUnicodeString,
         "RtlStringFromGUID" => RtlStringFromGUID,
         "RtlGUIDFromString" => RtlGUIDFromString,
@@ -284,10 +292,14 @@ pub const fn handlers() -> HandlerRegistry {
 
         // --- security descriptors -----------------------------------------------------
         "RtlCreateSecurityDescriptor" => RtlCreateSecurityDescriptor,
-        "RtlSetDaclSecurityDescriptor" | "RtlSetSaclSecurityDescriptor" => RtlSetDaclSecurityDescriptor,
-        "RtlSetOwnerSecurityDescriptor" | "RtlSetGroupSecurityDescriptor" => RtlSetOwnerSecurityDescriptor,
-        "RtlGetDaclSecurityDescriptor" | "RtlGetSaclSecurityDescriptor" => RtlGetDaclSecurityDescriptor,
-        "RtlGetOwnerSecurityDescriptor" | "RtlGetGroupSecurityDescriptor" => RtlGetOwnerSecurityDescriptor,
+        "RtlSetDaclSecurityDescriptor" => RtlSetDaclSecurityDescriptor(true),
+        "RtlSetSaclSecurityDescriptor" => RtlSetDaclSecurityDescriptor(false),
+        "RtlSetOwnerSecurityDescriptor" => RtlSetOwnerSecurityDescriptor(true),
+        "RtlSetGroupSecurityDescriptor" => RtlSetOwnerSecurityDescriptor(false),
+        "RtlGetDaclSecurityDescriptor" => RtlGetDaclSecurityDescriptor(true),
+        "RtlGetSaclSecurityDescriptor" => RtlGetDaclSecurityDescriptor(false),
+        "RtlGetOwnerSecurityDescriptor" => RtlGetOwnerSecurityDescriptor(true),
+        "RtlGetGroupSecurityDescriptor" => RtlGetOwnerSecurityDescriptor(false),
         "RtlLengthSecurityDescriptor" => RtlLengthSecurityDescriptor,
         "RtlValidSecurityDescriptor"
         | "RtlValidRelativeSecurityDescriptor"
@@ -298,11 +310,11 @@ pub const fn handlers() -> HandlerRegistry {
         "RtlSelfRelativeToAbsoluteSD" | "RtlSelfRelativeToAbsoluteSD2" => return_not_supported,
         "RtlCreateAcl" => RtlCreateAcl,
         // RtlAddAccessAllowedAce(Acl, AceRevision, AccessMask, Sid)
-        "RtlAddAccessAllowedAce"
-        | "RtlAddAccessAllowedAceEx"
-        | "RtlAddAccessDeniedAce"
-        | "RtlAddAccessDeniedAceEx"
-        | "RtlAddMandatoryAce" => RtlAddAccessAllowedAce,
+        "RtlAddAccessAllowedAce" => RtlAddAccessAllowedAce(AceKind::Allowed, false),
+        "RtlAddAccessAllowedAceEx" => RtlAddAccessAllowedAce(AceKind::Allowed, true),
+        "RtlAddAccessDeniedAce" => RtlAddAccessAllowedAce(AceKind::Denied, false),
+        "RtlAddAccessDeniedAceEx" => RtlAddAccessAllowedAce(AceKind::Denied, true),
+        "RtlAddMandatoryAce" => RtlAddAccessAllowedAce(AceKind::Mandatory, true),
         "RtlGetAce" => RtlGetAce,
         "RtlLengthSid" => RtlLengthSid,
         "RtlLengthRequiredSid" => RtlLengthRequiredSid,
@@ -314,10 +326,12 @@ pub const fn handlers() -> HandlerRegistry {
         "RtlConvertSidToUnicodeString" => RtlConvertSidToUnicodeString,
 
         // --- image helpers -------------------------------------------------------------
-        "RtlImageNtHeader" | "RtlImageNtHeaderEx" => RtlImageNtHeader,
+        "RtlImageNtHeader" => RtlImageNtHeader(true),
+        "RtlImageNtHeaderEx" => RtlImageNtHeader(false),
         // RtlImageDirectoryEntryToData(Base, MappedAsImage, Directory, *Size)
         "RtlImageDirectoryEntryToData" => RtlImageDirectoryEntryToData,
-        "RtlLookupFunctionEntry" | "RtlLookupFunctionTable" | "RtlPcToFileHeader" => image_lookup_stub,
+        "RtlLookupFunctionEntry" | "RtlLookupFunctionTable" => image_lookup_stub(false),
+        "RtlPcToFileHeader" => image_lookup_stub(true),
         "RtlVirtualUnwind"
         | "RtlWalkFrameChain"
         | "RtlCaptureStackBackTrace"
@@ -327,35 +341,39 @@ pub const fn handlers() -> HandlerRegistry {
         | "RtlDeleteFunctionTable"
         | "RtlInstallFunctionTableCallback"
         | "RtlUnwind" => return_zero,
-        "RtlUnwindEx" | "RtlRaiseException" | "RtlRaiseStatus" => exception_abort,
+        "RtlUnwindEx" | "RtlRaiseException" => exception_abort(false),
+        "RtlRaiseStatus" => exception_abort(true),
         "RtlAssert" => RtlAssert,
 
         // --- bitmaps --------------------------------------------------------------------
         "RtlInitializeBitMap" => RtlInitializeBitMap,
-        "RtlClearAllBits" | "RtlSetAllBits" => RtlClearAllBits,
-        "RtlSetBit" | "RtlClearBit" | "RtlTestBit" | "RtlCheckBit" => RtlSetBit,
-        "RtlSetBits" | "RtlClearBits" => RtlSetBits,
-        "RtlFindClearBits"
-        | "RtlFindClearBitsAndSet"
-        | "RtlFindSetBits"
-        | "RtlFindSetBitsAndClear"
-        | "RtlFindNextForwardRunClear"
-        | "RtlFindFirstRunClear"
-        | "RtlFindLongestRunClear" => RtlFindClearBits,
-        "RtlNumberOfSetBits" | "RtlNumberOfClearBits" => RtlNumberOfSetBits,
+        "RtlClearAllBits" => RtlClearAllBits(false),
+        "RtlSetAllBits" => RtlClearAllBits(true),
+        "RtlSetBit" => RtlSetBit(BitOperation::Set),
+        "RtlClearBit" => RtlSetBit(BitOperation::Clear),
+        "RtlTestBit" | "RtlCheckBit" => RtlSetBit(BitOperation::Test),
+        "RtlSetBits" => RtlSetBits(true),
+        "RtlClearBits" => RtlSetBits(false),
+        "RtlFindClearBits" => find_bits(BitSearch::Clear),
+        "RtlFindClearBitsAndSet" => find_bits(BitSearch::ClearAndSet),
+        "RtlFindSetBits" => find_bits(BitSearch::Set),
+        "RtlFindSetBitsAndClear" => find_bits(BitSearch::SetAndClear),
+        "RtlFindNextForwardRunClear" => find_clear_run(RunSearch::Next),
+        "RtlFindFirstRunClear" => find_clear_run(RunSearch::First),
+        "RtlFindLongestRunClear" => find_clear_run(RunSearch::Longest),
+        "RtlNumberOfSetBits" => RtlNumberOfSetBits(true),
+        "RtlNumberOfClearBits" => RtlNumberOfSetBits(false),
 
         // --- time, random, misc -----------------------------------------------------------
         "RtlTimeToTimeFields" => RtlTimeToTimeFields,
         "RtlTimeFieldsToTime" => RtlTimeFieldsToTime,
         "RtlRandom" | "RtlRandomEx" => RtlRandom,
-        "RtlQueryFeatureConfiguration"
-        | "RtlQueryFeatureConfigurationChangeStamp"
-        | "RtlRegisterFeatureConfigurationChangeNotification"
-        | "RtlUnregisterFeatureConfigurationChangeNotification"
-        | "RtlNotifyFeatureUsage"
-        | "RtlRecordFeatureUsage"
-        | "RtlRegisterFeatureUsageProvider"
-        | "RtlArmFeatureUsageProviderFlushNotification" => feature_configuration_stub,
+        "RtlQueryFeatureConfiguration" => feature_configuration_stub(FeatureQuery::Configuration),
+        "RtlQueryFeatureConfigurationChangeStamp" => feature_configuration_stub(FeatureQuery::ChangeStamp),
+        "RtlRegisterFeatureConfigurationChangeNotification"
+        | "RtlUnregisterFeatureConfigurationChangeNotification" | "RtlNotifyFeatureUsage"
+        | "RtlRecordFeatureUsage" | "RtlRegisterFeatureUsageProvider"
+        | "RtlArmFeatureUsageProviderFlushNotification" => feature_configuration_stub(FeatureQuery::Other),
         "RtlComputeCrc32" => RtlComputeCrc32,
         "RtlCreateUnicodeString" => RtlCreateUnicodeString,
         "RtlGetNtSystemRoot" => RtlGetNtSystemRoot,
@@ -412,11 +430,10 @@ pub const fn handlers() -> HandlerRegistry {
         | "FsRtlMdlReadCompleteDev"
         | "FsRtlPrepareMdlWriteDev"
         | "FsRtlMdlWriteCompleteDev" => return_zero,
-        "FsRtlAllocateExtraCreateParameterList"
-        | "FsRtlAllocateExtraCreateParameter"
-        | "FsRtlAllocateExtraCreateParameterFromLookasideList"
-        | "FsRtlAllocatePoolWithTag"
-        | "FsRtlAllocateResource" => filesystem_allocation_stub,
+        "FsRtlAllocateExtraCreateParameterList" | "FsRtlAllocateExtraCreateParameter"
+        | "FsRtlAllocateExtraCreateParameterFromLookasideList" => filesystem_allocation_stub(AllocationKind::Fixed),
+        "FsRtlAllocatePoolWithTag" => filesystem_allocation_stub(AllocationKind::Pool),
+        "FsRtlAllocateResource" => filesystem_allocation_stub(AllocationKind::Fixed),
         "FsRtlIsNtstatusExpected" => return_one,
         "FsRtlIsPagingFile" | "FsRtlIsSystemPagingFile" => return_zero,
         "FsRtlAreNamesEqual" => FsRtlAreNamesEqual,
@@ -488,7 +505,7 @@ fn RtlEqualMemory(emu: &mut Emu, _symbol: &str) {
     compare_memory(emu, true);
 }
 
-fn RtlCopyUnicodeString(emu: &mut Emu, symbol: &str) {
+fn RtlCopyUnicodeString(emu: &mut Emu, _symbol: &str, narrow: bool) {
     let call = WinApi(Stdcall);
     let dst = api_try!(emu, call.arg(emu, 0));
     let src = api_try!(emu, call.arg(emu, 1));
@@ -503,7 +520,7 @@ fn RtlCopyUnicodeString(emu: &mut Emu, symbol: &str) {
         emu.kernel_guard_range(emu.pc(), source.buffer, length as u64, false);
         emu.kernel_guard_access(emu.pc(), source.buffer, length as u32, false);
         let bytes = memory_try!(emu, emu.maps.try_read_bytes(source.buffer, length)).into_owned();
-        let unit = if symbol == "RtlCopyString" { 1 } else { 2 };
+        let unit = if narrow { 1 } else { 2 };
         if write_counted(emu, dst, &bytes, false, unit) != STATUS_SUCCESS {
             return memory_fault(emu);
         }
@@ -542,10 +559,10 @@ fn RtlAppendStringToString(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, st);
 }
 
-fn RtlCompareUnicodeString(emu: &mut Emu, symbol: &str) {
+fn RtlCompareUnicodeString(emu: &mut Emu, _symbol: &str, narrow: bool) {
     let call = WinApi(Stdcall);
     let ci = api_try!(emu, call.arg(emu, 2)) != 0;
-    let (a, b) = if symbol == "RtlCompareString" {
+    let (a, b) = if narrow {
         (
             memory_try!(
                 emu,
@@ -571,10 +588,10 @@ fn RtlCompareUnicodeString(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, compare_strings(&a, &b, ci) as u64);
 }
 
-fn RtlEqualUnicodeString(emu: &mut Emu, symbol: &str) {
+fn RtlEqualUnicodeString(emu: &mut Emu, _symbol: &str, narrow: bool) {
     let call = WinApi(Stdcall);
     let ci = api_try!(emu, call.arg(emu, 2)) != 0;
-    let (a, b) = if symbol == "RtlEqualString" {
+    let (a, b) = if narrow {
         (
             memory_try!(
                 emu,
@@ -600,10 +617,10 @@ fn RtlEqualUnicodeString(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, (compare_strings(&a, &b, ci) == 0) as u64);
 }
 
-fn RtlPrefixUnicodeString(emu: &mut Emu, symbol: &str) {
+fn RtlPrefixUnicodeString(emu: &mut Emu, _symbol: &str, narrow: bool) {
     let call = WinApi(Stdcall);
     let ci = api_try!(emu, call.arg(emu, 2)) != 0;
-    let (p, s) = if symbol == "RtlPrefixString" {
+    let (p, s) = if narrow {
         (
             memory_try!(
                 emu,
@@ -634,13 +651,13 @@ fn RtlPrefixUnicodeString(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, ok as u64);
 }
 
-fn RtlUpcaseUnicodeString(emu: &mut Emu, symbol: &str) {
+fn RtlUpcaseUnicodeString(emu: &mut Emu, symbol: &str, uppercase: bool) {
     let call = WinApi(Stdcall);
     let dst = api_try!(emu, call.arg(emu, 0));
     let src = api_try!(emu, call.arg(emu, 1));
     let alloc = api_try!(emu, call.arg(emu, 2)) != 0;
     let s = memory_try!(emu, try_read_unicode_string(emu, src));
-    let s = if symbol == "RtlUpcaseUnicodeString" {
+    let s = if uppercase {
         s.to_uppercase()
     } else {
         s.to_lowercase()
@@ -656,14 +673,14 @@ fn RtlUpcaseUnicodeString(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn RtlUpcaseUnicodeChar(emu: &mut Emu, symbol: &str) {
+fn RtlUpcaseUnicodeChar(emu: &mut Emu, _symbol: &str, uppercase: bool) {
     let call = WinApi(Stdcall);
     let c = api_try!(emu, call.arg_u16(emu, 0));
     let Some(ch) = char::from_u32(c as u32) else {
         call.set_return(emu, c as u64);
         return;
     };
-    let r = if symbol == "RtlUpcaseUnicodeChar" {
+    let r = if uppercase {
         ch.to_uppercase().next().unwrap_or(ch)
     } else {
         ch.to_lowercase().next().unwrap_or(ch)
@@ -762,12 +779,12 @@ fn rtl_integer(input: &str, base: u32) -> Option<u32> {
     })
 }
 
-fn RtlUnicodeStringToInteger(emu: &mut Emu, symbol: &str) {
+fn RtlUnicodeStringToInteger(emu: &mut Emu, _symbol: &str, narrow: bool) {
     let call = WinApi(Stdcall);
     let input = api_try!(emu, call.arg(emu, 0));
     let base = api_try!(emu, call.arg_u32(emu, 1));
     let out = api_try!(emu, call.arg(emu, 2));
-    let text = if symbol == "RtlCharToInteger" {
+    let text = if narrow {
         let Some(units) = crt::string_units(emu, input, u64::MAX, false) else {
             return;
         };
@@ -790,9 +807,9 @@ fn RtlUnicodeStringToInteger(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn RtlIntegerToUnicodeString(emu: &mut Emu, symbol: &str) {
+fn RtlIntegerToUnicodeString(emu: &mut Emu, _symbol: &str, narrow: bool) {
     let call = WinApi(Stdcall);
-    let v = if symbol == "RtlIntegerToUnicodeString" {
+    let v = if narrow {
         api_try!(emu, call.arg_u32(emu, 0)) as u64
     } else {
         api_try!(emu, call.arg(emu, 0))
@@ -809,7 +826,7 @@ fn RtlIntegerToUnicodeString(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, st);
 }
 
-fn RtlUnicodeToMultiByteN(emu: &mut Emu, symbol: &str) {
+fn RtlUnicodeToMultiByteN(emu: &mut Emu, _symbol: &str, upcase: bool) {
     let call = WinApi(Stdcall);
     // (MultiByteString, MaxBytes, *BytesInMultiByte, UnicodeString, BytesInUnicode)
     let dst = api_try!(emu, call.arg(emu, 0));
@@ -828,11 +845,7 @@ fn RtlUnicodeToMultiByteN(emu: &mut Emu, symbol: &str) {
         .map(|p| u16::from_le_bytes(*p))
         .collect();
     let s = String::from_utf16_lossy(&units);
-    let s = if symbol.contains("Upcase") {
-        s.to_uppercase()
-    } else {
-        s
-    };
+    let s = if upcase { s.to_uppercase() } else { s };
     let bytes = s.as_bytes();
     let n = (bytes.len() as u64).min(max);
     emu.maps.write_bytes(dst, &bytes[..n as usize]);
@@ -857,22 +870,30 @@ fn RtlMultiByteToUnicodeN(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn RtlUnicodeToMultiByteSize(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SizeConversion {
+    UnicodeToBytes,
+    BytesToUnicode,
+    UnicodeString,
+    AnsiString,
+}
+
+fn RtlUnicodeToMultiByteSize(emu: &mut Emu, _symbol: &str, kind: SizeConversion) {
     let call = WinApi(Stdcall);
-    let v = match symbol {
-        "RtlUnicodeToMultiByteSize" => {
+    let v = match kind {
+        SizeConversion::UnicodeToBytes => {
             let out = api_try!(emu, call.arg(emu, 0));
             let n = api_try!(emu, call.arg(emu, 2)) / 2;
             write_out_dword(emu, out, n as u32);
             0
         }
-        "RtlMultiByteToUnicodeSize" => {
+        SizeConversion::BytesToUnicode => {
             let out = api_try!(emu, call.arg(emu, 0));
             let n = api_try!(emu, call.arg(emu, 2)) * 2;
             write_out_dword(emu, out, n as u32);
             0
         }
-        "RtlxUnicodeStringToAnsiSize" => {
+        SizeConversion::UnicodeString => {
             memory_try!(emu, emu.maps.read_word(api_try!(emu, call.arg(emu, 0)))) as u64 / 2 + 1
         }
         _ => memory_try!(emu, emu.maps.read_word(api_try!(emu, call.arg(emu, 0)))) as u64 * 2 + 2,
@@ -1024,13 +1045,13 @@ fn RtlCreateSecurityDescriptor(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn RtlSetDaclSecurityDescriptor(emu: &mut Emu, symbol: &str) {
+fn RtlSetDaclSecurityDescriptor(emu: &mut Emu, _symbol: &str, dacl: bool) {
     let call = WinApi(Stdcall);
     let sd = api_try!(emu, call.arg(emu, 0));
     let present = api_try!(emu, call.arg(emu, 1)) != 0;
     let acl = api_try!(emu, call.arg(emu, 2));
     let defaulted = api_try!(emu, call.arg(emu, 3)) != 0;
-    let (off, present_bit, def_bit) = if symbol == "RtlSetDaclSecurityDescriptor" {
+    let (off, present_bit, def_bit) = if dacl {
         (SD_DACL, SE_DACL_PRESENT, SE_DACL_DEFAULTED)
     } else {
         (SD_SACL, SE_SACL_PRESENT, 0x20)
@@ -1049,27 +1070,23 @@ fn RtlSetDaclSecurityDescriptor(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn RtlSetOwnerSecurityDescriptor(emu: &mut Emu, symbol: &str) {
+fn RtlSetOwnerSecurityDescriptor(emu: &mut Emu, _symbol: &str, owner: bool) {
     let call = WinApi(Stdcall);
     let sd = api_try!(emu, call.arg(emu, 0));
     let sid = api_try!(emu, call.arg(emu, 1));
-    let off = if symbol == "RtlSetOwnerSecurityDescriptor" {
-        SD_OWNER
-    } else {
-        SD_GROUP
-    };
+    let off = if owner { SD_OWNER } else { SD_GROUP };
     emu.maps.write_qword(sd + off, sid);
     call.set_return(emu, 0);
 }
 
-fn RtlGetDaclSecurityDescriptor(emu: &mut Emu, symbol: &str) {
+fn RtlGetDaclSecurityDescriptor(emu: &mut Emu, _symbol: &str, dacl: bool) {
     let call = WinApi(Stdcall);
     // (SD, *Present, *Acl, *Defaulted)
     let sd = api_try!(emu, call.arg(emu, 0));
     let present_out = api_try!(emu, call.arg(emu, 1));
     let acl_out = api_try!(emu, call.arg(emu, 2));
     let def_out = api_try!(emu, call.arg(emu, 3));
-    let (off, bit) = if symbol == "RtlGetDaclSecurityDescriptor" {
+    let (off, bit) = if dacl {
         (SD_DACL, SE_DACL_PRESENT)
     } else {
         (SD_SACL, SE_SACL_PRESENT)
@@ -1091,16 +1108,12 @@ fn RtlGetDaclSecurityDescriptor(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn RtlGetOwnerSecurityDescriptor(emu: &mut Emu, symbol: &str) {
+fn RtlGetOwnerSecurityDescriptor(emu: &mut Emu, _symbol: &str, owner: bool) {
     let call = WinApi(Stdcall);
     let sd = api_try!(emu, call.arg(emu, 0));
     let sid_out = api_try!(emu, call.arg(emu, 1));
     let def_out = api_try!(emu, call.arg(emu, 2));
-    let off = if symbol == "RtlGetOwnerSecurityDescriptor" {
-        SD_OWNER
-    } else {
-        SD_GROUP
-    };
+    let off = if owner { SD_OWNER } else { SD_GROUP };
     let sid = memory_try!(emu, read_qword, sd, off);
     write_out_qword(emu, sid_out, sid);
     if def_out != 0 {
@@ -1179,10 +1192,16 @@ fn RtlCreateAcl(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn RtlAddAccessAllowedAce(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AceKind {
+    Allowed,
+    Denied,
+    Mandatory,
+}
+
+fn RtlAddAccessAllowedAce(emu: &mut Emu, _symbol: &str, kind: AceKind, ex: bool) {
     let call = WinApi(Stdcall);
     let acl = api_try!(emu, call.arg(emu, 0));
-    let ex = symbol.ends_with("Ex") || symbol == "RtlAddMandatoryAce";
     let (mask, sid) = if ex {
         (
             api_try!(emu, call.arg_u32(emu, 3)),
@@ -1194,9 +1213,9 @@ fn RtlAddAccessAllowedAce(emu: &mut Emu, symbol: &str) {
             api_try!(emu, call.arg(emu, 3)),
         )
     };
-    let ace_type = if symbol.contains("Denied") {
+    let ace_type = if kind == AceKind::Denied {
         1
-    } else if symbol.contains("Mandatory") {
+    } else if kind == AceKind::Mandatory {
         0x11
     } else {
         0
@@ -1326,16 +1345,16 @@ fn nt_header(emu: &Emu, base: u64) -> Option<u64> {
     (emu.maps.read_dword(header)? == PE_MAGIC).then_some(header)
 }
 
-fn RtlImageNtHeader(emu: &mut Emu, symbol: &str) {
+fn RtlImageNtHeader(emu: &mut Emu, _symbol: &str, simple: bool) {
     let call = WinApi(Stdcall);
-    let base = if symbol == "RtlImageNtHeader" {
+    let base = if simple {
         api_try!(emu, call.arg(emu, 0))
     } else {
         api_try!(emu, call.arg(emu, 1))
     };
     let out = api_try!(emu, call.arg(emu, 3));
     let nt = nt_header(emu, base).unwrap_or(0);
-    if symbol == "RtlImageNtHeader" {
+    if simple {
         call.set_return(emu, nt);
     } else {
         write_out_qword(emu, out, nt);
@@ -1382,9 +1401,9 @@ fn RtlImageDirectoryEntryToData(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, result);
 }
 
-fn image_lookup_stub(emu: &mut Emu, symbol: &str) {
+fn image_lookup_stub(emu: &mut Emu, _symbol: &str, pc_to_header: bool) {
     let call = WinApi(Stdcall);
-    if symbol == "RtlPcToFileHeader" {
+    if pc_to_header {
         let out = api_try!(emu, call.arg(emu, 1));
         let base = emu.kernel.as_ref().map(|k| k.module.base).unwrap_or(0);
         write_out_qword(emu, out, base);
@@ -1394,9 +1413,9 @@ fn image_lookup_stub(emu: &mut Emu, symbol: &str) {
     }
 }
 
-fn exception_abort(emu: &mut Emu, symbol: &str) {
+fn exception_abort(emu: &mut Emu, symbol: &str, status: bool) {
     let call = WinApi(Stdcall);
-    let what = if symbol == "RtlRaiseStatus" {
+    let what = if status {
         format!("status 0x{:x}", api_try!(emu, call.arg(emu, 0)))
     } else {
         "exception record".to_string()
@@ -1478,15 +1497,11 @@ impl Bitmap {
     }
 }
 
-fn RtlClearAllBits(emu: &mut Emu, symbol: &str) {
+fn RtlClearAllBits(emu: &mut Emu, _symbol: &str, set: bool) {
     let call = WinApi(Stdcall);
     let bm = api_try!(emu, call.arg(emu, 0));
     let bitmap = memory_try!(emu, Bitmap::load(emu, bm));
-    let value = if symbol == "RtlSetAllBits" {
-        u8::MAX
-    } else {
-        0
-    };
+    let value = if set { u8::MAX } else { 0 };
     let length = bitmap.bits.div_ceil(8);
     if length != 0
         && (!emu.maps.validate_write_range(bitmap.buffer, length)
@@ -1497,13 +1512,20 @@ fn RtlClearAllBits(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn RtlSetBit(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitOperation {
+    Set,
+    Clear,
+    Test,
+}
+
+fn RtlSetBit(emu: &mut Emu, _symbol: &str, kind: BitOperation) {
     let call = WinApi(Stdcall);
     let bm = api_try!(emu, call.arg(emu, 0));
     let bit = api_try!(emu, call.arg_u32(emu, 1)) as u64;
     let bitmap = memory_try!(emu, Bitmap::load(emu, bm));
-    if matches!(symbol, "RtlSetBit" | "RtlClearBit") {
-        memory_try!(emu, bitmap.update(emu, bit, 1, symbol == "RtlSetBit"));
+    if kind != BitOperation::Test {
+        memory_try!(emu, bitmap.update(emu, bit, 1, kind == BitOperation::Set));
         call.set_return(emu, 0);
     } else {
         let set = memory_try!(emu, bitmap.bit(emu, bit));
@@ -1511,44 +1533,106 @@ fn RtlSetBit(emu: &mut Emu, symbol: &str) {
     }
 }
 
-fn RtlSetBits(emu: &mut Emu, symbol: &str) {
+fn RtlSetBits(emu: &mut Emu, _symbol: &str, set: bool) {
     let call = WinApi(Stdcall);
     let bm = api_try!(emu, call.arg(emu, 0));
     let start = api_try!(emu, call.arg_u32(emu, 1)) as u64;
     let count = api_try!(emu, call.arg_u32(emu, 2)) as u64;
     let bitmap = memory_try!(emu, Bitmap::load(emu, bm));
-    memory_try!(
-        emu,
-        bitmap.update(emu, start, count, symbol == "RtlSetBits")
-    );
+    memory_try!(emu, bitmap.update(emu, start, count, set));
     call.set_return(emu, 0);
 }
 
-fn RtlFindClearBits(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunSearch {
+    First,
+    Next,
+    Longest,
+}
+
+fn find_clear_run(emu: &mut Emu, _symbol: &str, search: RunSearch) {
     let call = WinApi(Stdcall);
-    let bm = api_try!(emu, call.arg(emu, 0));
-    let count = api_try!(emu, call.arg_u32(emu, 1)).max(1) as u64;
-    let want_set = symbol.contains("SetBits");
-    let bitmap = memory_try!(emu, Bitmap::load(emu, bm));
-    let mut run = 0;
-    for bit in 0..bitmap.bits {
-        if memory_try!(emu, bitmap.bit(emu, bit)) != want_set {
-            run = 0;
-            continue;
-        }
-        run += 1;
-        if run == count {
-            let index = bit + 1 - count;
-            if symbol.ends_with("AndSet") || symbol.ends_with("AndClear") {
-                memory_try!(emu, bitmap.update(emu, index, count, !want_set));
+    let address = api_try!(emu, call.arg(emu, 0));
+    let (from, output) = if search == RunSearch::Next {
+        (
+            api_try!(emu, call.arg_u32(emu, 1)) as u64,
+            api_try!(emu, call.arg(emu, 2)),
+        )
+    } else {
+        (0, api_try!(emu, call.arg(emu, 1)))
+    };
+    let bitmap = memory_try!(emu, Bitmap::load(emu, address));
+    let mut best = 0;
+    let mut start = from;
+    let mut length = 0;
+    for bit in from..bitmap.bits {
+        if memory_try!(emu, bitmap.bit(emu, bit)) {
+            if best != 0 && search != RunSearch::Longest {
+                break;
             }
-            return call.set_return(emu, index);
+            length = 0;
+        } else {
+            length += 1;
+            if length > best {
+                best = length;
+                start = bit + 1 - length;
+            }
+        }
+    }
+    if best != 0 && !emu.maps.write_dword(output, start as u32) {
+        return memory_fault(emu);
+    }
+    call.set_return(emu, best);
+}
+
+#[derive(Clone, Copy)]
+enum BitSearch {
+    Clear,
+    Set,
+    ClearAndSet,
+    SetAndClear,
+}
+
+fn find_bits(emu: &mut Emu, _symbol: &str, search: BitSearch) {
+    let call = WinApi(Stdcall);
+    let address = api_try!(emu, call.arg(emu, 0));
+    let count = api_try!(emu, call.arg_u32(emu, 1)) as u64;
+    let hint = api_try!(emu, call.arg_u32(emu, 2)) as u64;
+    let bitmap = memory_try!(emu, Bitmap::load(emu, address));
+    let set = matches!(search, BitSearch::Set | BitSearch::SetAndClear);
+    let hint = if hint < bitmap.bits { hint } else { 0 };
+    if count == 0 {
+        return call.set_return(emu, hint - hint % u8::BITS as u64);
+    }
+    if count <= bitmap.bits {
+        // The second pass may extend past the hint, but never past the bitmap.
+        let wrap_end = if hint == 0 {
+            0
+        } else {
+            (hint + count - 1).min(bitmap.bits)
+        };
+        for range in [hint..bitmap.bits, 0..wrap_end] {
+            let mut run = 0;
+            for bit in range {
+                if memory_try!(emu, bitmap.bit(emu, bit)) != set {
+                    run = 0;
+                    continue;
+                }
+                run += 1;
+                if run == count {
+                    let index = bit + 1 - count;
+                    if matches!(search, BitSearch::ClearAndSet | BitSearch::SetAndClear) {
+                        memory_try!(emu, bitmap.update(emu, index, count, !set));
+                    }
+                    return call.set_return(emu, index);
+                }
+            }
         }
     }
     call.set_return(emu, u32::MAX as u64);
 }
 
-fn RtlNumberOfSetBits(emu: &mut Emu, symbol: &str) {
+fn RtlNumberOfSetBits(emu: &mut Emu, _symbol: &str, count_set: bool) {
     let call = WinApi(Stdcall);
     let bm = api_try!(emu, call.arg(emu, 0));
     let bitmap = memory_try!(emu, Bitmap::load(emu, bm));
@@ -1562,14 +1646,7 @@ fn RtlNumberOfSetBits(emu: &mut Emu, symbol: &str) {
         let valid = (bitmap.bits - i as u64 * 8).min(8);
         set += (byte & (u8::MAX >> (8 - valid))).count_ones() as u64;
     }
-    call.set_return(
-        emu,
-        if symbol == "RtlNumberOfSetBits" {
-            set
-        } else {
-            bitmap.bits - set
-        },
-    );
+    call.set_return(emu, if count_set { set } else { bitmap.bits - set });
 }
 
 fn RtlTimeToTimeFields(emu: &mut Emu, _symbol: &str) {
@@ -1610,13 +1687,20 @@ fn RtlRandom(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, (next >> 1) as u64);
 }
 
-fn feature_configuration_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeatureQuery {
+    Configuration,
+    ChangeStamp,
+    Other,
+}
+
+fn feature_configuration_stub(emu: &mut Emu, _symbol: &str, kind: FeatureQuery) {
     let call = WinApi(Stdcall);
     call.set_return(
         emu,
-        match symbol {
-            "RtlQueryFeatureConfiguration" => STATUS_NOT_FOUND,
-            "RtlQueryFeatureConfigurationChangeStamp" => FEATURE_CONFIGURATION_CHANGE_STAMP,
+        match kind {
+            FeatureQuery::Configuration => STATUS_NOT_FOUND,
+            FeatureQuery::ChangeStamp => FEATURE_CONFIGURATION_CHANGE_STAMP,
             _ => 0,
         },
     );
@@ -1681,10 +1765,16 @@ fn FsRtlIsDbcsInExpression(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, result as u64);
 }
 
-fn filesystem_allocation_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllocationKind {
+    Pool,
+    Fixed,
+}
+
+fn filesystem_allocation_stub(emu: &mut Emu, symbol: &str, kind: AllocationKind) {
     let call = WinApi(Stdcall);
-    let size = match symbol {
-        "FsRtlAllocatePoolWithTag" => api_try!(emu, call.arg(emu, 1)).max(1),
+    let size = match kind {
+        AllocationKind::Pool => api_try!(emu, call.arg(emu, 1)).max(1),
         _ => 0x100,
     };
     let p = emu.kernel_alloc(Region::Slab, size, "fsrtl", symbol, true);
@@ -1802,7 +1892,9 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 fn initialize_counted_string(emu: &mut Emu, symbol: &str) {
-    ntdll::dispatch_counted_string(symbol, "ntoskrnl", emu);
+    if let Some(export) = Library::Ntoskrnl.resolve(symbol, emu.cfg.arch) {
+        export.invoke(emu);
+    }
 }
 
 fn RtlComputeCrc32(emu: &mut Emu, _symbol: &str) {

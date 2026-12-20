@@ -166,34 +166,23 @@ pub const fn handlers() -> HandlerRegistry {
 
         // --- HAL -----------------------------------------------------------------
         // HalGetBusDataByOffset(BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length)
-        "HalGetBusDataByOffset" | "HalGetBusData" | "HalSetBusDataByOffset" | "HalSetBusData" => pci_transfer,
+        "HalGetBusDataByOffset" => pci_transfer(true, false),
+        "HalGetBusData" => pci_transfer(false, false),
+        "HalSetBusDataByOffset" => pci_transfer(true, true),
+        "HalSetBusData" => pci_transfer(false, true),
         // HalTranslateBusAddress(InterfaceType, BusNumber, BusAddress, *AddressSpace, *TranslatedAddress)
         "HalTranslateBusAddress" => HalTranslateBusAddress,
         "HalGetInterruptVector" => HalGetInterruptVector,
-        "HalGetAdapter"
-        | "HalQuerySystemInformation"
-        | "HalSetSystemInformation"
-        | "HalAssignSlotResources"
-        | "HalAdjustResourceList"
-        | "HalQueryRealTimeClock"
-        | "HalSetRealTimeClock"
-        | "HalMakeBeep"
-        | "HalRequestIpi"
-        | "HalSendNMI"
-        | "HalSendSoftwareInterrupt"
-        | "HalEnumerateEnvironmentVariablesEx"
-        | "HalGetEnvironmentVariable"
-        | "HalSetEnvironmentVariable"
-        | "HalAcquireDisplayOwnership"
-        | "HalDisplayString"
-        | "HalProcessorIdle"
-        | "HalReadDmaCounter"
-        | "HalAllocateHardwareCounters"
-        | "HalFreeHardwareCounters"
-        | "HalBugCheckSystem"
-        | "KeFlushWriteBuffer"
-        | "KeStallExecutionProcessor"
-        | "HalGetBusDataByOffsetEx" => hal_stub,
+        "HalGetAdapter" | "HalQuerySystemInformation" | "HalSetSystemInformation" => hal_stub(STATUS_NOT_IMPLEMENTED),
+        "HalAssignSlotResources" | "HalAdjustResourceList" => hal_stub(0),
+        "HalQueryRealTimeClock" => hal_stub(STATUS_NOT_IMPLEMENTED),
+        "HalSetRealTimeClock" | "HalMakeBeep" | "HalRequestIpi" | "HalSendNMI"
+        | "HalSendSoftwareInterrupt" | "HalEnumerateEnvironmentVariablesEx"
+        | "HalGetEnvironmentVariable" | "HalSetEnvironmentVariable"
+        | "HalAcquireDisplayOwnership" | "HalDisplayString" | "HalProcessorIdle"
+        | "HalReadDmaCounter" | "HalAllocateHardwareCounters" | "HalFreeHardwareCounters"
+        | "HalBugCheckSystem" | "KeFlushWriteBuffer" | "KeStallExecutionProcessor"
+        | "HalGetBusDataByOffsetEx" => hal_stub(0),
         "HalReturnToFirmware" => HalReturnToFirmware,
     }
 }
@@ -533,12 +522,12 @@ fn ProbeForRead(emu: &mut Emu, symbol: &str) {
 
 const PCI_CONFIG_BYTES: u64 = 4096;
 
-fn pci_transfer(emu: &mut Emu, symbol: &str) {
+fn pci_transfer(emu: &mut Emu, _symbol: &str, by_offset: bool, write: bool) {
     let call = WinApi(Stdcall);
     let bus = api_try!(emu, call.arg_u32(emu, 1)) as u64;
     let slot = api_try!(emu, call.arg_u32(emu, 2)) as u64;
     let buf = api_try!(emu, call.arg(emu, 3));
-    let (offset, requested) = if symbol.ends_with("ByOffset") {
+    let (offset, requested) = if by_offset {
         (
             api_try!(emu, call.arg_u32(emu, 4)) as u64,
             api_try!(emu, call.arg_u32(emu, 5)) as u64,
@@ -552,7 +541,7 @@ fn pci_transfer(emu: &mut Emu, symbol: &str) {
         return;
     }
     let key = pci_key(bus, slot, offset) & u32::MAX as u64;
-    if matches!(symbol, "HalSetBusData" | "HalSetBusDataByOffset") {
+    if write {
         let bytes = memory_try!(emu, emu.maps.try_read_bytes(buf, len as usize)).into_owned();
         let mut first = [0; size_of::<u64>()];
         let count = bytes.len().min(first.len());
@@ -592,19 +581,9 @@ fn HalGetInterruptVector(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0x30);
 }
 
-fn hal_stub(emu: &mut Emu, symbol: &str) {
+fn hal_stub(emu: &mut Emu, _symbol: &str, result: u64) {
     let call = WinApi(Stdcall);
-    call.set_return(
-        emu,
-        if symbol.starts_with("HalQuery")
-            || symbol.starts_with("HalSetSystem")
-            || symbol == "HalGetAdapter"
-        {
-            STATUS_NOT_IMPLEMENTED
-        } else {
-            0
-        },
-    );
+    call.set_return(emu, result);
 }
 
 fn HalReturnToFirmware(emu: &mut Emu, _symbol: &str) {

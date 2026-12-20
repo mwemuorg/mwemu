@@ -59,19 +59,11 @@ pub const fn handlers() -> HandlerRegistry {
     kernel_handlers! {
         // --- spin locks and IRQL -------------------------------------------------
         "KeInitializeSpinLock" | "KeInitializeDeviceQueue" | "KeInitializeQueue" => synchronization_initialize_stub,
-        "KeAcquireSpinLockRaiseToDpc"
-        | "KeAcquireSpinLockRaiseToSynch"
-        | "KfAcquireSpinLock"
-        | "KeAcquireSpinLockForDpc"
-        | "ExAcquireSpinLockExclusive"
-        | "ExAcquireSpinLockShared"
-        | "KeRaiseIrqlToDpcLevel"
-        | "KeRaiseIrqlToSynchLevel"
-        | "KfRaiseIrql"
-        | "KeRaiseIrql"
-        | "KeAcquireInterruptSpinLock"
-        | "KeGetCurrentIrql"
-        | "KeAcquireQueuedSpinLock" => irql_stub,
+        "KeAcquireSpinLockRaiseToDpc" | "KeAcquireSpinLockRaiseToSynch" | "KfAcquireSpinLock"
+        | "KeAcquireSpinLockForDpc" | "ExAcquireSpinLockExclusive" | "ExAcquireSpinLockShared"
+        | "KeRaiseIrqlToDpcLevel" | "KeRaiseIrqlToSynchLevel" | "KfRaiseIrql" => irql_stub(false),
+        "KeRaiseIrql" => irql_stub(true),
+        "KeAcquireInterruptSpinLock" | "KeGetCurrentIrql" | "KeAcquireQueuedSpinLock" => irql_stub(false),
         "KeAcquireSpinLock" => KeAcquireSpinLock,
         "KeReleaseSpinLock"
         | "KfReleaseSpinLock"
@@ -141,55 +133,33 @@ pub const fn handlers() -> HandlerRegistry {
         | "KeSetKernelStackSwapEnable"
         | "KeAbandonMutex"
         | "KeRundownQueue" => return_zero,
-        "KeTryToAcquireSpinLockAtDpcLevel"
-        | "KeTryToAcquireGuardedMutex"
-        | "KeTestSpinLock"
-        | "ExTryToAcquireFastMutex"
-        | "KeAreApcsDisabled"
-        | "KeAreAllApcsDisabled"
-        | "KeIsExecutingDpc"
-        | "KeIsAttachedProcess"
-        | "ExIsResourceAcquiredExclusiveLite"
-        | "ExIsResourceAcquiredSharedLite"
-        | "KeTryToAcquireQueuedSpinLock" => synchronization_query_stub,
+        "KeTryToAcquireSpinLockAtDpcLevel" | "KeTryToAcquireGuardedMutex" => synchronization_query_stub(SyncQuery::Available),
+        "KeTestSpinLock" => synchronization_query_stub(SyncQuery::Unavailable),
+        "ExTryToAcquireFastMutex" => synchronization_query_stub(SyncQuery::FastMutex),
+        "KeAreApcsDisabled" | "KeAreAllApcsDisabled" | "KeIsExecutingDpc" | "KeIsAttachedProcess" => synchronization_query_stub(SyncQuery::Unavailable),
+        "ExIsResourceAcquiredExclusiveLite" => synchronization_query_stub(SyncQuery::Available),
+        "ExIsResourceAcquiredSharedLite" => synchronization_query_stub(SyncQuery::Unavailable),
+        "KeTryToAcquireQueuedSpinLock" => synchronization_query_stub(SyncQuery::Available),
         "ExAcquireFastMutex" | "ExAcquireFastMutexUnsafe" => ExAcquireFastMutex,
         "ExReleaseFastMutex" | "ExReleaseFastMutexUnsafe" => ExReleaseFastMutex,
         // ERESOURCE, push locks, rundown protection: uncontended by construction.
-        "ExInitializeResourceLite"
-        | "ExReinitializeResourceLite"
-        | "ExDeleteResourceLite"
-        | "ExReleaseResourceLite"
-        | "ExReleaseResourceForThreadLite"
-        | "ExConvertExclusiveToSharedLite"
-        | "ExSetResourceOwnerPointer"
-        | "ExSetResourceOwnerPointerEx"
-        | "ExEnterCriticalRegionAndAcquireResourceExclusive"
+        "ExInitializeResourceLite" | "ExReinitializeResourceLite" | "ExDeleteResourceLite"
+        | "ExReleaseResourceLite" | "ExReleaseResourceForThreadLite"
+        | "ExConvertExclusiveToSharedLite" | "ExSetResourceOwnerPointer"
+        | "ExSetResourceOwnerPointerEx" | "ExEnterCriticalRegionAndAcquireResourceExclusive"
         | "ExEnterCriticalRegionAndAcquireResourceShared"
-        | "ExReleaseResourceAndLeaveCriticalRegion"
-        | "ExInitializePushLock"
-        | "ExfAcquirePushLockExclusive"
-        | "ExfAcquirePushLockShared"
-        | "ExfReleasePushLock"
-        | "ExfReleasePushLockExclusive"
-        | "ExfReleasePushLockShared"
-        | "ExAcquirePushLockExclusiveEx"
-        | "ExAcquirePushLockSharedEx"
-        | "ExReleasePushLockExclusiveEx"
-        | "ExReleasePushLockSharedEx"
-        | "ExReleasePushLockEx"
-        | "ExfTryToWakePushLock"
-        | "ExInitializeRundownProtection"
-        | "ExReInitializeRundownProtection"
-        | "ExRundownCompleted"
-        | "ExReleaseRundownProtection"
-        | "ExReleaseRundownProtectionEx"
-        | "ExWaitForRundownProtectionRelease"
-        | "ExInitializeRundownProtectionCacheAware"
-        | "ExReleaseRundownProtectionCacheAware"
-        | "ExWaitForRundownProtectionReleaseCacheAware"
-        | "ExRundownCompletedCacheAware"
-        | "ExReleaseRundownProtectionCacheAwareEx"
-        | "ExFreeCacheAwareRundownProtection" => resource_rundown_stub,
+        | "ExReleaseResourceAndLeaveCriticalRegion" | "ExInitializePushLock"
+        | "ExfAcquirePushLockExclusive" | "ExfAcquirePushLockShared" | "ExfReleasePushLock"
+        | "ExfReleasePushLockExclusive" | "ExfReleasePushLockShared"
+        | "ExAcquirePushLockExclusiveEx" | "ExAcquirePushLockSharedEx"
+        | "ExReleasePushLockExclusiveEx" | "ExReleasePushLockSharedEx" | "ExReleasePushLockEx"
+        | "ExfTryToWakePushLock" => resource_rundown_stub(false),
+        "ExInitializeRundownProtection" | "ExReInitializeRundownProtection" => resource_rundown_stub(true),
+        "ExRundownCompleted" | "ExReleaseRundownProtection" | "ExReleaseRundownProtectionEx"
+        | "ExWaitForRundownProtectionRelease" | "ExInitializeRundownProtectionCacheAware"
+        | "ExReleaseRundownProtectionCacheAware" | "ExWaitForRundownProtectionReleaseCacheAware"
+        | "ExRundownCompletedCacheAware" | "ExReleaseRundownProtectionCacheAwareEx"
+        | "ExFreeCacheAwareRundownProtection" => resource_rundown_stub(false),
         "ExAcquireResourceExclusiveLite"
         | "ExAcquireResourceSharedLite"
         | "ExAcquireSharedStarveExclusive"
@@ -226,14 +196,16 @@ pub const fn handlers() -> HandlerRegistry {
         "KeInitializeDpc" | "KeInitializeThreadedDpc" => KeInitializeDpc,
         "KeInsertQueueDpc" => KeInsertQueueDpc,
         "KeRemoveQueueDpc" => KeRemoveQueueDpc,
-        "KeInitializeTimer" | "KeInitializeTimerEx" => KeInitializeTimer,
-        // KeSetTimer(Timer, DueTime, Dpc) / KeSetTimerEx(Timer, DueTime, Period, Dpc)
-        "KeSetTimer" | "KeSetTimerEx" | "KeSetCoalescableTimer" => KeSetTimer,
+        "KeInitializeTimer" => KeInitializeTimer(false),
+        "KeInitializeTimerEx" => KeInitializeTimer(true),
+        "KeSetTimer" => KeSetTimer(TimerKind::OneShot),
+        "KeSetTimerEx" => KeSetTimer(TimerKind::Periodic),
+        "KeSetCoalescableTimer" => KeSetTimer(TimerKind::Coalescable),
         "KeCancelTimer" => KeCancelTimer,
         "KeInsertQueueApc" => KeInsertQueueApc,
-        "KeRegisterNmiCallback"
-        | "KeRegisterBugCheckCallback"
-        | "KeRegisterProcessorChangeCallback" => KeRegisterNmiCallback,
+        "KeRegisterNmiCallback" => KeRegisterNmiCallback(false),
+        "KeRegisterBugCheckCallback" => KeRegisterNmiCallback(true),
+        "KeRegisterProcessorChangeCallback" => KeRegisterNmiCallback(false),
         // KeIpiGenericCall(BroadcastFunction, Context): runs the function on
         // every processor and returns its result — a tail call here.
         "KeIpiGenericCall" => KeIpiGenericCall,
@@ -244,32 +216,22 @@ pub const fn handlers() -> HandlerRegistry {
         "KeSignalCallDpcDone" | "KeSignalCallDpcSynchronize" => return_one,
 
         // --- processors, affinity, time ----------------------------------------------------
-        "KeGetCurrentProcessorNumber"
-        | "KeGetCurrentProcessorNumberEx"
-        | "KeGetCurrentNodeNumber"
-        | "KeGetProcessorNumberFromIndex"
-        | "KeGetProcessorIndexFromNumber"
-        | "KeQueryHighestNodeNumber"
-        | "KeQueryNodeMaximumProcessorCount"
-        | "KeGetCurrentIrqlEx" => processor_number_stub,
-        "KeQueryActiveProcessorCount"
-        | "KeQueryActiveProcessorCountEx"
-        | "KeQueryMaximumProcessorCount"
-        | "KeQueryMaximumProcessorCountEx"
-        | "KeQueryActiveProcessors"
-        | "KeQueryGroupAffinity"
-        | "KeQueryActiveGroupCount"
-        | "KeQueryMaximumGroupCount"
-        | "KeSetSystemAffinityThreadEx"
-        | "KeQueryNodeActiveAffinity"
-        | "KeQueryLogicalProcessorRelationship" => processor_affinity_stub,
+        "KeGetCurrentProcessorNumber" => processor_number_stub(ProcessorQuery::Number),
+        "KeGetCurrentProcessorNumberEx" => processor_number_stub(ProcessorQuery::CurrentEx),
+        "KeGetCurrentNodeNumber" => processor_number_stub(ProcessorQuery::Number),
+        "KeGetProcessorNumberFromIndex" => processor_number_stub(ProcessorQuery::FromIndex),
+        "KeGetProcessorIndexFromNumber" | "KeQueryHighestNodeNumber"
+        | "KeQueryNodeMaximumProcessorCount" | "KeGetCurrentIrqlEx" => processor_number_stub(ProcessorQuery::Number),
+        "KeQueryActiveProcessorCount" => processor_affinity_stub(true),
+        "KeQueryActiveProcessorCountEx" | "KeQueryMaximumProcessorCount"
+        | "KeQueryMaximumProcessorCountEx" | "KeQueryActiveProcessors" | "KeQueryGroupAffinity"
+        | "KeQueryActiveGroupCount" | "KeQueryMaximumGroupCount" | "KeSetSystemAffinityThreadEx"
+        | "KeQueryNodeActiveAffinity" | "KeQueryLogicalProcessorRelationship" => processor_affinity_stub(false),
         "KeSetSystemAffinityThread" => return_zero,
         "KeQueryPerformanceCounter" => KeQueryPerformanceCounter,
         "KeQuerySystemTime" | "KeQuerySystemTimePrecise" => KeQuerySystemTime,
-        "KeQueryInterruptTime"
-        | "KeQueryUnbiasedInterruptTime"
-        | "KeQueryInterruptTimePrecise"
-        | "KeQueryUnbiasedInterruptTimePrecise" => KeQueryInterruptTime,
+        "KeQueryInterruptTime" | "KeQueryUnbiasedInterruptTime" => KeQueryInterruptTime(false),
+        "KeQueryInterruptTimePrecise" | "KeQueryUnbiasedInterruptTimePrecise" => KeQueryInterruptTime(true),
         "KeQueryTickCount" => KeQueryTickCount,
         "KeQueryTimeIncrement" => KeQueryTimeIncrement,
         "KeGetCurrentThread" | "PsGetCurrentThread" | "KeGetCurrentThreadEx" => KeGetCurrentThread,
@@ -279,8 +241,10 @@ pub const fn handlers() -> HandlerRegistry {
         "KeIsProcessorFeaturePresent" | "ExIsProcessorFeaturePresent" => return_one,
 
         // --- bugcheck ---------------------------------------------------------------------
-        "KeBugCheck" | "KeBugCheckEx" => KeBugCheck,
-        "ExRaiseStatus" | "ExRaiseAccessViolation" | "ExRaiseDatatypeMisalignment" => ExRaiseStatus,
+        "KeBugCheck" => KeBugCheck(false),
+        "KeBugCheckEx" => KeBugCheck(true),
+        "ExRaiseStatus" => ExRaiseStatus(true),
+        "ExRaiseAccessViolation" | "ExRaiseDatatypeMisalignment" => ExRaiseStatus(false),
     }
 }
 
@@ -297,10 +261,10 @@ fn synchronization_initialize_stub(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn irql_stub(emu: &mut Emu, symbol: &str) {
+fn irql_stub(emu: &mut Emu, _symbol: &str, write_irql: bool) {
     let call = WinApi(Stdcall);
     // Returns the previous IRQL: PASSIVE_LEVEL.
-    if symbol == "KeRaiseIrql" {
+    if write_irql {
         let out = api_try!(emu, call.arg(emu, 1));
         if out != 0 {
             emu.maps.write_byte(out, 0);
@@ -319,17 +283,17 @@ fn KeAcquireSpinLock(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn synchronization_query_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncQuery {
+    Available,
+    FastMutex,
+    Unavailable,
+}
+
+fn synchronization_query_stub(emu: &mut Emu, _symbol: &str, kind: SyncQuery) {
     let call = WinApi(Stdcall);
-    let v = matches!(
-        symbol,
-        "KeTryToAcquireSpinLockAtDpcLevel"
-            | "KeTryToAcquireGuardedMutex"
-            | "ExTryToAcquireFastMutex"
-            | "ExIsResourceAcquiredExclusiveLite"
-            | "KeTryToAcquireQueuedSpinLock"
-    ) as u64;
-    if symbol == "ExTryToAcquireFastMutex" {
+    let v = u64::from(kind != SyncQuery::Unavailable);
+    if kind == SyncQuery::FastMutex {
         let m = api_try!(emu, call.arg(emu, 0));
         emu.maps.write_dword(m + FAST_MUTEX_COUNT, 0);
     }
@@ -357,9 +321,9 @@ fn ExReleaseFastMutex(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn resource_rundown_stub(emu: &mut Emu, symbol: &str) {
+fn resource_rundown_stub(emu: &mut Emu, _symbol: &str, initialize: bool) {
     let call = WinApi(Stdcall);
-    if symbol == "ExInitializeRundownProtection" || symbol == "ExReInitializeRundownProtection" {
+    if initialize {
         let p = api_try!(emu, call.arg(emu, 0));
         emu.maps.write_qword(p, 0);
     }
@@ -540,10 +504,10 @@ fn KeRemoveQueueDpc(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, removed as u64);
 }
 
-fn KeInitializeTimer(emu: &mut Emu, symbol: &str) {
+fn KeInitializeTimer(emu: &mut Emu, _symbol: &str, extended: bool) {
     let call = WinApi(Stdcall);
     let t = api_try!(emu, call.arg(emu, 0));
-    let kind = if symbol == "KeInitializeTimerEx" {
+    let kind = if extended {
         api_try!(emu, call.arg_u8(emu, 1))
     } else {
         0
@@ -556,18 +520,27 @@ fn KeInitializeTimer(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn KeSetTimer(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimerKind {
+    OneShot,
+    Periodic,
+    Coalescable,
+}
+
+fn KeSetTimer(emu: &mut Emu, _symbol: &str, kind: TimerKind) {
     let call = WinApi(Stdcall);
     let t = api_try!(emu, call.arg(emu, 0));
-    let dpc = if symbol == "KeSetTimer" {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        api_try!(emu, call.arg(emu, 3))
-    };
-    let period = if symbol == "KeSetTimer" {
-        0
-    } else {
-        api_try!(emu, call.arg_u32(emu, 2))
+    let (period, dpc) = match kind {
+        TimerKind::OneShot => (0, api_try!(emu, call.arg(emu, 2))),
+        TimerKind::Periodic => (
+            api_try!(emu, call.arg_u32(emu, 2)),
+            api_try!(emu, call.arg(emu, 3)),
+        ),
+        TimerKind::Coalescable => {
+            let period = api_try!(emu, call.arg_u32(emu, 2));
+            let _tolerable_delay = api_try!(emu, call.arg_u32(emu, 3));
+            (period, api_try!(emu, call.arg(emu, 4)))
+        }
     };
     let callback = memory_try!(emu, dpc_routine(emu, dpc));
     if !emu
@@ -624,7 +597,7 @@ fn KeInsertQueueApc(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 1);
 }
 
-fn KeRegisterNmiCallback(emu: &mut Emu, symbol: &str) {
+fn KeRegisterNmiCallback(emu: &mut Emu, symbol: &str, bugcheck: bool) {
     let call = WinApi(Stdcall);
     let func = api_try!(emu, call.arg(emu, 0));
     let ctx = api_try!(emu, call.arg(emu, 1));
@@ -636,14 +609,7 @@ fn KeRegisterNmiCallback(emu: &mut Emu, symbol: &str) {
         });
     }
     let h = new_handle(emu, symbol.to_string());
-    call.set_return(
-        emu,
-        if symbol == "KeRegisterBugCheckCallback" {
-            1
-        } else {
-            h
-        },
-    );
+    call.set_return(emu, if bugcheck { 1 } else { h });
 }
 
 fn KeIpiGenericCall(emu: &mut Emu, _symbol: &str) {
@@ -673,15 +639,22 @@ fn KeGenericCallDpc(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn processor_number_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessorQuery {
+    CurrentEx,
+    FromIndex,
+    Number,
+}
+
+fn processor_number_stub(emu: &mut Emu, _symbol: &str, kind: ProcessorQuery) {
     let call = WinApi(Stdcall);
-    if symbol == "KeGetCurrentProcessorNumberEx" {
+    if kind == ProcessorQuery::CurrentEx {
         let out = api_try!(emu, call.arg(emu, 0));
         if out != 0 {
             emu.maps.write_dword(out, 0);
         }
     }
-    if symbol == "KeGetProcessorNumberFromIndex" {
+    if kind == ProcessorQuery::FromIndex {
         let out = api_try!(emu, call.arg(emu, 1));
         if out != 0 {
             emu.maps.write_dword(out, 0);
@@ -690,9 +663,9 @@ fn processor_number_stub(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn processor_affinity_stub(emu: &mut Emu, symbol: &str) {
+fn processor_affinity_stub(emu: &mut Emu, _symbol: &str, active: bool) {
     let call = WinApi(Stdcall);
-    if symbol == "KeQueryActiveProcessorCount" {
+    if active {
         let out = api_try!(emu, call.arg(emu, 0));
         if out != 0 {
             emu.maps.write_qword(out, 1);
@@ -718,10 +691,10 @@ fn KeQuerySystemTime(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn KeQueryInterruptTime(emu: &mut Emu, symbol: &str) {
+fn KeQueryInterruptTime(emu: &mut Emu, _symbol: &str, precise: bool) {
     let call = WinApi(Stdcall);
     let t = performance_count(emu);
-    if symbol.ends_with("Precise") {
+    if precise {
         let out = api_try!(emu, call.arg(emu, 0));
         write_out_qword(emu, out, t);
     }
@@ -760,10 +733,10 @@ fn thread_query_stub(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 8);
 }
 
-fn KeBugCheck(emu: &mut Emu, symbol: &str) {
+fn KeBugCheck(emu: &mut Emu, symbol: &str, extended: bool) {
     let call = WinApi(Stdcall);
     let code = api_try!(emu, call.arg(emu, 0));
-    let (a, b, c, d) = if symbol == "KeBugCheckEx" {
+    let (a, b, c, d) = if extended {
         (
             api_try!(emu, call.arg(emu, 1)),
             api_try!(emu, call.arg(emu, 2)),
@@ -780,9 +753,9 @@ fn KeBugCheck(emu: &mut Emu, symbol: &str) {
     emu.kernel_abort(format!("{} {}", symbol, line));
 }
 
-fn ExRaiseStatus(emu: &mut Emu, symbol: &str) {
+fn ExRaiseStatus(emu: &mut Emu, symbol: &str, explicit_status: bool) {
     let call = WinApi(Stdcall);
-    let status = if symbol == "ExRaiseStatus" {
+    let status = if explicit_status {
         api_try!(emu, call.arg(emu, 0))
     } else {
         STATUS_ACCESS_VIOLATION

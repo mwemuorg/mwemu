@@ -52,12 +52,12 @@ fn dump_module_iat_scanner(emu: &mut emu::Emu, module_lc: &str) {
 }
 
 pub fn resolve_api_addr_to_name(emu: &mut emu::Emu, addr: u64) -> String {
-    if let Some(n) = emu.api_addr_name_cache.get(&addr) {
+    if let Some(n) = emu.export_indexes.address_names.get(&addr) {
         return n.clone();
     }
     let name = resolve_api_addr_to_name_uncached(emu, addr);
     if !name.is_empty() {
-        emu.api_addr_name_cache.insert(addr, name.clone());
+        emu.export_indexes.address_names.insert(addr, name.clone());
     }
     name
 }
@@ -149,47 +149,9 @@ fn resolve_in_module_exports_depth(
 /// Resolve `name` preferring the module named in the PE import table (`KERNEL32.DLL`, etc.).
 /// API-set / `ext-ms-*` names are mapped to the backing DLLs used in `maps/windows/` (see `get_dependencies`).
 pub fn resolve_api_name_in_module(emu: &mut emu::Emu, module: &str, name: &str) -> u64 {
-    let module_lc = module.trim().to_ascii_lowercase();
-
-    // Memoize: the (module, name) -> VA mapping is stable for a run, and the
-    // loader re-resolves the same apiset imports ~100x (the kernelbase dance),
-    // each time scanning every export name (read_string + to_lowercase). The
-    // cache turns that O(exports) scan into a hash hit.
-    let cache_key = {
-        let mut k = String::with_capacity(module_lc.len() + 1 + name.len());
-        k.push_str(&module_lc);
-        k.push('\x01');
-        k.push_str(name);
-        k
-    };
-    if let Some(&a) = emu.api_resolve_cache.get(&cache_key) {
-        return a;
-    }
-    let resolved = resolve_api_name_in_module_inner(emu, &module_lc, name);
-    if resolved != 0 {
-        emu.api_resolve_cache.insert(cache_key, resolved);
-    }
-    resolved
-}
-
-fn resolve_api_name_in_module_inner(emu: &mut emu::Emu, module: &str, name: &str) -> u64 {
-    let mut modules = vec![module];
-    if modules::is_api_set_contract(module) {
-        modules.extend(modules::api_set_hosts(module));
-    }
-    for module in modules {
-        let address = emu.export_indexes.resolve_name_in_module(module, name);
-        if address != 0 {
-            return address;
-        }
-        if emu.export_indexes.is_empty() && emu.maps.get_map_by_name("peb").is_some() {
-            let address = resolve_in_module_exports_depth(emu, module, name, 0);
-            if address != 0 {
-                return address;
-            }
-        }
-    }
-    0
+    modules::resolve_import(emu, module, name, |emu, module, name| {
+        resolve_in_module_exports_depth(emu, module, name, 0)
+    })
 }
 
 /// Resolve a PE export forwarder string (`KERNELBASE.QueryPerformanceCounter`).

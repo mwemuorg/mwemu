@@ -1,16 +1,15 @@
 use std::mem::offset_of;
 
-use crate::api::abi::windows::CallingConvention::{Cdecl, Stdcall};
-use crate::api::abi::windows::WindowsAbi::{self, WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu;
-use crate::exception::types::ExceptionType;
 use crate::kernel::windows::structs::NT_BUILD_NUMBER;
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{pointer_size, read_array, read_guest_bytes, read_pointer};
 use crate::winapi::common::process::query_current_process;
 use crate::winapi::common::{heap, memory, security};
-use crate::winapi::policy::api_try;
-use crate::winapi::{policy, registry};
+use crate::winapi::registry;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
@@ -51,29 +50,13 @@ pub(crate) fn protect_to_rwx(protect_value: u32) -> (bool, bool, bool) {
 }
 
 pub(crate) fn memset(emu: &mut emu::Emu, ptr: u64, byte: u64, count: u64) {
-    log_red!(
-        emu,
-        "ntdll!memset ptr=0x{:x} byte={} count={}",
-        ptr,
-        byte,
-        count
-    );
+    log_api!(emu, "ptr=0x{:x} byte={} count={}", ptr, byte, count);
     emu.maps.memset(ptr, byte as u8, count as usize);
 }
 
 pub(crate) fn memcpy(emu: &mut emu::Emu, dst: u64, src: u64, sz: usize) -> bool {
-    log_red!(emu, "ntdll!memcpy=0x{:x} <- 0x{:x} {}", dst, src, sz);
+    log_api!(emu, "destination=0x{:x} <- 0x{:x} {}", dst, src, sz);
     emu.maps.memcpy(dst, src, sz)
-}
-
-pub(crate) fn stricmp(emu: &mut emu::Emu, str1_ptr: u64, str2_ptr: u64) {
-    let call = WinApi(Stdcall);
-    let str1 = emu.maps.read_string(str1_ptr);
-    let str2 = emu.maps.read_string(str2_ptr);
-
-    log_red!(emu, "ntdll!stricmp  '{}'=='{}'?", str1, str2);
-
-    call.set_return(emu, if str1 == str2 { 0 } else { 1 });
 }
 
 const COMPRESSION_ENGINE_MASK: u16 = 0xFF00;
@@ -454,9 +437,9 @@ pub(crate) fn rtl_decompress_buffer(
 
     let result = match fmt {
         COMPRESSION_FORMAT_LZNT1 => {
-            log_red!(
+            log_api!(
                 emu,
-                "ntdll!RtlDecompressBuffer LZNT1 src=0x{:x}({}) dst=0x{:x}({})",
+                "LZNT1 src=0x{:x}({}) dst=0x{:x}({})",
                 compressed_buffer,
                 compressed_buffer_size,
                 uncompressed_buffer,
@@ -465,9 +448,9 @@ pub(crate) fn rtl_decompress_buffer(
             lznt1_decompress(&compressed_data, uncompressed_buffer_size as usize)
         }
         COMPRESSION_FORMAT_XPRESS => {
-            log_red!(
+            log_api!(
                 emu,
-                "ntdll!RtlDecompressBuffer Xpress src=0x{:x}({}) dst=0x{:x}({})",
+                "Xpress src=0x{:x}({}) dst=0x{:x}({})",
                 compressed_buffer,
                 compressed_buffer_size,
                 uncompressed_buffer,
@@ -476,9 +459,9 @@ pub(crate) fn rtl_decompress_buffer(
             xpress_decompress(&compressed_data, uncompressed_buffer_size as usize)
         }
         COMPRESSION_FORMAT_XPRESS_HUFF => {
-            log_red!(
+            log_api!(
                 emu,
-                "ntdll!RtlDecompressBuffer XpressHuff src=0x{:x}({}) dst=0x{:x}({})",
+                "XpressHuff src=0x{:x}({}) dst=0x{:x}({})",
                 compressed_buffer,
                 compressed_buffer_size,
                 uncompressed_buffer,
@@ -487,11 +470,7 @@ pub(crate) fn rtl_decompress_buffer(
             xpress_huff_decompress(&compressed_data, uncompressed_buffer_size as usize)
         }
         _ => {
-            log_red!(
-                emu,
-                "ntdll!RtlDecompressBuffer unknown format 0x{:x}",
-                compression_format
-            );
+            log_api!(emu, "unknown format 0x{:x}", compression_format);
             None
         }
     };
@@ -508,9 +487,9 @@ pub(crate) fn rtl_decompress_buffer(
             }
             emu.maps
                 .write_dword(final_uncompressed_size_ptr, written as u32);
-            log_red!(
+            log_api!(
                 emu,
-                "ntdll!RtlDecompressBuffer decompressed {} -> {} bytes",
+                "decompressed {} -> {} bytes",
                 compressed_buffer_size,
                 written
             );
@@ -525,14 +504,13 @@ pub(crate) fn rtl_decompress_buffer(
     }
 }
 
-pub(crate) fn version_condition_mask(emu: &mut emu::Emu) {
-    let call = WinApi(Stdcall);
+pub(crate) fn version_condition_mask(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
     const VER_CONDITION_MASK: u64 = 7;
     const VER_NUM_BITS_PER_CONDITION: u32 = 3;
-    let mut mask = api_try!(emu, call.arg_u64(emu, 0));
+    let mut mask = call.arg_u64(emu, 0)?;
     let type_index = if emu.cfg.arch.is_64bits() { 1 } else { 2 };
-    let type_mask = api_try!(emu, call.arg_u32(emu, type_index));
-    let condition = api_try!(emu, call.arg(emu, type_index + 1)) & VER_CONDITION_MASK;
+    let type_mask = call.arg_u32(emu, type_index)?;
+    let condition = call.arg(emu, type_index + 1)? & VER_CONDITION_MASK;
     // The documented contract selects one OSVERSIONINFOEX member per call.
     if type_mask != 0 && condition != 0 {
         let member = type_mask.trailing_zeros();
@@ -540,15 +518,14 @@ pub(crate) fn version_condition_mask(emu: &mut emu::Emu) {
             mask |= condition << (member * VER_NUM_BITS_PER_CONDITION);
         }
     }
-    log_red!(
+    log_api!(
         emu,
-        "VerSetConditionMask type=0x{:x} condition={} => 0x{:x}",
+        "type=0x{:x} condition={} => 0x{:x}",
         type_mask,
         condition,
         mask
     );
-    call.set_return_u64(emu, mask);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return64(mask))
 }
 
 fn counted_string_length(emu: &emu::Emu, source: u64, wide: bool) -> Option<(u16, bool)> {
@@ -581,17 +558,20 @@ fn counted_string_length(emu: &emu::Emu, source: u64, wide: bool) -> Option<(u16
     }
 }
 
-fn initialize_counted_string(emu: &mut emu::Emu, name: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
+fn initialize_counted_string(
+    emu: &mut emu::Emu,
+    call: WindowsAbi,
+    wide: bool,
+    extended: bool,
+) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
     let (length, too_long) = if source == 0 {
         (0, false)
     } else if let Some(length) = counted_string_length(emu, source, wide) {
         length
     } else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     };
     let status = if extended && too_long {
         STATUS_NAME_TOO_LONG
@@ -615,27 +595,24 @@ fn initialize_counted_string(emu: &mut emu::Emu, name: &str, wide: bool, extende
     let pointer_size = header_size - buffer_offset;
     header[buffer_offset..header_size].copy_from_slice(&source.to_le_bytes()[..pointer_size]);
     if destination == 0 || !emu.maps.write_bytes(destination, &header[..header_size]) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    log_red!(
+    log_api!(
         emu,
-        "{} destination=0x{:x} source=0x{:x} length={} status=0x{:x}",
-        name,
+        "destination=0x{:x} source=0x{:x} length={} status=0x{:x}",
         destination,
         source,
         length,
         status
     );
     if extended {
-        call.set_return(emu, status);
+        return Ok(ApiExit::Return(status));
     }
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Void)
 }
 
-pub(crate) fn format_current_user_key_path(emu: &mut emu::Emu) {
-    let call = WinApi(Stdcall);
-    let output = api_try!(emu, call.arg(emu, 0));
+fn format_current_user_key_path(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
     let width = memory::pointer_size(emu);
     let text = format!(
         r"\REGISTRY\USER\{}",
@@ -668,18 +645,12 @@ pub(crate) fn format_current_user_key_path(emu: &mut emu::Emu) {
     } else {
         STATUS_NO_MEMORY
     };
-    log_red!(
-        emu,
-        "ntdll!RtlFormatCurrentUserKeyPath output=0x{:x}",
-        output
-    );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "output=0x{:x}", output);
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn free_counted_string(emu: &mut emu::Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let descriptor = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn free_counted_string(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let descriptor = call.arg(emu, 0)?;
     let width = memory::pointer_size(emu);
     if descriptor != 0 {
         let buffer = descriptor
@@ -696,34 +667,11 @@ pub(crate) fn free_counted_string(emu: &mut emu::Emu, api: &str) {
                 &[0; STRING_HEADER_SIZE_64][..2 * width as usize],
             );
         } else {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         }
     }
-    log_red!(emu, "ntdll!{api} descriptor=0x{:x}", descriptor);
-    call.cleanup_args(emu, 1);
-}
-
-pub(crate) fn dispatch_counted_string(api: &str, library: &str, emu: &mut emu::Emu) -> bool {
-    let (wide, extended) = match api {
-        "RtlInitUnicodeString" => (true, false),
-        "RtlInitUnicodeStringEx" => (true, true),
-        "RtlInitAnsiString" | "RtlInitString" | "RtlInitUTF8String" => (false, false),
-        "RtlInitAnsiStringEx" => (false, true),
-        _ => return false,
-    };
-    initialize_counted_string(emu, &format!("{library}!{api}"), wide, extended);
-    true
-}
-
-pub(crate) fn dispatch_user_profile(api: &str, emu: &mut emu::Emu) -> bool {
-    match api {
-        "RtlFormatCurrentUserKeyPath" => format_current_user_key_path(emu),
-        "RtlFreeUnicodeString" | "RtlFreeAnsiString" => free_counted_string(emu, api),
-        "RtlOpenCurrentUser" => registry::open_current_user(emu, true),
-        _ => return false,
-    }
-    true
+    log_api!(emu, "descriptor=0x{:x}", descriptor);
+    Ok(ApiExit::Void)
 }
 
 pub(crate) fn read_unicode_string(emu: &emu::Emu, descriptor: u64) -> Result<String, u64> {
@@ -772,15 +720,19 @@ fn build_number(emu: &emu::Emu) -> u32 {
         .unwrap_or(u32::from(NT_BUILD_NUMBER))
 }
 
-pub(crate) fn packed_version(emu: &mut emu::Emu, library: &str) {
-    let call = WinApi(Stdcall);
+pub(crate) fn packed_version(emu: &mut emu::Emu, _call: WindowsAbi) -> ApiResult {
     let build = build_number(emu) as u16;
     let version = (u32::from(build) << u16::BITS) | 10;
-    log_red!(emu, "{library}!GetVersion => {version:#x}");
-    call.set_return(emu, u64::from(version));
+    log_api!(emu, "=> {version:#x}");
+    Ok(ApiExit::Return(u64::from(version)))
 }
 
-pub(crate) fn version_info(emu: &mut emu::Emu, api: &str) {
+pub(crate) fn version_info(
+    emu: &mut emu::Emu,
+    call: WindowsAbi,
+    wide: bool,
+    native: bool,
+) -> ApiResult {
     const VERSION_HEADER: usize = 5 * size_of::<u32>();
     const SERVICE_PACK_UNITS: usize = 128;
     const EXTENDED_FIELDS: usize = 3 * size_of::<u16>() + 2;
@@ -788,10 +740,8 @@ pub(crate) fn version_info(emu: &mut emu::Emu, api: &str) {
     const VER_PLATFORM_WIN32_NT: u32 = 2;
     const VER_NT_WORKSTATION: u8 = 1;
 
-    let call = WinApi(Stdcall);
-    let out = api_try!(emu, call.arg(emu, 0));
-    let native = api == "RtlGetVersion";
-    let width = if api == "GetVersionExA" {
+    let out = call.arg(emu, 0)?;
+    let width = if !wide {
         size_of::<u8>()
     } else {
         size_of::<u16>()
@@ -825,7 +775,7 @@ pub(crate) fn version_info(emu: &mut emu::Emu, api: &str) {
             .then_some(())
             .ok_or(STATUS_ACCESS_VIOLATION)
     })();
-    log_red!(emu, "{api} output={out:#x} result={result:?}");
+    log_api!(emu, "output={out:#x} result={result:?}");
     let value = if native {
         result.err().unwrap_or(STATUS_SUCCESS)
     } else {
@@ -838,41 +788,25 @@ pub(crate) fn version_info(emu: &mut emu::Emu, api: &str) {
         }
         u64::from(result.is_ok())
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(value))
 }
 
-pub fn event_enabled(emu: &mut emu::Emu) {
-    let call = WinApi(Stdcall);
-    let registration = api_try!(emu, call.arg_u64(emu, 0));
+pub(crate) fn event_enabled(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let registration = call.arg_u64(emu, 0)?;
     let descriptor_index = if emu.cfg.arch.is_64bits() { 1 } else { 2 };
-    let descriptor = api_try!(emu, call.arg(emu, descriptor_index));
-    log_red!(
+    let descriptor = call.arg(emu, descriptor_index)?;
+    log_api!(
         emu,
-        "EventEnabled registration={registration:#x} descriptor={descriptor:#x}"
+        "registration={registration:#x} descriptor={descriptor:#x}"
     );
     // The guest has no enabled trace sessions.
-    call.set_return(emu, 0);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(0))
 }
 
-pub(crate) fn etw(api: &str, emu: &mut emu::Emu) -> bool {
-    match api {
-        "EtwEventEnabled" => event_enabled(emu),
-        "EtwEventRegister"
-        | "EtwEventUnregister"
-        | "EtwEventSetInformation"
-        | "EtwEventWriteTransfer" => policy::unsupported(emu, "ntdll", api, emu.pc()),
-        _ => return false,
-    }
-    true
-}
-
-pub(crate) fn byte_string(emu: &mut emu::Emu, api: &str) {
-    let call = WinApi(Cdecl);
-    let dst = api_try!(emu, call.arg(emu, 0));
-    let src = if api == "strcat" {
-        Some(api_try!(emu, call.arg(emu, 1)))
+pub(crate) fn byte_string(emu: &mut emu::Emu, call: WindowsAbi, append: bool) -> ApiResult {
+    let dst = call.arg(emu, 0)?;
+    let src = if append {
+        Some(call.arg(emu, 1)?)
     } else {
         None
     };
@@ -902,22 +836,20 @@ pub(crate) fn byte_string(emu: &mut emu::Emu, api: &str) {
             Some(length)
         }
     })();
-    log_red!(emu, "ntdll!{api} buffer={dst:#x}");
+    log_api!(emu, "buffer={dst:#x}");
     if let Some(value) = result {
-        call.set_return(emu, value);
-    } else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
+        return Ok(ApiExit::Return(value));
     }
+    Ok(ApiExit::bad_address(emu))
 }
 
-pub fn RtlDecompressBuffer(emu: &mut emu::Emu) {
-    let call = WinApi(Stdcall);
-    let format = api_try!(emu, call.arg_u16(emu, 0));
-    let out = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2));
-    let source = api_try!(emu, call.arg(emu, 3));
-    let length = api_try!(emu, call.arg_u32(emu, 4));
-    let final_size = api_try!(emu, call.arg(emu, 5));
+pub(crate) fn RtlDecompressBuffer(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let format = call.arg_u16(emu, 0)?;
+    let out = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)?;
+    let source = call.arg(emu, 3)?;
+    let length = call.arg_u32(emu, 4)?;
+    let final_size = call.arg(emu, 5)?;
     let status = rtl_decompress_buffer(
         emu,
         format,
@@ -927,76 +859,53 @@ pub fn RtlDecompressBuffer(emu: &mut emu::Emu) {
         u64::from(length),
         final_size,
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 6);
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn pointer_round_trip(emu: &mut emu::Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn pointer_round_trip(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
     // The guest model preserves opaque pointer round trips without a process cookie.
-    log_red!(emu, "{api} pointer={ptr:#x}");
-    call.set_return(emu, ptr);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "pointer={ptr:#x}");
+    Ok(ApiExit::Return(ptr))
 }
 
-pub(crate) fn restore_last_error(emu: &mut emu::Emu) {
-    let call = WinApi(Stdcall);
-    let error = api_try!(emu, call.arg_u32(emu, 0));
-    log_red!(emu, "RtlRestoreLastWin32Error error={error}");
+pub(crate) fn restore_last_error(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let error = call.arg_u32(emu, 0)?;
+    log_api!(emu, "error={error}");
     emu.set_last_error(u64::from(error));
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
-pub(crate) fn native_tick(emu: &mut emu::Emu) {
-    let call = WinApi(Stdcall);
-    log_red!(emu, "NtGetTickCount tick={}", emu.tick);
-    call.set_return(emu, u64::from(emu.tick as u32));
+pub(crate) fn native_tick(emu: &mut emu::Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu, "tick={}", emu.tick);
+    Ok(ApiExit::Return(u64::from(emu.tick as u32)))
 }
 
-pub(crate) fn set_exception_filter(emu: &mut emu::Emu) {
-    let call = WinApi(Stdcall);
-    let filter = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "RtlSetUnhandledExceptionFilter filter={filter:#x}");
+pub(crate) fn set_exception_filter(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let filter = call.arg(emu, 0)?;
+    log_api!(emu, "filter={filter:#x}");
     emu.set_uef(filter);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
-pub fn GetVersionExA(emu: &mut emu::Emu) {
-    version_info(emu, "GetVersionExA");
-}
-
-pub fn GetVersionExW(emu: &mut emu::Emu) {
-    version_info(emu, "GetVersionExW");
-}
-
-pub fn EncodePointer(emu: &mut emu::Emu) {
-    pointer_round_trip(emu, "EncodePointer");
-}
-
-pub fn DecodePointer(emu: &mut emu::Emu) {
-    pointer_round_trip(emu, "DecodePointer");
-}
-
-pub(crate) fn manage_hot_patch(emu: &mut emu::Emu, call: WindowsAbi) {
-    let class = api_try!(emu, call.arg_u32(emu, 0));
+pub(crate) fn manage_hot_patch(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let class = call.arg_u32(emu, 0)?;
     if !matches!(
         class,
         MANAGE_HOT_PATCH_CHECK_ENABLED | MANAGE_HOT_PATCH_QUERY_SINGLE_PATCH
     ) {
-        policy::unsupported_with_abi(emu, "ntdll", "NtManageHotPatch", emu.pc(), call);
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    let buffer = api_try!(emu, call.arg(emu, 1));
-    let length = api_try!(emu, call.arg_u32(emu, 2));
-    let return_length = api_try!(emu, call.arg(emu, 3));
+    let buffer = call.arg(emu, 1)?;
+    let length = call.arg_u32(emu, 2)?;
+    let return_length = call.arg(emu, 3)?;
     let status = hot_patch_query(emu, class, buffer, length, return_length);
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!NtManageHotPatch class={class} buffer={buffer:#x} length={length} return_length={return_length:#x} => {status:#x}"
+        "class={class} buffer={buffer:#x} length={length} return_length={return_length:#x} => {status:#x}"
     );
-    call.cleanup_args(emu, 4);
-    call.set_return(emu, status);
+
+    Ok(ApiExit::Return(status))
 }
 
 #[repr(C)]
@@ -1120,4 +1029,46 @@ fn query_single_hot_patch(
     }
     // WoW64 also reports the native size.
     Ok(size_of::<Native>() as u32)
+}
+
+pub(crate) fn RtlInitializeSListHead(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let head = call.arg(emu, 0)?;
+    let size = 2 * pointer_size(emu);
+    log_api!(emu, "head={head:#x}");
+    if !emu.maps.validate_write_range(head, size) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    emu.maps.memset(head, 0, size as usize);
+    Ok(ApiExit::Void)
+}
+
+windows_exports! {
+    Ntdll, EXPORTS, {
+        RtlFormatCurrentUserKeyPath => format_current_user_key_path(),
+        RtlFreeUnicodeString => free_counted_string(),
+        RtlFreeAnsiString => free_counted_string(),
+        RtlOpenCurrentUser => registry::open_current_user(true),
+    }
+}
+
+windows_exports! {
+    Ntdll, COUNTED_STRINGS, {
+        RtlInitUnicodeString => initialize_counted_string(true, false),
+        RtlInitUnicodeStringEx => initialize_counted_string(true, true),
+        RtlInitAnsiString => initialize_counted_string(false, false),
+        RtlInitString => initialize_counted_string(false, false),
+        RtlInitUTF8String => initialize_counted_string(false, false),
+        RtlInitAnsiStringEx => initialize_counted_string(false, true),
+    }
+}
+
+windows_exports! {
+    Ntdll, ETW, {
+        EtwEventEnabled => event_enabled(),
+    } unsupported {
+        "EtwEventRegister",
+        "EtwEventUnregister",
+        "EtwEventSetInformation",
+        "EtwEventWriteTransfer",
+    }
 }

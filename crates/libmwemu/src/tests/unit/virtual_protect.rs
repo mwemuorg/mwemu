@@ -1,18 +1,15 @@
-use crate::windows::constants::errors::*;
-use crate::windows::constants::memory::*;
 use itertools::iproduct;
-use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::tests::helpers::{call_winapi32, call_winapi64, register_export_module};
-use crate::winapi::{winapi32, winapi64};
-
+use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::tests::helpers::{call_winapi, call_winapi_export};
+use crate::winapi::catalog::Kernel32;
+use crate::windows::constants::errors::*;
+use crate::windows::constants::memory::*;
+use crate::windows::constants::process::NT_CURRENT_PROCESS;
 use crate::{emu32, emu64};
 
-const PAGE_SIZE: u64 = 0x1000;
-const PAGE_EXECUTE_READ: u32 = 0x20;
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const MARKER: u32 = 0x12345678;
 
 fn prepare(is64: bool, permission: Permission) -> (Emu, u64, u64) {
@@ -38,28 +35,13 @@ fn prepare(is64: bool, permission: Permission) -> (Emu, u64, u64) {
 
 fn call(emu: &mut Emu, extended: bool, args: [u64; 4]) -> u64 {
     let mut args = args.to_vec();
-    if extended {
-        args.insert(0, u64::MAX); // Current-process pseudo-handle.
-    }
-    let sp = emu.regs().rsp;
-    let result = if emu.cfg.arch.is_64bits() {
-        let handler = if extended {
-            winapi64::kernel32::VirtualProtectEx
-        } else {
-            winapi64::kernel32::VirtualProtect
-        };
-        call_winapi64(emu, handler, &args)
+    let api = if extended {
+        args.insert(0, NT_CURRENT_PROCESS);
+        Kernel32::VirtualProtectEx
     } else {
-        let handler = if extended {
-            winapi32::kernel32::VirtualProtectEx
-        } else {
-            winapi32::kernel32::VirtualProtect
-        };
-        let args: Vec<_> = args.into_iter().map(|arg| arg as u32).collect();
-        u64::from(call_winapi32(emu, handler, &args))
+        Kernel32::VirtualProtect
     };
-    assert_eq!(emu.regs().rsp, sp, "VirtualProtectEx={extended}");
-    result
+    call_winapi(emu, api, &args)
 }
 
 #[test]
@@ -161,7 +143,7 @@ fn virtual_protect_failure_preserves_permissions_and_output() {
                 [
                     base + offset,
                     size,
-                    u64::from(protection),
+                    protection as u64,
                     if null_output { 0 } else { output },
                 ],
             ),
@@ -181,41 +163,6 @@ fn virtual_protect_failure_preserves_permissions_and_output() {
         }
         assert!(!emu.maps.has_code_writes());
     }
-}
-
-fn call_native(emu: &mut Emu, api: &str, args: [u64; 5]) -> u64 {
-    let module = 0x7000_0000;
-    let exports = ExportIndexData {
-        export_base: 1,
-        number_of_functions: 1,
-        ordinal_targets: vec![Some(ExportTarget::Direct { rva: 0x100 })],
-        named_exports: vec![NamedExport {
-            name: api.into(),
-            ordinal_index: 0,
-        }],
-    };
-    register_export_module(emu, "ntdll.dll", module, &exports);
-    let sp = emu.regs().rsp;
-    if emu.cfg.arch.is_64bits() {
-        call_winapi64(
-            emu,
-            |emu| {
-                winapi64::ntdll::gateway(0x7000_0100, emu);
-            },
-            &args,
-        );
-    } else {
-        let args: Vec<_> = args.into_iter().map(|arg| arg as u32).collect();
-        call_winapi32(
-            emu,
-            |emu| {
-                winapi32::ntdll::gateway(0x7000_0100, emu);
-            },
-            &args,
-        );
-    }
-    assert_eq!(emu.regs().rsp, sp, "{api}");
-    emu.regs().rax
 }
 
 #[test]
@@ -242,11 +189,12 @@ fn nt_protect_virtual_memory_updates_range_and_handles_unmapped_pages() {
         }
         emu.set_last_error(MARKER as u64);
         assert_eq!(
-            call_native(
+            call_winapi_export(
                 &mut emu,
+                "ntdll.dll",
                 api,
-                [
-                    u64::MAX,
+                &[
+                    NT_CURRENT_PROCESS,
                     base_ptr,
                     size_ptr,
                     PAGE_EXECUTE_READWRITE as u64,

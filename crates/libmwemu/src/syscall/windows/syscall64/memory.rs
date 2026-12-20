@@ -16,6 +16,7 @@ use crate::emu::object_handle::SectionHandle;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, MemoryKind, PAGE_SIZE, align_up};
 use crate::syscall::windows::syscall64::sync::next_handle;
+use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::common::process::require_memory_access;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
@@ -99,7 +100,7 @@ pub fn nt_query_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
     let class = api_try!(emu, call.arg(emu, 2));
     if class == MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION {
-        memory_api::dispatch_nt("NtQueryVirtualMemory", emu, call);
+        NtApi::NtQueryVirtualMemory.invoke(emu, call);
         return;
     }
 
@@ -355,32 +356,32 @@ fn query_mapped_filename(
 
 pub fn nt_allocate_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
-    memory_api::dispatch_nt("NtAllocateVirtualMemory", emu, call);
+    NtApi::NtAllocateVirtualMemory.invoke(emu, call);
 }
 
 pub fn nt_allocate_virtual_memory_ex(emu: &mut Emu) {
     let call = WinSyscall;
-    memory_api::dispatch_nt("NtAllocateVirtualMemoryEx", emu, call);
+    NtApi::NtAllocateVirtualMemoryEx.invoke(emu, call);
 }
 
 pub fn nt_free_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
-    memory_api::dispatch_nt("NtFreeVirtualMemory", emu, call);
+    NtApi::NtFreeVirtualMemory.invoke(emu, call);
 }
 
 pub fn nt_protect_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
-    memory_api::dispatch_nt("NtProtectVirtualMemory", emu, call);
+    NtApi::NtProtectVirtualMemory.invoke(emu, call);
 }
 
 pub fn nt_read_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
-    memory_api::dispatch_nt("NtReadVirtualMemory", emu, call);
+    NtApi::NtReadVirtualMemory.invoke(emu, call);
 }
 
 pub fn nt_write_virtual_memory(emu: &mut Emu) {
     let call = WinSyscall;
-    memory_api::dispatch_nt("NtWriteVirtualMemory", emu, call);
+    NtApi::NtWriteVirtualMemory.invoke(emu, call);
 }
 
 /// `NtUnmapViewOfSection` — unmaps anonymous section views created by
@@ -415,7 +416,7 @@ pub fn nt_unmap_view_of_section(emu: &mut Emu) {
         .allocation_at(base)
         .is_some_and(|region| region.kind == MemoryKind::Mapped)
     {
-        memory_api::dispatch_nt("NtUnmapViewOfSection", emu, WinSyscall);
+        NtApi::NtUnmapViewOfSection.invoke(emu, WinSyscall);
         return;
     }
     if map_name.starts_with("section_view_") {
@@ -673,7 +674,7 @@ pub fn nt_map_view_of_section(emu: &mut Emu) {
     if !emu.section_handles.contains_key(&section_handle)
         && !emu.file_section_names.contains_key(&section_handle)
     {
-        memory_api::dispatch_nt("NtMapViewOfSection", emu, call);
+        NtApi::NtMapViewOfSection.invoke(emu, call);
         return;
     }
     let process_handle = emu.regs().rdx;
@@ -920,7 +921,7 @@ pub fn nt_create_section(emu: &mut Emu) {
         .file_handles
         .contains_key(&api_try!(emu, call.arg(emu, 6)))
     {
-        memory_api::dispatch_nt("NtCreateSection", emu, call);
+        NtApi::NtCreateSection.invoke(emu, call);
         return;
     }
     let [

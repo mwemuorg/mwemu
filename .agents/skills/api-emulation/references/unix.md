@@ -5,7 +5,7 @@ Apply these checks alongside the shared [API emulation guidance](../SKILL.md).
 ## Library hooks and native execution
 
 - Identify whether the call reaches a libc/libSystem hook, executes real mapped library code, or enters a syscall handler. Confirm the configured route in tests. A real-libc mode can bypass the hook being tested.
-- Register a libc or libSystem name with its handler so the loader and dispatcher agree. Use the C spelling in the registry. Mach-O adds one leading underscore, including for names like `__error`. Verify at least one relocated call on each affected ABI. A direct gateway test cannot check symbol binding or return-address handling.
+- Register libc and libSystem hooks with `unix_exports!` using the C spelling and only the extra selectors. Preserve hook order when guest addresses can survive a snapshot. Check that the name and slot select the same export. Mach-O adds one leading underscore, including for names like `__error`. Verify at least one relocated call on each affected ABI.
 - Verify the exported symbol and any platform naming or versioning rules before normalizing it. Keep requested and resolved names available for diagnostics, especially when a gateway dispatches several libraries through one implementation.
 - Read the applicable libc, OS, or kernel declaration. Similar names across Linux, Darwin, and Windows CRT do not establish matching layouts, error behavior, or ownership.
 

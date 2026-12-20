@@ -3,29 +3,39 @@
 
 use super::libc_extra::trace;
 use crate::api::abi::unix::UnixApi;
-use crate::api::unix::api_try;
-use crate::api::{HandlerRegistry, api_handlers, unix};
+use crate::api::dispatch::ApiExit;
+use crate::api::unix;
+use crate::api::unix::ApiResult;
+use crate::api::unix::unix_exports;
 use crate::emu::Emu;
 use crate::threading::process::AtFork;
 
 const RUSAGE_SIZE: u64 = 144;
 
-pub(super) const HANDLERS: HandlerRegistry = api_handlers!(|emu, _name| {
-    "fork" | "vfork" => api_fork(emu, _name),
-    "waitpid" => api_waitpid(emu),
-    "wait" => api_wait(emu),
-    "wait4" => api_wait4(emu),
-    "getpid" => unix::getpid(emu),
-    "getppid" => unix::getppid(emu),
-    "pthread_atfork" => api_pthread_atfork(emu),
-});
+unix_exports! {
+    LibSystem, |_name| {
+        fork => api_fork(_name),
+        vfork => api_fork(_name),
+        waitpid => api_waitpid,
+        wait => api_wait,
+        wait4 => api_wait4,
+        getpid => unix::getpid,
+        getppid => unix::getppid,
+        pthread_atfork => api_pthread_atfork,
+    }
+}
 
-fn api_fork(emu: &mut Emu, name: &str) {
-    let call = UnixApi;
-    run_atfork(emu, AtForkPhase::Prepare);
+fn api_fork(emu: &mut Emu, _call: UnixApi, name: &str) -> ApiResult {
+    if !run_atfork(emu, AtForkPhase::Prepare) {
+        return Ok(ApiExit::Stopped);
+    }
     let parent = emu.processes.pid;
-    let Ok(child) = emu.fork_begin() else { return };
-    run_atfork(emu, AtForkPhase::Child);
+    let Ok(child) = emu.fork_begin() else {
+        return Ok(ApiExit::Stopped);
+    };
+    if !run_atfork(emu, AtForkPhase::Child) {
+        return Ok(ApiExit::Stopped);
+    }
     trace(
         emu,
         &format!(
@@ -33,7 +43,7 @@ fn api_fork(emu: &mut Emu, name: &str) {
             name, parent, child
         ),
     );
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
 /// Shared by the wait family: reap a child, store its status, return its pid
@@ -57,39 +67,35 @@ fn reap_into(emu: &mut Emu, name: &str, pid: i64, status_ptr: u64) -> u64 {
     }
 }
 
-fn api_waitpid(emu: &mut Emu) {
-    let call = UnixApi;
-    let pid = api_try!(emu, call.arg_i32(emu, 0)) as i64;
-    let status_ptr = api_try!(emu, call.arg(emu, 1));
+fn api_waitpid(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let pid = call.arg_i32(emu, 0)? as i64;
+    let status_ptr = call.arg(emu, 1)?;
     let ret = reap_into(emu, "waitpid", pid, status_ptr);
-    call.set_return(emu, ret);
+    Ok(ApiExit::Return(ret))
 }
 
-fn api_wait(emu: &mut Emu) {
-    let call = UnixApi;
-    let status_ptr = api_try!(emu, call.arg(emu, 0));
+fn api_wait(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let status_ptr = call.arg(emu, 0)?;
     let ret = reap_into(emu, "wait", -1, status_ptr);
-    call.set_return(emu, ret);
+    Ok(ApiExit::Return(ret))
 }
 
-fn api_wait4(emu: &mut Emu) {
-    let call = UnixApi;
-    let pid = api_try!(emu, call.arg_i32(emu, 0)) as i64;
-    let status_ptr = api_try!(emu, call.arg(emu, 1));
-    let rusage = api_try!(emu, call.arg(emu, 3));
+fn api_wait4(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let pid = call.arg_i32(emu, 0)? as i64;
+    let status_ptr = call.arg(emu, 1)?;
+    let rusage = call.arg(emu, 3)?;
     let ret = reap_into(emu, "wait4", pid, status_ptr);
     if rusage != 0 && ret != -1i64 as u64 {
         emu.maps.memset(rusage, 0, RUSAGE_SIZE as usize);
     }
-    call.set_return(emu, ret);
+    Ok(ApiExit::Return(ret))
 }
 
-fn api_pthread_atfork(emu: &mut Emu) {
-    let call = UnixApi;
+fn api_pthread_atfork(emu: &mut Emu, call: UnixApi) -> ApiResult {
     let handlers = AtFork {
-        prepare: api_try!(emu, call.arg(emu, 0)),
-        parent: api_try!(emu, call.arg(emu, 1)),
-        child: api_try!(emu, call.arg(emu, 2)),
+        prepare: call.arg(emu, 0)?,
+        parent: call.arg(emu, 1)?,
+        child: call.arg(emu, 2)?,
     };
     emu.processes.atfork.push(handlers);
     trace(
@@ -99,7 +105,7 @@ fn api_pthread_atfork(emu: &mut Emu) {
             handlers.prepare, handlers.parent, handlers.child
         ),
     );
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
 pub(super) enum AtForkPhase {
@@ -110,7 +116,7 @@ pub(super) enum AtForkPhase {
 
 /// Run the registered atfork handlers for `phase` on the calling thread:
 /// prepare in reverse registration order, parent and child in order.
-pub(super) fn run_atfork(emu: &mut Emu, phase: AtForkPhase) {
+pub(super) fn run_atfork(emu: &mut Emu, phase: AtForkPhase) -> bool {
     let mut handlers: Vec<u64> = emu
         .processes
         .atfork
@@ -127,12 +133,17 @@ pub(super) fn run_atfork(emu: &mut Emu, phase: AtForkPhase) {
     }
     if !handlers.is_empty() && !emu.cfg.arch.is_aarch64() {
         log::warn!("pthread_atfork handlers are only run on aarch64");
-        return;
+        return true;
     }
     for addr in handlers {
         trace(emu, &format!("atfork handler 0x{:x}", addr));
         if let Err(e) = emu.aarch64_call64(addr, &[]) {
-            log::warn!("atfork handler 0x{:x} failed: {}", addr, e);
+            log::warn!("atfork handler {addr:#x} failed: {e}");
+            if !emu.process_terminated && !emu.execution_stopped() {
+                emu.stop();
+            }
+            return false;
         }
     }
+    true
 }

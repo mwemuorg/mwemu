@@ -15,7 +15,8 @@ const ALLOCATIONS: HandlerRegistry = kernel_handlers! {
 };
 
 const LOGGING: HandlerRegistry = kernel_handlers! {
-    "IOLog" | "kprintf" | "printf" => IOLog,
+    "IOLog" | "kprintf" => IOLog(false),
+    "printf" => IOLog(true),
 };
 
 const LOCKS: HandlerRegistry = kernel_handlers! {
@@ -110,12 +111,12 @@ fn IOFree(emu: &mut Emu, symbol: &str) {
     emu.kernel_free(ptr, symbol);
 }
 
-fn IOLog(emu: &mut Emu, symbol: &str) {
+fn IOLog(emu: &mut Emu, _symbol: &str, return_count: bool) {
     let call = UnixApi;
     let fmt = api_try!(emu, call.arg(emu, 0));
     let line = api_try!(emu, printk::format(emu, fmt, 1));
     emu.kernel_log_line(line);
-    if symbol == "printf" {
+    if return_count {
         call.set_return(emu, 0);
     }
 }

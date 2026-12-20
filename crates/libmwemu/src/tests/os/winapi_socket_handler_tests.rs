@@ -1,9 +1,11 @@
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::{Advapi32, WinInet, Ws2_32};
+
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
 use crate::winapi::common::memory::write_pointer;
 use crate::winapi::common::{heap, memory, strings};
+use crate::winapi::helper;
 use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
-use crate::winapi::{helper, winapi64};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
 use crate::windows::constants::process::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -86,11 +88,7 @@ fn getaddrinfo_creates_result_64() {
     emu.maps.write_string(hostname, "localhost");
     emu.maps.write_qword(result_ptr, 0);
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::ws2_32::getaddrinfo,
-        &[hostname, 0, 0, result_ptr],
-    );
+    let ret = helpers::call_winapi(&mut emu, Ws2_32::getaddrinfo, &[hostname, 0, 0, result_ptr]);
     assert_eq!(ret, 0, "getaddrinfo should return 0 (success)");
 
     let result = emu.maps.read_qword(result_ptr).unwrap_or(0);
@@ -214,9 +212,9 @@ fn crypto_pipeline_md5_through_winapi_64() {
 
     // CryptAcquireContextA: out_handle at buf, null container, null provider, type=1, flags=0xF0000000
     emu.maps.write_qword(buf, 0);
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptAcquireContextA,
+        Advapi32::CryptAcquireContextA,
         &[buf, 0, 0, 1, 0xF0000000],
     );
     assert_eq!(ret, 1, "CryptAcquireContextA should return TRUE");
@@ -229,9 +227,9 @@ fn crypto_pipeline_md5_through_winapi_64() {
 
     // CryptCreateHash: hprov, CALG_MD5=0x8003, 0, 0, hash_ptr at buf+0x100
     emu.maps.write_qword(buf + 0x100, 0);
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptCreateHash,
+        Advapi32::CryptCreateHash,
         &[hprov, 0x8003, 0, 0, buf + 0x100],
     );
     assert_eq!(ret, 1, "CryptCreateHash should return TRUE");
@@ -245,19 +243,11 @@ fn crypto_pipeline_md5_through_winapi_64() {
     // CryptHashData: hash "password"
     let data_addr = buf + 0x200;
     emu.maps.write_bytes(data_addr, b"password");
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::advapi32::CryptHashData,
-        &[hhash, data_addr, 8, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, Advapi32::CryptHashData, &[hhash, data_addr, 8, 0]);
     assert_eq!(ret, 1, "CryptHashData should return TRUE");
 
     // CryptReleaseContext
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::advapi32::CryptReleaseContext,
-        &[hprov, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, Advapi32::CryptReleaseContext, &[hprov, 0]);
     assert_eq!(ret, 1, "CryptReleaseContext should return TRUE");
 }
 
@@ -273,9 +263,9 @@ fn crypto_genkey_encrypt_decrypt_64() {
 
     // CryptAcquireContextA
     emu.maps.write_qword(buf, 0);
-    helpers::call_winapi64(
+    helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptAcquireContextA,
+        Advapi32::CryptAcquireContextA,
         &[buf, 0, 0, 1, 0xF0000000],
     );
     let hprov = emu.maps.read_qword(buf).unwrap_or(0);
@@ -283,9 +273,9 @@ fn crypto_genkey_encrypt_decrypt_64() {
     // CryptGenKey: CALG_RC4=0x6801, 40-bit key (0x00280000)
     let hkey_ptr = buf + 0x100;
     emu.maps.write_qword(hkey_ptr, 0);
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptGenKey,
+        Advapi32::CryptGenKey,
         &[hprov, 0x6801, 0x00280000, hkey_ptr],
     );
     assert_eq!(ret, 1, "CryptGenKey should return TRUE");
@@ -301,9 +291,9 @@ fn crypto_genkey_encrypt_decrypt_64() {
     emu.maps.write_dword(data_len_ptr, plaintext.len() as u32);
 
     // CryptEncrypt
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptEncrypt,
+        Advapi32::CryptEncrypt,
         &[hkey, 0, 1, 0, data_addr, data_len_ptr, 256],
     );
     assert_eq!(ret, 1, "CryptEncrypt should return TRUE");
@@ -317,9 +307,9 @@ fn crypto_genkey_encrypt_decrypt_64() {
 
     // CryptDecrypt
     emu.maps.write_dword(data_len_ptr, plaintext.len() as u32);
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptDecrypt,
+        Advapi32::CryptDecrypt,
         &[hkey, 0, 1, 0, data_addr, data_len_ptr],
     );
     assert_eq!(ret, 1, "CryptDecrypt should return TRUE");
@@ -344,9 +334,9 @@ fn crypto_gen_random_64() {
 
     // CryptAcquireContextA
     emu.maps.write_qword(buf, 0);
-    helpers::call_winapi64(
+    helpers::call_winapi(
         &mut emu,
-        winapi64::advapi32::CryptAcquireContextA,
+        Advapi32::CryptAcquireContextA,
         &[buf, 0, 0, 1, 0xF0000000],
     );
     let hprov = emu.maps.read_qword(buf).unwrap_or(0);
@@ -357,11 +347,7 @@ fn crypto_gen_random_64() {
         emu.maps.write_byte(rand_buf + i, 0);
     }
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::advapi32::CryptGenRandom,
-        &[hprov, 32, rand_buf],
-    );
+    let ret = helpers::call_winapi(&mut emu, Advapi32::CryptGenRandom, &[hprov, 32, rand_buf]);
     assert_eq!(ret, 1, "CryptGenRandom should return TRUE");
 
     let bytes = emu.maps.read_bytes(rand_buf, 32);
@@ -385,11 +371,7 @@ fn internet_open_a_creates_handle_64() {
         .unwrap();
     emu.maps.write_string(buf, "Mozilla/5.0");
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::wininet::InternetOpenA,
-        &[buf, 0, 0, 0, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, WinInet::InternetOpenA, &[buf, 0, 0, 0, 0]);
     assert_ne!(ret, 0, "InternetOpenA should return a non-zero handle");
 }
 
@@ -404,11 +386,7 @@ fn internet_open_w_creates_handle_64() {
         .unwrap();
     emu.maps.write_wide_string(buf, "Mozilla/5.0");
 
-    let ret = helpers::call_winapi64(
-        &mut emu,
-        winapi64::wininet::InternetOpenW,
-        &[buf, 0, 0, 0, 0],
-    );
+    let ret = helpers::call_winapi(&mut emu, WinInet::InternetOpenW, &[buf, 0, 0, 0, 0]);
     assert_ne!(ret, 0, "InternetOpenW should return a non-zero handle");
 }
 
@@ -424,18 +402,14 @@ fn internet_connect_a_creates_handle_64() {
 
     // First open an internet session
     emu.maps.write_string(buf, "Agent");
-    let hinet = helpers::call_winapi64(
-        &mut emu,
-        winapi64::wininet::InternetOpenA,
-        &[buf, 0, 0, 0, 0],
-    );
+    let hinet = helpers::call_winapi(&mut emu, WinInet::InternetOpenA, &[buf, 0, 0, 0, 0]);
 
     // Then connect
     let host = buf + 0x100;
     emu.maps.write_string(host, "example.com");
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::wininet::InternetConnectA,
+        WinInet::InternetConnectA,
         &[hinet, host, 80, 0, 0, 3, 0, 0], // INTERNET_SERVICE_HTTP=3
     );
     assert_ne!(ret, 0, "InternetConnectA should return a non-zero handle");
@@ -1580,19 +1554,11 @@ fn socket_waits_use_the_selected_policy_without_creating_a_peer() {
         assert!(emu.maps.write_dword(length, size as u32));
         emu.set_last_error(ERROR_ACCESS_DENIED);
         let sp = emu.sp();
-        if is64 {
-            helpers::call_winapi64(
-                &mut emu,
-                |emu| helpers::invoke_winapi_export(emu, "ws2_32.dll", "accept"),
-                &[socket, output, length],
-            );
-        } else {
-            helpers::call_winapi32(
-                &mut emu,
-                |emu| helpers::invoke_winapi_export(emu, "ws2_32.dll", "accept"),
-                &[socket as u32, output as u32, length as u32],
-            );
-        }
+        helpers::with_winapi_args(
+            &mut emu,
+            |emu| helpers::invoke_winapi_export(emu, "ws2_32.dll", "accept"),
+            &[socket, output, length],
+        );
         let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
         assert_eq!(outcome.call.name, "accept");
         match mode {

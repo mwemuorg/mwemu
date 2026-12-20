@@ -2,14 +2,13 @@
 
 use std::io;
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
-use crate::api::dispatch_api;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::{file_names, files, memory, modules, resources, strings};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, RT_VERSION,
@@ -252,23 +251,27 @@ fn version_for_language(emu: &Emu, path: &str, flags: u32) -> Result<Vec<u8>, u6
     Ok(localized)
 }
 
-fn version_info(emu: &mut Emu, api: &str, wide: bool, size_query: bool) {
-    let call = WinApi(Stdcall);
-    let extended = api.contains("Ex");
+fn read_version_info(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    extended: bool,
+    wide: bool,
+    size_query: bool,
+) -> ApiResult {
     let offset = usize::from(extended);
     let flags = if extended {
-        api_try!(emu, call.arg_u32(emu, 0))
+        call.arg_u32(emu, 0)?
     } else {
         FILE_VER_GET_NEUTRAL
     };
-    let filename = api_try!(emu, call.arg(emu, offset));
-    let handle = api_try!(emu, call.arg(emu, offset + 1));
+    let filename = call.arg(emu, offset)?;
+    let handle = call.arg(emu, offset + 1)?;
     let transfer = if size_query {
         None
     } else {
         Some((
-            api_try!(emu, call.arg_u32(emu, offset + 2)) as usize,
-            api_try!(emu, call.arg(emu, offset + 3)),
+            call.arg_u32(emu, offset + 2)? as usize,
+            call.arg(emu, offset + 3)?,
         ))
     };
     let result = (|| {
@@ -279,7 +282,7 @@ fn version_info(emu: &mut Emu, api: &str, wide: bool, size_query: bool) {
             return Err(ERROR_NOT_SUPPORTED);
         }
         let path = file_names::read_path(emu, filename, wide)?;
-        log_red!(emu, "version!{api} filename={path:?}");
+        log_api!(emu, "filename={path:?}");
         let bytes = version_for_language(emu, &path, flags)?;
         // Keep narrow strings in a second view so A and W pointers both remain valid.
         let size = bytes.len() * 2 + ANSI_VIEW_TAG.len();
@@ -308,8 +311,7 @@ fn version_info(emu: &mut Emu, api: &str, wide: bool, size_query: bool) {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, value);
-    call.cleanup_args(emu, offset + if size_query { 2 } else { 4 });
+    Ok(ApiExit::Return(value))
 }
 
 fn value_view(emu: &Emu, block: u64, path: &str, wide: bool) -> Option<(u64, u32)> {
@@ -349,16 +351,15 @@ fn value_view(emu: &Emu, block: u64, path: &str, wide: bool) -> Option<(u64, u32
         .then_some((pointer, encoded.len() as u32))
 }
 
-fn query(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let block = api_try!(emu, call.arg(emu, 0));
-    let subblock = api_try!(emu, call.arg(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
-    let length = api_try!(emu, call.arg(emu, 3));
+fn query(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let block = call.arg(emu, 0)?;
+    let subblock = call.arg(emu, 1)?;
+    let output = call.arg(emu, 2)?;
+    let length = call.arg(emu, 3)?;
     let path = strings::read_text_checked(emu, subblock, wide);
-    log_red!(
+    log_api!(
         emu,
-        "version!{api} block={block:#x} subblock={:?} buffer_out={output:#x} length_out={length:#x}",
+        "block={block:#x} subblock={:?} buffer_out={output:#x} length_out={length:#x}",
         path.as_deref()
     );
     let value = path.and_then(|path| value_view(emu, block, &path, wide));
@@ -373,17 +374,20 @@ fn query(emu: &mut Emu, api: &str, wide: bool) {
     if !success && length_writable {
         emu.maps.write_dword(length, 0);
     }
-    call.set_return(emu, success as u64);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(success as u64))
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    dispatch_api!(api, {
-        "GetFileVersionInfoSizeA" | "GetFileVersionInfoSizeExA" => version_info(emu, api, false, true),
-        "GetFileVersionInfoSizeW" | "GetFileVersionInfoSizeExW" => version_info(emu, api, true, true),
-        "GetFileVersionInfoA" | "GetFileVersionInfoExA" => version_info(emu, api, false, false),
-        "GetFileVersionInfoW" | "GetFileVersionInfoExW" => version_info(emu, api, true, false),
-        "VerQueryValueA" => query(emu, api, false),
-        "VerQueryValueW" => query(emu, api, true),
-    }, handled(()) => true, fallback => false)
+windows_exports! {
+    Version, EXPORTS, {
+        GetFileVersionInfoSizeA => read_version_info(false, false, true),
+        GetFileVersionInfoSizeExA => read_version_info(true, false, true),
+        GetFileVersionInfoSizeW => read_version_info(false, true, true),
+        GetFileVersionInfoSizeExW => read_version_info(true, true, true),
+        GetFileVersionInfoA => read_version_info(false, false, false),
+        GetFileVersionInfoExA => read_version_info(true, false, false),
+        GetFileVersionInfoW => read_version_info(false, true, false),
+        GetFileVersionInfoExW => read_version_info(true, true, false),
+        VerQueryValueA => query(false),
+        VerQueryValueW => query(true),
+    }
 }

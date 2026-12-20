@@ -1,16 +1,16 @@
 //! Allocation ownership, zeroing and transactional reallocation for Windows heaps.
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::HeapHandle;
 use crate::exception::types::ExceptionType;
 use crate::kernel::heap::Region;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{PAGE_SIZE, align_up, protection_for};
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::memory;
 use crate::winapi::common::memory::{pointer_size, write_pointer};
-use crate::winapi::common::{memory, trace};
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
 
@@ -261,11 +261,10 @@ fn api_handle(emu: &Emu, handle: u64) -> bool {
     handle != 0 && emu.handle_management.heap_alloc_context(handle).is_some()
 }
 
-pub(crate) fn alloc_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let flags = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn allocate_block(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let flags = call.arg(emu, 1)?;
+    let size = call.arg(emu, 2)?;
     let value = if api_handle(emu, handle) {
         allocate(emu, handle, size, flags).unwrap_or(0)
     } else {
@@ -274,25 +273,21 @@ pub(crate) fn alloc_api(emu: &mut Emu) {
     if value == 0 {
         fail_allocation(emu, flags);
     }
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn free_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn release_block(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 2)?;
     let success = api_handle(emu, handle) && heap_free(emu, handle, address);
-    call.set_return(emu, u64::from(success));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(u64::from(success)))
 }
 
-pub(crate) fn realloc_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let flags = api_try!(emu, call.arg(emu, 1));
-    let address = api_try!(emu, call.arg(emu, 2));
-    let size = api_try!(emu, call.arg(emu, 3));
+pub(crate) fn resize_block(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let flags = call.arg(emu, 1)?;
+    let address = call.arg(emu, 2)?;
+    let size = call.arg(emu, 3)?;
     let value = if api_handle(emu, handle) {
         reallocate(emu, handle, address, size, flags).unwrap_or(0)
     } else {
@@ -301,28 +296,24 @@ pub(crate) fn realloc_api(emu: &mut Emu) {
     if value == 0 {
         fail_allocation(emu, flags);
     }
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn size_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn block_size(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 2)?;
     let size = if api_handle(emu, handle) {
         owned_size(emu, handle, address).map(|s| s as u64)
     } else {
         None
     };
-    call.set_return(emu, size.unwrap_or(u64::MAX));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(size.unwrap_or(u64::MAX)))
 }
 
-pub(crate) fn create_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let options = api_try!(emu, call.arg_u32(emu, 0));
-    let initial = api_try!(emu, call.arg(emu, 1));
-    let maximum = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn create_heap(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let options = call.arg_u32(emu, 0)?;
+    let initial = call.arg(emu, 1)?;
+    let maximum = call.arg(emu, 2)?;
     let value = (|| {
         let initial = usize::try_from(initial).ok()?;
         let maximum = usize::try_from(maximum).ok()?;
@@ -338,13 +329,11 @@ pub(crate) fn create_api(emu: &mut Emu) {
         Some(base)
     })()
     .unwrap_or(0);
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn destroy_api(emu: &mut Emu, native: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn destroy_heap(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let success = emu
         .handle_management
         .resolve_heap_key(handle)
@@ -363,81 +352,51 @@ pub(crate) fn destroy_api(emu: &mut Emu, native: bool) {
     } else {
         u64::from(success)
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn local_size_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn local_size(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let size = owned_size(emu, 0, address);
     if size.is_none() {
         emu.set_last_error(ERROR_INVALID_HANDLE);
     }
-    call.set_return(emu, size.unwrap_or(0) as u64);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(size.unwrap_or(0) as u64))
 }
 
-pub(crate) fn local_alloc_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let flags = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn local_alloc(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg(emu, 0)?;
+    let size = call.arg(emu, 1)?;
     let flags = if flags & GMEM_ZEROINIT as u64 != 0 {
         HEAP_ZERO_MEMORY
     } else {
         0
     };
     let value = allocate(emu, 0, size, flags).unwrap_or(0);
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn local_free_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn local_free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let value = if address == 0 || heap_free(emu, 0, address) {
         0
     } else {
         address
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn local_realloc_api(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg(emu, 1));
-    let flags = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn local_realloc(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let size = call.arg(emu, 1)?;
+    let flags = call.arg(emu, 2)?;
     let flags = if flags & GMEM_ZEROINIT as u64 != 0 {
         HEAP_ZERO_MEMORY
     } else {
         0
     };
     let value = reallocate(emu, 0, address, size, flags).unwrap_or(0);
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
-}
-
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    let (handler, parameters, returns_value): (fn(&mut Emu), &str, bool) = match api {
-        "GetProcessHeap" => (GetProcessHeap, "", true),
-        "GetProcessHeaps" => (|emu| process_heaps(emu, false), "count heaps", true),
-        "HeapAlloc" | "RtlAllocateHeap" => (alloc_api, "heap flags size", true),
-        "HeapFree" | "RtlFreeHeap" => (free_api, "heap flags address", true),
-        "HeapReAlloc" | "RtlReAllocateHeap" => (realloc_api, "heap flags address size", true),
-        "HeapSize" | "RtlSizeHeap" => (size_api, "heap flags address", true),
-        "HeapCreate" => (create_api, "options initial maximum", true),
-        "HeapDestroy" => (|emu| destroy_api(emu, false), "heap", true),
-        "RtlDestroyHeap" => (|emu| destroy_api(emu, true), "heap", true),
-        "GlobalSize" | "LocalSize" => (local_size_api, "address", true),
-        "GlobalAlloc" | "LocalAlloc" => (local_alloc_api, "flags size", true),
-        "GlobalFree" | "LocalFree" => (local_free_api, "address", true),
-        "GlobalReAlloc" | "LocalReAlloc" => (local_realloc_api, "address size flags", true),
-        _ => return false,
-    };
-    trace::api(emu, api, parameters, returns_value, handler);
-    true
+    Ok(ApiExit::Return(value))
 }
 
 fn process_heap(emu: &mut Emu) -> Option<u64> {
@@ -447,26 +406,23 @@ fn process_heap(emu: &mut Emu) -> Option<u64> {
     Some(base)
 }
 
-pub fn GetProcessHeap(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub(crate) fn GetProcessHeap(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let base = process_heap(emu).unwrap_or_else(|| {
         emu.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         0
     });
-    log_red!(emu, "GetProcessHeap base={base:#x}");
-    call.set_return(emu, base);
+    log_api!(emu, "base={base:#x}");
+    Ok(ApiExit::Return(base))
 }
 
-pub(crate) fn process_heaps(emu: &mut Emu, native: bool) {
-    let call = WinApi(Stdcall);
-    let count = api_try!(emu, call.arg_u32(emu, 0)) as usize;
-    let out = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn process_heaps(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiResult {
+    let count = call.arg_u32(emu, 0)? as usize;
+    let out = call.arg(emu, 1)?;
     if process_heap(emu).is_none() {
         if !native {
             emu.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         }
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let keys = emu.handle_management.heap_handle_keys();
     let total = keys.len();
@@ -488,56 +444,47 @@ pub(crate) fn process_heaps(emu: &mut Emu, native: bool) {
         }
         0
     };
-    log_red!(
-        emu,
-        "{} count={count} output={out:#x} total={total}",
-        if native {
-            "RtlGetProcessHeaps"
-        } else {
-            "GetProcessHeaps"
-        }
-    );
-    call.set_return(emu, value as u64);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "count={count} output={out:#x} total={total}");
+    Ok(ApiExit::Return(value as u64))
 }
 
-pub fn GetProcessHeaps(emu: &mut Emu) {
-    process_heaps(emu, false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockAction {
+    Lock,
+    GlobalUnlock,
+    LocalUnlock,
+    Flags,
 }
 
-pub(crate) fn local_lock(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn local_lock(emu: &mut Emu, call: WindowsAbi, operation: LockAction) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let valid = owned_size(emu, 0, address).is_some();
     let result = if !valid {
         emu.set_last_error(ERROR_INVALID_HANDLE);
-        if api == "GlobalFlags" {
+        if operation == LockAction::Flags {
             GMEM_INVALID_HANDLE
         } else {
             0
         }
-    } else if matches!(api, "LocalLock" | "GlobalLock") {
+    } else if operation == LockAction::Lock {
         address
-    } else if api == "GlobalUnlock" {
+    } else if operation == LockAction::GlobalUnlock {
         1
-    } else if api == "GlobalFlags" {
+    } else if operation == LockAction::Flags {
         0
     } else {
         emu.set_last_error(ERROR_NOT_LOCKED);
         0
     };
-    log_red!(emu, "{api} address={address:#x}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "address={address:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn query_compatibility(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let [handle, class, info, size, returned] = api_try!(emu, call.args(emu));
+pub(crate) fn query_compatibility(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, class, info, size, returned] = call.args(emu)?;
     // Only HeapCompatibilityInformation is meaningful for the guest's standard allocator.
     if class as u32 != 0 {
-        policy::unsupported(emu, library, "HeapQueryInformation", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         if handle == 0 || alloc_context(emu, handle).is_none() {
@@ -564,7 +511,32 @@ pub(crate) fn query_compatibility(emu: &mut Emu, library: &str) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    log_red!(emu, "HeapQueryInformation heap={handle:#x}");
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 5);
+    log_api!(emu, "heap={handle:#x}");
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetProcessHeap => GetProcessHeap() trace("", true),
+        GetProcessHeaps => process_heaps(false) trace("count heaps", true),
+        HeapAlloc => allocate_block() trace("heap flags size", true),
+        RtlAllocateHeap => allocate_block() trace("heap flags size", true),
+        HeapFree => release_block() trace("heap flags address", true),
+        RtlFreeHeap => release_block() trace("heap flags address", true),
+        HeapReAlloc => resize_block() trace("heap flags address size", true),
+        RtlReAllocateHeap => resize_block() trace("heap flags address size", true),
+        HeapSize => block_size() trace("heap flags address", true),
+        RtlSizeHeap => block_size() trace("heap flags address", true),
+        HeapCreate => create_heap() trace("options initial maximum", true),
+        HeapDestroy => destroy_heap(false) trace("heap", true),
+        RtlDestroyHeap => destroy_heap(true) trace("heap", true),
+        GlobalSize => local_size() trace("address", true),
+        LocalSize => local_size() trace("address", true),
+        GlobalAlloc => local_alloc() trace("flags size", true),
+        LocalAlloc => local_alloc() trace("flags size", true),
+        GlobalFree => local_free() trace("address", true),
+        LocalFree => local_free() trace("address", true),
+        GlobalReAlloc => local_realloc() trace("address size flags", true),
+        LocalReAlloc => local_realloc() trace("address size flags", true),
+    }
 }

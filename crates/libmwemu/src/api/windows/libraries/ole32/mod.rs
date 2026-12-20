@@ -1,6 +1,4 @@
-mod dispatch;
-pub(crate) use dispatch::dispatch;
-pub mod exports;
+pub(crate) mod dispatch;
 
-pub use crate::winapi::libraries::kernel32::file_time::FileTimeToDosDateTime as CoFileTimeToDosDateTime;
+pub(crate) use crate::winapi::libraries::kernel32::file_time::FileTimeToDosDateTime as CoFileTimeToDosDateTime;
 pub mod runtime;

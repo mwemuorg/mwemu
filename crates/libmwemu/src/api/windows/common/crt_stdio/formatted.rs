@@ -1,10 +1,10 @@
+use crate::api::abi::windows::WindowsAbi;
 use crate::api::abi::windows::{ArgumentError, CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::crt_stdio::{descriptors, set_errno, with_stream};
 use crate::winapi::common::memory::{pointer_size, read_pointer};
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::crt::*;
 
 enum FormatError {
@@ -101,112 +101,123 @@ fn render(emu: &Emu, format: u64, mut args: Arguments) -> Result<Vec<u8>, Format
     Ok(out)
 }
 
-pub(crate) fn print(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let common = api == "__stdio_common_vfprintf";
-    let explicit = api.ends_with("fprintf");
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrintTarget {
+    Stdout,
+    Stream,
+    Common,
+}
+
+pub(crate) fn print(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    target: PrintTarget,
+    va_list: bool,
+) -> ApiResult {
+    let common = target == PrintTarget::Common;
+    let explicit = target != PrintTarget::Stdout;
     let start = if common {
         if emu.cfg.arch.is_64bits() { 1 } else { 2 }
     } else {
         0
     };
     let stream = if explicit {
-        Some(api_try!(emu, call.arg(emu, start)))
+        Some(call.arg(emu, start)?)
     } else {
         None
     };
     let fmt_index = start + usize::from(explicit);
-    let fmt = api_try!(emu, call.arg(emu, fmt_index));
+    let fmt = call.arg(emu, fmt_index)?;
     if common {
-        let locale = api_try!(emu, call.arg(emu, fmt_index + 1));
-        let options = api_try!(emu, call.arg_u64(emu, 0));
+        let locale = call.arg(emu, fmt_index + 1)?;
+        let options = call.arg_u64(emu, 0)?;
         // Neither option changes the supported narrow character and integer conversions.
         let supported_options =
             _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS | _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING;
         if options & !supported_options != 0 || locale != 0 {
-            policy::unsupported_with_abi(emu, runtime.library(), api, emu.pc(), call);
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     }
     let first = fmt_index + 1 + usize::from(common);
-    let args = if api == "fprintf" || api == "printf" {
+    let args = if !va_list {
         Arguments::Stack(first)
     } else {
-        Arguments::List(api_try!(emu, call.arg(emu, first)))
+        Arguments::List(call.arg(emu, first)?)
     };
     let fd = match stream {
         Some(s) => with_stream(emu, runtime, s, |v| v.fd),
         None => Some(1),
     };
-    log_red!(emu, "{}!{api} format={fmt:#x}", runtime.library());
+    log_api!(emu, "format={fmt:#x}");
     let result = if let Some(fd) = fd {
         match render(emu, fmt, args) {
             Ok(bytes) => descriptors::write_slice(emu, runtime, fd, &bytes)
                 .and_then(|n| if n == bytes.len() { Ok(n) } else { Err(EIO) }),
-            Err(FormatError::Argument(e)) => {
-                policy::argument_fault(emu, e);
-                return;
-            }
+            Err(FormatError::Argument(error)) => return Err(error),
             Err(FormatError::Address) => {
-                emu.exception(ExceptionType::BadAddressDereferencing);
-                return;
+                return Ok(ApiExit::bad_address(emu));
             }
             Err(FormatError::Limit | FormatError::Unsupported) => {
-                policy::unsupported_with_abi(emu, runtime.library(), api, emu.pc(), call);
-                return;
+                return Ok(ApiExit::Unsupported);
             }
         }
     } else {
         Err(EBADF)
     };
     match result {
-        Ok(n) => call.set_return(emu, n as u64),
+        Ok(n) => Ok(ApiExit::Return(n as u64)),
         Err(error) => {
             if let Some(s) = stream {
                 with_stream(emu, runtime, s, |v| v.error = true);
             }
             set_errno(emu, runtime, error);
-            call.set_return(emu, EOF);
+            Ok(ApiExit::Return(EOF))
         }
     }
 }
 
-pub(crate) fn buffer(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let bounded = api.contains("snprintf");
-    let legacy = api.starts_with('_');
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BufferLimit {
+    Unbounded,
+    Bounded,
+    Legacy,
+}
+
+pub(crate) fn buffer(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    limit: BufferLimit,
+    va_list: bool,
+) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let bounded = limit != BufferLimit::Unbounded;
+    let legacy = limit == BufferLimit::Legacy;
     let capacity = if bounded {
-        Some(api_try!(emu, call.arg(emu, 1)))
+        Some(call.arg(emu, 1)?)
     } else {
         None
     };
     let format_index = 1 + usize::from(bounded);
-    let format = api_try!(emu, call.arg(emu, format_index));
+    let format = call.arg(emu, format_index)?;
     let first = format_index + 1;
-    let arguments = if api.contains('v') {
-        Arguments::List(api_try!(emu, call.arg(emu, first)))
+    let arguments = if va_list {
+        Arguments::List(call.arg(emu, first)?)
     } else {
         Arguments::Stack(first)
     };
-    log_red!(
+    log_api!(
         emu,
-        "{}!{api} destination={destination:#x} capacity={capacity:?} format={format:#x}",
-        runtime.library()
+        "destination={destination:#x} capacity={capacity:?} format={format:#x}"
     );
     let mut output = match render(emu, format, arguments) {
         Ok(data) => data,
-        Err(FormatError::Argument(error)) => {
-            policy::argument_fault(emu, error);
-            return;
-        }
+        Err(FormatError::Argument(error)) => return Err(error),
         Err(FormatError::Address) => {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         }
         Err(FormatError::Limit | FormatError::Unsupported) => {
-            policy::unsupported_with_abi(emu, runtime.library(), api, emu.pc(), call);
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     };
     let length = output.len();
@@ -224,8 +235,7 @@ pub(crate) fn buffer(emu: &mut Emu, runtime: Runtime, api: &str) {
                 .validate_write_range(destination, output.len() as u64)
             || !emu.maps.write_bytes(destination, &output)
         {
-            emu.exception(ExceptionType::BadAddressDereferencing);
-            return;
+            return Ok(ApiExit::bad_address(emu));
         }
     }
     let result = if legacy && length > capacity {
@@ -233,5 +243,5 @@ pub(crate) fn buffer(emu: &mut Emu, runtime: Runtime, api: &str) {
     } else {
         length as u64
     };
-    call.set_return(emu, result);
+    Ok(ApiExit::Return(result))
 }

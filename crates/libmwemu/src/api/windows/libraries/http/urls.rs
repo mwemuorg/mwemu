@@ -1,9 +1,8 @@
 use super::result;
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 
 fn absolute(url: &str) -> Option<(&str, &str)> {
@@ -61,19 +60,15 @@ fn combine(base: &str, fragment: &str) -> Option<String> {
     canonical(&format!("{origin}{directory}/{fragment}"))
 }
 
-fn url(emu: &mut Emu, api: &str, wide: bool, join: bool) {
-    let call = WinApi(Stdcall);
-    let codec = Encoding::from_wide(wide);
-    let first = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn transform_url(emu: &mut Emu, call: WindowsAbi, wide: bool, join: bool) -> ApiResult {
     let output_slot = if join { 2 } else { 1 };
-    let second = if join {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        0
-    };
-    let output = api_try!(emu, call.arg(emu, output_slot));
-    let length = api_try!(emu, call.arg(emu, output_slot + 1));
-    let flags = api_try!(emu, call.arg_u32(emu, output_slot + 2));
+    let codec = Encoding::from_wide(wide);
+    let first = call.arg(emu, 0)?;
+
+    let second = if join { call.arg(emu, 1)? } else { 0 };
+    let output = call.arg(emu, output_slot)?;
+    let length = call.arg(emu, output_slot + 1)?;
+    let flags = call.arg_u32(emu, output_slot + 2)?;
     let decode = |ptr| String::from_utf16(&codec.read(emu, ptr).ok()?).ok();
     let value = if flags != 0 {
         None
@@ -85,8 +80,7 @@ fn url(emu: &mut Emu, api: &str, wide: bool, join: bool) {
         decode(first).and_then(|url| canonical(&url))
     };
     let Some(value) = value else {
-        policy::unsupported(emu, "wininet", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     };
     let units: Vec<_> = value.encode_utf16().chain([0]).collect();
     let bytes = codec.encode(&units);
@@ -108,25 +102,9 @@ fn url(emu: &mut Emu, api: &str, wide: bool, join: bool) {
         }
         Some(_) => Err(ERROR_INVALID_PARAMETER),
     };
-    log_red!(
+    log_api!(
         emu,
-        "wininet!{api} url={value:?} output={output:#x} length={length:#x} flags={flags:#x}"
+        "url={value:?} output={output:#x} length={length:#x} flags={flags:#x}"
     );
-    result(emu, output_slot + 3, status);
-}
-
-pub fn InternetCanonicalizeUrlA(emu: &mut Emu) {
-    url(emu, "InternetCanonicalizeUrlA", false, false);
-}
-
-pub fn InternetCanonicalizeUrlW(emu: &mut Emu) {
-    url(emu, "InternetCanonicalizeUrlW", true, false);
-}
-
-pub fn InternetCombineUrlA(emu: &mut Emu) {
-    url(emu, "InternetCombineUrlA", false, true);
-}
-
-pub fn InternetCombineUrlW(emu: &mut Emu) {
-    url(emu, "InternetCombineUrlW", true, true);
+    result(emu, status)
 }

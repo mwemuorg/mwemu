@@ -1,44 +1,26 @@
-mod atan;
-pub use atan::atan;
-
-mod atan2;
-pub use atan2::atan2;
-
-mod ceil;
-pub use ceil::ceil;
-
-mod cos;
-pub use cos::cos;
-
-mod exp;
-pub use exp::exp;
-
-mod fabs;
-pub use fabs::fabs;
-
-mod floor;
-pub use floor::floor;
-
-mod fmod;
-pub use fmod::fmod;
-
-mod log;
-pub use log::log;
-
-mod log10;
-pub use log10::log10;
-
-mod pow;
-pub use pow::pow;
-
-mod sin;
-pub use sin::sin;
-
-mod sqrt;
-pub use sqrt::sqrt;
-
-mod tan;
-pub use tan::tan;
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::crt;
 
 mod abs;
-pub use abs::abs;
+use abs::abs;
+
+windows_exports! {
+    Msvcrt, EXPORTS, {
+        abs => abs(),
+        labs => abs(),
+        ceil => crt::math_unary(f64::ceil),
+        floor => crt::math_unary(f64::floor),
+        sqrt => crt::math_unary(f64::sqrt),
+        pow => crt::math_binary(f64::powf),
+        log => crt::math_unary(f64::ln),
+        log10 => crt::math_unary(f64::log10),
+        exp => crt::math_unary(f64::exp),
+        sin => crt::math_unary(f64::sin),
+        cos => crt::math_unary(f64::cos),
+        tan => crt::math_unary(f64::tan),
+        atan => crt::math_unary(f64::atan),
+        atan2 => crt::math_binary(f64::atan2),
+        fabs => crt::math_unary(f64::abs),
+        fmod => crt::math_binary(|left, right| left % right),
+    }
+}

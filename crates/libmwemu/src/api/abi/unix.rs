@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::abi::{
     self, ARM64_REGISTER_ARGS, ArgumentFault, BYTE_BYTES, CallFrame, DWORD_BYTES, QWORD_BYTES,
-    WORD_BYTES, set_integer_return, set_u64_return,
+    WORD_BYTES, set_integer_return,
 };
 use crate::arch::Arch;
 use crate::emu::Emu;
@@ -248,10 +248,6 @@ impl UnixApi {
         } else {
             set_integer_return(emu, value);
         }
-    }
-
-    pub fn set_u64_return(self, emu: &mut Emu, value: u64) {
-        set_u64_return(emu, value);
     }
 }
 

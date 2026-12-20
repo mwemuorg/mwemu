@@ -15,7 +15,7 @@ import check_rust_modules as modules
 import pr
 import sloppy
 import trace_diff
-from windows_modules import aggregating_modules, module_style_issues
+from api_modules import aggregating_modules, handler_issues, module_style_issues
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -250,6 +250,41 @@ pub const BYTES: &[u8] = include_bytes!("bytes.rs");
             ignore.write_text("*prompt*\n!src/**/*.rs\n", encoding="utf-8")
             self.assertEqual(modules.ignored_sources(root, [source]), [])
 
+    def test_api_handlers_delegate_frame_changes_to_the_abi(self):
+        for path in map(Path, ("windows/common/files.rs", "linux/libc.rs", "macos/libsystem.rs", "unix/memory.rs")):
+            for code in (
+                "call.cleanup_args(emu, 2);", "emu.stack_pop32(false);",
+                "emu.set_sp(emu.sp().wrapping_add(4));", "emu.regs_mut().rax = value;",
+                "emu.regs_mut().set_esp(emu.regs().get_esp() + 8);",
+                "emu.regs_aarch64_mut().x[0] = value;",
+                "Handler::stdcall(2, |emu, call| { Ok(ApiExit::Void) }).invoke(emu);",
+                "Handler::unix(|emu, call| { Ok(ApiExit::Return(0)) }).invoke(emu);",
+                "call\n    .set_return(emu, 0);",
+            ):
+                with self.subTest(path=path, code=code):
+                    self.assertTrue(list(handler_issues(path, code)))
+            good = '''// call.set_return(emu, value);
+                log_red!(emu, "emu.stack_pop32(false)");
+                /* emu.regs_mut().rax = 0; */
+                Ok(ApiExit::Return(value))'''
+            self.assertFalse(list(handler_issues(path, good)))
+        unix = Path("unix/memory.rs")
+        self.assertTrue(list(handler_issues(unix, 'api_handlers!(|emu, name| { "A" => a(emu), })')))
+        self.assertFalse(list(handler_issues(unix, 'unix_exports! {\n Libc, |name| { A => a(name), } }')))
+        windows = Path("windows/user32.rs")
+        self.assertTrue(list(handler_issues(windows, "handled(()) => true")))
+        self.assertFalse(list(handler_issues(windows, 'windows_exports! { User32, EXPORTS, |library, api| { A => a(), } }')))
+        self.assertTrue(list(handler_issues(windows, "Handler::windows(call, 2, handler)")))
+        self.assertTrue(list(handler_issues(windows, "stdcall(2, handler)")))
+        signatures = Path("windows/signatures/user32.rs")
+        self.assertFalse(list(handler_issues(signatures, "ShowWindow => Layout::stdcall(2),")))
+        self.assertTrue(list(handler_issues(windows, "Layout::stdcall(2)")))
+        self.assertTrue(list(handler_issues(signatures, "Handler::stdcall(2, handler)")))
+        policy = Path("windows/policy.rs")
+        for path, fallback in [(policy, "apply_unsupported"), (Path("unix.rs"), "unsupported")]:
+            self.assertFalse(list(handler_issues(path, f"fn {fallback}() {{ call.set_return(emu, x); }}")))
+            self.assertTrue(list(handler_issues(path, "fn regular() { call.set_return(emu, x); }")))
+
     def test_windows_module_style(self):
         good = 'mod text;\npub use text::{ApiA, ApiW};\nuse constants::*;\n'
         self.assertEqual(module_style_issues(good), [])
@@ -271,6 +306,9 @@ pub const BYTES: &[u8] = include_bytes!("bytes.rs");
             caller = source / "api" / "windows" / "mod.rs"
             public = "pub use crate::api::shared::*;"
             self.assertEqual(module_style_issues(public, aggregating_modules(caller, public)), [])
+            restricted = "pub(crate) use crate::api::shared::*;"
+            (shared / "mod.rs").write_text("mod text;\npub(crate) use text::ApiA;\n", encoding="utf-8")
+            self.assertEqual(module_style_issues(restricted, aggregating_modules(caller, restricted)), [])
             leaf = "pub use crate::api::shared::text::*;"
             self.assertTrue(module_style_issues(leaf, aggregating_modules(caller, leaf)))
         with tempfile.TemporaryDirectory() as folder:

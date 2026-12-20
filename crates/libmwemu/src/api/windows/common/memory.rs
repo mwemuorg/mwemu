@@ -1,15 +1,17 @@
 //! Shared Windows memory semantics. ABI adaptation is kept at the boundary.
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::{self, WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::api::dispatch_api;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{
     ALLOCATION_GRANULARITY, MemoryError, MemoryKind, PAGE_SIZE, align_up, page_range,
 };
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::common::process::require_memory_access;
-use crate::winapi::common::{nt_api, sections, trace, virtual_protect};
-use crate::winapi::policy::api_try;
+use crate::winapi::common::{sections, trace, virtual_protect};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
@@ -306,28 +308,23 @@ pub(crate) fn free(
     }
 }
 
-pub(crate) fn virtual_alloc(emu: &mut Emu, remote: bool, numa: bool) {
-    let call = WinApi(Stdcall);
-    let offset = remote as usize;
-    let count = 4 + offset + numa as usize;
+fn allocate_virtual_memory(emu: &mut Emu, call: WindowsAbi, remote: bool) -> ApiResult {
+    let offset = usize::from(remote);
     if remote
-        && let Err(status) =
-            require_memory_access(emu, api_try!(emu, call.arg(emu, 0)), PROCESS_VM_OPERATION)
+        && let Err(status) = require_memory_access(emu, call.arg(emu, 0)?, PROCESS_VM_OPERATION)
     {
         emu.set_last_error(if status == STATUS_ACCESS_DENIED {
             ERROR_ACCESS_DENIED
         } else {
             ERROR_INVALID_HANDLE
         });
-        call.set_return(emu, 0);
-        call.cleanup_args(emu, count);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let args = (
-        api_try!(emu, call.arg(emu, offset)),
-        api_try!(emu, call.arg(emu, offset + 1)),
-        api_try!(emu, call.arg_u32(emu, offset + 2)),
-        api_try!(emu, call.arg_u32(emu, offset + 3)),
+        call.arg(emu, offset)?,
+        call.arg(emu, offset + 1)?,
+        call.arg_u32(emu, offset + 2)?,
+        call.arg_u32(emu, offset + 3)?,
     );
     let result = allocate(emu, args.0, args.1, args.2, args.3);
     let value = match result {
@@ -337,32 +334,26 @@ pub(crate) fn virtual_alloc(emu: &mut Emu, remote: bool, numa: bool) {
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, count);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn virtual_free(emu: &mut Emu, remote: bool) {
-    let call = WinApi(Stdcall);
-    let offset = remote as usize;
-    let count = 3 + offset;
+fn free_virtual_memory(emu: &mut Emu, call: WindowsAbi, remote: bool) -> ApiResult {
+    let offset = usize::from(remote);
     if remote
-        && let Err(status) =
-            require_memory_access(emu, api_try!(emu, call.arg(emu, 0)), PROCESS_VM_OPERATION)
+        && let Err(status) = require_memory_access(emu, call.arg(emu, 0)?, PROCESS_VM_OPERATION)
     {
         emu.set_last_error(if status == STATUS_ACCESS_DENIED {
             ERROR_ACCESS_DENIED
         } else {
             ERROR_INVALID_HANDLE
         });
-        call.set_return(emu, 0);
-        call.cleanup_args(emu, count);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let result = free(
         emu,
-        api_try!(emu, call.arg(emu, offset)),
-        api_try!(emu, call.arg(emu, offset + 1)),
-        api_try!(emu, call.arg_u32(emu, offset + 2)),
+        call.arg(emu, offset)?,
+        call.arg(emu, offset + 1)?,
+        call.arg_u32(emu, offset + 2)?,
     );
     let value = match result {
         Ok(_) => 1,
@@ -371,30 +362,31 @@ pub(crate) fn virtual_free(emu: &mut Emu, remote: bool) {
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, count);
+    Ok(ApiExit::Return(value))
 }
 
 pub(crate) fn nt_allocate(emu: &mut Emu, call: WindowsAbi, extended: bool) {
-    let process = api_try!(emu, call.arg(emu, 0));
+    let signature = if extended {
+        NtApi::NtAllocateVirtualMemoryEx
+    } else {
+        NtApi::NtAllocateVirtualMemory
+    };
+    dispatch_api!(emu, signature.layout(call) => allocate_native_memory(extended));
+}
+
+fn allocate_native_memory(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let process = call.arg(emu, 0)?;
     let (parameters, extra_count) = if extended {
-        (
-            api_try!(emu, call.arg(emu, 5)),
-            api_try!(emu, call.arg_u32(emu, 6)),
-        )
+        (call.arg(emu, 5)?, call.arg_u32(emu, 6)?)
     } else {
         (0, 0)
     };
-    let zero_bits = if extended {
-        0
-    } else {
-        api_try!(emu, call.arg(emu, 2))
-    };
-    let base_ptr = api_try!(emu, call.arg(emu, 1));
-    let size_ptr = api_try!(emu, call.arg(emu, if extended { 2 } else { 3 }));
-    let flags = api_try!(emu, call.arg_u32(emu, if extended { 3 } else { 4 }));
-    let protection = api_try!(emu, call.arg_u32(emu, if extended { 4 } else { 5 }));
-    let count = if extended { 7 } else { 6 };
+    let zero_bits = if extended { 0 } else { call.arg(emu, 2)? };
+    let base_ptr = call.arg(emu, 1)?;
+    let size_ptr = call.arg(emu, if extended { 2 } else { 3 })?;
+    let flags = call.arg_u32(emu, if extended { 3 } else { 4 })?;
+    let protection = call.arg_u32(emu, if extended { 4 } else { 5 })?;
+
     let result = (|| {
         require_memory_access(emu, process, PROCESS_VM_OPERATION)?;
         if !writable_pointer(emu, base_ptr) || !writable_pointer(emu, size_ptr) {
@@ -416,15 +408,14 @@ pub(crate) fn nt_allocate(emu: &mut Emu, call: WindowsAbi, extended: bool) {
         write_pointer(emu, size_ptr, length);
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, count);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
-pub(crate) fn nt_free(emu: &mut Emu, call: WindowsAbi) {
-    let process = api_try!(emu, call.arg(emu, 0));
-    let base_ptr = api_try!(emu, call.arg(emu, 1));
-    let size_ptr = api_try!(emu, call.arg(emu, 2));
-    let flags = api_try!(emu, call.arg_u32(emu, 3));
+pub(crate) fn nt_free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let base_ptr = call.arg(emu, 1)?;
+    let size_ptr = call.arg(emu, 2)?;
+    let flags = call.arg_u32(emu, 3)?;
     let result = (|| {
         require_memory_access(emu, process, PROCESS_VM_OPERATION)?;
         if !writable_pointer(emu, base_ptr) || !writable_pointer(emu, size_ptr) {
@@ -437,8 +428,7 @@ pub(crate) fn nt_free(emu: &mut Emu, call: WindowsAbi) {
         write_pointer(emu, size_ptr, length);
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
 pub(crate) fn query_size(emu: &Emu) -> u64 {
@@ -508,30 +498,24 @@ pub(crate) fn query(emu: &mut Emu, address: u64, output: u64, length: u64) -> Re
     Ok(size)
 }
 
-pub(crate) fn virtual_query(emu: &mut Emu, remote: bool) {
-    let call = WinApi(Stdcall);
-    let offset = remote as usize;
+fn query_virtual_memory(emu: &mut Emu, call: WindowsAbi, remote: bool) -> ApiResult {
+    let offset = usize::from(remote);
     if remote
-        && let Err(status) = require_memory_access(
-            emu,
-            api_try!(emu, call.arg(emu, 0)),
-            PROCESS_QUERY_INFORMATION,
-        )
+        && let Err(status) =
+            require_memory_access(emu, call.arg(emu, 0)?, PROCESS_QUERY_INFORMATION)
     {
         emu.set_last_error(if status == STATUS_ACCESS_DENIED {
             ERROR_ACCESS_DENIED
         } else {
             ERROR_INVALID_HANDLE
         });
-        call.set_return(emu, 0);
-        call.cleanup_args(emu, 4);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let result = query(
         emu,
-        api_try!(emu, call.arg(emu, offset)),
-        api_try!(emu, call.arg(emu, offset + 1)),
-        api_try!(emu, call.arg(emu, offset + 2)),
+        call.arg(emu, offset)?,
+        call.arg(emu, offset + 1)?,
+        call.arg(emu, offset + 2)?,
     );
     let value = match result {
         Ok(size) => size,
@@ -540,17 +524,16 @@ pub(crate) fn virtual_query(emu: &mut Emu, remote: bool) {
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3 + offset);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn nt_query(emu: &mut Emu, call: WindowsAbi) {
-    let process = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
-    let information_class = api_try!(emu, call.arg(emu, 2));
-    let output = api_try!(emu, call.arg(emu, 3));
-    let length = api_try!(emu, call.arg(emu, 4));
-    let returned = api_try!(emu, call.arg(emu, 5));
+pub(crate) fn nt_query(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
+    let information_class = call.arg(emu, 2)?;
+    let output = call.arg(emu, 3)?;
+    let length = call.arg(emu, 4)?;
+    let returned = call.arg(emu, 5)?;
     let result = (|| {
         require_memory_access(emu, process, PROCESS_QUERY_INFORMATION)?;
         if information_class != MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION {
@@ -565,8 +548,7 @@ pub(crate) fn nt_query(emu: &mut Emu, call: WindowsAbi) {
         }
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, 6);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
 // Win32 accepts debugger writes to executable image pages in the guest.
@@ -642,9 +624,8 @@ fn transfer_memory(
     }
 }
 
-pub(crate) fn process_memory(emu: &mut Emu, write: bool) {
-    let call = WinApi(Stdcall);
-    let arguments = api_try!(emu, call.args(emu));
+pub(crate) fn process_memory(emu: &mut Emu, call: WindowsAbi, write: bool) -> ApiResult {
+    let arguments = call.args(emu)?;
     let result = if write {
         require_memory_access(emu, arguments[0], PROCESS_VM_OPERATION)
             .and_then(|()| transfer_memory(emu, Transfer::Write, arguments))
@@ -661,53 +642,46 @@ pub(crate) fn process_memory(emu: &mut Emu, write: bool) {
         };
         emu.set_last_error(error);
     }
-    call.set_return(emu, result.is_ok() as u64);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result.is_ok() as u64))
 }
 
-pub(crate) fn nt_process_memory(emu: &mut Emu, call: WindowsAbi, write: bool) {
-    let arguments = api_try!(emu, call.args(emu));
+pub(crate) fn nt_process_memory(emu: &mut Emu, call: WindowsAbi, write: bool) -> ApiResult {
+    let arguments = call.args(emu)?;
     let op = if write {
         Transfer::NtWrite
     } else {
         Transfer::Read
     };
     let result = transfer_memory(emu, op, arguments);
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
-pub(crate) fn virtual_protect(emu: &mut Emu, remote: bool) {
-    let call = WinApi(Stdcall);
-    let offset = remote as usize;
+fn protect_virtual_memory(emu: &mut Emu, call: WindowsAbi, remote: bool) -> ApiResult {
+    let offset = usize::from(remote);
     if remote
-        && let Err(status) =
-            require_memory_access(emu, api_try!(emu, call.arg(emu, 0)), PROCESS_VM_OPERATION)
+        && let Err(status) = require_memory_access(emu, call.arg(emu, 0)?, PROCESS_VM_OPERATION)
     {
         emu.set_last_error(if status == STATUS_ACCESS_DENIED {
             ERROR_ACCESS_DENIED
         } else {
             ERROR_INVALID_HANDLE
         });
-        call.set_return(emu, 0);
-        call.cleanup_args(emu, 5);
-        return;
+        return Ok(ApiExit::Return(0));
     }
-    let address = api_try!(emu, call.arg(emu, offset));
-    let size = api_try!(emu, call.arg(emu, offset + 1));
-    let protection = api_try!(emu, call.arg_u32(emu, offset + 2));
-    let old = api_try!(emu, call.arg(emu, offset + 3));
+    let address = call.arg(emu, offset)?;
+    let size = call.arg(emu, offset + 1)?;
+    let protection = call.arg_u32(emu, offset + 2)?;
+    let old = call.arg(emu, offset + 3)?;
     let ok = virtual_protect::protect_winapi(emu, address, size, protection, old);
-    call.set_return(emu, ok as u64);
-    call.cleanup_args(emu, 4 + offset);
+    Ok(ApiExit::Return(ok as u64))
 }
 
-pub(crate) fn nt_protect(emu: &mut Emu, call: WindowsAbi) {
-    let process = api_try!(emu, call.arg(emu, 0));
-    let base_ptr = api_try!(emu, call.arg(emu, 1));
-    let size_ptr = api_try!(emu, call.arg(emu, 2));
-    let protection = api_try!(emu, call.arg_u32(emu, 3));
-    let old = api_try!(emu, call.arg(emu, 4));
+pub(crate) fn nt_protect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let base_ptr = call.arg(emu, 1)?;
+    let size_ptr = call.arg(emu, 2)?;
+    let protection = call.arg_u32(emu, 3)?;
+    let old = call.arg(emu, 4)?;
     let result = (|| {
         require_memory_access(emu, process, PROCESS_VM_OPERATION)?;
         if !writable_pointer(emu, base_ptr)
@@ -728,121 +702,66 @@ pub(crate) fn nt_protect(emu: &mut Emu, call: WindowsAbi) {
             .map_err(|e| e.nt_status())?;
         Ok(())
     })();
-    call.set_return(emu, result.err().unwrap_or(0));
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result.err().unwrap_or(0)))
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    let (handler, parameters, returns_value): (fn(&mut Emu), &str, bool) = match api {
-        "VirtualAlloc" | "VirtualAllocFromApp" => (
-            |emu| virtual_alloc(emu, false, false),
-            "address size flags protection",
-            true,
-        ),
-        "VirtualAllocEx" => (
-            |emu| virtual_alloc(emu, true, false),
-            "process address size flags protection",
-            true,
-        ),
-        "VirtualAllocExNuma" => (
-            |emu| virtual_alloc(emu, true, true),
-            "process address size flags protection node",
-            true,
-        ),
-        "VirtualFree" => (|emu| virtual_free(emu, false), "address size flags", true),
-        "VirtualFreeEx" => (
-            |emu| virtual_free(emu, true),
-            "process address size flags",
-            true,
-        ),
-        "VirtualProtect" | "VirtualProtectFromApp" => (
-            |emu| virtual_protect(emu, false),
-            "address size protection old_protection",
-            true,
-        ),
-        "VirtualProtectEx" => (
-            |emu| virtual_protect(emu, true),
-            "process address size protection old_protection",
-            true,
-        ),
-        "VirtualQuery" => (
-            |emu| virtual_query(emu, false),
-            "address output length",
-            true,
-        ),
-        "VirtualQueryEx" => (
-            |emu| virtual_query(emu, true),
-            "process address output length",
-            true,
-        ),
-        "ReadProcessMemory" => (
-            |emu| process_memory(emu, false),
-            "process address buffer size bytes_read",
-            true,
-        ),
-        "WriteProcessMemory" => (
-            |emu| process_memory(emu, true),
-            "process address buffer size bytes_written",
-            true,
-        ),
-        _ => return false,
-    };
-    trace::api(emu, api, parameters, returns_value, handler);
-    true
-}
-
-pub(crate) fn dispatch_nt(api: &str, emu: &mut Emu, call: WindowsAbi) -> bool {
-    let normalized = nt_api::normalize(api);
-    let (handler, parameters): (fn(&mut Emu, WindowsAbi), &str) = match normalized.as_ref() {
-        "NtAllocateVirtualMemory" => (
+pub(crate) fn dispatch_nt(service: NtApi, emu: &mut Emu, call: WindowsAbi) -> bool {
+    let (handler, parameters): (fn(&mut Emu, WindowsAbi), &str) = match service {
+        NtApi::NtAllocateVirtualMemory => (
             |emu, call| nt_allocate(emu, call, false),
             "process base_ptr zero_bits size_ptr flags protection",
         ),
-        "NtAllocateVirtualMemoryEx" => (
+        NtApi::NtAllocateVirtualMemoryEx => (
             |emu, call| nt_allocate(emu, call, true),
             "process base_ptr size_ptr flags protection parameters parameter_count",
         ),
-        "NtFreeVirtualMemory" => (nt_free, "process base_ptr size_ptr flags"),
-        "NtProtectVirtualMemory" => (
-            nt_protect,
+        NtApi::NtFreeVirtualMemory => (
+            |emu, call| dispatch_api!(emu, NtApi::NtFreeVirtualMemory.layout(call) => nt_free()),
+            "process base_ptr size_ptr flags",
+        ),
+        NtApi::NtProtectVirtualMemory => (
+            |emu, call| dispatch_api!(emu, NtApi::NtProtectVirtualMemory.layout(call) => nt_protect()),
             "process base_ptr size_ptr protection old_protection",
         ),
-        "NtQueryVirtualMemory" => (
-            nt_query,
+        NtApi::NtQueryVirtualMemory => (
+            |emu, call| dispatch_api!(emu, NtApi::NtQueryVirtualMemory.layout(call) => nt_query()),
             "process address class output length returned_length",
         ),
-        "NtReadVirtualMemory" => (
-            |emu, call| nt_process_memory(emu, call, false),
+        NtApi::NtReadVirtualMemory => (
+            |emu, call| dispatch_api!(emu, NtApi::NtReadVirtualMemory.layout(call) => nt_process_memory(false)),
             "process address buffer size bytes_read",
         ),
-        "NtWriteVirtualMemory" => (
-            |emu, call| nt_process_memory(emu, call, true),
+        NtApi::NtWriteVirtualMemory => (
+            |emu, call| dispatch_api!(emu, NtApi::NtWriteVirtualMemory.layout(call) => nt_process_memory(true)),
             "process address buffer size bytes_written",
         ),
-        "NtCreateSection" => (
-            sections::nt_create,
+        NtApi::NtCreateSection => (
+            |emu, call| dispatch_api!(emu, NtApi::NtCreateSection.layout(call) => sections::nt_create()),
             "handle_ptr access attributes maximum_size protection flags file",
         ),
-        "NtMapViewOfSection" => (
-            sections::nt_map,
+        NtApi::NtMapViewOfSection => (
+            |emu, call| dispatch_api!(emu, NtApi::NtMapViewOfSection.layout(call) => sections::nt_map()),
             "section process base_ptr zero_bits commit_size offset_ptr view_size_ptr inherit flags protection",
         ),
-        "NtUnmapViewOfSection" => (sections::nt_unmap, "process address"),
+        NtApi::NtUnmapViewOfSection => (
+            |emu, call| dispatch_api!(emu, NtApi::NtUnmapViewOfSection.layout(call) => sections::nt_unmap()),
+            "process address",
+        ),
         _ => return false,
     };
-    trace::invoke(emu, call, api, parameters, true, |emu| handler(emu, call));
+    trace::invoke(emu, call, Some(service), parameters, true, |emu| {
+        handler(emu, call)
+    });
     true
 }
 
-pub(crate) fn flush_instruction_cache(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let process = api_try!(emu, call.arg(emu, 0));
-    let base = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, call.arg(emu, 2));
-    log_red!(
+pub(crate) fn flush_instruction_cache(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let base = call.arg(emu, 1)?;
+    let size = call.arg(emu, 2)?;
+    log_api!(
         emu,
-        "{} process=0x{:x} base=0x{:x} size=0x{:x}",
-        api,
+        "process=0x{:x} base=0x{:x} size=0x{:x}",
         process,
         base,
         size
@@ -853,12 +772,9 @@ pub(crate) fn flush_instruction_cache(emu: &mut Emu, api: &str) {
         } else {
             ERROR_INVALID_HANDLE
         });
-        call.set_return(emu, 0);
-        call.cleanup_args(emu, 3);
-        return;
+        return Ok(ApiExit::Return(0));
     }
-    call.set_return(emu, 1);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(1))
 }
 
 fn flush_cache(emu: &mut Emu, handle: u64, base: u64, size: u64) -> Result<(), u64> {
@@ -872,12 +788,11 @@ fn flush_cache(emu: &mut Emu, handle: u64, base: u64, size: u64) -> Result<(), u
     Ok(())
 }
 
-pub(crate) fn nt_flush_cache(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [handle, base, size] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn nt_flush_cache(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, base, size] = call.args(emu)?;
+    log_api!(
         emu,
-        "NtFlushInstructionCache process=0x{:x} base=0x{:x} size={}",
+        "process=0x{:x} base=0x{:x} size={}",
         handle,
         base,
         size
@@ -885,16 +800,14 @@ pub(crate) fn nt_flush_cache(emu: &mut Emu) {
     let status = flush_cache(emu, handle, base, size)
         .err()
         .unwrap_or(STATUS_SUCCESS);
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(status))
 }
 
 const GUEST_PHYSICAL_BYTES: u64 = 4 << 30;
 
-pub(crate) fn memory_status(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let out = api_try!(emu, call.arg(emu, 0));
-    let result = if api == "GetPhysicallyInstalledSystemMemory" {
+pub(crate) fn memory_status(emu: &mut Emu, call: WindowsAbi, physical_only: bool) -> ApiResult {
+    let out = call.arg(emu, 0)?;
+    let result = if physical_only {
         out != 0
             && emu.maps.validate_write_range(out, 8)
             && emu.maps.write_qword(out, GUEST_PHYSICAL_BYTES / 1024)
@@ -925,10 +838,27 @@ pub(crate) fn memory_status(emu: &mut Emu, api: &str) {
     } else {
         false
     };
-    log_red!(emu, "{api} output={out:#x}");
+    log_api!(emu, "output={out:#x}");
     if !result {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
     }
-    call.set_return(emu, u64::from(result));
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(u64::from(result)))
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        VirtualAlloc => allocate_virtual_memory(false) trace("address size flags protection", true),
+        VirtualAllocFromApp => allocate_virtual_memory(false) trace("address size flags protection", true),
+        VirtualAllocEx => allocate_virtual_memory(true) trace("process address size flags protection", true),
+        VirtualAllocExNuma => allocate_virtual_memory(true) trace("process address size flags protection node", true),
+        VirtualFree => free_virtual_memory(false) trace("address size flags", true),
+        VirtualFreeEx => free_virtual_memory(true) trace("process address size flags", true),
+        VirtualProtect => protect_virtual_memory(false) trace("address size protection old_protection", true),
+        VirtualProtectFromApp => protect_virtual_memory(false) trace("address size protection old_protection", true),
+        VirtualProtectEx => protect_virtual_memory(true) trace("process address size protection old_protection", true),
+        VirtualQuery => query_virtual_memory(false) trace("address output length", true),
+        VirtualQueryEx => query_virtual_memory(true) trace("process address output length", true),
+        ReadProcessMemory => process_memory(false) trace("process address buffer size bytes_read", true),
+        WriteProcessMemory => process_memory(true) trace("process address buffer size bytes_written", true),
+    }
 }

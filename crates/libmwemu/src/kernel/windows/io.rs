@@ -102,7 +102,7 @@ fn device_name_of(emu: &Emu, dev: u64) -> String {
 /// `IoCreateDevice` and `IoCreateDeviceSecure` share the first six
 /// arguments; only the out-pointer position differs (the secure form takes
 /// an SDDL string and a class GUID in between).
-fn create_device(emu: &mut Emu, symbol: &str, out_index: usize) -> Result<(), ArgumentError> {
+fn create_device(emu: &mut Emu, symbol: &str, secure: bool) -> Result<(), ArgumentError> {
     let call = WinApi(Stdcall);
     let drv = call.arg(emu, 0)?;
     let ext = call.arg_u32(emu, 1)?;
@@ -110,7 +110,7 @@ fn create_device(emu: &mut Emu, symbol: &str, out_index: usize) -> Result<(), Ar
     let dev_type = call.arg_u32(emu, 3)?;
     let chars = call.arg_u32(emu, 4)?;
     let exclusive = call.arg_u8(emu, 5)?;
-    let out = call.arg(emu, out_index)?;
+    let out = call.arg(emu, if secure { 8 } else { 6 })?;
     let name = if name_us == 0 {
         String::new()
     } else if let Some(name) = try_read_unicode_string(emu, name_us) {
@@ -119,7 +119,7 @@ fn create_device(emu: &mut Emu, symbol: &str, out_index: usize) -> Result<(), Ar
         call.set_return(emu, STATUS_ACCESS_VIOLATION);
         return Ok(());
     };
-    if symbol == "IoCreateDeviceSecure" {
+    if secure {
         let sddl = try_read_unicode_string(emu, call.arg(emu, 6)?);
         log::info!("IoCreateDeviceSecure: SDDL {:?}", sddl);
     }
@@ -205,12 +205,9 @@ pub const fn handlers() -> HandlerRegistry {
         "IoDeleteSymbolicLink" => IoDeleteSymbolicLink,
         // IoGetDeviceObjectPointer(ObjectName, DesiredAccess, *FileObject, *DeviceObject)
         "IoGetDeviceObjectPointer" => IoGetDeviceObjectPointer,
-        "IoAttachDeviceToDeviceStack"
-        | "IoGetAttachedDeviceReference"
-        | "IoGetAttachedDevice"
-        | "IoGetRelatedDeviceObject"
-        | "IoGetLowerDeviceObject"
-        | "IoGetDeviceAttachmentBaseRef" => device_stack_stub,
+        "IoAttachDeviceToDeviceStack" => device_stack_stub(true),
+        "IoGetAttachedDeviceReference" | "IoGetAttachedDevice" | "IoGetRelatedDeviceObject"
+        | "IoGetLowerDeviceObject" | "IoGetDeviceAttachmentBaseRef" => device_stack_stub(false),
         "IoAttachDeviceToDeviceStackSafe" => IoAttachDeviceToDeviceStackSafe,
         "IoAttachDevice" => IoAttachDevice,
         "IoRegisterShutdownNotification"
@@ -263,12 +260,10 @@ pub const fn handlers() -> HandlerRegistry {
         | "IoSetSystemPartition" => return_zero,
         "IoRegisterBootDriverReinitialization" | "IoRegisterDriverReinitialization" => queue_driver_reinitialization,
         "IoConnectInterrupt" | "IoConnectInterruptEx" => IoConnectInterrupt,
-        "IoIsWdmVersionAvailable"
-        | "IoIs32bitProcess"
-        | "IoIsOperationSynchronous"
-        | "IoIsSystemThread"
-        | "IoIsValidNameGraftingBuffer"
-        | "IoIsFileOriginRemote" => io_predicate_stub,
+        "IoIsWdmVersionAvailable" => io_predicate_stub(true),
+        "IoIs32bitProcess" => io_predicate_stub(false),
+        "IoIsOperationSynchronous" => io_predicate_stub(true),
+        "IoIsSystemThread" | "IoIsValidNameGraftingBuffer" | "IoIsFileOriginRemote" => io_predicate_stub(false),
         // IofCompleteRequest(Irp, PriorityBoost): the request is done; what the
         // driver wrote into IoStatus is what the harness reads back.
         "IofCompleteRequest" | "IoCompleteRequest" => IofCompleteRequest,
@@ -312,7 +307,8 @@ pub const fn handlers() -> HandlerRegistry {
         // IoQueueWorkItem(IoWorkItem, WorkerRoutine, QueueType, Context):
         // WorkerRoutine(DeviceObject, Context). The Ex form gets
         // (IoObject, Context, IoWorkItem).
-        "IoQueueWorkItem" | "IoQueueWorkItemEx" => IoQueueWorkItem,
+        "IoQueueWorkItem" => IoQueueWorkItem(false),
+        "IoQueueWorkItemEx" => IoQueueWorkItem(true),
         // ExQueueWorkItem(WorkItem, QueueType): WorkerRoutine(Parameter).
         "ExQueueWorkItem" => ExQueueWorkItem,
 
@@ -324,35 +320,25 @@ pub const fn handlers() -> HandlerRegistry {
         "IoGetInitialStack" => IoGetInitialStack,
         "IoGetConfigurationInformation" => IoGetConfigurationInformation,
         "IoAllocateErrorLogEntry" => return_zero,
-        "IoCreateNotificationEvent" | "IoCreateSynchronizationEvent" => IoCreateNotificationEvent,
+        "IoCreateNotificationEvent" => IoCreateNotificationEvent(true),
+        "IoCreateSynchronizationEvent" => IoCreateNotificationEvent(false),
         // IoCreateFile / IoCreateFileEx: a handle is enough.
         "IoCreateFile" | "IoCreateFileEx" | "IoCreateFileSpecifyDeviceObjectHint" => file_creation_stub,
-        "IoOpenDeviceRegistryKey"
-        | "IoOpenDeviceInterfaceRegistryKey"
-        | "IoOpenDriverRegistryKey" => open_object_registry_key,
+        "IoOpenDeviceRegistryKey" => open_object_registry_key(KeyOwner::Device),
+        "IoOpenDeviceInterfaceRegistryKey" => open_object_registry_key(KeyOwner::Interface),
+        "IoOpenDriverRegistryKey" => open_object_registry_key(KeyOwner::Driver),
 
-        "IoQueryFileDosDeviceName"
-        | "IoVolumeDeviceToDosName"
-        | "IoQueryFileInformation"
-        | "IoQueryVolumeInformation"
-        | "IoGetDeviceObjectPointerEx"
-        | "IoGetBootDiskInformation"
-        | "IoGetDmaAdapter"
-        | "IoGetAffinityInterrupt"
-        | "IoGetDriverObjectExtension"
-        | "IoAllocateDriverObjectExtension"
-        | "IoGetDeviceInterfacesEx"
-        | "IoCreateController"
-        | "IoGetDiskDeviceObject"
-        | "IoGetPagingIoPriority"
-        | "IoGetTopLevelIrp"
-        | "IoGetDeviceToVerify"
-        | "IoGetFileObjectGenericMapping"
-        | "IoGetFileObjectFilterContext"
-        | "IoGetTransactionParameterBlock"
-        | "IoGetBaseFileSystemDeviceObject"
-        | "IoGetSiloParameters"
-        | "IoGetContainerInformation" => io_information_stub,
+        "IoQueryFileDosDeviceName" | "IoVolumeDeviceToDosName" | "IoQueryFileInformation"
+        | "IoQueryVolumeInformation" => io_information_stub(IoInformation::Unsupported),
+        "IoGetDeviceObjectPointerEx" => io_information_stub(IoInformation::Empty),
+        "IoGetBootDiskInformation" => io_information_stub(IoInformation::Unsupported),
+        "IoGetDmaAdapter" | "IoGetAffinityInterrupt" | "IoGetDriverObjectExtension" => io_information_stub(IoInformation::Empty),
+        "IoAllocateDriverObjectExtension" => io_information_stub(IoInformation::AllocateExtension),
+        "IoGetDeviceInterfacesEx" | "IoCreateController" | "IoGetDiskDeviceObject"
+        | "IoGetPagingIoPriority" | "IoGetTopLevelIrp" | "IoGetDeviceToVerify" => io_information_stub(IoInformation::Empty),
+        "IoGetFileObjectGenericMapping" => io_information_stub(IoInformation::GenericMapping),
+        "IoGetFileObjectFilterContext" | "IoGetTransactionParameterBlock"
+        | "IoGetBaseFileSystemDeviceObject" | "IoGetSiloParameters" | "IoGetContainerInformation" => io_information_stub(IoInformation::Empty),
         "IopInvalidDeviceRequest" => IopInvalidDeviceRequest,
     }
 }
@@ -364,11 +350,11 @@ pub fn has_handler(symbol: &str) -> bool {
 }
 
 fn IoCreateDevice(emu: &mut Emu, symbol: &str) {
-    api_try!(emu, create_device(emu, symbol, 6));
+    api_try!(emu, create_device(emu, symbol, false));
 }
 
 fn IoCreateDeviceSecure(emu: &mut Emu, symbol: &str) {
-    api_try!(emu, create_device(emu, symbol, 8));
+    api_try!(emu, create_device(emu, symbol, true));
 }
 
 fn IoDeleteDevice(emu: &mut Emu, symbol: &str) {
@@ -463,14 +449,10 @@ fn IoGetDeviceObjectPointer(emu: &mut Emu, _symbol: &str) {
     }
 }
 
-fn device_stack_stub(emu: &mut Emu, symbol: &str) {
+fn device_stack_stub(emu: &mut Emu, _symbol: &str, attach: bool) {
     let call = WinApi(Stdcall);
     // Single-device stacks: the target is the device itself.
-    let idx = if symbol == "IoAttachDeviceToDeviceStack" {
-        1
-    } else {
-        0
-    };
+    let idx = if attach { 1 } else { 0 };
     let target = api_try!(emu, call.arg(emu, idx));
     call.set_return(emu, target);
 }
@@ -509,13 +491,9 @@ fn IoConnectInterrupt(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn io_predicate_stub(emu: &mut Emu, symbol: &str) {
+fn io_predicate_stub(emu: &mut Emu, _symbol: &str, result: bool) {
     let call = WinApi(Stdcall);
-    let v = if symbol == "IoIsWdmVersionAvailable" || symbol == "IoIsOperationSynchronous" {
-        1
-    } else {
-        0
-    };
+    let v = if result { 1 } else { 0 };
     call.set_return(emu, v);
 }
 
@@ -824,13 +802,13 @@ fn IoFreeWorkItem(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn IoQueueWorkItem(emu: &mut Emu, symbol: &str) {
+fn IoQueueWorkItem(emu: &mut Emu, _symbol: &str, extended: bool) {
     let call = WinApi(Stdcall);
     let item = api_try!(emu, call.arg(emu, 0));
     let routine = api_try!(emu, call.arg(emu, 1));
     let ctx = api_try!(emu, call.arg(emu, 3));
     let dev = memory_try!(emu, read_qword, item, IO_WORKITEM_DEVICE);
-    let args = if symbol == "IoQueueWorkItemEx" {
+    let args = if extended {
         vec![dev, ctx, item]
     } else {
         vec![dev, ctx]
@@ -921,12 +899,12 @@ fn IoGetConfigurationInformation(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, p);
 }
 
-fn IoCreateNotificationEvent(emu: &mut Emu, symbol: &str) {
+fn IoCreateNotificationEvent(emu: &mut Emu, symbol: &str, notification: bool) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 1));
     let ev = emu.kernel_alloc(Region::Slab, KEVENT_SIZE, "KEVENT", symbol, true);
     if ev != 0 {
-        let t = if symbol == "IoCreateNotificationEvent" {
+        let t = if notification {
             NOTIFICATION_EVENT
         } else {
             SYNCHRONIZATION_EVENT
@@ -958,11 +936,18 @@ fn file_creation_stub(emu: &mut Emu, symbol: &str) {
 
 const DRIVER_REGKEY_SHARED_PERSISTENT_STATE: u32 = 2;
 
-fn open_object_registry_key(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyOwner {
+    Driver,
+    Device,
+    Interface,
+}
+
+fn open_object_registry_key(emu: &mut Emu, symbol: &str, kind: KeyOwner) {
     let call = WinApi(Stdcall);
     let object = api_try!(emu, call.arg(emu, 0));
-    let (out, valid) = match symbol {
-        "IoOpenDriverRegistryKey" => {
+    let (out, valid) = match kind {
+        KeyOwner::Driver => {
             let key_type = api_try!(emu, call.arg_u32(emu, 1));
             let flags = api_try!(emu, call.arg_u32(emu, 3));
             let out = api_try!(emu, call.arg(emu, 4));
@@ -979,7 +964,7 @@ fn open_object_registry_key(emu: &mut Emu, symbol: &str) {
                         .is_some_and(|k| k.win.driver_object == object),
             )
         }
-        "IoOpenDeviceRegistryKey" => {
+        KeyOwner::Device => {
             let out = api_try!(emu, call.arg(emu, 3));
             (
                 out,
@@ -1015,15 +1000,23 @@ fn open_object_registry_key(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, status);
 }
 
-fn io_information_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoInformation {
+    AllocateExtension,
+    GenericMapping,
+    Unsupported,
+    Empty,
+}
+
+fn io_information_stub(emu: &mut Emu, symbol: &str, kind: IoInformation) {
     let call = WinApi(Stdcall);
-    if symbol == "IoAllocateDriverObjectExtension" {
+    if kind == IoInformation::AllocateExtension {
         let size = api_try!(emu, call.arg(emu, 2));
         let out = api_try!(emu, call.arg(emu, 3));
         let p = emu.kernel_alloc(Region::Slab, size, "DriverObjectExtension", symbol, true);
         write_out_qword(emu, out, p);
         call.set_return(emu, STATUS_SUCCESS);
-    } else if symbol == "IoGetFileObjectGenericMapping" {
+    } else if kind == IoInformation::GenericMapping {
         let p = emu
             .kernel_data_for("win.file_generic_mapping", 0x10)
             .unwrap_or(0);
@@ -1031,10 +1024,7 @@ fn io_information_stub(emu: &mut Emu, symbol: &str) {
     } else {
         call.set_return(
             emu,
-            if symbol.starts_with("IoQuery")
-                || symbol.starts_with("IoVolume")
-                || symbol == "IoGetBootDiskInformation"
-            {
+            if kind == IoInformation::Unsupported {
                 STATUS_NOT_SUPPORTED
             } else {
                 0

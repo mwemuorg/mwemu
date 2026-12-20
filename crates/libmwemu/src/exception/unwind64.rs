@@ -12,11 +12,13 @@ pub(crate) use scope::c_specific_handler;
 pub(crate) use search::next_exception_handler;
 pub(crate) use target::unwind;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::arch::x86::context::context64::Context64;
 use crate::emu::Emu;
 use crate::maps::{Maps, mem64::Permission};
-use crate::winapi::policy::{ApiStopReason, api_try, invalid_unwind};
+use crate::winapi::log_api;
+use crate::winapi::policy::{ApiStopReason, invalid_unwind};
 use crate::windows::constants::exceptions::{
     CONTEXT_CONTROL, CONTEXT_INTEGER, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
 };
@@ -520,8 +522,7 @@ impl DispatcherContext {
     }
 }
 
-pub(crate) fn virtual_unwind(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
+pub(crate) fn virtual_unwind(emu: &mut Emu, call: WindowsAbi, library: &str) -> ApiResult {
     let [
         kind,
         image,
@@ -531,17 +532,14 @@ pub(crate) fn virtual_unwind(emu: &mut Emu, library: &str) {
         handler_data,
         establisher,
         pointers,
-    ] = api_try!(emu, call.args(emu));
+    ] = call.args(emu)?;
     let request = UnwindRequest {
         kind,
         image,
         pc,
         entry,
     };
-    log_red!(
-        emu,
-        "{library}!RtlVirtualUnwind control_pc={pc:#x} context={context:#x}"
-    );
+    log_api!(emu, "control_pc={pc:#x} context={context:#x}");
     let result = Frame::read(&emu.maps, context, pointers).and_then(|mut frame| {
         let handler = request.walk(&emu.maps, &mut frame)?;
         frame.store(establisher, frame.establisher);
@@ -552,7 +550,8 @@ pub(crate) fn virtual_unwind(emu: &mut Emu, library: &str) {
         Ok(handler)
     });
     match result {
-        Ok(handler) => call.set_return(emu, handler),
+        Ok(handler) => return Ok(ApiExit::Return(handler)),
         Err(reason) => invalid_unwind(emu, library, "RtlVirtualUnwind", reason),
     }
+    Ok(ApiExit::Stopped)
 }

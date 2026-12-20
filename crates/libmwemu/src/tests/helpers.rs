@@ -10,9 +10,15 @@ use std::{fs::File, io::Read};
 
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 
+use crate::api::abi::ARM64_REGISTER_ARGS;
+use crate::api::abi::windows::{X64_REGISTER_ARGS, X64_SHADOW_SPACE};
+use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::serialization::Serialization;
+use crate::winapi::catalog::WindowsApi;
+use crate::winapi::export_index::ModuleExportIndex;
 use crate::winapi::{winapi32, winapi64};
 use crate::{emu32, emu64};
 
@@ -214,89 +220,12 @@ pub fn shift_counts(bits: u32) -> Vec<u64> {
     ]
 }
 
-/// Make sure `rsp`/`esp` points inside a writable stack region, mapping one on
-/// demand. Used by `call_winapi32`/`call_winapi64` so a bare `emu32()`/`emu64()`
-/// can invoke an API hook without the caller hand-rolling a stack.
-fn ensure_stack(emu: &mut Emu) {
-    let sp = if emu.cfg.arch.is_64bits() {
-        emu.regs().rsp
-    } else {
-        emu.regs().get_esp()
-    };
-    if emu.maps.is_mapped(sp) && emu.maps.is_mapped(sp.wrapping_sub(0x1000)) {
-        return;
-    }
-    let sz = 0x40000u64;
-    let base = emu.maps.alloc(sz).expect("cannot reserve test stack");
-    emu.maps
-        .create_map("teststack", base, sz, Permission::READ_WRITE)
-        .expect("cannot create test stack");
-    let sp = base + sz / 2;
-    if emu.cfg.arch.is_64bits() {
-        emu.regs_mut().rsp = sp;
-    } else {
-        emu.regs_mut().set_esp(sp);
-    }
-}
-
-/// Invoke a 64-bit WinAPI hook honoring the Windows x64 calling convention,
-/// exactly as the engine presents it to a hook: the `call`'s return address has
-/// already been popped, so `rsp` points at the base of the 32-byte shadow space
-/// and the 5th+ stack arguments live at `rsp+0x20`, `rsp+0x28`, ... The first
-/// four arguments go in `rcx`, `rdx`, `r8`, `r9`. Returns the hook's `rax`.
-pub fn call_winapi64(emu: &mut Emu, func: impl FnOnce(&mut Emu), args: &[u64]) -> u64 {
-    ensure_stack(emu);
-
-    let reg_setters: [fn(&mut Emu, u64); 4] = [
-        |e, v| e.regs_mut().rcx = v,
-        |e, v| e.regs_mut().rdx = v,
-        |e, v| e.regs_mut().r8 = v,
-        |e, v| e.regs_mut().r9 = v,
-    ];
-    for (i, &a) in args.iter().take(4).enumerate() {
-        reg_setters[i](emu, a);
-    }
-    // Stack arguments (5th onward) at rsp+0x20, rsp+0x28, ...
-    let rsp = emu.regs().rsp;
-    for (i, &a) in args.iter().enumerate().skip(4) {
-        let slot = rsp + 0x20 + ((i - 4) as u64) * 8;
-        emu.maps.write_qword(slot, a);
-    }
-
-    func(emu);
-    emu.regs().rax
-}
-
 /// Register a module in the export-index registry from a synthetic parsed
 /// export directory, exactly as `Emu::load_pe32`/`load_pe64` do after parsing
 /// a real PE. Lets `GetProcAddress`/resolver tests run without system DLLs.
-pub fn register_export_module(
-    emu: &mut Emu,
-    module: &str,
-    base: u64,
-    parsed: &rs_header::pe::export_index::ExportIndexData,
-) {
-    use crate::api::windows::export_index::{ModuleExportIndex, normalize_module_name};
-    let index = ModuleExportIndex::from_parsed(
-        module.to_string(),
-        normalize_module_name(module),
-        base,
-        parsed,
-    );
+pub fn register_export_module(emu: &mut Emu, module: &str, base: u64, parsed: ExportIndexData) {
+    let index = ModuleExportIndex::from_parsed(module.to_string(), base, parsed);
     emu.export_indexes.register(index);
-}
-
-/// Invoke a 32-bit WinAPI hook honoring the `stdcall` convention as the engine
-/// presents it: the return address has already been popped, so arguments sit at
-/// `[esp+0]`, `[esp+4]`, ... (the hook pops them itself). Arguments are pushed
-/// right-to-left. Returns the hook's `eax`.
-pub fn call_winapi32(emu: &mut Emu, func: impl FnOnce(&mut Emu), args: &[u32]) -> u32 {
-    ensure_stack(emu);
-    for &a in args.iter().rev() {
-        emu.stack_push32(a);
-    }
-    func(emu);
-    emu.regs().get_eax() as u32
 }
 
 pub fn prepare_file_api(is64: bool, root: &Path) -> (Emu, u64) {
@@ -361,8 +290,7 @@ pub fn prepare_winapi(is64: bool) -> (Emu, u64) {
     (emu, data)
 }
 
-/// Invoke an export with registers/stack already prepared by the test.
-pub fn invoke_winapi_export(emu: &mut Emu, library: &str, name: &str) {
+pub fn register_single_export(emu: &mut Emu, library: &str, base: u64, name: &str) -> u64 {
     let exports = ExportIndexData {
         export_base: 1,
         number_of_functions: 1,
@@ -374,13 +302,18 @@ pub fn invoke_winapi_export(emu: &mut Emu, library: &str, name: &str) {
             ordinal_index: 0,
         }],
     };
+    register_export_module(emu, library, base, exports);
+    base + WINAPI_EXPORT_RVA
+}
+
+/// Invoke an export with registers/stack already prepared by the test.
+pub fn invoke_winapi_export(emu: &mut Emu, library: &str, name: &str) {
     let index = WINAPI_LIBRARIES
         .iter()
         .position(|entry| *entry == library)
         .unwrap_or_else(|| panic!("unexpected library: {library}"));
     let base = WINAPI_MODULE_BASE + index as u64 * WINAPI_MODULE_SPACING;
-    let address = base + WINAPI_EXPORT_RVA;
-    register_export_module(emu, library, base, &exports);
+    let address = register_single_export(emu, library, base, name);
     let section = format!(
         "{}.text",
         library.trim_end_matches(".dll").trim_end_matches(".exe")
@@ -392,40 +325,121 @@ pub fn invoke_winapi_export(emu: &mut Emu, library: &str, name: &str) {
     }
 }
 
-pub fn f64_arguments32(values: &[f64]) -> Vec<u32> {
+/// x86 passes each double in two consecutive DWORD slots, low word first.
+pub(crate) fn x86_f64_words(values: &[f64]) -> Vec<u64> {
     values
         .iter()
         .flat_map(|value| {
             let bits = value.to_bits();
-            [bits as u32, (bits >> u32::BITS) as u32]
+            [bits & u32::MAX as u64, bits >> u32::BITS]
         })
         .collect()
 }
 
-pub fn call_winapi_export(emu: &mut Emu, library: &str, name: &str, args: &[u64]) -> u64 {
-    let handler = |emu: &mut Emu| invoke_winapi_export(emu, library, name);
+fn ensure_stack(emu: &mut Emu) {
+    const STACK_SIZE: u64 = 256 * 1024;
+    let sp = emu.sp();
+    if emu.maps.is_mapped(sp) && emu.maps.is_mapped(sp.wrapping_sub(PAGE_SIZE)) {
+        return;
+    }
+    let base = emu
+        .maps
+        .alloc(STACK_SIZE)
+        .expect("cannot reserve test stack");
+    emu.maps
+        .create_map("teststack", base, STACK_SIZE, Permission::READ_WRITE)
+        .expect("cannot create test stack");
+    emu.set_sp(base + STACK_SIZE / 2);
+}
+
+/// Prepare the hook frame after the return address has been consumed.
+/// Each element is one guest slot. Split multiword x86 arguments at the call site.
+fn prepare_winapi_args(emu: &mut Emu, args: &[u64]) -> u64 {
     ensure_stack(emu);
-    let sp = emu.regs().rsp;
-    let result = if emu.cfg.arch.is_64bits() {
-        call_winapi64(emu, handler, args)
-    } else {
-        call_winapi32(
-            emu,
-            handler,
-            &args.iter().map(|a| *a as u32).collect::<Vec<_>>(),
-        ) as u64
+    let sp = emu.sp();
+    let (stack, remaining) = match emu.cfg.arch {
+        Arch::X86 => {
+            for &word in args.iter().rev() {
+                assert!(emu.stack_push32(word as u32));
+            }
+            return sp;
+        }
+        Arch::X86_64 => {
+            let (registers, rest) = args.split_at(args.len().min(X64_REGISTER_ARGS));
+            let regs = emu.regs_mut();
+            let slots = [&mut regs.rcx, &mut regs.rdx, &mut regs.r8, &mut regs.r9];
+            for (slot, &value) in slots.into_iter().zip(registers) {
+                *slot = value;
+            }
+            (sp + X64_SHADOW_SPACE, rest)
+        }
+        Arch::Aarch64 => {
+            let (registers, rest) = args.split_at(args.len().min(ARM64_REGISTER_ARGS));
+            emu.regs_aarch64_mut().x[..registers.len()].copy_from_slice(registers);
+            (sp, rest)
+        }
     };
-    assert_eq!(
-        emu.regs().rsp,
-        sp,
-        "{library}!{name} must preserve the caller stack"
-    );
+    for (index, &value) in remaining.iter().enumerate() {
+        let slot = stack + (index * size_of::<u64>()) as u64;
+        assert!(emu.maps.write_qword(slot, value));
+    }
+    sp
+}
+
+fn winapi_result(emu: &Emu) -> u64 {
+    match emu.cfg.arch {
+        Arch::X86 => emu.regs().get_eax(),
+        Arch::X86_64 => emu.regs().rax,
+        Arch::Aarch64 => emu.regs_aarch64().x[0],
+    }
+}
+
+/// Leave the frame intact for tests that inspect caller cleanup, stops or transfers.
+pub(crate) fn with_winapi_args(emu: &mut Emu, invoke: impl FnOnce(&mut Emu), args: &[u64]) -> u64 {
+    prepare_winapi_args(emu, args);
+    invoke(emu);
+    winapi_result(emu)
+}
+
+/// Invoke a typed export and check that it returned with the caller stack restored.
+pub(crate) fn call_winapi(emu: &mut Emu, api: WindowsApi, args: &[u64]) -> u64 {
+    call_winapi_checked(emu, api.library.name(), api.name, args, |emu| {
+        api.invoke(emu)
+    })
+}
+
+pub fn call_winapi_export(emu: &mut Emu, library: &str, name: &str, args: &[u64]) -> u64 {
+    call_winapi_checked(emu, library, name, args, |emu| {
+        invoke_winapi_export(emu, library, name)
+    })
+}
+
+pub(crate) fn call_winapi_import(emu: &mut Emu, library: &str, name: &str, args: &[u64]) -> u64 {
+    call_winapi_checked(emu, library, name, args, |emu| {
+        invoke_winapi_import(emu, library, name)
+    })
+}
+
+fn call_winapi_checked(
+    emu: &mut Emu,
+    library: &str,
+    name: &str,
+    args: &[u64],
+    invoke: impl FnOnce(&mut Emu),
+) -> u64 {
+    let sp = prepare_winapi_args(emu, args);
+    invoke(emu);
     assert!(
         !emu.api_policy.stopped(),
         "{library}!{name} stopped instead of returning: {:?}",
         emu.api_policy.last_outcome
     );
-    result
+    assert_eq!(
+        emu.sp(),
+        sp,
+        "{library}!{name} must preserve the caller stack"
+    );
+    winapi_result(emu)
 }
 
 #[cfg(feature = "asset-tests")]
@@ -458,4 +472,17 @@ pub fn fixture_maps32() -> String {
 #[cfg(feature = "asset-tests")]
 pub fn fixture_maps64() -> String {
     fixture_maps(win64_maps_folder())
+}
+
+/// Exercise the same import route as a guest with an unresolved import address.
+pub(crate) fn invoke_winapi_import(emu: &mut Emu, library: &str, name: &str) {
+    invoke_winapi_import_at(emu, library, name, 0);
+}
+
+pub(crate) fn invoke_winapi_import_at(emu: &mut Emu, library: &str, name: &str, address: u64) {
+    if emu.cfg.arch.is_64bits() {
+        winapi64::gateway_by_import(emu, library, name, address);
+    } else {
+        winapi32::gateway_by_import(emu, library, name, address as u32);
+    }
 }

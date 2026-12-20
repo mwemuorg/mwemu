@@ -1,9 +1,11 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::crt::{self, Runtime};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::policy;
 use crate::windows::constants::crt::*;
 use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
 use crate::windows::constants::exceptions::{
@@ -24,28 +26,18 @@ fn state(emu: &mut Emu, create: bool) -> Option<u64> {
         .map(|map| map.get_base())
 }
 
-pub(super) fn dispatch(emu: &mut Emu, api: &str) -> bool {
-    match api {
-        "signal" => register(emu),
-        "_seh_filter_exe" => filter(emu),
-        "__pxcptinfoptrs" => {
-            let address = state(emu, true)
-                .map(|base| base + pointer_size(emu))
-                .unwrap_or(0);
-            WinApi(Cdecl).set_return(emu, address);
-        }
-        _ => return false,
-    }
-    true
+fn exception_pointers(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    let address = state(emu, true)
+        .map(|base| base + pointer_size(emu))
+        .unwrap_or(0);
+    Ok(ApiExit::Return(address))
 }
 
-fn register(emu: &mut Emu) {
-    let call = WinApi(Cdecl);
-    let [signal, action] = api_try!(emu, call.args(emu));
-    log_red!(emu, "ucrtbase!signal signal={signal} action={action:#x}");
+fn set_signal_handler(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [signal, action] = call.args(emu)?;
+    log_api!(emu, "signal={signal} action={action:#x}");
     if signal as u32 != SIGSEGV {
-        policy::unsupported_with_abi(emu, "ucrtbase", "signal", emu.pc(), call);
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let failure = if pointer_size(emu) == 4 {
         u32::MAX as u64
@@ -54,23 +46,23 @@ fn register(emu: &mut Emu) {
     };
     if matches!(action, SIG_SGE | SIG_ACK) {
         if crt::record_errno(emu, Runtime::Ucrt, EINVAL) {
-            call.set_return(emu, failure);
+            return Ok(ApiExit::Return(failure));
         }
-        return;
+        return Ok(ApiExit::after_exception(emu));
     }
     let Some(base) = state(emu, true) else {
         if crt::record_errno(emu, Runtime::Ucrt, ENOMEM) {
-            call.set_return(emu, failure);
+            return Ok(ApiExit::Return(failure));
         }
-        return;
+        return Ok(ApiExit::after_exception(emu));
     };
     let Some(previous) = read(emu, base) else {
-        return;
+        return Ok(ApiExit::after_exception(emu));
     };
     if action != SIG_GET && !write(emu, base, action) {
-        return;
+        return Ok(ApiExit::after_exception(emu));
     }
-    call.set_return(emu, previous);
+    Ok(ApiExit::Return(previous))
 }
 
 fn read(emu: &mut Emu, addr: u64) -> Option<u64> {
@@ -99,51 +91,54 @@ fn write(emu: &mut Emu, addr: u64, value: u64) -> bool {
     false
 }
 
-fn filter(emu: &mut Emu) {
+fn filter_signal(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const API: &str = "_seh_filter_exe";
-    let call = WinApi(Cdecl);
-    let [code, pointers] = api_try!(emu, call.args(emu));
-    log_red!(
+    let [code, pointers] = call.args(emu)?;
+    log_api!(
         emu,
-        "ucrtbase!{API} exception_code={code:#x} exception_pointers={pointers:#x}"
+        "exception_code={code:#x} exception_pointers={pointers:#x}"
     );
     if u64::from(code as u32) != STATUS_ACCESS_VIOLATION {
-        policy::unsupported_with_abi(emu, "ucrtbase", API, emu.pc(), call);
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     // UCRT continues searching when it cannot obtain per-thread exception state.
     let Some(base) = state(emu, false) else {
-        call.set_return(emu, u64::from(EXCEPTION_CONTINUE_SEARCH));
-        return;
+        return Ok(ApiExit::Return(u64::from(EXCEPTION_CONTINUE_SEARCH)));
     };
     let Some(action) = read(emu, base) else {
-        return;
+        return Ok(ApiExit::after_exception(emu));
     };
     if action == SIG_DFL {
-        call.set_return(emu, u64::from(EXCEPTION_CONTINUE_SEARCH));
-        return;
+        return Ok(ApiExit::Return(u64::from(EXCEPTION_CONTINUE_SEARCH)));
     }
     if action != SIG_IGN {
         if !write(emu, base, SIG_DFL) {
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
         if action == SIG_DIE {
-            call.set_return(emu, u64::from(EXCEPTION_EXECUTE_HANDLER));
-            return;
+            return Ok(ApiExit::Return(u64::from(EXCEPTION_EXECUTE_HANDLER)));
         }
         let slot = base + pointer_size(emu);
         let Some(previous) = read(emu, slot) else {
-            return;
+            return Ok(ApiExit::after_exception(emu));
         };
         if !write(emu, slot, pointers) {
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
         if policy::invoke_callback(emu, "ucrtbase", API, action, [u64::from(SIGSEGV)]).is_none() {
-            return;
+            return Ok(ApiExit::Stopped);
         }
         if !write(emu, slot, previous) {
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
     }
-    call.set_return(emu, u64::from(EXCEPTION_CONTINUE_EXECUTION32));
+    Ok(ApiExit::Return(u64::from(EXCEPTION_CONTINUE_EXECUTION32)))
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, {
+        signal => set_signal_handler(),
+        _seh_filter_exe => filter_signal(),
+        __pxcptinfoptrs => exception_pointers(),
+    }
 }

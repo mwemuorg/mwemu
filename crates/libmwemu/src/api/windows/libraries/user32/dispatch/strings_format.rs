@@ -1,49 +1,50 @@
-use crate::api::dispatch_api;
-use crate::emu::Emu;
-use crate::winapi::libraries::user32::exports;
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::resources;
+use crate::winapi::common::strings;
+use crate::winapi::environment_store::Encoding;
+use crate::winapi::libraries::user32::char_conversion;
+use crate::winapi::libraries::user32::input_text;
 
-pub(super) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    dispatch_api!(api, {
-        "CharLowerBuffW" => exports::CharLowerBuffW(emu),
-        "CharLowerBuffA" => exports::CharLowerBuffA(emu),
-        "CharUpperBuffW" => exports::CharUpperBuffW(emu),
-        "CharUpperBuffA" => exports::CharUpperBuffA(emu),
-        "wsprintfA" => exports::wsprintfA(emu),
-        "wsprintfW" => exports::wsprintfW(emu),
-        "LoadStringA" => exports::LoadStringA(emu),
-        "LoadStringW" => exports::LoadStringW(emu),
-        "CharLowerA" => exports::CharLowerA(emu),
-        "CharLowerW" => exports::CharLowerW(emu),
-        "CharToOemA" => exports::CharToOemA(emu),
-        "CharToOemBuffA" => exports::CharToOemBuffA(emu),
-        "CharToOemBuffW" => exports::CharToOemBuffW(emu),
-        "CharToOemW" => exports::CharToOemW(emu),
-        "CharUpperA" => exports::CharUpperA(emu),
-        "CharUpperW" => exports::CharUpperW(emu),
-        "GetKBCodePage" => exports::GetKBCodePage(emu),
-        "GetTabbedTextExtentA" => exports::GetTabbedTextExtentA(emu),
-        "GetTabbedTextExtentW" => exports::GetTabbedTextExtentW(emu),
-        "MBToWCSEx" => exports::MBToWCSEx(emu),
-        "MBToWCSExt" => exports::MBToWCSExt(emu),
-        "MB_GetString" => exports::MB_GetString(emu),
-        "OemToCharA" => exports::OemToCharA(emu),
-        "OemToCharBuffA" => exports::OemToCharBuffA(emu),
-        "OemToCharBuffW" => exports::OemToCharBuffW(emu),
-        "OemToCharW" => exports::OemToCharW(emu),
-        "TabbedTextOutA" => exports::TabbedTextOutA(emu),
-        "TabbedTextOutW" => exports::TabbedTextOutW(emu),
-        "ToAscii" => exports::ToAscii(emu),
-        "ToAsciiEx" => exports::ToAsciiEx(emu),
-        "ToUnicode" => exports::ToUnicode(emu),
-        "ToUnicodeEx" => exports::ToUnicodeEx(emu),
-        "WCSToMBEx" => exports::WCSToMBEx(emu),
-        "WINNLSEnableIME" => exports::WINNLSEnableIME(emu),
-        "WINNLSGetEnableStatus" => exports::WINNLSGetEnableStatus(emu),
-        "WINNLSGetIMEHotkey" => exports::WINNLSGetIMEHotkey(emu),
-        "wvsprintfA" => exports::wvsprintfA(emu),
-        "wvsprintfW" => exports::wvsprintfW(emu),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
+windows_exports! {
+    User32, EXPORTS, {
+        CharLowerBuffW => input_text::change_case(true, false, true),
+        CharLowerBuffA => input_text::change_case(false, false, true),
+        CharUpperBuffW => input_text::change_case(true, true, true),
+        CharUpperBuffA => input_text::change_case(false, true, true),
+        CharLowerA => input_text::change_case(false, false, false),
+        CharLowerW => input_text::change_case(true, false, false),
+        CharToOemA => char_conversion::convert(Encoding::Ansi, Encoding::Oem, false),
+        CharToOemBuffA => char_conversion::convert(Encoding::Ansi, Encoding::Oem, true),
+        CharToOemBuffW => char_conversion::convert(Encoding::Wide, Encoding::Oem, true),
+        CharToOemW => char_conversion::convert(Encoding::Wide, Encoding::Oem, false),
+        CharUpperA => input_text::change_case(false, true, false),
+        CharUpperW => input_text::change_case(true, true, false),
+        OemToCharA => char_conversion::convert(Encoding::Oem, Encoding::Ansi, false),
+        OemToCharBuffA => char_conversion::convert(Encoding::Oem, Encoding::Ansi, true),
+        OemToCharBuffW => char_conversion::convert(Encoding::Oem, Encoding::Wide, true),
+        OemToCharW => char_conversion::convert(Encoding::Oem, Encoding::Wide, false),
+        ToAscii => input_text::keyboard_text(false, false),
+        ToAsciiEx => input_text::keyboard_text(false, true),
+        ToUnicode => input_text::keyboard_text(true, false),
+        ToUnicodeEx => input_text::keyboard_text(true, true),
+        wsprintfA => strings::wsprintf(false),
+        wsprintfW => strings::wsprintf(true),
+        LoadStringA => resources::load_string(false),
+        LoadStringW => resources::load_string(true),
+    } unsupported {
+        "GetKBCodePage",
+        "GetTabbedTextExtentA",
+        "GetTabbedTextExtentW",
+        "MBToWCSEx",
+        "MBToWCSExt",
+        "MB_GetString",
+        "TabbedTextOutA",
+        "TabbedTextOutW",
+        "WCSToMBEx",
+        "WINNLSEnableIME",
+        "WINNLSGetEnableStatus",
+        "WINNLSGetIMEHotkey",
+        "wvsprintfA",
+        "wvsprintfW",
+    }
 }

@@ -1,34 +1,28 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::api::dispatch_api;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::common::heap;
-use crate::winapi::policy::api_try;
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::{heap, trace};
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    dispatch_api!(api, {
-        "GdipAlloc" => GdipAlloc(emu),
-        "GdipFree" => GdipFree(emu),
-    },
-        handled(()) => true,
-        fallback => false,
-    )
-}
-
-fn GdipAlloc(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let size = api_try!(emu, call.arg(emu, 0));
+fn GdipAlloc(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let size = call.arg(emu, 0)?;
     let address = heap::heap_allocate(emu, 0, size).unwrap_or(0);
-    log_red!(emu, "gdiplus!GdipAlloc size={size} => {address:#x}");
-    call.set_return(emu, address);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "size={size} => {address:#x}");
+    Ok(ApiExit::Return(address))
 }
 
-fn GdipFree(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "gdiplus!GdipFree address={address:#x}");
+fn GdipFree(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    log_api!(emu, "address={address:#x}");
     if address != 0 && !heap::heap_free(emu, 0, address) {
-        log::warn!("gdiplus!GdipFree: unknown allocation {address:#x}");
+        trace::warning(emu, format_args!("unknown allocation {address:#x}"));
     }
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
+}
+
+windows_exports! {
+    GdiPlus, EXPORTS, {
+        GdipAlloc => GdipAlloc(),
+        GdipFree => GdipFree(),
+    }
 }

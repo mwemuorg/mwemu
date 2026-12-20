@@ -1,74 +1,51 @@
-use std::cell::Cell;
-
 use super::Emu;
+use crate::err::MwemuError;
+use crate::winapi::catalog::{KernelBase, User32, WindowsApi};
 use crate::winapi::winapi64::kernel32::resolve_api_name_in_module;
+use crate::windows::constants::memory::LIBS64_MIN;
 
-// API-shim entry-point cache. Resolved lazily when execution first enters
-// the loader-DLL VA range; thereafter every per-instruction lookup is a
-// single thread-local Cell read with no locks or hashing. Each group of
-// symbols is re-resolved once its host module appears in the maps — the
-// shim table may first be queried during LdrInitializeThunk before
-// kernelbase or user32 are loaded.
-thread_local! {
-    static SHIM_TABLE: Cell<Option<ShimTable>> = const { Cell::new(None) };
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct ShimTable {
-    pub lla: u64,
-    pub lpa: u64,
-    pub lpa2: u64,
-    pub mba: u64,
-}
+const SHIMS: [WindowsApi; 4] = [
+    KernelBase::LoadLibraryA,
+    KernelBase::GetProcAddress,
+    KernelBase::GetProcAddressForCaller,
+    User32::MessageBoxA,
+];
 
 impl Emu {
-    pub(in crate::emu::execution) fn invalidate_shim_table(&self) {
-        SHIM_TABLE.with(|c| c.set(None));
+    #[inline]
+    pub(super) fn try_api_shim(&mut self) -> Result<bool, MwemuError> {
+        let pc = self.pc();
+        if pc < LIBS64_MIN {
+            return Ok(false);
+        }
+        let addresses = match self.export_indexes.shim_addresses {
+            Some(addresses) => addresses,
+            None => self.resolve_shims(),
+        };
+        let Some(index) = addresses.iter().position(|&addr| addr == pc) else {
+            return Ok(false);
+        };
+        let api = SHIMS[index];
+        api.invoke(self);
+        self.check_api_stop()?;
+        let ret = self.stack_pop64(false).ok_or_else(|| {
+            MwemuError::new("cannot read the return address of a Windows API shim")
+        })?;
+        log::trace!(
+            "{}!{} shim result={:#x} return={ret:#x}",
+            api.library.name(),
+            api.name,
+            self.regs().rax
+        );
+        self.regs_mut().rip = ret;
+        self.pos += 1;
+        Ok(true)
     }
 
-    #[inline]
-    pub(super) fn shim_table(&mut self) -> ShimTable {
-        let cached = SHIM_TABLE.with(|c| c.get());
-        if let Some(t) = cached {
-            let need_kb = t.lla == 0 && self.maps.get_map_by_name("kernelbase.pe").is_some();
-            let need_mba = t.mba == 0 && self.maps.get_map_by_name("user32.pe").is_some();
-            if !need_kb && !need_mba {
-                return t;
-            }
-            let resolve = resolve_api_name_in_module;
-            let new = ShimTable {
-                lla: if need_kb {
-                    resolve(self, "kernelbase.dll", "LoadLibraryA")
-                } else {
-                    t.lla
-                },
-                lpa: if need_kb {
-                    resolve(self, "kernelbase.dll", "GetProcAddress")
-                } else {
-                    t.lpa
-                },
-                lpa2: if need_kb {
-                    resolve(self, "kernelbase.dll", "GetProcAddressForCaller")
-                } else {
-                    t.lpa2
-                },
-                mba: if need_mba {
-                    resolve(self, "user32.dll", "MessageBoxA")
-                } else {
-                    t.mba
-                },
-            };
-            SHIM_TABLE.with(|c| c.set(Some(new)));
-            return new;
-        }
-        let resolve = resolve_api_name_in_module;
-        let t = ShimTable {
-            lla: resolve(self, "kernelbase.dll", "LoadLibraryA"),
-            lpa: resolve(self, "kernelbase.dll", "GetProcAddress"),
-            lpa2: resolve(self, "kernelbase.dll", "GetProcAddressForCaller"),
-            mba: resolve(self, "user32.dll", "MessageBoxA"),
-        };
-        SHIM_TABLE.with(|c| c.set(Some(t)));
-        t
+    fn resolve_shims(&mut self) -> [u64; SHIMS.len()] {
+        let addresses =
+            SHIMS.map(|api| resolve_api_name_in_module(self, api.library.name(), api.name));
+        self.export_indexes.shim_addresses = Some(addresses);
+        addresses
     }
 }

@@ -1,10 +1,10 @@
 use crate::api::abi::windows::WindowsAbi;
-use crate::api::dispatch_api;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::common::ntdll::read_unicode_string;
-use crate::winapi::policy::{self, api_try};
 use crate::winapi::registry_store::{
     self as store, REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC, Value,
 };
@@ -19,18 +19,24 @@ const KEY_VALUE_PARTIAL_INFORMATION: u32 = 2;
 const KEY_VALUE_FULL_INFORMATION_ALIGN64: u32 = 3;
 const KEY_VALUE_PARTIAL_INFORMATION_ALIGN64: u32 = 4;
 
-pub(crate) fn dispatch(name: &str, emu: &mut Emu, call: WindowsAbi) -> bool {
-    dispatch_api!(name, {
-        "NtNotifyChangeKey" => notify_key(emu, call),
-        "NtOpenKey" => open_key(emu, call, false),
-        "NtOpenKeyEx" => open_key(emu, call, true),
-        "NtQueryKey" => query_key(emu, call),
-        "NtSetInformationKey" => set_key(emu, call),
-        "NtQueryValueKey" => query_value(emu, call),
-    }, handled(()) => true, fallback => false)
+pub(crate) fn dispatch(service: NtApi, emu: &mut Emu, call: WindowsAbi) -> bool {
+    match service {
+        NtApi::NtNotifyChangeKey => service.layout(call).invoke(emu, notify_key),
+        NtApi::NtOpenKey => service
+            .layout(call)
+            .invoke(emu, |emu, abi| open_key(emu, abi, false)),
+        NtApi::NtOpenKeyEx => service
+            .layout(call)
+            .invoke(emu, |emu, abi| open_key(emu, abi, true)),
+        NtApi::NtQueryKey => service.layout(call).invoke(emu, query_key),
+        NtApi::NtSetInformationKey => service.layout(call).invoke(emu, set_key),
+        NtApi::NtQueryValueKey => service.layout(call).invoke(emu, query_value),
+        _ => return false,
+    }
+    true
 }
 
-pub(crate) fn notify_key(emu: &mut Emu, call: WindowsAbi) {
+pub(crate) fn notify_key(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [
         key,
         event,
@@ -42,7 +48,7 @@ pub(crate) fn notify_key(emu: &mut Emu, call: WindowsAbi) {
         buffer,
         size,
         asynchronous,
-    ] = api_try!(emu, call.args(emu));
+    ] = call.args(emu)?;
     // Thread-agnostic event delivery neither retains nor writes the caller's IO_STATUS_BLOCK.
     if event == 0
         || apc != 0
@@ -52,18 +58,17 @@ pub(crate) fn notify_key(emu: &mut Emu, call: WindowsAbi) {
         || asynchronous as u8 == 0
         || filter as u32 != (REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC)
     {
-        return policy::unsupported_with_abi(emu, "ntdll", "NtNotifyChangeKey", emu.pc(), call);
+        return Ok(ApiExit::Unsupported);
     }
     let status = emu
         .handle_management
         .watch_registry_names(key, event, subtree as u8 != 0);
-    log_red!(
+    log_api!(
         emu,
-        "NtNotifyChangeKey key={key:#x} event={event:#x} subtree={} => {status:#x}",
+        "key={key:#x} event={event:#x} subtree={} => {status:#x}",
         subtree as u8 != 0
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 10);
+    Ok(ApiExit::Return(status))
 }
 
 fn key_name(emu: &Emu, attributes: u64) -> Result<String, u64> {
@@ -113,20 +118,10 @@ fn key_name(emu: &Emu, attributes: u64) -> Result<String, u64> {
     Ok(store::join(hive, parts.next().unwrap_or_default()))
 }
 
-pub(crate) fn open_key(emu: &mut Emu, call: WindowsAbi, extended: bool) {
-    let [out, access, attr] = api_try!(emu, call.args(emu));
-    let options = if extended {
-        api_try!(emu, call.arg_u32(emu, 3))
-    } else {
-        0
-    };
-    log_red!(
-        emu,
-        "NtOpenKey{} access=0x{:x} attributes=0x{:x}",
-        if extended { "Ex" } else { "" },
-        access,
-        attr
-    );
+pub(crate) fn open_key(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let [out, access, attr] = call.args(emu)?;
+    let options = if extended { call.arg_u32(emu, 3)? } else { 0 };
+    log_api!(emu, "access=0x{:x} attributes=0x{:x}", access, attr);
     let result = if out == 0 || !write_pointer(emu, out, 0) {
         Err(STATUS_ACCESS_VIOLATION)
     } else if options != 0 {
@@ -146,19 +141,15 @@ pub(crate) fn open_key(emu: &mut Emu, call: WindowsAbi, extended: bool) {
             Ok(())
         })
     };
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 3 + usize::from(extended));
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-pub(crate) fn query_key(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, class, out, length, result] = api_try!(emu, call.args(emu));
+pub(crate) fn query_key(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, class, out, length, result] = call.args(emu)?;
     if class as u32 != KEY_HANDLE_TAGS_INFORMATION {
-        return policy::unsupported_with_abi(emu, "ntdll", "NtQueryKey", emu.pc(), call);
+        return Ok(ApiExit::Unsupported);
     }
-    log_red!(
-        emu,
-        "NtQueryKey handle={handle:#x} class=KeyHandleTagsInformation"
-    );
+    log_api!(emu, "handle={handle:#x} class=KeyHandleTagsInformation");
     let needed = size_of::<u32>() as u32;
     let status = match emu.handle_management.registry_tags(handle) {
         None => STATUS_INVALID_HANDLE,
@@ -174,19 +165,15 @@ pub(crate) fn query_key(emu: &mut Emu, call: WindowsAbi) {
             STATUS_SUCCESS
         }
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn set_key(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, class, data, length] = api_try!(emu, call.args(emu));
+pub(crate) fn set_key(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, class, data, length] = call.args(emu)?;
     if class as u32 != KEY_SET_HANDLE_TAGS_INFORMATION {
-        return policy::unsupported_with_abi(emu, "ntdll", "NtSetInformationKey", emu.pc(), call);
+        return Ok(ApiExit::Unsupported);
     }
-    log_red!(
-        emu,
-        "NtSetInformationKey handle={handle:#x} class=KeySetHandleTagsInformation"
-    );
+    log_api!(emu, "handle={handle:#x} class=KeySetHandleTagsInformation");
     let status = if length as u32 != size_of::<u32>() as u32 {
         STATUS_INFO_LENGTH_MISMATCH
     } else if let Some(value) = emu.maps.read_dword(data) {
@@ -200,8 +187,7 @@ pub(crate) fn set_key(emu: &mut Emu, call: WindowsAbi) {
     } else {
         STATUS_ACCESS_VIOLATION
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
 fn value_information(class: u32, name: &str, value: &Value) -> (usize, Vec<u8>) {
@@ -317,14 +303,9 @@ fn copy_value(
     }
 }
 
-pub(crate) fn query_value(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, name, class, out, size, result] = api_try!(emu, call.args(emu));
-    log_red!(
-        emu,
-        "NtQueryValueKey handle=0x{:x} class={}",
-        handle,
-        class as u32
-    );
+pub(crate) fn query_value(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, name, class, out, size, result] = call.args(emu)?;
+    log_api!(emu, "handle=0x{:x} class={}", handle, class as u32);
     let result = copy_value(
         emu,
         handle,
@@ -334,6 +315,5 @@ pub(crate) fn query_value(emu: &mut Emu, call: WindowsAbi) {
         size as u32 as usize,
         result,
     );
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, 6);
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }

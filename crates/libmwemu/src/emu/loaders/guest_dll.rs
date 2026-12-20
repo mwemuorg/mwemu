@@ -256,8 +256,7 @@ impl Emu {
             }
             self.maps.unmap_range(base, dll.span);
             self.export_indexes.remove(&dll.name);
-            self.api_resolve_cache.clear();
-            self.api_addr_name_cache.clear();
+            self.export_indexes.invalidate_bindings();
             self.library_loaded = true;
         }
     }

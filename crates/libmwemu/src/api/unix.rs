@@ -1,3 +1,4 @@
+use ahash::AHashMap;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
@@ -5,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::abi::take_return_address;
 use crate::api::abi::unix::{ArgumentError, UnixApi};
+use crate::api::dispatch::{ApiExit, Handler};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
@@ -13,6 +15,87 @@ use crate::serialization::Serialization;
 pub(crate) const HOOK_STRIDE: u64 = size_of::<u32>() as u64;
 
 pub(crate) mod memory;
+
+#[derive(Clone, Copy)]
+pub(crate) struct UnixExport {
+    pub(crate) name: &'static str,
+    pub(crate) body: fn(&mut Emu, UnixApi) -> ApiResult,
+}
+
+impl UnixExport {
+    pub(crate) fn invoke(self, emu: &mut Emu) {
+        Handler::unix(self.body).invoke(emu);
+    }
+}
+
+pub(crate) struct Libc;
+pub(crate) struct LibSystem;
+pub(crate) struct Memory;
+
+/// Keep the declaration order used by the loader. Synthetic addresses are
+/// offsets into this array, including after a snapshot round trip.
+pub(crate) struct UnixCatalog {
+    entries: Vec<UnixExport>,
+    by_name: AHashMap<&'static str, usize>,
+}
+
+impl UnixCatalog {
+    pub(crate) fn new(groups: &[&[UnixExport]]) -> Self {
+        let entries: Vec<_> = groups
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .collect();
+        let by_name = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| (entry.name, i))
+            .collect();
+        Self { entries, by_name }
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> + Clone {
+        self.entries.iter().map(|entry| entry.name)
+    }
+
+    pub(crate) fn at(&self, offset: u64) -> Option<UnixExport> {
+        if !offset.is_multiple_of(HOOK_STRIDE) {
+            return None;
+        }
+        let index = usize::try_from(offset / HOOK_STRIDE).ok()?;
+        self.entries.get(index).copied()
+    }
+
+    pub(crate) fn resolve(&self, name: &str) -> Option<UnixExport> {
+        self.entries.get(*self.by_name.get(name)?).copied()
+    }
+}
+
+macro_rules! unix_exports {
+    ($library:ident, |$name:ident| {
+        $($id:ident $(as $alias:literal)? => $($handler:ident)::+ $(($($arg:expr),+))?,)*
+    }) => {
+        #[allow(non_upper_case_globals)]
+        impl $crate::api::unix::$library {
+            $(pub(crate) const $id: $crate::api::unix::UnixExport = {
+                const NAME: &str = $crate::api::unix::unix_exports!(@name $id $($alias)?);
+                $crate::api::unix::UnixExport {
+                    name: NAME,
+                    body: |emu, call| {
+                        let $name = NAME;
+                        $($handler)::+(emu, call $($(, $arg)+)?)
+                    },
+                }
+            };)*
+        }
+        pub(crate) const EXPORTS: &[$crate::api::unix::UnixExport] = &[
+            $($crate::api::unix::$library::$id,)*
+        ];
+    };
+    (@name $id:ident) => { stringify!($id) };
+    (@name $id:ident $alias:literal) => { $alias };
+}
+
+pub(crate) use unix_exports;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiCall {
@@ -54,6 +137,15 @@ pub struct MemoryError {
 pub struct MemoryFault {
     pub call: ApiCall,
     pub error: MemoryError,
+}
+
+pub(crate) type ApiResult = Result<ApiExit, ApiError>;
+
+/// Unknown Unix library symbols retain the existing best-effort return.
+pub(crate) fn unsupported(emu: &mut Emu) {
+    if !emu.api_stopped() {
+        UnixApi.set_return(emu, 0);
+    }
 }
 
 pub(crate) enum ApiError {
@@ -231,16 +323,15 @@ pub(crate) fn print_stdout(emu: &Emu) {
     }
 }
 
-pub(crate) fn errno_location(emu: &mut Emu, name: &str) {
-    let call = UnixApi;
-    let address = api_try!(emu, errno_address(emu));
+pub(crate) fn errno_location(emu: &mut Emu, _call: UnixApi, name: &str) -> ApiResult {
+    let address = errno_address(emu)?;
     log::info!(
         "{}** {} Unix API {name} => {address:#x} {}",
         emu.colors.light_red,
         emu.pos,
         emu.colors.nc
     );
-    call.set_return(emu, address);
+    Ok(ApiExit::Return(address))
 }
 
 pub(crate) fn errno_address(emu: &mut Emu) -> Result<u64, MemoryError> {
@@ -271,52 +362,47 @@ pub(crate) fn set_errno(emu: &mut Emu, error: u32) -> Result<(), MemoryError> {
 }
 
 /// libc translates a syscall error into per-thread errno and a -1 result.
-pub(crate) fn set_libc_result(emu: &mut Emu, result: Result<u64, u32>) {
-    let call = UnixApi;
+pub(crate) fn set_libc_result(emu: &mut Emu, result: Result<u64, u32>) -> ApiResult {
     let value = match result {
         Ok(value) => value,
         Err(errno) => {
-            api_try!(emu, set_errno(emu, errno));
+            set_errno(emu, errno)?;
             u64::MAX
         }
     };
-    call.set_return(emu, value);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn getpid(emu: &mut Emu) {
-    let call = UnixApi;
+pub(crate) fn getpid(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     log::info!("{} Unix API getpid: {}", emu.pos, emu.processes.pid);
-    call.set_return(emu, emu.processes.pid);
+    Ok(ApiExit::Return(emu.processes.pid))
 }
 
-pub(crate) fn getppid(emu: &mut Emu) {
-    let call = UnixApi;
+pub(crate) fn getppid(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     log::info!("{} Unix API getppid: {}", emu.pos, emu.processes.ppid);
-    call.set_return(emu, emu.processes.ppid);
+    Ok(ApiExit::Return(emu.processes.ppid))
 }
 
-pub(crate) fn getpagesize(emu: &mut Emu) {
-    let call = UnixApi;
-    call.set_return(emu, PAGE_SIZE);
+pub(crate) fn getpagesize(emu: &mut Emu, _call: UnixApi) -> ApiResult {
+    Ok(ApiExit::Return(PAGE_SIZE))
 }
 
-pub(crate) fn sysconf(emu: &mut Emu) {
+pub(crate) fn sysconf(emu: &mut Emu, call: UnixApi) -> ApiResult {
     const DARWIN_SC_NGROUPS_MAX: i32 = 4;
     const DARWIN_SC_PAGESIZE: i32 = 29;
     const LINUX_SC_NGROUPS_MAX: i32 = 3;
     const LINUX_SC_PAGESIZE: i32 = 30;
     const EINVAL: u32 = 22;
-    let call = UnixApi;
-    let name = api_try!(emu, call.arg_i32(emu, 0));
+    let name = call.arg_i32(emu, 0)?;
     let value = match (emu.os.is_linux(), name) {
         (true, LINUX_SC_PAGESIZE) | (false, DARWIN_SC_PAGESIZE) => PAGE_SIZE,
         (true, LINUX_SC_NGROUPS_MAX) => 65536,
         (false, DARWIN_SC_NGROUPS_MAX) => 16,
         _ => {
-            api_try!(emu, set_errno(emu, EINVAL));
+            set_errno(emu, EINVAL)?;
             u64::MAX
         }
     };
     log::trace!("{} sysconf({name}): {value:#x}", emu.pos);
-    call.set_return(emu, value);
+    Ok(ApiExit::Return(value))
 }

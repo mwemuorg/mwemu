@@ -13,13 +13,16 @@
 //! 2. [`ModuleExportIndex`] + [`ExportIndexRegistry`] (this module) — runtime
 //!    form with rebased addresses, ordered iteration, and lookup helpers.
 
-use crate::api::windows::common::modules;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use ahash::AHashMap;
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 use serde::{Deserialize, Serialize};
+
+use crate::api::windows::common::modules;
+use crate::arch::Arch;
+use crate::winapi::catalog::{Library, WindowsApi};
 
 /// Maximum depth for forwarder-chain resolution. Matches the existing
 /// resolver's depth limit (`MAX_FORWARDER_DEPTH = 8`).
@@ -85,76 +88,40 @@ pub struct ModuleExportIndex {
 }
 
 impl ModuleExportIndex {
-    /// Build the runtime index from a parsed export directory and the
-    /// current module base. `module_name` is the normalized key; the
-    /// original spelling is preserved in `NamedExport.name`.
-    pub fn from_parsed(
-        module_name: String,
-        normalized_name: String,
-        base: u64,
-        parsed: &ExportIndexData,
-    ) -> Self {
-        let mut by_name: AHashMap<String, u32> = AHashMap::new();
-        let mut by_address: AHashMap<u64, String> = AHashMap::new();
+    /// Consume the parsed names and forwarders while indexing a mapped image.
+    pub fn from_parsed(module_name: String, base: u64, parsed: ExportIndexData) -> Self {
+        let mut by_ordinal = Vec::with_capacity(parsed.ordinal_targets.len());
+        for slot in parsed.ordinal_targets {
+            by_ordinal.push(slot.map(|target| match target {
+                ExportTarget::Direct { rva } => IndexedExport::Direct {
+                    address: base.wrapping_add(rva as u64),
+                },
+                ExportTarget::Forwarder { value } => IndexedExport::Forwarder { value },
+            }));
+        }
 
-        // Build by_name first; later direct entries may override earlier ones
-        // (alias to the same function-table slot), matching how Windows treats
-        // duplicate names.
+        let count = parsed.named_exports.len();
+        let mut by_name = AHashMap::with_capacity(count);
+        let mut by_address = AHashMap::with_capacity(count.min(by_ordinal.len()));
+        let mut display_names = Vec::with_capacity(count);
         for NamedExport {
             name,
             ordinal_index,
-        } in &parsed.named_exports
+        } in parsed.named_exports
         {
-            let lc = name.to_ascii_lowercase();
-            by_name.insert(lc, *ordinal_index);
-        }
-
-        let mut by_ordinal: Vec<Option<IndexedExport>> =
-            Vec::with_capacity(parsed.ordinal_targets.len());
-        for slot in &parsed.ordinal_targets {
-            let resolved = match slot {
-                None => None,
-                Some(ExportTarget::Direct { rva }) => {
-                    let address = base.wrapping_add(*rva as u64);
-                    Some(IndexedExport::Direct { address })
-                }
-                Some(ExportTarget::Forwarder { value }) => Some(IndexedExport::Forwarder {
-                    value: value.clone(),
-                }),
-            };
-            by_ordinal.push(resolved);
-        }
-
-        // Build the direct-address reverse map. Use the *original-case* export
-        // name; for aliases pointing at the same slot we keep the first one
-        // seen (matching PEB-export reverse-lookup behavior in Windows).
-        for NamedExport {
-            name,
-            ordinal_index,
-        } in &parsed.named_exports
-        {
+            // The last folded name wins, but reverse lookup keeps the first alias.
+            by_name.insert(name.to_ascii_lowercase(), ordinal_index);
             if let Some(Some(IndexedExport::Direct { address })) =
-                by_ordinal.get(*ordinal_index as usize)
+                by_ordinal.get(ordinal_index as usize)
             {
                 by_address.entry(*address).or_insert_with(|| name.clone());
             }
+            display_names.push((ordinal_index, name));
         }
 
-        // Preserve original-case (display) names for use by the reverse
-        // lookup and `search_api_name`. Keyed by ordinal index so rebase can
-        // rebuild `by_address` after the base moves.
-        let mut display_names: Vec<(u32, String)> = Vec::new();
-        for NamedExport {
-            name,
-            ordinal_index,
-        } in &parsed.named_exports
-        {
-            display_names.push((*ordinal_index, name.clone()));
-        }
-
-        ModuleExportIndex {
+        Self {
+            normalized_name: normalize_module_name(&module_name),
             module_name,
-            normalized_name,
             base,
             export_base: parsed.export_base,
             by_name,
@@ -260,6 +227,15 @@ impl ModuleExportIndex {
 /// `dump_module_iat`) iterate in a stable registration order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExportIndexRegistry {
+    #[serde(skip)]
+    pub(crate) shim_addresses: Option<[u64; 4]>,
+    #[serde(skip)]
+    bindings: AHashMap<u64, (Arch, Library, WindowsApi)>,
+    #[serde(skip)]
+    pub(crate) address_names: AHashMap<u64, String>,
+    /// Only guest calls populate this cache. Linking an image already uses the export index.
+    #[serde(skip)]
+    pub(crate) imports: AHashMap<String, AHashMap<String, u64>>,
     by_name: AHashMap<String, ModuleExportIndex>,
     by_base: AHashMap<u64, String>,
     /// Normalized module names in registration order. Preserved across
@@ -268,6 +244,32 @@ pub struct ExportIndexRegistry {
 }
 
 impl ExportIndexRegistry {
+    pub(crate) fn invalidate_bindings(&mut self) {
+        self.shim_addresses = None;
+        self.bindings.clear();
+        self.address_names.clear();
+        self.imports.clear();
+    }
+
+    /// Cache direct exports only. Forwarders use the destination module's binding.
+    pub(crate) fn binding(
+        &mut self,
+        provider: Library,
+        address: u64,
+        arch: Arch,
+    ) -> Option<WindowsApi> {
+        if let Some(&(cached_arch, library, export)) = self.bindings.get(&address)
+            && cached_arch == arch
+            && library == provider
+        {
+            return Some(export);
+        }
+        let name = self.resolve_address_module(provider.name(), address)?;
+        let export = provider.resolve(name, arch)?;
+        self.bindings.insert(address, (arch, provider, export));
+        Some(export)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -275,6 +277,7 @@ impl ExportIndexRegistry {
     /// Register a new index. If `module` already exists, behave like
     /// `replace` (remove the old base first, preserve order).
     pub fn register(&mut self, index: ModuleExportIndex) {
+        self.invalidate_bindings();
         let key = index.normalized_name.clone();
         if let Some(existing) = self.by_name.get(&key) {
             // Replace: drop the old base mapping; keep the order slot.
@@ -290,6 +293,7 @@ impl ExportIndexRegistry {
     /// Remove a module by name (any case / path form). Returns whether
     /// anything was removed.
     pub fn remove(&mut self, module: &str) -> bool {
+        self.invalidate_bindings();
         let key = normalize_module_name(module);
         let Some(index) = self.by_name.remove(&key) else {
             return false;
@@ -304,8 +308,12 @@ impl ExportIndexRegistry {
     /// Look up a module index by its normalized name. The caller may pass
     /// any case / path form; we normalize on lookup.
     pub fn get_by_name(&self, module: &str) -> Option<&ModuleExportIndex> {
-        let key = normalize_module_name(module);
-        self.by_name.get(&key)
+        let key = modules::module_stem(module);
+        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.by_name.get(&key.to_ascii_lowercase())
+        } else {
+            self.by_name.get(key)
+        }
     }
 
     /// Look up a module index by its current image base. Used by
@@ -347,58 +355,19 @@ impl ExportIndexRegistry {
         self.by_name.get(module_name)?.resolve_address(addr)
     }
 
-    /// Resolve a named export in a specific module, following forwarders
-    /// through already-registered target modules with a depth limit.
-    ///
-    /// `depth` is the remaining recursion budget; callers should pass
-    /// `MAX_FORWARDER_DEPTH` and rely on internal recursion decrementing it.
-    /// Returns the final direct address or `0` if resolution fails.
+    /// Import names are case-insensitive. Forwarders use the exact target spelling.
     pub fn resolve_name_in_module(&self, module: &str, name: &str) -> u64 {
-        let normalized = normalize_module_name(module);
-        let name_lc = normalize_export_name(name);
-        self.resolve_name_in_module_inner(
-            &normalized,
-            &name_lc,
-            false,
-            &mut Vec::new(),
-            MAX_FORWARDER_DEPTH,
-        )
-    }
-
-    fn resolve_name_in_module_inner(
-        &self,
-        normalized_module: &str,
-        name: &str,
-        exact: bool,
-        visited: &mut Vec<(String, String)>,
-        depth: usize,
-    ) -> u64 {
-        if depth == 0 {
-            return 0;
-        }
-        let Some(module) = self.by_name.get(normalized_module) else {
+        let Some(index) = self.get_by_name(module) else {
             return 0;
         };
-        let target = if exact {
-            module.resolve_name_exact(name)
-        } else {
-            module.resolve_name(name)
-        };
-        let Some(target) = target else {
-            return 0;
-        };
-        match target {
-            IndexedExport::Direct { address } => *address,
-            IndexedExport::Forwarder { value } => {
-                // Cycle guard: skip if we have already started resolving this
-                // (module, symbol) pair.
-                let key = (normalized_module.to_string(), name.to_string());
-                if visited.iter().any(|k| k == &key) {
-                    return 0;
-                }
-                visited.push(key);
-                parse_forwarder_and_resolve(self, value, visited, depth - 1)
+        let name = normalize_export_name(name);
+        match index.resolve_name(&name) {
+            Some(IndexedExport::Direct { address }) => *address,
+            Some(IndexedExport::Forwarder { value }) => {
+                let mut visited = vec![(index.normalized_name.clone(), name)];
+                parse_forwarder_and_resolve(self, value, &mut visited, MAX_FORWARDER_DEPTH - 1)
             }
+            None => 0,
         }
     }
 
@@ -556,10 +525,7 @@ fn parse_forwarder_and_resolve(
 /// - Strip `.dll` suffix (so `kernel32.dll`, `kernel32`, and
 ///   `C:\Windows\kernel32.DLL` all key identically).
 pub fn normalize_module_name(name: &str) -> String {
-    let n = name.trim().to_ascii_lowercase();
-    let n = n.rsplit_once('\\').map(|(_, b)| b).unwrap_or(&n);
-    let n = n.rsplit_once('/').map(|(_, b)| b).unwrap_or(n);
-    n.strip_suffix(".dll").unwrap_or(n).to_string()
+    modules::module_stem(name).to_ascii_lowercase()
 }
 
 /// Normalize an export name: ASCII lowercase, no leading/trailing whitespace.

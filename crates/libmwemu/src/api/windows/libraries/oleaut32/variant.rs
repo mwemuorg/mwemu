@@ -1,9 +1,8 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::winapi::common::{bstr, buffers, memory};
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::{
     E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HRESULT_E_INVALID_ARG, S_OK,
 };
@@ -35,50 +34,43 @@ fn clear(emu: &mut Emu, value: u64, ty: u16) -> Result<(), u64> {
     Ok(())
 }
 
-pub fn VariantInit(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let pointer = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn VariantInit(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let pointer = call.arg(emu, 0)?;
     let length = size(emu);
-    log_red!(emu, "oleaut32!VariantInit variant={pointer:#x}");
+    log_api!(emu, "variant={pointer:#x}");
     emu.maps.fill_range(pointer, 0, length);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
-fn clear_api(emu: &mut Emu, dll: &str, name: &str) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{dll}!{name} variant={value:#x}");
+pub(crate) fn clear_api(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let value = call.arg(emu, 0)?;
+    log_api!(emu, "variant={value:#x}");
     let status = match emu.maps.read_word(value) {
         Some(ty) if ty == VT_BSTR || plain(ty) => clear(emu, value, ty).err().unwrap_or(S_OK),
         Some(_) => {
-            policy::unsupported(emu, dll, name, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         None => HRESULT_E_INVALID_ARG,
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(status))
 }
 
-pub fn VariantClear(emu: &mut Emu) {
-    clear_api(emu, "oleaut32", "VariantClear");
-}
-
-pub fn PropVariantClear(emu: &mut Emu) {
-    clear_api(emu, "ole32", "PropVariantClear");
-}
-
-fn copy(emu: &mut Emu, dll: &str, name: &str, words: usize, indirect: bool, change: bool) {
-    let call = WinApi(Stdcall);
-    let [destination, source] = api_try!(emu, call.args(emu));
+pub(crate) fn copy(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    extended: bool,
+    indirect: bool,
+    change: bool,
+) -> ApiResult {
+    let [destination, source] = call.args(emu)?;
     let target = if change {
-        Some(api_try!(emu, call.arg_u16(emu, words - 1)))
+        Some(call.arg_u16(emu, if extended { 4 } else { 3 })?)
     } else {
         None
     };
-    log_red!(
+    log_api!(
         emu,
-        "{dll}!{name} destination={destination:#x} source={source:#x} target={target:?}"
+        "destination={destination:#x} source={source:#x} target={target:?}"
     );
     let status = (|| {
         let width = size(emu);
@@ -125,31 +117,9 @@ fn copy(emu: &mut Emu, dll: &str, name: &str, words: usize, indirect: bool, chan
     let status = match status {
         Ok(()) => S_OK,
         Err(E_NOTIMPL) => {
-            policy::unsupported(emu, dll, name, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => error,
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, words);
-}
-
-pub fn VariantCopy(emu: &mut Emu) {
-    copy(emu, "oleaut32", "VariantCopy", 2, false, false);
-}
-
-pub fn PropVariantCopy(emu: &mut Emu) {
-    copy(emu, "ole32", "PropVariantCopy", 2, false, false);
-}
-
-pub fn VariantCopyInd(emu: &mut Emu) {
-    copy(emu, "oleaut32", "VariantCopyInd", 2, true, false);
-}
-
-pub fn VariantChangeType(emu: &mut Emu) {
-    copy(emu, "oleaut32", "VariantChangeType", 4, true, true);
-}
-
-pub fn VariantChangeTypeEx(emu: &mut Emu) {
-    copy(emu, "oleaut32", "VariantChangeTypeEx", 5, true, true);
+    Ok(ApiExit::Return(status))
 }
