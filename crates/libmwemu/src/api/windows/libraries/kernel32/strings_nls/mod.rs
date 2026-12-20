@@ -1,12 +1,4 @@
-mod lstrcmp;
+mod wide_char_to_multi_byte;
+pub(crate) use wide_char_to_multi_byte::WideCharToMultiByte;
+
 pub(crate) mod strsafe;
-pub use lstrcmp::{lstrcmpA, lstrcmpW};
-
-mod lstrcmpi;
-pub use lstrcmpi::{lstrcmpi, lstrcmpiA, lstrcmpiW};
-
-mod lstrcpy;
-pub use lstrcpy::{lstrcpy, lstrcpyA, lstrcpyW};
-
-mod lstrcpyn;
-pub use lstrcpyn::{lstrcpyn, lstrcpynA, lstrcpynW};

@@ -193,15 +193,13 @@ pub const fn handlers() -> HandlerRegistry {
         // POOL_FLAG_UNINITIALIZED. ExAllocatePool3 adds (ExtendedParameters, Count).
         "ExAllocatePool2" | "ExAllocatePool3" => ExAllocatePool2,
         // ExAllocatePoolWithTag(PoolType, NumberOfBytes, Tag) — no zeroing.
-        "ExAllocatePoolWithTag"
-        | "ExAllocatePoolWithTagPriority"
-        | "ExAllocatePoolWithQuotaTag"
-        | "ExAllocatePoolZero"
-        | "ExAllocatePoolUninitialized"
-        | "ExAllocatePoolQuotaZero"
-        | "ExAllocatePoolQuotaUninitialized"
-        | "ExAllocatePoolPriorityZero"
-        | "ExAllocatePoolPriorityUninitialized" => ExAllocatePoolWithTag,
+        "ExAllocatePoolWithTag" | "ExAllocatePoolWithTagPriority" | "ExAllocatePoolWithQuotaTag" => ExAllocatePoolWithTag(false),
+        "ExAllocatePoolZero" => ExAllocatePoolWithTag(true),
+        "ExAllocatePoolUninitialized" => ExAllocatePoolWithTag(false),
+        "ExAllocatePoolQuotaZero" => ExAllocatePoolWithTag(true),
+        "ExAllocatePoolQuotaUninitialized" => ExAllocatePoolWithTag(false),
+        "ExAllocatePoolPriorityZero" => ExAllocatePoolWithTag(true),
+        "ExAllocatePoolPriorityUninitialized" => ExAllocatePoolWithTag(false),
         // ExAllocatePool(PoolType, NumberOfBytes) / ExAllocatePoolWithQuota.
         "ExAllocatePool" | "ExAllocatePoolWithQuota" => ExAllocatePool,
         "ExFreePool" | "ExFreePoolWithTag" | "ExFreePool2" => ExFreePool,
@@ -287,11 +285,10 @@ fn ExAllocatePool2(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, ptr);
 }
 
-fn ExAllocatePoolWithTag(emu: &mut Emu, symbol: &str) {
+fn ExAllocatePoolWithTag(emu: &mut Emu, symbol: &str, zero: bool) {
     let call = WinApi(Stdcall);
     let size = api_try!(emu, call.arg(emu, 1));
     let tag = api_try!(emu, call.arg(emu, 2));
-    let zero = symbol.ends_with("Zero");
     let ptr = emu.kernel_alloc(Region::Slab, size, &tag_name(tag), symbol, zero);
     call.set_return(emu, ptr);
 }

@@ -2,12 +2,11 @@ use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
-
 use crate::tests::helpers::{
-    call_winapi_export, call_winapi32, call_winapi64, prepare_winapi, roundtrip_snapshot,
+    call_winapi, call_winapi_export, prepare_winapi, roundtrip_snapshot, with_winapi_args,
 };
-use crate::winapi::common::{bstr, buffers, crt, memory_ops};
-use crate::winapi::{winapi32, winapi64};
+use crate::winapi::catalog::{Msvcrt, Ntdll, OleAut32, WindowsApi};
+use crate::winapi::common::buffers;
 use crate::{emu32, emu64};
 use itertools::iproduct;
 
@@ -27,25 +26,19 @@ fn prepare(is64: bool) -> Emu {
     emu
 }
 
-fn call(emu: &mut Emu, function: fn(&mut Emu), args: &[u64], cdecl: bool) -> u64 {
+fn call_crt(emu: &mut Emu, api: WindowsApi, args: &[u64]) -> u64 {
     let stack = emu.regs().rsp;
-    let value = if emu.cfg.arch.is_64bits() {
-        call_winapi64(emu, function, args)
-    } else {
-        let args: Vec<_> = args.iter().map(|&a| a as u32).collect();
-        let value = call_winapi32(emu, function, &args) as u64;
-        if cdecl {
-            assert_eq!(
-                emu.regs().rsp,
-                stack - args.len() as u64 * 4,
-                "cdecl handler removed arguments"
-            );
-            for &arg in &args {
-                assert_eq!(emu.stack_pop32(false), Some(arg));
-            }
+    let value = with_winapi_args(emu, |emu| api.invoke(emu), args);
+    if !emu.cfg.arch.is_64bits() {
+        assert_eq!(
+            emu.regs().rsp,
+            stack - (args.len() * size_of::<u32>()) as u64,
+            "cdecl handler removed arguments"
+        );
+        for &arg in args {
+            assert_eq!(emu.stack_pop32(false), Some(arg as u32));
         }
-        value
-    };
+    }
     assert_eq!(emu.regs().rsp, stack);
     value
 }
@@ -55,18 +48,16 @@ fn cdecl_memory_exports_keep_arguments_and_copy_real_bytes() {
     for (is64, clear) in iproduct!([false, true], [false, true]) {
         let mut emu = prepare(is64);
         emu.maps.fill_range(DATA, 0xab, 256);
-        let function = match (is64, clear) {
-            (true, true) => winapi64::msvcrt::memset as fn(&mut Emu),
-            (true, false) => winapi64::msvcrt::memmove,
-            (false, true) => winapi32::msvcrt::memset,
-            (false, false) => winapi32::msvcrt::memmove,
+        let api = if clear {
+            Msvcrt::memset
+        } else {
+            Msvcrt::memmove
         };
         assert_eq!(
-            call(
+            call_crt(
                 &mut emu,
-                function,
-                &[DATA + 8, if clear { 0 } else { DATA }, 128],
-                true
+                api,
+                &[DATA + 8, if clear { 0 } else { DATA }, 128]
             ),
             DATA + 8
         );
@@ -75,12 +66,7 @@ fn cdecl_memory_exports_keep_arguments_and_copy_real_bytes() {
             Some(if clear { 0 } else { 0xab })
         );
         assert_eq!(emu.maps.read_byte(DATA + 7), Some(0xab));
-        call(
-            &mut emu,
-            |emu| memory_ops::run(emu, memory_ops::Operation::Zero),
-            &[DATA, 8],
-            false,
-        );
+        call_winapi(&mut emu, Ntdll::RtlZeroMemory, &[DATA, 8]);
         assert_eq!(emu.maps.read_qword(DATA), Some(0));
     }
 }
@@ -89,27 +75,26 @@ fn cdecl_memory_exports_keep_arguments_and_copy_real_bytes() {
 fn crt_reallocation_preserves_old_block_on_failure_and_releases_size_zero() {
     for is64 in [false, true] {
         let mut emu = prepare(is64);
-        let address = call(&mut emu, crt::malloc, &[257], true);
+        let address = call_crt(&mut emu, Msvcrt::malloc, &[257]);
         assert_ne!(address, 0);
         emu.maps.write_dword(address, 0x12345678);
         assert_eq!(
-            call(&mut emu, crt::realloc, &[address, u32::MAX as u64], true),
+            call_crt(&mut emu, Msvcrt::realloc, &[address, u32::MAX as u64]),
             0
         );
         assert_eq!(buffers::size(&emu, address, BufferKind::Crt), Some(257));
         assert_eq!(emu.maps.read_dword(address), Some(0x12345678));
-        assert_eq!(call(&mut emu, crt::realloc, &[address, 0], true), 0);
+        assert_eq!(call_crt(&mut emu, Msvcrt::realloc, &[address, 0]), 0);
         assert_eq!(buffers::size(&emu, address, BufferKind::Crt), None);
         assert_eq!(
-            call(
+            call_crt(
                 &mut emu,
-                crt::calloc,
-                &[u32::MAX as u64, u32::MAX as u64],
-                true
+                Msvcrt::calloc,
+                &[u32::MAX as u64, u32::MAX as u64]
             ),
             0
         );
-        let zero = call(&mut emu, crt::calloc, &[17, 13], true);
+        let zero = call_crt(&mut emu, Msvcrt::calloc, &[17, 13]);
         assert_ne!(zero, 0);
         assert_eq!(emu.maps.read_byte(zero + 220), Some(0));
     }
@@ -119,7 +104,7 @@ fn crt_reallocation_preserves_old_block_on_failure_and_releases_size_zero() {
 fn aligned_free_releases_the_original_owner_for_small_and_large_blocks() {
     for (is64, size, alignment) in iproduct!([false, true], [257, 0x10001], [16, 0x1000, 0x10000]) {
         let mut emu = prepare(is64);
-        let address = call(&mut emu, crt::aligned_malloc, &[size, alignment], true);
+        let address = call_crt(&mut emu, Msvcrt::_aligned_malloc, &[size, alignment]);
         assert_ne!(address, 0);
         assert_eq!(address % alignment, 0);
         let owner = emu.maps.buffers[&address];
@@ -140,7 +125,7 @@ fn aligned_free_releases_the_original_owner_for_small_and_large_blocks() {
             assert!(end.is_multiple_of(PAGE_SIZE));
             assert!(emu.maps.try_read_bytes(end - 1, 2).is_none());
         }
-        call(&mut emu, crt::aligned_free, &[address], true);
+        call_crt(&mut emu, Msvcrt::_aligned_free, &[address]);
         assert!(buffers::size(&emu, address, BufferKind::Aligned).is_none());
         if owner.arena {
             assert!(emu.heap_arenas[0].allocation_size(owner.base).is_none());
@@ -155,10 +140,10 @@ fn bstr_uses_four_byte_prefix_and_preserves_embedded_nuls_during_reallocation() 
     for is64 in [false, true] {
         let mut emu = prepare(is64);
         emu.maps.write_bytes(DATA, &[0x16, 0x04, 0, 0, 0x41, 0]);
-        let string = call(&mut emu, bstr::SysAllocStringLen, &[DATA, 3], false);
+        let string = call_winapi(&mut emu, OleAut32::SysAllocStringLen, &[DATA, 3]);
         assert_ne!(string, 0);
         assert_eq!(emu.maps.read_dword(string - 4), Some(6));
-        assert_eq!(call(&mut emu, bstr::SysStringLen, &[string], false), 3);
+        assert_eq!(call_winapi(&mut emu, OleAut32::SysStringLen, &[string]), 3);
         assert_eq!(emu.maps.read_word(string + 4), Some(0x41));
         assert_eq!(emu.maps.read_word(string + 6), Some(0));
         if is64 {
@@ -167,11 +152,10 @@ fn bstr_uses_four_byte_prefix_and_preserves_embedded_nuls_during_reallocation() 
             emu.maps.write_dword(DATA + 32, string as u32);
         }
         assert_eq!(
-            call(
+            call_winapi(
                 &mut emu,
-                bstr::SysReAllocStringLen,
-                &[DATA + 32, string, 3],
-                false
+                OleAut32::SysReAllocStringLen,
+                &[DATA + 32, string, 3]
             ),
             1
         );
@@ -182,7 +166,7 @@ fn bstr_uses_four_byte_prefix_and_preserves_embedded_nuls_during_reallocation() 
             emu.maps.read_dword(DATA + 32).unwrap() as u64
         };
         assert_eq!(emu.maps.read_word(new), Some(0x416));
-        call(&mut emu, bstr::SysFreeString, &[new], false);
+        call_winapi(&mut emu, OleAut32::SysFreeString, &[new]);
         assert!(buffers::size(&emu, new, BufferKind::Bstr).is_none());
     }
 }
@@ -191,15 +175,15 @@ fn bstr_uses_four_byte_prefix_and_preserves_embedded_nuls_during_reallocation() 
 fn restored_crt_buffers_keep_owners_and_do_not_overlap_new_allocations() {
     for (is64, size) in iproduct!([false, true], [257, 0x10000]) {
         let mut emu = prepare(is64);
-        let old = call(&mut emu, crt::malloc, &[size], true);
+        let old = call_crt(&mut emu, Msvcrt::malloc, &[size]);
         assert_ne!(old, 0);
         emu.maps.write_dword(old, 0x12345678);
         let mut restored = roundtrip_snapshot(&emu);
-        let new = call(&mut restored, crt::malloc, &[size], true);
+        let new = call_crt(&mut restored, Msvcrt::malloc, &[size]);
         assert_ne!(new, 0);
         assert_ne!(new, old);
         assert_eq!(restored.maps.read_dword(old), Some(0x12345678));
-        call(&mut restored, crt::free, &[old], true);
+        call_crt(&mut restored, Msvcrt::free, &[old]);
         assert_eq!(buffers::size(&restored, old, BufferKind::Crt), None);
     }
 }

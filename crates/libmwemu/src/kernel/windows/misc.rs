@@ -102,10 +102,8 @@ pub fn dispatch(symbol: &str, emu: &mut Emu) -> bool {
 pub const fn handlers() -> HandlerRegistry {
     kernel_handlers! {
         // --- Ps ------------------------------------------------------------------------
-        "PsGetCurrentProcess"
-        | "PsGetThreadProcess"
-        | "PsGetCurrentThreadProcess"
-        | "PsGetProcessInheritedFromUniqueProcessId" => process_stub,
+        "PsGetCurrentProcess" | "PsGetThreadProcess" | "PsGetCurrentThreadProcess" => process_stub(false),
+        "PsGetProcessInheritedFromUniqueProcessId" => process_stub(true),
         "PsGetCurrentProcessId"
         | "PsGetProcessId"
         | "PsGetThreadProcessId"
@@ -134,16 +132,13 @@ pub const fn handlers() -> HandlerRegistry {
         | "PsIsSystemProcess"
         | "PsGetProcessWow64ProcessEx" => return_zero,
         "PsIsSystemThread" => return_one,
-        "PsLookupProcessByProcessId"
-        | "PsLookupThreadByThreadId"
-        | "PsLookupProcessThreadByCid" => PsLookupProcessByProcessId,
-        "PsSetCreateProcessNotifyRoutine"
-        | "PsSetCreateProcessNotifyRoutineEx"
-        | "PsSetCreateProcessNotifyRoutineEx2"
-        | "PsSetCreateThreadNotifyRoutine"
-        | "PsSetCreateThreadNotifyRoutineEx"
-        | "PsSetLoadImageNotifyRoutine"
-        | "PsSetLoadImageNotifyRoutineEx" => PsSetCreateProcessNotifyRoutine,
+        "PsLookupProcessByProcessId" => PsLookupProcessByProcessId(Lookup::Process),
+        "PsLookupThreadByThreadId" => PsLookupProcessByProcessId(Lookup::Thread),
+        "PsLookupProcessThreadByCid" => PsLookupProcessByProcessId(Lookup::Both),
+        "PsSetCreateProcessNotifyRoutine" => PsSetCreateProcessNotifyRoutine(true),
+        "PsSetCreateProcessNotifyRoutineEx" | "PsSetCreateProcessNotifyRoutineEx2"
+        | "PsSetCreateThreadNotifyRoutine" | "PsSetCreateThreadNotifyRoutineEx"
+        | "PsSetLoadImageNotifyRoutine" | "PsSetLoadImageNotifyRoutineEx" => PsSetCreateProcessNotifyRoutine(false),
         "PsRemoveCreateThreadNotifyRoutine" | "PsRemoveLoadImageNotifyRoutine" => PsRemoveCreateThreadNotifyRoutine,
         // PsCreateSystemThread(*Handle, Access, ObjAttr, Process, ClientId, StartRoutine, StartContext)
         "PsCreateSystemThread" | "PsCreateSystemThreadEx" => PsCreateSystemThread,
@@ -176,9 +171,8 @@ pub const fn handlers() -> HandlerRegistry {
         | "PsEnterPriorityRegion"
         | "PsLeavePriorityRegion"
         | "PsWrapApcWow64Thread" => return_zero,
-        "PsGetProcessImageFileNameEx"
-        | "PsReferenceProcessImageFileName"
-        | "SeLocateProcessImageName" => process_image_name_stub,
+        "PsGetProcessImageFileNameEx" | "PsReferenceProcessImageFileName" => process_image_name_stub(false),
+        "SeLocateProcessImageName" => process_image_name_stub(true),
 
         // --- Ob ------------------------------------------------------------------------
         // ObReferenceObjectByHandle(Handle, Access, Type, Mode, *Object, *HandleInfo)
@@ -255,50 +249,36 @@ pub const fn handlers() -> HandlerRegistry {
         | "SeValidSecurityDescriptor"
         | "SeAuditingHardLinkEvents"
         | "SeCheckAuditPrivilege" => return_one,
-        "SeTokenIsWriteRestricted"
-        | "SeTokenType"
-        | "SeTokenImpersonationLevel"
-        | "SeFilterToken"
-        | "SeQueryInformationToken"
-        | "SeQuerySecurityDescriptorInfo" => security_stub,
+        "SeTokenIsWriteRestricted" | "SeTokenType" | "SeTokenImpersonationLevel" => security_stub(false),
+        "SeFilterToken" | "SeQueryInformationToken" | "SeQuerySecurityDescriptorInfo" => security_stub(true),
         // SeConvertStringSecurityDescriptorToSecurityDescriptor(String, Revision, *SD, *Size)
         "SeConvertStringSecurityDescriptorToSecurityDescriptor" => SeConvertStringSecurityDescriptorToSecurityDescriptor,
         "SeCaptureSid" | "SeCopySid" => return_zero,
 
         // --- Zw --------------------------------------------------------------------------
-        "ZwOpenKey"
-        | "ZwOpenKeyEx"
-        | "ZwCreateKey"
-        | "ZwOpenKeyTransacted"
-        | "ZwCreateKeyTransacted"
-        | "ZwOpenKeyTransactedEx" => registry_key_stub,
+        "ZwOpenKey" | "ZwOpenKeyEx" => registry_key_stub(KeyOpen::Open),
+        "ZwCreateKey" => registry_key_stub(KeyOpen::Create),
+        "ZwOpenKeyTransacted" => registry_key_stub(KeyOpen::Open),
+        "ZwCreateKeyTransacted" => registry_key_stub(KeyOpen::Transacted),
+        "ZwOpenKeyTransactedEx" => registry_key_stub(KeyOpen::Open),
         // ZwQueryValueKey(KeyHandle, ValueName, Class, Information, Length, *ResultLength)
-        "ZwQueryValueKey"
-        | "ZwQueryKey"
-        | "ZwEnumerateKey"
-        | "ZwEnumerateValueKey"
-        | "ZwQueryMultipleValueKey" => registry_query_stub,
+        "ZwQueryValueKey" => registry_query_stub(KeyQuery::Value),
+        "ZwQueryKey" => registry_query_stub(KeyQuery::Key),
+        "ZwEnumerateKey" | "ZwEnumerateValueKey" => registry_query_stub(KeyQuery::Enumerate),
+        "ZwQueryMultipleValueKey" => registry_query_stub(KeyQuery::Multiple),
         "ZwSetValueKey" => ZwSetValueKey,
         "ZwQuerySystemTime" => ZwQuerySystemTime,
         "ZwQueryDirectoryFile" => ZwQueryDirectoryFile,
         // ZwCreateFile(*Handle, Access, ObjAttr, IoStatus, AllocSize, Attrs, Share,
         //              Disposition, Options, EaBuffer, EaLength) / ZwOpenFile(*Handle,
         //              Access, ObjAttr, IoStatus, Share, Options)
-        "ZwCreateFile"
-        | "ZwOpenFile"
-        | "ZwOpenProcess"
-        | "ZwOpenThread"
-        | "ZwOpenEvent"
-        | "ZwOpenDirectoryObject"
-        | "ZwOpenSymbolicLinkObject"
-        | "ZwCreateDirectoryObject"
-        | "ZwOpenProcessTokenEx"
-        | "ZwOpenThreadTokenEx"
-        | "ZwOpenProcessToken"
-        | "ZwOpenTimer"
-        | "ZwCreateTimer"
-        | "ZwOpenJobObject"
-        | "ZwCreateSymbolicLinkObject" => object_open_stub,
+        "ZwCreateFile" | "ZwOpenFile" => object_open_stub(OpenTarget::File),
+        "ZwOpenProcess" | "ZwOpenThread" | "ZwOpenEvent" | "ZwOpenDirectoryObject"
+        | "ZwOpenSymbolicLinkObject" | "ZwCreateDirectoryObject" => object_open_stub(OpenTarget::Named),
+        "ZwOpenProcessTokenEx" => object_open_stub(OpenTarget::ProcessTokenEx),
+        "ZwOpenThreadTokenEx" => object_open_stub(OpenTarget::ThreadTokenEx),
+        "ZwOpenProcessToken" => object_open_stub(OpenTarget::ProcessToken),
+        "ZwOpenTimer" | "ZwCreateTimer" | "ZwOpenJobObject" | "ZwCreateSymbolicLinkObject" => object_open_stub(OpenTarget::Named),
         // ZwOpenSection(*Handle, Access, ObjAttr): \Device\PhysicalMemory is the
         // classic physical-memory primitive.
         "ZwOpenSection" | "ZwCreateSection" | "ZwCreateSectionEx" => ZwOpenSection,
@@ -306,7 +286,8 @@ pub const fn handlers() -> HandlerRegistry {
         //                    *ViewSize, Inherit, AllocType, Protect)
         "ZwMapViewOfSection" => ZwMapViewOfSection,
         // ZwAllocateVirtualMemory(Process, *Base, ZeroBits, *Size, Type, Protect)
-        "ZwAllocateVirtualMemory" | "ZwAllocateVirtualMemoryEx" => ZwAllocateVirtualMemory,
+        "ZwAllocateVirtualMemory" => ZwAllocateVirtualMemory(true),
+        "ZwAllocateVirtualMemoryEx" => ZwAllocateVirtualMemory(false),
         // ZwReadFile(Handle, Event, ApcRoutine, ApcCtx, IoStatus, Buffer, Length, Offset, Key)
         "ZwReadFile" => ZwReadFile,
         "ZwWriteFile" => ZwWriteFile,
@@ -323,39 +304,34 @@ pub const fn handlers() -> HandlerRegistry {
         "ZwSetSecurityObject" | "NtSetSecurityObject" => ZwSetSecurityObject,
         "ZwUnmapViewOfSection" | "NtUnmapViewOfSection" => ZwUnmapViewOfSection,
         // ZwQuerySystemInformation(Class, Buffer, Length, *ReturnLength)
-        "ZwQuerySystemInformation" | "NtQuerySystemInformation" | "ZwQuerySystemInformationEx" => ZwQuerySystemInformation,
+        "ZwQuerySystemInformation" | "NtQuerySystemInformation" => ZwQuerySystemInformation(false),
+        "ZwQuerySystemInformationEx" => ZwQuerySystemInformation(true),
 
         // --- Cm ---------------------------------------------------------------------------
-        "CmRegisterCallback" | "CmRegisterCallbackEx" => CmRegisterCallback,
+        "CmRegisterCallback" => CmRegisterCallback(true),
+        "CmRegisterCallbackEx" => CmRegisterCallback(false),
         "CmUnRegisterCallback"
         | "CmSetCallbackObjectContext"
         | "CmCallbackReleaseKeyObjectIDEx" => return_zero,
-        "CmCallbackGetKeyObjectID" | "CmCallbackGetKeyObjectIDEx" | "CmGetCallbackVersion" => registry_callback_stub,
+        "CmCallbackGetKeyObjectID" | "CmCallbackGetKeyObjectIDEx" => registry_callback_stub(false),
+        "CmGetCallbackVersion" => registry_callback_stub(true),
 
         // --- Ex callbacks, misc ------------------------------------------------------------
         "ExCreateCallback" => ExCreateCallback,
         "ExRegisterCallback" => ExRegisterCallback,
-        "ExUnregisterCallback"
-        | "ExNotifyCallback"
-        | "ExSetTimerResolution"
-        | "ExSystemExceptionFilter"
-        | "ExEnumHandleTable"
-        | "ExRegisterAttributeInformationCallback"
-        | "ExUnregisterAttributeInformationCallback"
-        | "ExDestroyHandleTable"
-        | "ExDeleteTimer"
-        | "ExCancelTimer"
-        | "ExSetTimer"
-        | "ExDisableResourceBoostLite"
-        | "ExSystemTimeToLocalTime"
-        | "ExLocalTimeToSystemTime" => executive_stub,
+        "ExUnregisterCallback" | "ExNotifyCallback" | "ExSetTimerResolution"
+        | "ExSystemExceptionFilter" | "ExEnumHandleTable"
+        | "ExRegisterAttributeInformationCallback" | "ExUnregisterAttributeInformationCallback"
+        | "ExDestroyHandleTable" | "ExDeleteTimer" | "ExCancelTimer" | "ExSetTimer"
+        | "ExDisableResourceBoostLite" => executive_stub(false),
+        "ExSystemTimeToLocalTime" | "ExLocalTimeToSystemTime" => executive_stub(true),
         "ExGetPreviousMode" => return_one, // UserMode
         "ExUuidCreate" => ExUuidCreate,
         "ExAllocateTimer" => ExAllocateTimer,
-        "ExVerifySuite" | "ExIsManufacturingModeEnabled" => system_mode_stub,
-        "ExGetFirmwareEnvironmentVariable"
-        | "ExSetFirmwareEnvironmentVariable"
-        | "ExGetFirmwareType" => firmware_stub,
+        "ExVerifySuite" => system_mode_stub(true),
+        "ExIsManufacturingModeEnabled" => system_mode_stub(false),
+        "ExGetFirmwareEnvironmentVariable" | "ExSetFirmwareEnvironmentVariable" => firmware_stub(false),
+        "ExGetFirmwareType" => firmware_stub(true),
         "ExCreateHandleTable" | "ExCreateHandle" => return_zero,
 
         // --- Flt (filter manager) -----------------------------------------------------------
@@ -436,10 +412,9 @@ pub const fn handlers() -> HandlerRegistry {
         | "FltGetBottomInstance"
         | "FltGetLowerInstance"
         | "FltGetUpperInstance" => filter_manager_stub,
-        "FltAllocateCallbackData"
-        | "FltAllocatePoolAlignedWithTag"
-        | "FltAllocateFileLock"
-        | "FltAllocateExtraCreateParameterList" => filter_allocation_stub,
+        "FltAllocateCallbackData" => filter_allocation_stub(FilterAllocation::Callback),
+        "FltAllocatePoolAlignedWithTag" => filter_allocation_stub(FilterAllocation::Pool),
+        "FltAllocateFileLock" | "FltAllocateExtraCreateParameterList" => filter_allocation_stub(FilterAllocation::Other),
         "FltFreeCallbackData" | "FltFreePoolAlignedWithTag" | "FltFreeFileLock" => FltFreeGenericWorkItem,
         "FltGetRoutineAddress" => FltGetRoutineAddress,
 
@@ -508,14 +483,10 @@ pub const fn handlers() -> HandlerRegistry {
         "PoSetPowerState" => PoSetPowerState,
         "PoRequestPowerIrp" => return_pending,
         "PoCreatePowerRequest" => PoCreatePowerRequest,
-        "KdDisableDebugger"
-        | "KdEnableDebugger"
-        | "KdRefreshDebuggerNotPresent"
-        | "KdChangeOption"
-        | "KdSystemDebugControl"
-        | "KdRegisterPowerHandler"
-        | "KdDeregisterPowerHandler"
-        | "KdPowerTransition" => debugger_stub,
+        "KdDisableDebugger" | "KdEnableDebugger" => debugger_stub(false),
+        "KdRefreshDebuggerNotPresent" => debugger_stub(true),
+        "KdChangeOption" | "KdSystemDebugControl" | "KdRegisterPowerHandler"
+        | "KdDeregisterPowerHandler" | "KdPowerTransition" => debugger_stub(false),
         "NtBuildNumber" => NtBuildNumber,
 
         // --- misc system ------------------------------------------------------------------
@@ -532,17 +503,10 @@ pub fn has_handler(symbol: &str) -> bool {
     handlers().find(symbol).is_some()
 }
 
-fn process_stub(emu: &mut Emu, symbol: &str) {
+fn process_stub(emu: &mut Emu, _symbol: &str, parent_id: bool) {
     let call = WinApi(Stdcall);
     let p = system_process(emu);
-    call.set_return(
-        emu,
-        if symbol == "PsGetProcessInheritedFromUniqueProcessId" {
-            0
-        } else {
-            p
-        },
-    );
+    call.set_return(emu, if parent_id { 0 } else { p });
 }
 
 fn process_id_stub(emu: &mut Emu, _symbol: &str) {
@@ -566,10 +530,17 @@ fn return_pending(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, STATUS_PENDING);
 }
 
-fn PsLookupProcessByProcessId(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Both,
+    Thread,
+    Process,
+}
+
+fn PsLookupProcessByProcessId(emu: &mut Emu, symbol: &str, kind: Lookup) {
     let call = WinApi(Stdcall);
     let id = api_try!(emu, call.arg(emu, 0));
-    let out = if symbol == "PsLookupProcessThreadByCid" {
+    let out = if kind == Lookup::Both {
         api_try!(emu, call.arg(emu, 2))
     } else {
         api_try!(emu, call.arg(emu, 1))
@@ -579,25 +550,20 @@ fn PsLookupProcessByProcessId(emu: &mut Emu, symbol: &str) {
         .as_ref()
         .map(|k| (k.win.system_process, k.win.current_thread))
         .unwrap_or((0, 0));
-    let obj = if symbol == "PsLookupThreadByThreadId" {
-        t
-    } else {
-        p
-    };
+    let obj = if kind == Lookup::Thread { t } else { p };
     log::info!("{}: id {} -> 0x{:x}", symbol, id, obj);
     write_out_qword(emu, out, obj);
-    if symbol == "PsLookupProcessThreadByCid" {
+    if kind == Lookup::Both {
         let proc_out = api_try!(emu, call.arg(emu, 1));
         write_out_qword(emu, proc_out, p);
     }
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn PsSetCreateProcessNotifyRoutine(emu: &mut Emu, symbol: &str) {
+fn PsSetCreateProcessNotifyRoutine(emu: &mut Emu, symbol: &str, legacy: bool) {
     let call = WinApi(Stdcall);
     let func = api_try!(emu, call.arg(emu, 0));
-    let remove =
-        api_try!(emu, call.arg(emu, 1)) != 0 && symbol == "PsSetCreateProcessNotifyRoutine";
+    let remove = api_try!(emu, call.arg(emu, 1)) != 0 && legacy;
     if remove {
         if let Some(k) = emu.kernel.as_mut() {
             k.win.callbacks.retain(|c| c.func != func);
@@ -660,7 +626,7 @@ fn token_stub(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, t);
 }
 
-fn process_image_name_stub(emu: &mut Emu, symbol: &str) {
+fn process_image_name_stub(emu: &mut Emu, symbol: &str, locate: bool) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 1));
     // A pool-allocated UNICODE_STRING the caller frees with ExFreePool.
@@ -677,7 +643,7 @@ fn process_image_name_stub(emu: &mut Emu, symbol: &str) {
             .write_wide_string(buf, "\\SystemRoot\\System32\\ntoskrnl.exe");
         write_unicode_header(emu, us, buf, 34 * 2, 0x40);
     }
-    if symbol == "SeLocateProcessImageName" {
+    if locate {
         write_out_qword(emu, out, us);
         call.set_return(emu, STATUS_SUCCESS);
     } else {
@@ -841,16 +807,9 @@ fn SeAccessCheck(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 1);
 }
 
-fn security_stub(emu: &mut Emu, symbol: &str) {
+fn security_stub(emu: &mut Emu, _symbol: &str, unsupported: bool) {
     let call = WinApi(Stdcall);
-    call.set_return(
-        emu,
-        if symbol.starts_with("SeQuery") || symbol == "SeFilterToken" {
-            STATUS_NOT_SUPPORTED
-        } else {
-            0
-        },
-    );
+    call.set_return(emu, if unsupported { STATUS_NOT_SUPPORTED } else { 0 });
 }
 
 fn SeConvertStringSecurityDescriptorToSecurityDescriptor(emu: &mut Emu, symbol: &str) {
@@ -869,14 +828,21 @@ fn SeConvertStringSecurityDescriptorToSecurityDescriptor(emu: &mut Emu, symbol: 
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn registry_key_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyOpen {
+    Open,
+    Create,
+    Transacted,
+}
+
+fn registry_key_stub(emu: &mut Emu, symbol: &str, mode: KeyOpen) {
     let call = WinApi(Stdcall);
     let out = api_try!(emu, call.arg(emu, 0));
     let name = memory_try!(emu, object_name_of(emu, api_try!(emu, call.arg(emu, 2))));
-    let disposition = if symbol.starts_with("ZwCreateKey") {
-        Some(api_try!(emu, call.arg(emu, 6)))
-    } else {
-        None
+    let disposition = match mode {
+        KeyOpen::Open => None,
+        KeyOpen::Create => Some(api_try!(emu, call.arg(emu, 6))),
+        KeyOpen::Transacted => Some(api_try!(emu, call.arg(emu, 7))),
     };
     log::info!("{}: '{}'", symbol, name);
     let h = new_handle(emu, format!("key {}", name));
@@ -887,10 +853,19 @@ fn registry_key_stub(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn registry_query_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyQuery {
+    Value,
+    Enumerate,
+    Key,
+    Multiple,
+}
+
+fn registry_query_stub(emu: &mut Emu, _symbol: &str, kind: KeyQuery) {
     let call = WinApi(Stdcall);
-    let ret = api_try!(emu, call.arg(emu, 5));
-    if symbol == "ZwQueryValueKey" {
+    let result_index = if kind == KeyQuery::Key { 4 } else { 5 };
+    let ret = api_try!(emu, call.arg(emu, result_index));
+    if kind == KeyQuery::Value {
         let name = memory_try!(
             emu,
             try_read_unicode_string(emu, api_try!(emu, call.arg(emu, 1)))
@@ -900,10 +875,10 @@ fn registry_query_stub(emu: &mut Emu, symbol: &str) {
     write_out_dword(emu, ret, 0);
     call.set_return(
         emu,
-        match symbol {
-            "ZwQueryValueKey" => STATUS_OBJECT_NAME_NOT_FOUND,
-            "ZwEnumerateKey" | "ZwEnumerateValueKey" => STATUS_NO_MORE_ENTRIES,
-            _ => STATUS_NOT_SUPPORTED,
+        match kind {
+            KeyQuery::Value => STATUS_OBJECT_NAME_NOT_FOUND,
+            KeyQuery::Enumerate => STATUS_NO_MORE_ENTRIES,
+            KeyQuery::Key | KeyQuery::Multiple => STATUS_NOT_SUPPORTED,
         },
     );
 }
@@ -934,27 +909,41 @@ fn ZwQueryDirectoryFile(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, STATUS_NO_MORE_FILES);
 }
 
-fn object_open_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenTarget {
+    Named,
+    File,
+    ProcessToken,
+    ProcessTokenEx,
+    ThreadTokenEx,
+}
+
+fn object_open_stub(emu: &mut Emu, symbol: &str, target: OpenTarget) {
     let call = WinApi(Stdcall);
-    let out = api_try!(emu, call.arg(emu, 0));
-    let attr_idx = match symbol {
-        "ZwOpenProcessTokenEx" | "ZwOpenProcessToken" | "ZwOpenThreadTokenEx" => 99,
-        _ => 2,
+    let (out, name) = match target {
+        OpenTarget::ProcessToken => (api_try!(emu, call.arg(emu, 2)), String::new()),
+        OpenTarget::ProcessTokenEx => (api_try!(emu, call.arg(emu, 3)), String::new()),
+        OpenTarget::ThreadTokenEx => (api_try!(emu, call.arg(emu, 4)), String::new()),
+        OpenTarget::Named | OpenTarget::File => {
+            let out = api_try!(emu, call.arg(emu, 0));
+            let attributes = api_try!(emu, call.arg(emu, 2));
+            (out, memory_try!(emu, object_name_of(emu, attributes)))
+        }
     };
-    let name = if attr_idx == 99 {
-        String::new()
+    let iosb = if target == OpenTarget::File {
+        Some(api_try!(emu, call.arg(emu, 3)))
     } else {
-        memory_try!(
-            emu,
-            object_name_of(emu, api_try!(emu, call.arg(emu, attr_idx)))
-        )
+        None
     };
+    if out == 0 || !emu.maps.validate_write_range(out, size_of::<u64>() as u64) {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return;
+    }
     log::info!("{}: '{}'", symbol, name);
     emu.kernel_log_line(format!("{}({})", symbol, name));
-    let h = new_handle(emu, format!("{} {}", symbol.trim_start_matches("Zw"), name));
+    let h = new_handle(emu, format!("{symbol} {name}"));
     write_out_qword(emu, out, h);
-    if symbol == "ZwCreateFile" || symbol == "ZwOpenFile" {
-        let iosb = api_try!(emu, call.arg(emu, 3));
+    if let Some(iosb) = iosb {
         write_iosb(emu, iosb, 0, 1); // FILE_OPENED
     }
     call.set_return(emu, STATUS_SUCCESS);
@@ -1014,10 +1003,10 @@ fn ZwMapViewOfSection(emu: &mut Emu, symbol: &str) {
     );
 }
 
-fn ZwAllocateVirtualMemory(emu: &mut Emu, symbol: &str) {
+fn ZwAllocateVirtualMemory(emu: &mut Emu, _symbol: &str, standard: bool) {
     let call = WinApi(Stdcall);
     let base_ptr = api_try!(emu, call.arg(emu, 1));
-    let size_ptr = if symbol == "ZwAllocateVirtualMemory" {
+    let size_ptr = if standard {
         api_try!(emu, call.arg(emu, 3))
     } else {
         api_try!(emu, call.arg(emu, 2))
@@ -1069,10 +1058,10 @@ fn ZwQueryInformationFile(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn ZwQuerySystemInformation(emu: &mut Emu, symbol: &str) {
+fn ZwQuerySystemInformation(emu: &mut Emu, symbol: &str, extended: bool) {
     let call = WinApi(Stdcall);
     let class = api_try!(emu, call.arg(emu, 0));
-    let (buf, len, ret) = if symbol == "ZwQuerySystemInformationEx" {
+    let (buf, len, ret) = if extended {
         (
             api_try!(emu, call.arg(emu, 3)),
             api_try!(emu, call.arg(emu, 4)),
@@ -1096,10 +1085,10 @@ fn ZwQuerySystemInformation(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, st);
 }
 
-fn CmRegisterCallback(emu: &mut Emu, symbol: &str) {
+fn CmRegisterCallback(emu: &mut Emu, symbol: &str, legacy: bool) {
     let call = WinApi(Stdcall);
     let func = api_try!(emu, call.arg(emu, 0));
-    let (ctx, cookie) = if symbol == "CmRegisterCallback" {
+    let (ctx, cookie) = if legacy {
         (
             api_try!(emu, call.arg(emu, 1)),
             api_try!(emu, call.arg(emu, 2)),
@@ -1116,11 +1105,11 @@ fn CmRegisterCallback(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn registry_callback_stub(emu: &mut Emu, symbol: &str) {
+fn registry_callback_stub(emu: &mut Emu, _symbol: &str, query_version: bool) {
     let call = WinApi(Stdcall);
     call.set_return(
         emu,
-        if symbol == "CmGetCallbackVersion" {
+        if query_version {
             0x10000
         } else {
             STATUS_NOT_SUPPORTED
@@ -1147,9 +1136,9 @@ fn ExRegisterCallback(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, h);
 }
 
-fn executive_stub(emu: &mut Emu, symbol: &str) {
+fn executive_stub(emu: &mut Emu, _symbol: &str, convert_time: bool) {
     let call = WinApi(Stdcall);
-    if symbol == "ExSystemTimeToLocalTime" || symbol == "ExLocalTimeToSystemTime" {
+    if convert_time {
         let src = api_try!(emu, call.arg(emu, 0));
         let dst = api_try!(emu, call.arg(emu, 1));
         let t = memory_try!(emu, emu.maps.read_qword(src));
@@ -1174,21 +1163,14 @@ fn ExAllocateTimer(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, t);
 }
 
-fn system_mode_stub(emu: &mut Emu, symbol: &str) {
+fn system_mode_stub(emu: &mut Emu, _symbol: &str, verify_suite: bool) {
     let call = WinApi(Stdcall);
-    call.set_return(emu, (symbol == "ExVerifySuite") as u64);
+    call.set_return(emu, (verify_suite) as u64);
 }
 
-fn firmware_stub(emu: &mut Emu, symbol: &str) {
+fn firmware_stub(emu: &mut Emu, _symbol: &str, query_type: bool) {
     let call = WinApi(Stdcall);
-    call.set_return(
-        emu,
-        if symbol == "ExGetFirmwareType" {
-            2
-        } else {
-            STATUS_NOT_SUPPORTED
-        },
-    );
+    call.set_return(emu, if query_type { 2 } else { STATUS_NOT_SUPPORTED });
 }
 
 fn FltRegisterFilter(emu: &mut Emu, _symbol: &str) {
@@ -1272,15 +1254,22 @@ fn filter_manager_stub(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, STATUS_NOT_SUPPORTED);
 }
 
-fn filter_allocation_stub(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterAllocation {
+    Pool,
+    Callback,
+    Other,
+}
+
+fn filter_allocation_stub(emu: &mut Emu, symbol: &str, kind: FilterAllocation) {
     let call = WinApi(Stdcall);
-    let size = if symbol == "FltAllocatePoolAlignedWithTag" {
+    let size = if kind == FilterAllocation::Pool {
         api_try!(emu, call.arg(emu, 2))
     } else {
         0x100
     };
     let p = emu.kernel_alloc(Region::Slab, size.max(1), "flt", symbol, true);
-    if symbol == "FltAllocateCallbackData" {
+    if kind == FilterAllocation::Callback {
         let out = api_try!(emu, call.arg(emu, 2));
         write_out_qword(emu, out, p);
         call.set_return(emu, STATUS_SUCCESS);
@@ -1388,16 +1377,9 @@ fn PoCreatePowerRequest(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-fn debugger_stub(emu: &mut Emu, symbol: &str) {
+fn debugger_stub(emu: &mut Emu, _symbol: &str, refresh: bool) {
     let call = WinApi(Stdcall);
-    call.set_return(
-        emu,
-        if symbol == "KdRefreshDebuggerNotPresent" {
-            1
-        } else {
-            0
-        },
-    );
+    call.set_return(emu, if refresh { 1 } else { 0 });
 }
 
 fn NtBuildNumber(emu: &mut Emu, _symbol: &str) {

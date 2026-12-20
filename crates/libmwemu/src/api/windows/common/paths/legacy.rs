@@ -1,31 +1,48 @@
 use super::{MAX_PATH, layout::*, read, write};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{api_try, unsupported};
 use crate::windows::constants::errors::*;
 
 fn ascii_fold(u: u16) -> u16 {
     u8::try_from(u).map_or(u, |v| u16::from(v.to_ascii_lowercase()))
 }
 
-fn query(emu: &mut Emu, op: &str, codec: Encoding) {
-    let call = WinApi(Stdcall);
-    let addr = api_try!(emu, call.arg(emu, 0));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathQuery {
+    FindExtension,
+    FindFileName,
+    FindNextComponent,
+    GetDriveNumber,
+    IsFileSpec,
+    IsLfnFileSpec,
+    IsRelative,
+    IsRoot,
+    IsUnc,
+    IsUncServer,
+    IsUncServerShare,
+    IsUrl,
+    SkipRoot,
+}
+
+fn query(emu: &mut Emu, call: WindowsAbi, op: PathQuery, codec: Encoding) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
     let result = read(emu, addr, codec, MAX_PATH)
         .map(|p| {
             let pointer = |index: usize| addr + (index * codec.width()) as u64;
             match op {
-                "PathGetDriveNumber" => drive(&p).map_or(u32::MAX.into(), u64::from),
-                "PathFindExtension" => pointer(extension(&p)),
-                "PathFindFileName" => pointer(filename(&p)),
-                "PathFindNextComponent" if p.is_empty() => 0,
-                "PathFindNextComponent" => {
+                PathQuery::GetDriveNumber => drive(&p).map_or(u32::MAX.into(), u64::from),
+                PathQuery::FindExtension => pointer(extension(&p)),
+                PathQuery::FindFileName => pointer(filename(&p)),
+                PathQuery::FindNextComponent if p.is_empty() => 0,
+                PathQuery::FindNextComponent => {
                     pointer(p.iter().position(|u| *u == SLASH).map_or(p.len(), |i| {
                         i + 1 + usize::from(p.get(i + 1) == Some(&SLASH))
                     }))
                 }
-                "PathSkipRoot" => {
+                PathQuery::SkipRoot => {
                     if drive(&p).is_some() && p.get(2) != Some(&SLASH)
                         || p.first() == Some(&SLASH) && !p.starts_with(&[SLASH, SLASH])
                     {
@@ -34,19 +51,23 @@ fn query(emu: &mut Emu, op: &str, codec: Encoding) {
                         root(&p).map_or(0, pointer)
                     }
                 }
-                "PathIsFileSpec" => u64::from(!p.contains(&SLASH) && !p.contains(&(b':' as u16))),
-                "PathIsRelative" => u64::from(p.first() != Some(&SLASH) && drive(&p).is_none()),
-                "PathIsRoot" => u64::from(is_root(&p)),
-                "PathIsUNC" => u64::from(p.starts_with(&[SLASH, SLASH])),
-                "PathIsUNCServer" => {
+                PathQuery::IsFileSpec => {
+                    u64::from(!p.contains(&SLASH) && !p.contains(&(b':' as u16)))
+                }
+                PathQuery::IsRelative => {
+                    u64::from(p.first() != Some(&SLASH) && drive(&p).is_none())
+                }
+                PathQuery::IsRoot => u64::from(is_root(&p)),
+                PathQuery::IsUnc => u64::from(p.starts_with(&[SLASH, SLASH])),
+                PathQuery::IsUncServer => {
                     u64::from(p.starts_with(&[SLASH, SLASH]) && !p[2..].contains(&SLASH))
                 }
-                "PathIsUNCServerShare" => u64::from(
+                PathQuery::IsUncServerShare => u64::from(
                     p.starts_with(&[SLASH, SLASH])
                         && p[2..].iter().filter(|c| **c == SLASH).count() == 1
                         && p.last() != Some(&SLASH),
                 ),
-                "PathIsLFNFileSpec" => {
+                PathQuery::IsLfnFileSpec => {
                     let mut parts = p.split(|c| *c == DOT);
                     u64::from(
                         p.contains(&SPACE)
@@ -55,7 +76,7 @@ fn query(emu: &mut Emu, op: &str, codec: Encoding) {
                             || parts.next().is_some(),
                     )
                 }
-                "PathIsURL" => {
+                PathQuery::IsUrl => {
                     u64::from(p.iter().position(|c| *c == b':' as u16).is_some_and(|i| {
                         i > 1
                             && p[..i].iter().all(|c| {
@@ -64,16 +85,15 @@ fn query(emu: &mut Emu, op: &str, codec: Encoding) {
                             })
                     }))
                 }
-                _ => 0,
             }
         })
         .unwrap_or_else(|_| match op {
-            "PathGetDriveNumber" => u32::MAX.into(),
-            "PathIsRelative" => 1,
+            PathQuery::GetDriveNumber => u32::MAX.into(),
+            PathQuery::IsRelative => 1,
             _ => 0,
         });
-    call.cleanup_args(emu, 1);
-    call.set_return(emu, result);
+
+    Ok(ApiExit::Return(result))
 }
 
 fn match_spec(s: &[u16], pat: &[u16]) -> bool {
@@ -100,28 +120,37 @@ fn match_spec(s: &[u16], pat: &[u16]) -> bool {
     pat[j..].iter().all(|u| *u == b'*' as u16)
 }
 
-fn compare(emu: &mut Emu, op: &str, codec: Encoding) {
-    let call = WinApi(Stdcall);
-    let first = api_try!(emu, call.arg(emu, 0));
-    let second = api_try!(emu, call.arg(emu, 1));
-    let extended = op == "PathMatchSpecEx";
-    let flags = if extended {
-        api_try!(emu, call.arg_u32(emu, 2))
-    } else {
-        0
-    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    IsPrefix,
+    IsSameRoot,
+    MatchSpec,
+    MatchSpecEx,
+}
+
+fn compare_paths(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    op: Comparison,
+    codec: Encoding,
+    extended: bool,
+) -> ApiResult {
+    let first = call.arg(emu, 0)?;
+    let second = call.arg(emu, 1)?;
+
+    let flags = if extended { call.arg_u32(emu, 2)? } else { 0 };
     let result = (|| {
         let a = read(emu, first, codec, MAX_PATH)?;
         let b = read(emu, second, codec, MAX_PATH)?;
         let yes = match op {
-            "PathIsSameRoot" => root(&a).zip(root(&b)).is_some_and(|(i, j)| {
+            Comparison::IsSameRoot => root(&a).zip(root(&b)).is_some_and(|(i, j)| {
                 a[..i]
                     .iter()
                     .copied()
                     .map(ascii_fold)
                     .eq(b[..j].iter().copied().map(ascii_fold))
             }),
-            "PathIsPrefix" => {
+            Comparison::IsPrefix => {
                 !a.is_empty()
                     && a.len() <= b.len()
                     && a.iter()
@@ -156,22 +185,30 @@ fn compare(emu: &mut Emu, op: &str, codec: Encoding) {
             u64::from(yes)
         })
     })();
-    call.cleanup_args(emu, 2 + usize::from(extended));
-    call.set_return(emu, result.unwrap_or_else(|e| if extended { e } else { 0 }));
+
+    Ok(ApiExit::Return(
+        result.unwrap_or_else(|e| if extended { e } else { 0 }),
+    ))
 }
 
-fn build(emu: &mut Emu, op: &str, codec: Encoding) {
-    let call = WinApi(Stdcall);
-    let out = api_try!(emu, call.arg(emu, 0));
-    let a = api_try!(emu, call.arg(emu, 1));
-    let b = if op == "PathCombine" {
-        api_try!(emu, call.arg(emu, 2))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Build {
+    Append,
+    Canonicalize,
+    Combine,
+}
+
+fn build(emu: &mut Emu, call: WindowsAbi, op: Build, codec: Encoding) -> ApiResult {
+    let out = call.arg(emu, 0)?;
+    let a = call.arg(emu, 1)?;
+    let b = if op == Build::Combine {
+        call.arg(emu, 2)?
     } else {
         0
     };
     let result = (|| {
         let text = match op {
-            "PathCombine" => {
+            Build::Combine => {
                 if a == 0 && b == 0 {
                     return Err(HRESULT_E_INVALID_ARG);
                 }
@@ -187,7 +224,7 @@ fn build(emu: &mut Emu, op: &str, codec: Encoding) {
                 };
                 combine(&a, &b, false)
             }
-            "PathAppend" => combine(
+            Build::Append => combine(
                 &read(emu, out, codec, MAX_PATH)?,
                 &read(emu, a, codec, MAX_PATH)?,
                 true,
@@ -195,45 +232,61 @@ fn build(emu: &mut Emu, op: &str, codec: Encoding) {
             _ => canonicalize(&read(emu, a, codec, MAX_PATH)?),
         };
         write(emu, out, codec, MAX_PATH, &text)?;
-        Ok(if op == "PathCombine" { out } else { 1 })
+        Ok(if op == Build::Combine { out } else { 1 })
     })();
-    call.cleanup_args(emu, if op == "PathCombine" { 3 } else { 2 });
-    call.set_return(emu, result.unwrap_or(0));
+
+    Ok(ApiExit::Return(result.unwrap_or(0)))
 }
 
-fn edit(emu: &mut Emu, op: &str, codec: Encoding) {
-    let call = WinApi(Stdcall);
-    let addr = api_try!(emu, call.arg(emu, 0));
-    let has_ext = matches!(op, "PathAddExtension" | "PathRenameExtension");
-    let ext = if has_ext {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        0
-    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    AddBackslash,
+    AddExtension,
+    QuoteSpaces,
+    RemoveBackslash,
+    RemoveBlanks,
+    RemoveExtension,
+    RemoveFileSpec,
+    RenameExtension,
+    StripPath,
+    StripToRoot,
+    UnquoteSpaces,
+}
+
+fn edit_path(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    op: Edit,
+    codec: Encoding,
+    has_ext: bool,
+) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
+
+    let ext = if has_ext { call.arg(emu, 1)? } else { 0 };
     let result: Result<u64, u64> = (|| {
         let mut p = read(emu, addr, codec, MAX_PATH)?;
         let mut ret = 1;
         match op {
-            "PathAddBackslash" => {
+            Edit::AddBackslash => {
                 if !p.is_empty() && p.last() != Some(&SLASH) {
                     p.push(SLASH);
                 }
                 ret = addr + (p.len() * codec.width()) as u64;
             }
-            "PathRemoveBackslash" => {
+            Edit::RemoveBackslash => {
                 let last = p.len().saturating_sub(1);
                 if p.last() == Some(&SLASH) && !is_root(&p) {
                     p.pop();
                 }
                 ret = addr + (last * codec.width()) as u64;
             }
-            "PathRemoveExtension" => p.truncate(extension(&p)),
-            "PathAddExtension" | "PathRenameExtension" => {
+            Edit::RemoveExtension => p.truncate(extension(&p)),
+            Edit::AddExtension | Edit::RenameExtension => {
                 let i = extension(&p);
-                if op == "PathAddExtension" && i != p.len() {
+                if op == Edit::AddExtension && i != p.len() {
                     return Ok(0);
                 }
-                let ext = if ext == 0 && op == "PathAddExtension" {
+                let ext = if ext == 0 && op == Edit::AddExtension {
                     ".exe".encode_utf16().collect()
                 } else {
                     read(emu, ext, codec, MAX_PATH)?
@@ -241,33 +294,33 @@ fn edit(emu: &mut Emu, op: &str, codec: Encoding) {
                 p.truncate(i);
                 p.extend(ext);
             }
-            "PathRemoveFileSpec" => {
+            Edit::RemoveFileSpec => {
                 let i = remove_spec(&p);
                 ret = u64::from(i != p.len());
                 p.truncate(i);
             }
-            "PathStripToRoot" => {
+            Edit::StripToRoot => {
                 let i = root(&p).unwrap_or(0);
                 ret = u64::from(i != 0);
                 p.truncate(i);
             }
-            "PathStripPath" => {
+            Edit::StripPath => {
                 let i = filename(&p);
                 p.drain(..i);
             }
-            "PathRemoveBlanks" => {
+            Edit::RemoveBlanks => {
                 let start = p.iter().position(|c| *c != SPACE).unwrap_or(p.len());
                 p.drain(..start);
                 p.truncate(p.iter().rposition(|c| *c != SPACE).map_or(0, |i| i + 1));
             }
-            "PathQuoteSpaces" => {
+            Edit::QuoteSpaces => {
                 if !p.contains(&SPACE) {
                     return Ok(0);
                 }
                 p.insert(0, b'"' as u16);
                 p.push(b'"' as u16);
             }
-            "PathUnquoteSpaces"
+            Edit::UnquoteSpaces
                 if p.len() >= 2 && p.first() == Some(&(b'"' as u16)) && p.last() == p.first() =>
             {
                 p.remove(0);
@@ -278,77 +331,96 @@ fn edit(emu: &mut Emu, op: &str, codec: Encoding) {
         write(emu, addr, codec, MAX_PATH, &p)?;
         Ok(ret)
     })();
-    call.cleanup_args(emu, 1 + usize::from(has_ext));
+
     if !matches!(
         op,
-        "PathRemoveExtension" | "PathStripPath" | "PathRemoveBlanks" | "PathUnquoteSpaces"
+        Edit::RemoveExtension | Edit::StripPath | Edit::RemoveBlanks | Edit::UnquoteSpaces
     ) {
-        call.set_return(emu, result.unwrap_or(0));
+        return Ok(ApiExit::Return(result.unwrap_or(0)));
     }
+    Ok(ApiExit::Void)
 }
 
-pub(super) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    let Some((op, wide)) = api
-        .strip_suffix('A')
-        .map(|s| (s, false))
-        .or_else(|| api.strip_suffix('W').map(|s| (s, true)))
-    else {
-        if library == "kernelbase"
-            && matches!(
-                api,
-                "PathAllocCanonicalize" | "PathAllocCombine" | "PathCreateFromUrlAlloc"
-            )
-        {
-            unsupported(emu, library, api, emu.pc());
-            return true;
-        }
-        return false;
-    };
-    let handler: fn(&mut Emu, &str, Encoding) = match op {
-        "PathGetDriveNumber"
-        | "PathFindExtension"
-        | "PathFindFileName"
-        | "PathFindNextComponent"
-        | "PathSkipRoot"
-        | "PathIsFileSpec"
-        | "PathIsLFNFileSpec"
-        | "PathIsRelative"
-        | "PathIsRoot"
-        | "PathIsUNC"
-        | "PathIsUNCServer"
-        | "PathIsUNCServerShare"
-        | "PathIsURL" => query,
-        "PathIsPrefix" | "PathIsSameRoot" | "PathMatchSpec" | "PathMatchSpecEx" => compare,
-        "PathAppend" | "PathCanonicalize" | "PathCombine" => build,
-        "PathAddBackslash"
-        | "PathRemoveBackslash"
-        | "PathRemoveFileSpec"
-        | "PathAddExtension"
-        | "PathRemoveExtension"
-        | "PathRenameExtension"
-        | "PathRemoveBlanks"
-        | "PathQuoteSpaces"
-        | "PathUnquoteSpaces"
-        | "PathStripPath"
-        | "PathStripToRoot" => edit,
-        "PathCommonPrefix"
-        | "PathParseIconLocation"
-        | "PathRelativePathTo"
-        | "PathSearchAndQualify"
-        | "PathCreateFromUrl"
-        | "PathGetArgs"
-        | "PathGetCharType"
-        | "PathUnExpandEnvStrings" => {
-            unsupported(emu, library, api, emu.pc());
-            return true;
-        }
-        "PathIsValidChar" if library == "kernelbase" => {
-            unsupported(emu, library, api, emu.pc());
-            return true;
-        }
-        _ => return false,
-    };
-    log_red!(emu, "{library}!{api}");
-    handler(emu, op, Encoding::from_wide(wide));
-    true
+windows_exports! {
+    Shlwapi, EXPORTS, {
+        PathGetDriveNumberA => query(PathQuery::GetDriveNumber, Encoding::Ansi) trace(),
+        PathGetDriveNumberW => query(PathQuery::GetDriveNumber, Encoding::Wide) trace(),
+        PathFindExtensionA => query(PathQuery::FindExtension, Encoding::Ansi) trace(),
+        PathFindExtensionW => query(PathQuery::FindExtension, Encoding::Wide) trace(),
+        PathFindFileNameA => query(PathQuery::FindFileName, Encoding::Ansi) trace(),
+        PathFindFileNameW => query(PathQuery::FindFileName, Encoding::Wide) trace(),
+        PathFindNextComponentA => query(PathQuery::FindNextComponent, Encoding::Ansi) trace(),
+        PathFindNextComponentW => query(PathQuery::FindNextComponent, Encoding::Wide) trace(),
+        PathSkipRootA => query(PathQuery::SkipRoot, Encoding::Ansi) trace(),
+        PathSkipRootW => query(PathQuery::SkipRoot, Encoding::Wide) trace(),
+        PathIsFileSpecA => query(PathQuery::IsFileSpec, Encoding::Ansi) trace(),
+        PathIsFileSpecW => query(PathQuery::IsFileSpec, Encoding::Wide) trace(),
+        PathIsLFNFileSpecA => query(PathQuery::IsLfnFileSpec, Encoding::Ansi) trace(),
+        PathIsLFNFileSpecW => query(PathQuery::IsLfnFileSpec, Encoding::Wide) trace(),
+        PathIsRelativeA => query(PathQuery::IsRelative, Encoding::Ansi) trace(),
+        PathIsRelativeW => query(PathQuery::IsRelative, Encoding::Wide) trace(),
+        PathIsRootA => query(PathQuery::IsRoot, Encoding::Ansi) trace(),
+        PathIsRootW => query(PathQuery::IsRoot, Encoding::Wide) trace(),
+        PathIsUNCA => query(PathQuery::IsUnc, Encoding::Ansi) trace(),
+        PathIsUNCW => query(PathQuery::IsUnc, Encoding::Wide) trace(),
+        PathIsUNCServerA => query(PathQuery::IsUncServer, Encoding::Ansi) trace(),
+        PathIsUNCServerW => query(PathQuery::IsUncServer, Encoding::Wide) trace(),
+        PathIsUNCServerShareA => query(PathQuery::IsUncServerShare, Encoding::Ansi) trace(),
+        PathIsUNCServerShareW => query(PathQuery::IsUncServerShare, Encoding::Wide) trace(),
+        PathIsURLA => query(PathQuery::IsUrl, Encoding::Ansi) trace(),
+        PathIsURLW => query(PathQuery::IsUrl, Encoding::Wide) trace(),
+        PathIsPrefixA => compare_paths(Comparison::IsPrefix, Encoding::Ansi, false) trace(),
+        PathIsPrefixW => compare_paths(Comparison::IsPrefix, Encoding::Wide, false) trace(),
+        PathIsSameRootA => compare_paths(Comparison::IsSameRoot, Encoding::Ansi, false) trace(),
+        PathIsSameRootW => compare_paths(Comparison::IsSameRoot, Encoding::Wide, false) trace(),
+        PathMatchSpecA => compare_paths(Comparison::MatchSpec, Encoding::Ansi, false) trace(),
+        PathMatchSpecW => compare_paths(Comparison::MatchSpec, Encoding::Wide, false) trace(),
+        PathMatchSpecExA => compare_paths(Comparison::MatchSpecEx, Encoding::Ansi, true) trace(),
+        PathMatchSpecExW => compare_paths(Comparison::MatchSpecEx, Encoding::Wide, true) trace(),
+        PathAppendA => build(Build::Append, Encoding::Ansi) trace(),
+        PathAppendW => build(Build::Append, Encoding::Wide) trace(),
+        PathCanonicalizeA => build(Build::Canonicalize, Encoding::Ansi) trace(),
+        PathCanonicalizeW => build(Build::Canonicalize, Encoding::Wide) trace(),
+        PathCombineA => build(Build::Combine, Encoding::Ansi) trace(),
+        PathCombineW => build(Build::Combine, Encoding::Wide) trace(),
+        PathAddBackslashA => edit_path(Edit::AddBackslash, Encoding::Ansi, false) trace(),
+        PathAddBackslashW => edit_path(Edit::AddBackslash, Encoding::Wide, false) trace(),
+        PathRemoveBackslashA => edit_path(Edit::RemoveBackslash, Encoding::Ansi, false) trace(),
+        PathRemoveBackslashW => edit_path(Edit::RemoveBackslash, Encoding::Wide, false) trace(),
+        PathRemoveFileSpecA => edit_path(Edit::RemoveFileSpec, Encoding::Ansi, false) trace(),
+        PathRemoveFileSpecW => edit_path(Edit::RemoveFileSpec, Encoding::Wide, false) trace(),
+        PathAddExtensionA => edit_path(Edit::AddExtension, Encoding::Ansi, true) trace(),
+        PathAddExtensionW => edit_path(Edit::AddExtension, Encoding::Wide, true) trace(),
+        PathRemoveExtensionA => edit_path(Edit::RemoveExtension, Encoding::Ansi, false) trace(),
+        PathRemoveExtensionW => edit_path(Edit::RemoveExtension, Encoding::Wide, false) trace(),
+        PathRenameExtensionA => edit_path(Edit::RenameExtension, Encoding::Ansi, true) trace(),
+        PathRenameExtensionW => edit_path(Edit::RenameExtension, Encoding::Wide, true) trace(),
+        PathRemoveBlanksA => edit_path(Edit::RemoveBlanks, Encoding::Ansi, false) trace(),
+        PathRemoveBlanksW => edit_path(Edit::RemoveBlanks, Encoding::Wide, false) trace(),
+        PathQuoteSpacesA => edit_path(Edit::QuoteSpaces, Encoding::Ansi, false) trace(),
+        PathQuoteSpacesW => edit_path(Edit::QuoteSpaces, Encoding::Wide, false) trace(),
+        PathUnquoteSpacesA => edit_path(Edit::UnquoteSpaces, Encoding::Ansi, false) trace(),
+        PathUnquoteSpacesW => edit_path(Edit::UnquoteSpaces, Encoding::Wide, false) trace(),
+        PathStripPathA => edit_path(Edit::StripPath, Encoding::Ansi, false) trace(),
+        PathStripPathW => edit_path(Edit::StripPath, Encoding::Wide, false) trace(),
+        PathStripToRootA => edit_path(Edit::StripToRoot, Encoding::Ansi, false) trace(),
+        PathStripToRootW => edit_path(Edit::StripToRoot, Encoding::Wide, false) trace(),
+    } unsupported {
+        "PathCommonPrefixA",
+        "PathCommonPrefixW",
+        "PathParseIconLocationA",
+        "PathParseIconLocationW",
+        "PathRelativePathToA",
+        "PathRelativePathToW",
+        "PathSearchAndQualifyA",
+        "PathSearchAndQualifyW",
+        "PathCreateFromUrlA",
+        "PathCreateFromUrlW",
+        "PathGetArgsA",
+        "PathGetArgsW",
+        "PathGetCharTypeA",
+        "PathGetCharTypeW",
+        "PathUnExpandEnvStringsA",
+        "PathUnExpandEnvStringsW",
+    }
 }

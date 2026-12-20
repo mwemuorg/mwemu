@@ -2,7 +2,6 @@
 //! same operations. Endpoints and addresses exist only in the guest.
 
 use crate::api::abi::unix::LinuxSyscall;
-use crate::arch::Arch::{Aarch64, X86, X86_64};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::syscall::linux::constants::errors::{
@@ -14,49 +13,17 @@ use crate::syscall::linux::io;
 
 const SOCKADDR_STORAGE: usize = 128;
 
-pub(super) fn dispatch(emu: &mut Emu, call: LinuxSyscall, nr: u64) -> bool {
-    let operation = match (call.arch, nr) {
-        (X86, NR32_SOCKETCALL) => {
-            let [op, address, ..] = call.args(emu);
-            let result = socketcall_args(emu, op as u32, address as u32)
-                .and_then(|args| socket_op(emu, call, op as u32, args.map(u64::from)));
-            call.set_result(emu, result);
-            return true;
-        }
-        (X86, NR32_SOCKET) | (X86_64, NR64_SOCKET) | (Aarch64, NRA64_SOCKET) => SYS_SOCKET,
-        (X86, NR32_BIND) | (X86_64, NR64_BIND) | (Aarch64, NRA64_BIND) => SYS_BIND,
-        (X86, NR32_CONNECT) | (X86_64, NR64_CONNECT) | (Aarch64, NRA64_CONNECT) => SYS_CONNECT,
-        (X86, NR32_LISTEN) | (X86_64, NR64_LISTEN) | (Aarch64, NRA64_LISTEN) => SYS_LISTEN,
-        (X86_64, NR64_ACCEPT) | (Aarch64, NRA64_ACCEPT) => SYS_ACCEPT,
-        (X86, NR32_GETSOCKNAME) | (X86_64, NR64_GETSOCKNAME) | (Aarch64, NRA64_GETSOCKNAME) => {
-            SYS_GETSOCKNAME
-        }
-        (X86, NR32_GETPEERNAME) | (X86_64, NR64_GETPEERNAME) | (Aarch64, NRA64_GETPEERNAME) => {
-            SYS_GETPEERNAME
-        }
-        (X86, NR32_SOCKETPAIR) | (X86_64, NR64_SOCKETPAIR) | (Aarch64, NRA64_SOCKETPAIR) => {
-            SYS_SOCKETPAIR
-        }
-        (X86, NR32_SENDTO) | (X86_64, NR64_SENDTO) | (Aarch64, NRA64_SENDTO) => SYS_SENDTO,
-        (X86, NR32_RECVFROM) | (X86_64, NR64_RECVFROM) | (Aarch64, NRA64_RECVFROM) => SYS_RECVFROM,
-        (X86, NR32_SHUTDOWN) | (X86_64, NR64_SHUTDOWN) | (Aarch64, NRA64_SHUTDOWN) => SYS_SHUTDOWN,
-        (X86, NR32_SETSOCKOPT) | (X86_64, NR64_SETSOCKOPT) | (Aarch64, NRA64_SETSOCKOPT) => {
-            SYS_SETSOCKOPT
-        }
-        (X86, NR32_GETSOCKOPT) | (X86_64, NR64_GETSOCKOPT) | (Aarch64, NRA64_GETSOCKOPT) => {
-            SYS_GETSOCKOPT
-        }
-        (X86, NR32_SENDMSG) | (X86_64, NR64_SENDMSG) | (Aarch64, NRA64_SENDMSG) => SYS_SENDMSG,
-        (X86, NR32_RECVMSG) | (X86_64, NR64_RECVMSG) | (Aarch64, NRA64_RECVMSG) => SYS_RECVMSG,
-        (X86, NR32_ACCEPT4) | (X86_64, NR64_ACCEPT4) | (Aarch64, NRA64_ACCEPT4) => SYS_ACCEPT4,
-        (X86, NR32_RECVMMSG) | (X86_64, NR64_RECVMMSG) | (Aarch64, NRA64_RECVMMSG) => SYS_RECVMMSG,
-        (X86, NR32_SENDMMSG) | (X86_64, NR64_SENDMMSG) | (Aarch64, NRA64_SENDMMSG) => SYS_SENDMMSG,
-        _ => return false,
-    };
+pub(super) fn socketcall(emu: &mut Emu, call: LinuxSyscall) {
+    let [op, address, ..] = call.args(emu);
+    let result = socketcall_args(emu, op as u32, address as u32)
+        .and_then(|args| socket_op(emu, call, op as u32, args.map(u64::from)));
+    call.set_result(emu, result);
+}
+
+pub(super) fn invoke(emu: &mut Emu, call: LinuxSyscall, operation: u32) {
     let args = call.args(emu);
     let result = socket_op(emu, call, operation, args);
     call.set_result(emu, result);
-    true
 }
 
 fn socketcall_args(emu: &Emu, call: u32, address: u32) -> Result<[u32; 6], u64> {

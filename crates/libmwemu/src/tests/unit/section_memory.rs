@@ -1,11 +1,10 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{MemoryKind, PAGE_SIZE};
-use crate::tests::helpers::{self, call_winapi32, call_winapi64, roundtrip_snapshot};
+use crate::tests::helpers::{self, call_winapi, roundtrip_snapshot};
+use crate::winapi::catalog::Kernel32;
+use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::common::{memory, sections, virtual_protect};
-use crate::winapi::winapi64;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::FILE_MAP_WRITE;
 use crate::windows::constants::memory::*;
@@ -30,26 +29,10 @@ fn prepare(is64: bool) -> Emu {
     emu
 }
 
-fn call(emu: &mut Emu, function: fn(&mut Emu), args: &[u64]) -> u64 {
-    let stack = emu.regs().rsp;
-    let result = if emu.cfg.arch.is_64bits() {
-        call_winapi64(emu, function, args)
-    } else {
-        call_winapi32(
-            emu,
-            function,
-            &args.iter().map(|&a| a as u32).collect::<Vec<_>>(),
-        ) as u64
-    };
-    assert_eq!(emu.regs().rsp, stack);
-    result
-}
-
 #[test]
 fn views_share_bytes_but_keep_independent_protection_and_lifetimes() {
     for is64 in [false, true] {
         let mut emu = prepare(is64);
-        let create = |emu: &mut Emu| sections::create_file_mapping(emu, false);
         let mut args = [
             INVALID_HANDLE_VALUE_64,
             0,
@@ -60,20 +43,23 @@ fn views_share_bytes_but_keep_independent_protection_and_lifetimes() {
         ];
         if is64 {
             args[0] = INVALID_HANDLE_VALUE_32;
-            assert_eq!(call(&mut emu, create, &args), 0);
+            assert_eq!(
+                call_winapi(&mut emu, Kernel32::CreateFileMappingA, &args),
+                0
+            );
             assert_eq!(emu.get_last_error(), ERROR_INVALID_HANDLE);
             args[0] = INVALID_HANDLE_VALUE_64;
         }
-        let handle = call(&mut emu, create, &args);
+        let handle = call_winapi(&mut emu, Kernel32::CreateFileMappingA, &args);
         assert_ne!(handle, 0);
-        let first = call(
+        let first = call_winapi(
             &mut emu,
-            |emu| sections::map_view(emu, true),
+            Kernel32::MapViewOfFileEx,
             &[handle, 2, 0, 0, 0x20000, FIRST],
         );
-        let second = call(
+        let second = call_winapi(
             &mut emu,
-            |emu| sections::map_view(emu, true),
+            Kernel32::MapViewOfFileEx,
             &[handle, 4, 0, 0x10000, 0x10000, SECOND],
         );
         assert_eq!(first, FIRST);
@@ -107,7 +93,6 @@ fn nt_section_calls_validate_outputs_and_preserve_handles_in_snapshots() {
     for is64 in [false, true] {
         let mut emu = prepare(is64);
         emu.maps.write_qword(DATA + 32, 0x20000);
-        let create = |emu: &mut Emu| sections::nt_create(emu, WinApi(Stdcall));
         let args = [
             DATA,
             0xf001f,
@@ -117,7 +102,10 @@ fn nt_section_calls_validate_outputs_and_preserve_handles_in_snapshots() {
             SEC_COMMIT as u64,
             0,
         ];
-        assert_eq!(call(&mut emu, create, &args), 0);
+        assert_eq!(
+            call_winapi(&mut emu, NtApi::NtCreateSection.export(), &args),
+            0
+        );
         let handle = memory::read_pointer(&emu, DATA).unwrap();
         memory::write_pointer(&mut emu, DATA + 8, 0);
         memory::write_pointer(&mut emu, DATA + 16, 0x20000);
@@ -133,19 +121,27 @@ fn nt_section_calls_validate_outputs_and_preserve_handles_in_snapshots() {
             0,
             PAGE_READWRITE as u64,
         ];
-        let map = |emu: &mut Emu| sections::nt_map(emu, WinApi(Stdcall));
         let count = emu.maps.maps.len();
         if is64 {
             map_args[1] = INVALID_HANDLE_VALUE_32;
-            assert_eq!(call(&mut emu, map, &map_args), STATUS_INVALID_HANDLE);
+            assert_eq!(
+                call_winapi(&mut emu, NtApi::NtMapViewOfSection.export(), &map_args),
+                STATUS_INVALID_HANDLE
+            );
             assert_eq!(emu.maps.maps.len(), count);
             map_args[1] = NT_CURRENT_PROCESS;
         }
         map_args[6] = 1;
-        assert_ne!(call(&mut emu, map, &map_args), 0);
+        assert_ne!(
+            call_winapi(&mut emu, NtApi::NtMapViewOfSection.export(), &map_args),
+            0
+        );
         assert_eq!(emu.maps.maps.len(), count);
         map_args[6] = DATA + 16;
-        assert_eq!(call(&mut emu, map, &map_args), 0);
+        assert_eq!(
+            call_winapi(&mut emu, NtApi::NtMapViewOfSection.export(), &map_args),
+            0
+        );
         let first = memory::read_pointer(&emu, DATA + 8).unwrap();
         emu.maps.write_dword(first, 0x12345678);
         let mut restored = roundtrip_snapshot(&emu);
@@ -179,11 +175,7 @@ fn named_sections_remain_openable_while_a_view_is_alive() {
         emu.maps.write_dword(view, 0x12345678);
         assert!(sections::close(&mut emu, original));
         let mut emu = roundtrip_snapshot(&emu);
-        let opened = call(
-            &mut emu,
-            |emu| sections::open_file_mapping(emu, false),
-            &[4, 0, DATA],
-        );
+        let opened = call_winapi(&mut emu, Kernel32::OpenFileMappingA, &[4, 0, DATA]);
         assert_ne!(opened, 0);
         assert!(sections::map(&mut emu, opened, 0, 0, 0, PAGE_READWRITE).is_err());
         let (alias, _) = sections::map(&mut emu, opened, 0, 0, 0, PAGE_READONLY).unwrap();
@@ -192,11 +184,7 @@ fn named_sections_remain_openable_while_a_view_is_alive() {
         assert!(sections::unmap(&mut emu, view).is_ok());
         assert!(sections::unmap(&mut emu, alias).is_ok());
         assert_eq!(
-            call(
-                &mut emu,
-                |emu| sections::open_file_mapping(emu, false),
-                &[4, 0, DATA]
-            ),
+            call_winapi(&mut emu, Kernel32::OpenFileMappingA, &[4, 0, DATA]),
             0
         );
     }
@@ -220,9 +208,9 @@ fn section_lifecycle_64() {
     emu.maps.write_qword(base_ptr, 0);
 
     // NtCreateSection(SectionHandle*, Access, ObjAttr, MaxSize*, Prot, Alloc, File)
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtCreateSection,
+        NtApi::NtCreateSection.export(),
         &[
             handle_ptr,
             SECTION_ALL_ACCESS as u64,
@@ -241,9 +229,9 @@ fn section_lifecycle_64() {
     assert_ne!(section_handle, 0, "section handle must be non-zero");
 
     // NtMapViewOfSection(Section, Process, BaseAddr*, ZeroBits, CommitSz, Offset, ViewSz*, Inherit, AllocType, Protect)
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtMapViewOfSection,
+        NtApi::NtMapViewOfSection.export(),
         &[
             section_handle,
             NT_CURRENT_PROCESS,
@@ -269,9 +257,9 @@ fn section_lifecycle_64() {
     assert_eq!(emu.maps.read_dword(base).unwrap(), 0xCAFEBABE);
 
     // NtUnmapViewOfSection(Process, BaseAddress)
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtUnmapViewOfSection,
+        NtApi::NtUnmapViewOfSection.export(),
         &[NT_CURRENT_PROCESS, base],
     );
     assert_eq!(
@@ -297,9 +285,9 @@ fn nt_section_lifecycle() {
     emu.maps.write_qword(max_size_ptr, 0x10000);
 
     // NtCreateSection(handle_ptr, SECTION_ALL_ACCESS, NULL, max_size_ptr, PAGE_READWRITE, SEC_COMMIT, NULL)
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtCreateSection,
+        NtApi::NtCreateSection.export(),
         &[
             handle_ptr,
             SECTION_ALL_ACCESS as u64,
@@ -320,9 +308,9 @@ fn nt_section_lifecycle() {
 
     // NtMapViewOfSection(section_handle, process, base_ptr, 0, 0, NULL, view_size_ptr, ...)
     emu.maps.write_qword(view_size_ptr, 0x10000);
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtMapViewOfSection,
+        NtApi::NtMapViewOfSection.export(),
         &[
             section_handle,
             NT_CURRENT_PROCESS,
@@ -352,9 +340,9 @@ fn nt_section_lifecycle() {
     assert_eq!(emu.maps.read_dword(mapped_base).unwrap(), 0xCAFEBABE);
 
     // NtUnmapViewOfSection
-    let status = helpers::call_winapi64(
+    let status = helpers::call_winapi(
         &mut emu,
-        winapi64::ntdll::NtUnmapViewOfSection,
+        NtApi::NtUnmapViewOfSection.export(),
         &[NT_CURRENT_PROCESS, mapped_base],
     );
     assert_eq!(

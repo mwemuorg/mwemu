@@ -1,15 +1,21 @@
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_GUARD_CF;
 
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
-use crate::arch::Arch;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::abi::windows::{
+    CallingConvention::{Cdecl, Stdcall},
+    WindowsAbi::WinApi,
+};
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::exception::seh32;
 use crate::exception::types::{ExceptionRecord, ExceptionType, MemoryAccess};
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::Library;
 use crate::winapi::policy::{self, ApiStopReason};
+use crate::winapi::signatures::Layout;
 use crate::windows::constants::exceptions::*;
 
-const API: &str = "_except_handler4_common";
+pub(crate) const API: &str = "_except_handler4_common";
 const TOPMOST_SCOPE: u32 = u32::MAX - 1;
 const NO_GS_COOKIE: u32 = u32::MAX - 1;
 const ENCODED_TABLE: u32 = 8;
@@ -166,18 +172,21 @@ impl ScopeFrame<'_> {
 
 /// Models the search pass for an active x86 dispatcher frame. Accepting a scope
 /// requires both OS and compiler-local unwind before control can enter its handler.
-pub(crate) fn dispatch(emu: &mut Emu, library: &str, name: &str) -> bool {
-    if name != API || emu.cfg.arch != Arch::X86 || !seh32::is_active(emu) {
-        return false;
+pub(crate) fn invoke(emu: &mut Emu, library: Library) {
+    if !seh32::is_active(emu) {
+        let abi = if matches!(library, Library::Msvcrt | Library::Ucrt) {
+            Cdecl
+        } else {
+            Stdcall
+        };
+        policy::unsupported_with_abi(emu, library.name(), API, emu.pc(), WinApi(abi));
+        return;
     }
-    let call = WinApi(Cdecl);
-    let args: [u64; 6] = match call.args(emu) {
-        Ok(args) => args,
-        Err(error) => {
-            policy::argument_fault(emu, error);
-            return true;
-        }
-    };
+    Layout::CRT.invoke(emu, |emu, call| search_frame(emu, call, library.name()));
+}
+
+fn search_frame(emu: &mut Emu, call: WindowsAbi, library: &str) -> ApiResult {
+    let args: [u64; 6] = call.args(emu)?;
     let [
         cookie,
         cookie_check,
@@ -189,9 +198,9 @@ pub(crate) fn dispatch(emu: &mut Emu, library: &str, name: &str) -> bool {
     let sp = emu.sp();
     let regs = emu.regs();
     let nonvolatile = [regs.rbx, regs.rsi, regs.rdi, regs.rbp];
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{API} registration={registration:#x} exception_record={record:#x} context={context:#x}"
+        "registration={registration:#x} exception_record={record:#x} context={context:#x}"
     );
     let result =
         (|| {
@@ -216,7 +225,7 @@ pub(crate) fn dispatch(emu: &mut Emu, library: &str, name: &str) -> bool {
             .search(emu, record, context)
         })();
     if matches!(result, Err(Failure::Stopped)) {
-        return true;
+        return Ok(ApiExit::Stopped);
     }
     [
         emu.regs_mut().rbx,
@@ -226,7 +235,7 @@ pub(crate) fn dispatch(emu: &mut Emu, library: &str, name: &str) -> bool {
     ] = nonvolatile;
     emu.set_sp(sp);
     match result {
-        Ok(disposition) => call.set_return(emu, disposition as u64),
+        Ok(disposition) => return Ok(ApiExit::Return(disposition as u64)),
         Err(Failure::Memory(addr, access)) => emu.memory_exception(
             ExceptionType::BadAddressDereferencing,
             u64::from(addr),
@@ -245,5 +254,5 @@ pub(crate) fn dispatch(emu: &mut Emu, library: &str, name: &str) -> bool {
         }
         Err(Failure::Stopped) => {}
     }
-    true
+    Ok(ApiExit::after_exception(emu))
 }

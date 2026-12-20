@@ -1,26 +1,22 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::security::{process_user_sid, read_sid};
 use crate::winapi::common::trace;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::security::SID_TYPE_USER;
 
-fn finish_query(emu: &mut Emu, result: Result<(), u64>, words: usize) {
-    let call = WinApi(Stdcall);
+fn finish_query(emu: &mut Emu, result: Result<(), u64>) -> ApiResult {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, words);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-fn get_user_name(emu: &mut Emu, name: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
-    let [buffer, size] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", name);
+pub(crate) fn get_user_name(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    let [buffer, size] = call.args(emu)?;
+    trace::export(emu, call);
     let text: Vec<_> = emu.cfg.user_name.encode_utf16().chain([0]).collect();
     let data = encoding.encode(&text);
     let required = (data.len() / encoding.width()) as u32;
@@ -42,15 +38,7 @@ fn get_user_name(emu: &mut Emu, name: &str, encoding: Encoding) {
         emu.maps.write_dword(size, required);
         Ok(())
     })();
-    finish_query(emu, result, 2);
-}
-
-pub fn GetUserNameA(emu: &mut Emu) {
-    get_user_name(emu, "GetUserNameA", Encoding::Ansi);
-}
-
-pub fn GetUserNameW(emu: &mut Emu) {
-    get_user_name(emu, "GetUserNameW", Encoding::Wide);
+    finish_query(emu, result)
 }
 
 // Privilege values are the Windows well-known LUIDs for the local system.
@@ -92,24 +80,22 @@ const PRIVILEGES: &[(&str, u32)] = &[
     ("SeDelegateSessionUserImpersonatePrivilege", 36),
 ];
 
-fn privilege(emu: &mut Emu, api: &str, encoding: Encoding, by_name: bool) {
-    let call = WinApi(Stdcall);
-    let [server, input, output] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", api);
-    let size = if by_name {
-        0
-    } else {
-        api_try!(emu, call.arg(emu, 3))
-    };
+pub(crate) fn privilege(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    encoding: Encoding,
+    by_name: bool,
+) -> ApiResult {
+    let [server, input, output] = call.args(emu)?;
+    trace::export(emu, call);
+    let size = if by_name { 0 } else { call.arg(emu, 3)? };
     match encoding.local_computer(emu, server) {
         Ok(true) => {}
         Ok(false) => {
-            policy::unsupported(emu, "advapi32", api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => {
-            finish_query(emu, Err(error), if by_name { 3 } else { 4 });
-            return;
+            return finish_query(emu, Err(error));
         }
     }
     let result = (|| {
@@ -151,27 +137,10 @@ fn privilege(emu: &mut Emu, api: &str, encoding: Encoding, by_name: bool) {
         }
         Ok(())
     })();
-    finish_query(emu, result, if by_name { 3 } else { 4 });
+    finish_query(emu, result)
 }
 
-pub fn LookupPrivilegeValueA(emu: &mut Emu) {
-    privilege(emu, "LookupPrivilegeValueA", Encoding::Ansi, true);
-}
-
-pub fn LookupPrivilegeValueW(emu: &mut Emu) {
-    privilege(emu, "LookupPrivilegeValueW", Encoding::Wide, true);
-}
-
-pub fn LookupPrivilegeNameA(emu: &mut Emu) {
-    privilege(emu, "LookupPrivilegeNameA", Encoding::Ansi, false);
-}
-
-pub fn LookupPrivilegeNameW(emu: &mut Emu) {
-    privilege(emu, "LookupPrivilegeNameW", Encoding::Wide, false);
-}
-
-fn lookup_account(emu: &mut Emu, api: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
+pub(crate) fn lookup_account(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
     let [
         system,
         account,
@@ -180,17 +149,15 @@ fn lookup_account(emu: &mut Emu, api: &str, encoding: Encoding) {
         domain,
         domain_size,
         sid_use,
-    ] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", api);
+    ] = call.args(emu)?;
+    trace::export(emu, call);
     match encoding.local_computer(emu, system) {
         Ok(true) => {}
         Ok(false) => {
-            policy::unsupported(emu, "advapi32", api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => {
-            finish_query(emu, Err(error), 7);
-            return;
+            return finish_query(emu, Err(error));
         }
     }
     let result = (|| {
@@ -242,19 +209,10 @@ fn lookup_account(emu: &mut Emu, api: &str, encoding: Encoding) {
         emu.maps.write_dword(sid_use, SID_TYPE_USER);
         Ok(())
     })();
-    finish_query(emu, result, 7);
+    finish_query(emu, result)
 }
 
-pub fn LookupAccountNameA(emu: &mut Emu) {
-    lookup_account(emu, "LookupAccountNameA", Encoding::Ansi);
-}
-
-pub fn LookupAccountNameW(emu: &mut Emu) {
-    lookup_account(emu, "LookupAccountNameW", Encoding::Wide);
-}
-
-fn lookup_account_sid(emu: &mut Emu, api: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
+pub(crate) fn lookup_account_sid(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
     let [
         system,
         sid,
@@ -263,12 +221,11 @@ fn lookup_account_sid(emu: &mut Emu, api: &str, encoding: Encoding) {
         domain,
         domain_size,
         sid_use,
-    ] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", api);
+    ] = call.args(emu)?;
+    trace::export(emu, call);
     let local = encoding.local_computer(emu, system);
     if matches!(local, Ok(false)) {
-        policy::unsupported(emu, "advapi32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = local.and_then(|_| {
         if read_sid(emu, sid).ok_or(ERROR_INVALID_SID)? != process_user_sid() {
@@ -306,13 +263,5 @@ fn lookup_account_sid(emu: &mut Emu, api: &str, encoding: Encoding) {
         emu.maps.write_dword(sid_use, SID_TYPE_USER);
         Ok(())
     });
-    finish_query(emu, result, 7);
-}
-
-pub fn LookupAccountSidA(emu: &mut Emu) {
-    lookup_account_sid(emu, "LookupAccountSidA", Encoding::Ansi);
-}
-
-pub fn LookupAccountSidW(emu: &mut Emu) {
-    lookup_account_sid(emu, "LookupAccountSidW", Encoding::Wide);
+    finish_query(emu, result)
 }

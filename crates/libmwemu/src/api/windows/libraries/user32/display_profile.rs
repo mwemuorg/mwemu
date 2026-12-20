@@ -2,11 +2,11 @@ use std::array;
 
 use super::rectangles::Rect;
 use super::window_state::{SCREEN_HEIGHT, SCREEN_WIDTH, WORK_HEIGHT};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::err::MwemuError;
-use crate::winapi::common::{memory::read_array, strings};
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::common::{memory::read_array, strings, trace};
+use crate::winapi::policy;
 use crate::windows::constants::controls::DESKTOP_WINDOW;
 use crate::windows::constants::errors::ERROR_NOACCESS;
 
@@ -26,25 +26,21 @@ const WS_EX_WINDOWEDGE: u32 = 0x100;
 const CAPTION_HEIGHT: i32 = 23;
 const MENU_HEIGHT: i32 = 19;
 
-fn get_monitor(emu: &mut Emu, api: &str, point: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn get_monitor(emu: &mut Emu, call: WindowsAbi, point: bool) -> ApiResult {
     let (intersects, flags) = if point {
-        let coords = api_try!(emu, call.arg_u64(emu, 0));
+        let coords = call.arg_u64(emu, 0)?;
         let x = coords as i32;
         let y = (coords >> 32) as i32;
-        let flags = api_try!(
-            emu,
-            call.arg_u32(emu, if emu.cfg.arch.is_64bits() { 1 } else { 2 })
-        );
-        log_red!(emu, "user32!{api} x={x} y={y} flags={flags:#x}");
+        let flags = call.arg_u32(emu, if emu.cfg.arch.is_64bits() { 1 } else { 2 })?;
+        log_api!(emu, "x={x} y={y} flags={flags:#x}");
         (
             (0..SCREEN_WIDTH).contains(&x) && (0..SCREEN_HEIGHT).contains(&y),
             flags,
         )
     } else {
-        let window = api_try!(emu, call.arg(emu, 0));
-        let flags = api_try!(emu, call.arg_u32(emu, 1));
-        log_red!(emu, "user32!{api} hwnd={window:#x} flags={flags:#x}");
+        let window = call.arg(emu, 0)?;
+        let flags = call.arg_u32(emu, 1)?;
+        log_api!(emu, "hwnd={window:#x} flags={flags:#x}");
         let intersects = window == DESKTOP_WINDOW
             || emu.guest_windows.get(window).is_some_and(|w| {
                 let [x, y, width, height] = w.bounds;
@@ -60,13 +56,11 @@ fn get_monitor(emu: &mut Emu, api: &str, point: bool) {
         MONITOR_DEFAULTTONULL | MONITOR_DEFAULTTOPRIMARY | MONITOR_DEFAULTTONEAREST => MONITOR,
         _ => 0,
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, if point { 3 } else { 2 });
+    Ok(ApiExit::Return(value))
 }
 
-fn monitor_info(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [monitor, output] = api_try!(emu, call.args(emu));
+pub(crate) fn monitor_info(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [monitor, output] = call.args(emu)?;
     let full = MONITORINFO_BYTES + CCHDEVICENAME * if wide { 2 } else { 1 };
     let size = emu.maps.read_dword(output);
     let ok = if monitor != MONITOR || output == 0 {
@@ -95,22 +89,16 @@ fn monitor_info(emu: &mut Emu, api: &str, wide: bool) {
     } else {
         false
     };
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} monitor={monitor:#x} monitor_info={output:#x} success={ok}"
+        "monitor={monitor:#x} monitor_info={output:#x} success={ok}"
     );
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(ok.into()))
 }
 
-fn adjust(emu: &mut Emu, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
-    let [rect, style, menu] = api_try!(emu, call.args(emu));
-    let extra = if extended {
-        api_try!(emu, call.arg_u32(emu, 3))
-    } else {
-        0
-    };
+pub(crate) fn adjust(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let [rect, style, menu] = call.args(emu)?;
+    let extra = if extended { call.arg_u32(emu, 3)? } else { 0 };
     let style = style as u32;
     let frame = if style & WS_THICKFRAME != 0 {
         8
@@ -144,28 +132,27 @@ fn adjust(emu: &mut Emu, api: &str, extended: bool) {
             emu.maps.validate_write_range(rect, 16)
                 && emu.maps.write_bytes(rect, result.as_flattened())
         });
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} rect={rect:#x} style={style:#x} menu={menu} extended_style={extra:#x}"
+        "rect={rect:#x} style={style:#x} menu={menu} extended_style={extra:#x}"
     );
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 3 + usize::from(extended));
+    Ok(ApiExit::Return(ok.into()))
 }
 
-fn parameters(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [action, parameter, output, flags] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn parameters(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [action, parameter, output, flags] = call.args(emu)?;
+    log_api!(
         emu,
-        "user32!{api} action={action:#x} parameter={parameter:#x} output={output:#x} flags={flags:#x}"
+        "action={action:#x} parameter={parameter:#x} output={output:#x} flags={flags:#x}"
     );
     if action as u32 != SPI_GETWORKAREA {
-        log::warn!(
-            "unsupported {api}(ui_action={action:#x}, ui_param={parameter:#x}, pv_param={output:#x}, f_win_ini={flags:#x})"
+        trace::warning(
+            emu,
+            format_args!(
+                "unsupported action={action:#x} parameter={parameter:#x} output={output:#x} flags={flags:#x}"
+            ),
         );
-        call.set_return(emu, 0);
-        call.cleanup_args(emu, 4);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let values = [0, 0, SCREEN_WIDTH, WORK_HEIGHT].map(i32::to_le_bytes);
     let ok = output != 0
@@ -174,144 +161,82 @@ fn parameters(emu: &mut Emu, api: &str) {
     if !ok {
         emu.set_last_error(ERROR_NOACCESS);
     }
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(ok.into()))
 }
 
-fn enumerate_primary_monitor(
-    emu: &mut Emu,
-    clip: u64,
-    callback: u64,
-    data: u64,
-) -> Result<bool, MwemuError> {
+fn enumerate_primary_monitor(emu: &mut Emu, clip: u64, callback: u64, data: u64) -> Option<bool> {
     if callback == 0 {
-        return Ok(false);
+        return Some(false);
     }
     let mut bounds = Rect::new(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
     if clip != 0 {
         let Some(clip) = Rect::read(emu, clip) else {
-            return Ok(false);
+            return Some(false);
         };
         bounds = bounds.intersection(clip);
         if bounds.empty() {
-            return Ok(true);
+            return Some(true);
         }
     }
 
     // Keep the RECT in this invocation's guest stack frame while the callback runs.
     let sp = emu.sp();
     let Some(rect) = sp.checked_sub(Rect::BYTE_LEN as u64) else {
-        return Ok(false);
+        return Some(false);
     };
     if !bounds.write(emu, rect) {
-        return Ok(false);
+        return Some(false);
     }
     emu.set_sp(rect);
     let args = [MONITOR, 0, rect, data];
-    let result = if emu.cfg.arch.is_64bits() {
-        emu.call64(callback, &args)? as u32
-    } else {
-        emu.call32(callback, &args.map(|arg| arg as u32))?
-    };
+    let result = policy::invoke_callback(emu, "user32", "EnumDisplayMonitors", callback, args)?;
     emu.set_sp(sp);
-    Ok(result != 0)
+    Some(result as u32 != 0)
 }
 
-pub fn EnumDisplayMonitors(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [dc, clip, callback, data] = api_try!(emu, call.args(emu));
-    log_red!(
+pub fn EnumDisplayMonitors(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [dc, clip, callback, data] = call.args(emu)?;
+    log_api!(
         emu,
-        "user32!EnumDisplayMonitors dc={dc:#x} clip={clip:#x} callback={callback:#x} data={data:#x}"
+        "dc={dc:#x} clip={clip:#x} callback={callback:#x} data={data:#x}"
     );
     if dc != 0 {
-        policy::unsupported(emu, "user32", "EnumDisplayMonitors", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    match enumerate_primary_monitor(emu, clip, callback, data) {
-        Ok(completed) => {
-            call.set_return(emu, completed.into());
-            call.cleanup_args(emu, 4);
-        }
-        Err(error) => {
-            log::warn!("EnumDisplayMonitors callback {callback:#x}: {error}");
-            emu.stop();
-        }
-    }
+    Ok(match enumerate_primary_monitor(emu, clip, callback, data) {
+        Some(completed) => ApiExit::Return(completed.into()),
+        None => ApiExit::Stopped,
+    })
 }
 
-pub fn MonitorFromPoint(emu: &mut Emu) {
-    get_monitor(emu, "MonitorFromPoint", true);
-}
-
-pub fn MonitorFromWindow(emu: &mut Emu) {
-    get_monitor(emu, "MonitorFromWindow", false);
-}
-
-pub fn AdjustWindowRect(emu: &mut Emu) {
-    adjust(emu, "AdjustWindowRect", false);
-}
-
-pub fn AdjustWindowRectEx(emu: &mut Emu) {
-    adjust(emu, "AdjustWindowRectEx", true);
-}
-
-pub fn GetMonitorInfoA(emu: &mut Emu) {
-    monitor_info(emu, "GetMonitorInfoA", false);
-}
-
-pub fn GetMonitorInfoW(emu: &mut Emu) {
-    monitor_info(emu, "GetMonitorInfoW", true);
-}
-
-pub fn SystemParametersInfoA(emu: &mut Emu) {
-    parameters(emu, "SystemParametersInfoA");
-}
-
-pub fn SystemParametersInfoW(emu: &mut Emu) {
-    parameters(emu, "SystemParametersInfoW");
-}
-
-pub fn GetCaretBlinkTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn GetCaretBlinkTime(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     const DEFAULT_CARET_BLINK_MS: u64 = 530;
-    log_red!(emu, "user32!GetCaretBlinkTime");
-    call.set_return(emu, DEFAULT_CARET_BLINK_MS);
+    log_api!(emu);
+    Ok(ApiExit::Return(DEFAULT_CARET_BLINK_MS))
 }
 
-pub fn GetDoubleClickTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn GetDoubleClickTime(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     const DEFAULT_DOUBLE_CLICK_MS: u64 = 500;
-    log_red!(emu, "user32!GetDoubleClickTime");
-    call.set_return(emu, DEFAULT_DOUBLE_CLICK_MS);
+    log_api!(emu);
+    Ok(ApiExit::Return(DEFAULT_DOUBLE_CLICK_MS))
 }
 
-pub fn GetKeyboardType(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let kind = api_try!(emu, call.arg_i32(emu, 0));
+pub fn GetKeyboardType(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let kind = call.arg_i32(emu, 0)?;
     let value = match kind {
         0 => 4,
         2 => 12,
         _ => 0,
     };
-    log_red!(
-        emu,
-        "user32!GetKeyboardType information={kind} value={value}"
-    );
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "information={kind} value={value}");
+    Ok(ApiExit::Return(value))
 }
 
-pub fn GetKeyboardLayout(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn GetKeyboardLayout(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const US_KEYBOARD_LAYOUT: u64 = 0x0409_0409;
-    let thread = api_try!(emu, call.arg_u32(emu, 0));
-    log_red!(
-        emu,
-        "user32!GetKeyboardLayout thread={thread} layout={US_KEYBOARD_LAYOUT:#x}"
-    );
-    call.set_return(emu, US_KEYBOARD_LAYOUT);
-    call.cleanup_args(emu, 1);
+    let thread = call.arg_u32(emu, 0)?;
+    log_api!(emu, "thread={thread} layout={US_KEYBOARD_LAYOUT:#x}");
+    Ok(ApiExit::Return(US_KEYBOARD_LAYOUT))
 }
 
 const SM_CXSCREEN: i32 = 0;
@@ -363,9 +288,8 @@ const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 const SM_CMONITORS: i32 = 80;
 
-pub fn GetSystemMetrics(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let index = api_try!(emu, call.arg_i32(emu, 0));
+pub fn GetSystemMetrics(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let index = call.arg_i32(emu, 0)?;
     let result: u64 = match index {
         SM_CXSCREEN => 1920,
         SM_CYSCREEN => 1080,
@@ -417,14 +341,12 @@ pub fn GetSystemMetrics(emu: &mut Emu) {
         SM_CMONITORS => 1,
         _ => 0,
     };
-    log_red!(emu, "user32!GetSystemMetrics index={index} value={result}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "index={index} value={result}");
+    Ok(ApiExit::Return(result))
 }
 
-pub fn GetSysColor(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let index = api_try!(emu, call.arg_i32(emu, 0));
+pub fn GetSysColor(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let index = call.arg_i32(emu, 0)?;
     const COLOR_SCROLLBAR: i32 = 0;
     const COLOR_BACKGROUND: i32 = 1;
     const COLOR_ACTIVECAPTION: i32 = 2;
@@ -439,11 +361,9 @@ pub fn GetSysColor(emu: &mut Emu) {
         COLOR_WINDOW => 0xffffff,
         COLOR_WINDOWTEXT => 0,
         _ => {
-            policy::unsupported(emu, "user32", "GetSysColor", emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     };
-    log_red!(emu, "user32!GetSysColor index={index} color={color:#x}");
-    call.set_return(emu, color);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "index={index} color={color:#x}");
+    Ok(ApiExit::Return(color))
 }

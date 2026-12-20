@@ -1,10 +1,10 @@
 use super::bounded::{read, write};
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::unix::{MemoryError, memory};
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
-use crate::winapi::common::crt::Runtime;
-use crate::winapi::policy::api_try;
+use crate::winapi::catalog::windows_exports;
 
 type Fault = (u64, MemoryAccess);
 
@@ -90,62 +90,60 @@ fn scan(emu: &Emu, mut source: u64, value: u8, count: u64) -> Result<u64, Fault>
     Ok(0)
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    let arguments = match api {
-        "strlen" | "wcslen" => 1,
-        "strcpy" | "wcscpy" | "strcat" | "wcscat" | "strcmp" | "wcscmp" | "_stricmp"
-        | "_strcmpi" | "_wcsicmp" | "strchr" | "strrchr" | "strstr" => 2,
-        "strncpy" | "wcsncpy" | "strncat" | "wcsncat" | "strncmp" | "_strnicmp" | "_wcsnicmp"
-        | "memcmp" | "memchr" => 3,
-        _ => return false,
-    };
-    log_red!(emu, "{}!{api}", runtime.library());
-    string_operation(emu, api, arguments);
-    true
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StringOp {
+    Length,
+    Copy,
+    Append,
+    Find,
+    FindLast,
+    Substring,
+    CompareBytes,
+    Scan,
+    Compare,
+    CompareFolded,
 }
 
-pub(crate) fn string_operation(emu: &mut Emu, api: &str, arguments: usize) {
-    let call = WinApi(Cdecl);
-    let a = api_try!(emu, call.arg(emu, 0));
-    let b = if arguments >= 2 {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        0
-    };
+pub(crate) fn string_operation(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    operation: StringOp,
+    wide: bool,
+    arguments: usize,
+) -> ApiResult {
+    let a = call.arg(emu, 0)?;
+    let b = if arguments >= 2 { call.arg(emu, 1)? } else { 0 };
     let count = if arguments == 3 {
-        Some(api_try!(emu, call.arg(emu, 2)))
+        Some(call.arg(emu, 2)?)
     } else {
         None
     };
-    let width = if api.trim_start_matches('_').starts_with("wcs") {
-        size_of::<u16>()
-    } else {
-        1
-    };
+    let width = if wide { size_of::<u16>() } else { 1 };
     let byte_fault = |error: MemoryError| (error.address, MemoryAccess::Read);
-    let result = match api {
-        "strlen" | "wcslen" => length(emu, a, width),
-        "strcpy" | "wcscpy" | "strncpy" | "wcsncpy" => copy_units(emu, a, b, width, count, false),
-        "strcat" | "wcscat" | "strncat" | "wcsncat" => copy_units(emu, a, b, width, count, true),
-        "strchr" | "strrchr" => {
-            memory::find_character(emu, a, b as u8, api == "strrchr").map_err(byte_fault)
+    let result = match operation {
+        StringOp::Length => length(emu, a, width),
+        StringOp::Copy => copy_units(emu, a, b, width, count, false),
+        StringOp::Append => copy_units(emu, a, b, width, count, true),
+        StringOp::Find | StringOp::FindLast => {
+            memory::find_character(emu, a, b as u8, operation == StringOp::FindLast)
+                .map_err(byte_fault)
         }
-        "strstr" => memory::find_string(emu, a, b).map_err(byte_fault),
-        "memcmp" => memory::compare_bytes(emu, a, b, count.unwrap_or_default())
+        StringOp::Substring => memory::find_string(emu, a, b).map_err(byte_fault),
+        StringOp::CompareBytes => memory::compare_bytes(emu, a, b, count.unwrap_or_default())
             .map(|n| u64::from(n as u32))
             .map_err(byte_fault),
-        "memchr" => scan(emu, a, b as u8, count.unwrap_or_default()),
-        _ => compare(
+        StringOp::Scan => scan(emu, a, b as u8, count.unwrap_or_default()),
+        StringOp::Compare | StringOp::CompareFolded => compare(
             emu,
             a,
             b,
             count.unwrap_or(u64::MAX),
             width,
-            api.starts_with('_'),
+            operation == StringOp::CompareFolded,
         ),
     };
     match result {
-        Ok(value) => call.set_return(emu, value),
+        Ok(value) => return Ok(ApiExit::Return(value)),
         Err((address, access)) => {
             emu.memory_exception(
                 ExceptionType::BadAddressDereferencing,
@@ -155,10 +153,44 @@ pub(crate) fn string_operation(emu: &mut Emu, api: &str, arguments: usize) {
             );
         }
     }
+    Ok(ApiExit::after_exception(emu))
 }
 
-msvcrt_exports!(
-    _strcmpi, _stricmp, _strnicmp, _wcsicmp, _wcsnicmp, memchr, memcmp, strcat, strchr, strcmp,
-    strcpy, strlen, strncat, strncmp, strncpy, strrchr, strstr, wcscat, wcscmp, wcscpy, wcslen,
-    wcsncat, wcsncpy
-);
+pub(crate) fn StrCmpCA(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [left, right] = call.args(emu)?;
+    log_api!(emu, "left={left:#x} right={right:#x}");
+    match compare(emu, left, right, u64::MAX, 1, false) {
+        Ok(value) => Ok(ApiExit::Return(value)),
+        Err((address, access)) => {
+            emu.memory_exception(ExceptionType::BadAddressDereferencing, address, 1, access);
+            Ok(ApiExit::after_exception(emu))
+        }
+    }
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, {
+        strlen => string_operation(StringOp::Length, false, 1) trace(),
+        wcslen => string_operation(StringOp::Length, true, 1) trace(),
+        strcpy => string_operation(StringOp::Copy, false, 2) trace(),
+        wcscpy => string_operation(StringOp::Copy, true, 2) trace(),
+        strcat => string_operation(StringOp::Append, false, 2) trace(),
+        wcscat => string_operation(StringOp::Append, true, 2) trace(),
+        strcmp => string_operation(StringOp::Compare, false, 2) trace(),
+        wcscmp => string_operation(StringOp::Compare, true, 2) trace(),
+        _stricmp => string_operation(StringOp::CompareFolded, false, 2) trace(),
+        _strcmpi => string_operation(StringOp::CompareFolded, false, 2) trace(),
+        _wcsicmp => string_operation(StringOp::CompareFolded, true, 2) trace(),
+        strchr => string_operation(StringOp::Find, false, 2) trace(),
+        strstr => string_operation(StringOp::Substring, false, 2) trace(),
+        strncpy => string_operation(StringOp::Copy, false, 3) trace(),
+        wcsncpy => string_operation(StringOp::Copy, true, 3) trace(),
+        strncat => string_operation(StringOp::Append, false, 3) trace(),
+        wcsncat => string_operation(StringOp::Append, true, 3) trace(),
+        strncmp => string_operation(StringOp::Compare, false, 3) trace(),
+        _strnicmp => string_operation(StringOp::CompareFolded, false, 3) trace(),
+        _wcsnicmp => string_operation(StringOp::CompareFolded, true, 3) trace(),
+        memcmp => string_operation(StringOp::CompareBytes, false, 3) trace(),
+        memchr => string_operation(StringOp::Scan, false, 3) trace(),
+    }
+}

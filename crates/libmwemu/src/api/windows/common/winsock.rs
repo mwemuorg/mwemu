@@ -2,14 +2,13 @@ pub(crate) mod sockets;
 
 use std::net::Ipv4Addr;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::{pointer_size, read_array, writable_pointer, write_pointer};
 use crate::winapi::common::{heap, strings, trace};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
 use crate::windows::structures::{Hostent, Structure};
@@ -49,30 +48,26 @@ const WSADATA64: WsaDataLayout = WsaDataLayout {
     status: 16 + WSADESCRIPTION_LEN + 1,
 };
 
-pub(crate) fn startup(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    trace::api(emu, "ws2_32!WSAStartup", "version data", true, |emu| {
-        let requested = api_try!(emu, call.arg_u16(emu, 0));
-        let address = api_try!(emu, call.arg(emu, 1));
-        let major = requested as u8;
-        let minor = (requested >> u8::BITS) as u8;
-        let negotiated = match major {
-            0 => None,
-            1 => Some(1 | ((minor.min(1) as u16) << u8::BITS)),
-            2 => Some(2 | ((minor.min(2) as u16) << u8::BITS)),
-            _ => Some(WINSOCK_VERSION_2_2),
-        };
-        let result = if let Some(version) = negotiated {
-            write_wsa_data(emu, address, version)
-        } else {
-            WSAVERNOTSUPPORTED
-        };
-        if result == 0 {
-            emu.sockets.startups = emu.sockets.startups.saturating_add(1);
-        }
-        call.set_return(emu, result);
-        call.cleanup_args(emu, 2);
-    });
+pub(crate) fn negotiate_version(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let requested = call.arg_u16(emu, 0)?;
+    let address = call.arg(emu, 1)?;
+    let major = requested as u8;
+    let minor = (requested >> u8::BITS) as u8;
+    let negotiated = match major {
+        0 => None,
+        1 => Some(1 | ((minor.min(1) as u16) << u8::BITS)),
+        2 => Some(2 | ((minor.min(2) as u16) << u8::BITS)),
+        _ => Some(WINSOCK_VERSION_2_2),
+    };
+    let result = if let Some(version) = negotiated {
+        write_wsa_data(emu, address, version)
+    } else {
+        WSAVERNOTSUPPORTED
+    };
+    if result == 0 {
+        emu.sockets.startups = emu.sockets.startups.saturating_add(1);
+    }
+    Ok(ApiExit::Return(result))
 }
 
 fn write_wsa_data(emu: &mut Emu, address: u64, version: u16) -> u64 {
@@ -122,10 +117,9 @@ fn text_output(
     Ok(bytes)
 }
 
-pub(crate) fn host_name(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let capacity = api_try!(emu, call.arg_i32(emu, 1));
+pub(crate) fn host_name(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let capacity = call.arg_i32(emu, 1)?;
     let result = if capacity <= 0 {
         Err(WSAEFAULT)
     } else {
@@ -136,26 +130,28 @@ pub(crate) fn host_name(emu: &mut Emu, api: &str, wide: bool) {
                 .ok_or(WSAEFAULT)
         })
     };
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} buffer={address:#x} capacity={capacity} result={result:?}"
+        "buffer={address:#x} capacity={capacity} result={result:?}"
     );
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, if result.is_ok() { 0 } else { SOCKET_ERROR });
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(if result.is_ok() {
+        0
+    } else {
+        SOCKET_ERROR
+    }))
 }
 
-pub(crate) fn name_info(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let socket_address = api_try!(emu, call.arg(emu, 0));
-    let socket_length = api_try!(emu, call.arg_u32(emu, 1));
-    let host = api_try!(emu, call.arg(emu, 2));
-    let host_capacity = api_try!(emu, call.arg_u32(emu, 3));
-    let service = api_try!(emu, call.arg(emu, 4));
-    let service_capacity = api_try!(emu, call.arg_u32(emu, 5));
-    let flags = api_try!(emu, call.arg_u32(emu, 6));
+pub(crate) fn name_info(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let socket_address = call.arg(emu, 0)?;
+    let socket_length = call.arg_u32(emu, 1)?;
+    let host = call.arg(emu, 2)?;
+    let host_capacity = call.arg_u32(emu, 3)?;
+    let service = call.arg(emu, 4)?;
+    let service_capacity = call.arg_u32(emu, 5)?;
+    let flags = call.arg_u32(emu, 6)?;
     let result = (|| {
         if host == 0 && service == 0 {
             return Err(WSAHOST_NOT_FOUND);
@@ -239,23 +235,21 @@ pub(crate) fn name_info(emu: &mut Emu, api: &str, wide: bool) {
         Ok(())
     })();
     let error = result.err().unwrap_or(ERROR_SUCCESS);
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} address={socket_address:#x} host_buffer={host:#x} service_buffer={service:#x} status={error}"
+        "address={socket_address:#x} host_buffer={host:#x} service_buffer={service:#x} status={error}"
     );
     if error != ERROR_SUCCESS {
         emu.set_last_error(error);
     }
-    call.set_return(emu, error);
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(error))
 }
 
 /// Preserve the emulator's offline IPv4 profile: names resolve to loopback.
 /// The single result, sockaddr and optional name share one heap allocation.
-pub(crate) fn address_info(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let node_pointer = api_try!(emu, call.arg(emu, 0));
-    let service_pointer = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn address_info(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let node_pointer = call.arg(emu, 0)?;
+    let service_pointer = call.arg(emu, 1)?;
     let text = |address| {
         if address == 0 {
             Some(String::new())
@@ -265,8 +259,8 @@ pub(crate) fn address_info(emu: &mut Emu, api: &str, wide: bool) {
     };
     let node = text(node_pointer);
     let service = text(service_pointer);
-    let hints = api_try!(emu, call.arg(emu, 2));
-    let output = api_try!(emu, call.arg(emu, 3));
+    let hints = call.arg(emu, 2)?;
+    let output = call.arg(emu, 3)?;
     let result = (|| {
         if output == 0 || !writable_pointer(emu, output) {
             return Err(WSAEFAULT);
@@ -366,25 +360,20 @@ pub(crate) fn address_info(emu: &mut Emu, api: &str, wide: bool) {
         Ok(())
     })();
     let error = result.err().unwrap_or(ERROR_SUCCESS);
-    log_red!(
-        emu,
-        "ws2_32!{api} node={node:?} service={service:?} status={error}"
-    );
+    log_api!(emu, "node={node:?} service={service:?} status={error}");
     if error != ERROR_SUCCESS {
         emu.set_last_error(error);
     }
-    call.set_return(emu, error);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(error))
 }
 
-pub(crate) fn free_address_info(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "ws2_32!{api} address={address:#x}");
+pub(crate) fn free_address_info(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    log_api!(emu, "address={address:#x}");
     if address != 0 {
         heap::heap_free(emu, 0, address);
     }
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
 fn socket_set_contains(emu: &Emu, set: u64, socket: u64) -> Option<bool> {
@@ -416,21 +405,15 @@ fn socket_set_contains(emu: &Emu, set: u64, socket: u64) -> Option<bool> {
     Some(false)
 }
 
-pub fn __WSAFDIsSet(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let socket = api_try!(emu, call.arg(emu, 0));
-    let set = api_try!(emu, call.arg(emu, 1));
+pub fn __WSAFDIsSet(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let socket = call.arg(emu, 0)?;
+    let set = call.arg(emu, 1)?;
     let result = socket_set_contains(emu, set, socket);
-    log_red!(
-        emu,
-        "ws2_32!__WSAFDIsSet socket={socket:#x} set={set:#x} => {result:?}"
-    );
+    log_api!(emu, "socket={socket:#x} set={set:#x} => {result:?}");
     if let Some(found) = result {
-        call.set_return(emu, found as u64);
-        call.cleanup_args(emu, 2);
-    } else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
+        return Ok(ApiExit::Return(found as u64));
     }
+    Ok(ApiExit::bad_address(emu))
 }
 
 fn store_ipv4_host(emu: &mut Emu, name: &str, ip: Ipv4Addr) -> Result<u64, u64> {
@@ -505,9 +488,8 @@ fn resolve_local_ipv4(emu: &Emu, name: &str, numeric_only: bool) -> Result<Ipv4A
     }
 }
 
-pub fn gethostbyname(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub fn gethostbyname(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let source = call.arg(emu, 0)?;
     let result = (|| {
         let name = if source == 0 {
             emu.cfg.host_name.clone()
@@ -522,22 +504,20 @@ pub fn gethostbyname(emu: &mut Emu) {
         };
         store_ipv4_host(emu, &name, address)
     })();
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!gethostbyname name={name} result={result:?}",
+        "name={name} result={result:?}",
         name = trace::input_string(emu, source, Encoding::Ansi)
     );
     let ret = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, ret);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(ret))
 }
 
-pub fn gethostbyaddr(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [address, length, family] = api_try!(emu, call.args(emu));
+pub fn gethostbyaddr(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [address, length, family] = call.args(emu)?;
     let result = (|| {
         if family as u32 != AF_INET {
             return Err(WSAEAFNOSUPPORT);
@@ -551,29 +531,26 @@ pub fn gethostbyaddr(emu: &mut Emu) {
         }
         store_ipv4_host(emu, "localhost", ip)
     })();
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!gethostbyaddr address={address:#x} length={length} family={family} result={result:?}"
+        "address={address:#x} length={length} family={family} result={result:?}"
     );
     let ret = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    call.set_return(emu, ret);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(ret))
 }
 
-pub fn WSAGetLastError(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn WSAGetLastError(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let error = emu.get_last_error();
-    log_red!(emu, "ws2_32!WSAGetLastError error={error}");
-    call.set_return(emu, error);
+    log_api!(emu, "error={error}");
+    Ok(ApiExit::Return(error))
 }
 
-pub fn WSASetLastError(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let error = api_try!(emu, call.arg_u32(emu, 0));
-    log_red!(emu, "ws2_32!WSASetLastError error={error}");
+pub fn WSASetLastError(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let error = call.arg_u32(emu, 0)?;
+    log_api!(emu, "error={error}");
     emu.set_last_error(error as u64);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }

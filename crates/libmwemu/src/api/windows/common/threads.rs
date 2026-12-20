@@ -1,17 +1,17 @@
 //! Windows thread creation and integer/control context operations.
 
-use crate::api::abi::windows::CallingConvention::{Cdecl, Stdcall};
-use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::abi::windows::{WindowsAbi, X64_SHADOW_SPACE};
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::api::windows::Continuation;
 use crate::context::context32::Context32;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
+use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE, align_up};
 use crate::threading::context::{ArchThreadState, ThreadContext};
-use crate::winapi::common::{fls, handles, memory, process, trace};
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::{fls, handles, memory, process};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
 use crate::windows::constants::memory::*;
@@ -31,8 +31,7 @@ pub(super) fn thread_index(emu: &Emu, handle: u64) -> Option<usize> {
     emu.threads.iter().position(|thread| thread.id == id)
 }
 
-fn finish(emu: &mut Emu, result: Result<u64, u64>, failure: u64, args: usize) {
-    let call = WinApi(Stdcall);
+fn finish(emu: &mut Emu, result: Result<u64, u64>, failure: u64) -> ApiResult {
     let value = match result {
         Ok(value) => value,
         Err(error) => {
@@ -40,8 +39,7 @@ fn finish(emu: &mut Emu, result: Result<u64, u64>, failure: u64, args: usize) {
             failure
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, args);
+    Ok(ApiExit::Return(value))
 }
 
 fn stack_size(emu: &Emu, requested: u64, flags: u64) -> Option<u64> {
@@ -199,30 +197,20 @@ pub(crate) fn create(
     Ok(handle)
 }
 
-pub(crate) fn create_thread(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub(crate) fn create_thread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let arguments = [
-        api_try!(emu, call.arg(emu, 1)),
-        api_try!(emu, call.arg(emu, 2)),
-        api_try!(emu, call.arg(emu, 3)),
-        api_try!(emu, call.arg_u32(emu, 4)) as u64,
-        api_try!(emu, call.arg(emu, 5)),
+        call.arg(emu, 1)?,
+        call.arg(emu, 2)?,
+        call.arg(emu, 3)?,
+        call.arg_u32(emu, 4)? as u64,
+        call.arg(emu, 5)?,
     ];
     let result = create(emu, arguments);
-    finish(emu, result, 0, 6);
+    finish(emu, result, 0)
 }
 
-pub(crate) fn resume_thread(emu: &mut Emu) {
-    change_suspend_count(emu, false);
-}
-
-pub(crate) fn suspend_thread(emu: &mut Emu) {
-    change_suspend_count(emu, true);
-}
-
-fn change_suspend_count(emu: &mut Emu, suspend: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+fn change_suspend_count(emu: &mut Emu, call: WindowsAbi, suspend: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let result = thread_index(emu, handle)
         .ok_or(ERROR_INVALID_HANDLE)
         .and_then(|index| {
@@ -243,36 +231,28 @@ fn change_suspend_count(emu: &mut Emu, suspend: bool) {
             thread.suspended = thread.windows.suspend_count != 0;
             Ok(previous as u64)
         });
-    finish(emu, result, u32::MAX as u64, 1);
+    finish(emu, result, u32::MAX as u64)
 }
 
-pub fn GetCurrentThreadId(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub(crate) fn GetCurrentThreadId(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let id = emu.current_thread().id;
-    log_red!(emu, "kernel32!GetCurrentThreadId => {}", id);
-    call.set_return(emu, id);
+    log_api!(emu, "=> {}", id);
+    Ok(ApiExit::Return(id))
 }
 
-pub fn GetThreadId(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn GetThreadId(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let result = thread_index(emu, handle)
         .map(|index| emu.threads[index].id)
         .ok_or(ERROR_INVALID_HANDLE);
-    log_red!(
-        emu,
-        "kernel32!GetThreadId handle=0x{:x} => {:?}",
-        handle,
-        result
-    );
-    finish(emu, result, 0, 1);
+    log_api!(emu, "handle=0x{:x} => {:?}", handle, result);
+    finish(emu, result, 0)
 }
 
-pub fn OpenThread(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let access = api_try!(emu, call.arg_u32(emu, 0));
-    let inherit = api_try!(emu, call.arg_u32(emu, 1));
-    let id = api_try!(emu, call.arg_u32(emu, 2)) as u64;
+pub(crate) fn OpenThread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let access = call.arg_u32(emu, 0)?;
+    let inherit = call.arg_u32(emu, 1)?;
+    let id = call.arg_u32(emu, 2)? as u64;
     let result = if emu
         .threads
         .iter()
@@ -282,25 +262,15 @@ pub fn OpenThread(emu: &mut Emu) {
     } else {
         Err(ERROR_INVALID_PARAMETER)
     };
-    log_red!(
+    log_api!(
         emu,
-        "kernel32!OpenThread id={} access=0x{:x} inherit={} => {:?}",
+        "id={} access=0x{:x} inherit={} => {:?}",
         id,
         access,
         inherit,
         result
     );
-    finish(emu, result, 0, 3);
-}
-
-pub fn SuspendThread(emu: &mut Emu) {
-    trace::api(
-        emu,
-        "kernel32!SuspendThread",
-        "thread",
-        true,
-        suspend_thread,
-    );
+    finish(emu, result, 0)
 }
 
 fn context(emu: &mut Emu, set: bool, handle: u64, address: u64) -> Result<u64, u64> {
@@ -377,28 +347,26 @@ fn context(emu: &mut Emu, set: bool, handle: u64, address: u64) -> Result<u64, u
     Ok(1)
 }
 
-pub(crate) fn set_thread_context(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn set_thread_context(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
     let result = context(emu, true, handle, address);
-    finish(emu, result, 0, 2);
+    finish(emu, result, 0)
 }
 
-pub(crate) fn get_thread_context(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn get_thread_context(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
     let result = context(emu, false, handle, address);
-    finish(emu, result, 0, 2);
+    finish(emu, result, 0)
 }
 
-pub(crate) fn exit_thread(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let code = api_try!(emu, call.arg_u32(emu, 0));
-    call.set_return(emu, code as u64);
-    call.cleanup_args(emu, 1);
-    finish_thread(emu, code);
+pub(crate) fn exit_thread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let code = call.arg_u32(emu, 0)?;
+    Ok(ApiExit::resume(
+        Some(code as u64),
+        Continuation::ExitThread(code),
+    ))
 }
 
 pub(crate) fn finish_thread(emu: &mut Emu, code: u32) {
@@ -421,48 +389,10 @@ fn terminate_thread(emu: &mut Emu, index: usize, code: u32) {
     }
 }
 
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    match api {
-        "TlsAlloc" | "TlsFree" | "TlsGetValue" | "TlsGetValue2" | "TlsSetValue" => {
-            tls(emu, api);
-            return true;
-        }
-        "AddVectoredExceptionHandler" | "RemoveVectoredExceptionHandler" => {
-            vectored(emu, api, api == "AddVectoredExceptionHandler");
-            return true;
-        }
-        _ => {}
-    }
-    let (parameters, handler): (&str, fn(&mut Emu)) = match api {
-        "CreateThread" => (
-            "attributes stack_size start parameter flags thread_id",
-            create_thread,
-        ),
-        "ResumeThread" => ("thread", resume_thread),
-        "SuspendThread" => ("thread", suspend_thread),
-        "OpenThread" => ("access inherit thread_id", OpenThread),
-        "GetThreadId" => ("thread", GetThreadId),
-        "GetCurrentThreadId" => ("", GetCurrentThreadId),
-        "SetThreadContext" => ("thread context", set_thread_context),
-        "GetThreadContext" => ("thread context", get_thread_context),
-        "ExitThread" => ("exit_code", exit_thread),
-        _ => return false,
-    };
-    trace::api(
-        emu,
-        &format!("{library}!{api}"),
-        parameters,
-        api != "ExitThread",
-        handler,
-    );
-    true
-}
-
-pub(crate) fn nt_terminate_thread(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let code = api_try!(emu, call.arg_u32(emu, 1));
-    log_red!(emu, "NtTerminateThread handle=0x{:x} code={}", handle, code);
+pub(crate) fn nt_terminate_thread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let code = call.arg_u32(emu, 1)?;
+    log_api!(emu, "handle=0x{:x} code={}", handle, code);
     let thread = if handle == 0 {
         Some(emu.current_thread_id)
     } else {
@@ -475,17 +405,12 @@ pub(crate) fn nt_terminate_thread(emu: &mut Emu) {
         }
         None => STATUS_INVALID_HANDLE,
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn nt_get_context_thread(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [handle, out] = api_try!(emu, call.args(emu));
-    log_red!(
-        emu,
-        "ntdll!NtGetContextThread handle={handle:#x} context={out:#x}"
-    );
+pub(crate) fn nt_get_context_thread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, out] = call.args(emu)?;
+    log_api!(emu, "handle={handle:#x} context={out:#x}");
     let status = match context(emu, false, handle, out) {
         Ok(_) => STATUS_SUCCESS,
         Err(ERROR_INVALID_HANDLE) => STATUS_INVALID_HANDLE,
@@ -493,23 +418,13 @@ pub(crate) fn nt_get_context_thread(emu: &mut Emu) {
         Err(ERROR_NOT_SUPPORTED) => STATUS_NOT_SUPPORTED,
         Err(_) => STATUS_INVALID_PARAMETER,
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn exit_process(emu: &mut Emu, api: &str) {
-    terminate_process(emu, api, WinApi(Stdcall));
-}
-
-pub(crate) fn terminate_crt(emu: &mut Emu, api: &str) {
-    terminate_process(emu, api, WinApi(Cdecl));
-}
-
-fn terminate_process(emu: &mut Emu, api: &str, call: WindowsAbi) {
-    let code = api_try!(emu, call.arg_u32(emu, 0));
-    log_red!(emu, "{api} code={code}");
-    call.cleanup_args(emu, 1);
-    exit_with_code(emu, code);
+pub(crate) fn terminate_process(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let code = call.arg_u32(emu, 0)?;
+    log_api!(emu, "code={code}");
+    Ok(ApiExit::resume(None, Continuation::ExitProcess(code)))
 }
 
 pub(crate) fn exit_with_code(emu: &mut Emu, code: u32) {
@@ -528,9 +443,8 @@ pub(crate) fn force_exit_process(emu: &mut Emu, code: u32) {
     emu.stop();
 }
 
-pub(crate) fn capture_context(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let out = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn capture_context(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let out = call.arg(emu, 0)?;
     let is64 = emu.cfg.is_x64();
     let (size, offset, flags) = if is64 {
         (
@@ -546,15 +460,14 @@ pub(crate) fn capture_context(emu: &mut Emu) {
         )
     };
     if out == 0 || !emu.maps.validate_write_range(out, size) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     let mut regs = *emu.regs();
     // API gateways consume the return address before dispatch. On x86 the
     // caller also expects the single stdcall argument to have been removed.
     regs.rip = emu.gateway_return;
     if !is64 {
-        regs.rsp = u64::from((regs.get_esp() as u32).wrapping_add(4));
+        regs.rsp = (regs.get_esp() as u32).wrapping_add(size_of::<u32>() as u32) as u64;
     }
     let eflags = emu.flags().dump();
     emu.maps.write_dword(out + offset, flags);
@@ -563,8 +476,8 @@ pub(crate) fn capture_context(emu: &mut Emu) {
     } else {
         Context32::new(&regs).save_selected(out, &mut emu.maps, flags, eflags);
     }
-    log_red!(emu, "RtlCaptureContext context={out:#x}");
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "context={out:#x}");
+    Ok(ApiExit::Void)
 }
 
 fn tls_offsets(emu: &Emu) -> (u64, u64) {
@@ -612,21 +525,19 @@ fn clear_tls_cell(emu: &mut Emu, slot: usize) {
     }
 }
 
-pub(super) fn set_thread_information(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, class, buffer, length] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn set_thread_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, class, buffer, length] = call.args(emu)?;
+    log_api!(
         emu,
-        "ntdll!NtSetInformationThread thread={handle:#x} class={} buffer={buffer:#x} length={}",
+        "thread={handle:#x} class={} buffer={buffer:#x} length={}",
         class as u32,
         length as u32
     );
     if class as u32 != THREAD_ZERO_TLS_CELL {
-        policy::unsupported_with_abi(emu, "ntdll", "NtSetInformationThread", emu.pc(), call);
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let status = zero_thread_tls_cell(emu, handle, buffer, length as u32);
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
 fn zero_thread_tls_cell(emu: &mut Emu, handle: u64, buffer: u64, length: u32) -> u64 {
@@ -665,39 +576,81 @@ fn zero_thread_tls_cell(emu: &mut Emu, handle: u64, buffer: u64, length: u32) ->
     STATUS_SUCCESS
 }
 
-pub(crate) fn tls(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let name = api.strip_prefix("Rtl").unwrap_or(api);
-    let is64 = emu.cfg.is_x64();
-    if name == "TlsAlloc" {
-        let index = emu
-            .windows_tls_slots
-            .iter()
-            .position(|used| !used)
-            .unwrap_or(emu.windows_tls_slots.len());
-        if index >= TLS_MAXIMUM_AVAILABLE {
-            emu.set_last_error(ERROR_NO_MORE_ITEMS);
-            call.set_return(emu, u64::from(TLS_OUT_OF_INDEXES));
-            return;
-        }
-        if index == emu.windows_tls_slots.len() {
-            emu.windows_tls_slots.push(true);
-        } else {
-            emu.windows_tls_slots[index] = true;
-        }
-        log_red!(emu, "{api} slot={index}");
-        call.set_return(emu, index as u64);
-        return;
+fn available_tls_slot(emu: &Emu) -> Option<usize> {
+    let slots = &emu.windows_tls_slots;
+    let index = slots.iter().position(|used| !used).unwrap_or(slots.len());
+    (index < TLS_MAXIMUM_AVAILABLE).then_some(index)
+}
+
+fn claim_tls_slot(emu: &mut Emu, index: usize) {
+    if index == emu.windows_tls_slots.len() {
+        emu.windows_tls_slots.push(true);
+    } else {
+        emu.windows_tls_slots[index] = true;
     }
-    let index = api_try!(emu, call.arg_u32(emu, 0)) as usize;
-    let value = if name == "TlsSetValue" {
-        Some(api_try!(emu, call.arg(emu, 1)))
+}
+
+fn allocate_tls(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    let Some(index) = available_tls_slot(emu) else {
+        emu.set_last_error(ERROR_NO_MORE_ITEMS);
+        return Ok(ApiExit::Return(TLS_OUT_OF_INDEXES as u64));
+    };
+    claim_tls_slot(emu, index);
+    log_api!(emu, "slot={index}");
+    Ok(ApiExit::Return(index as u64))
+}
+
+pub(crate) fn allocate_native_tls(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let Some(index) = available_tls_slot(emu) else {
+        return Ok(ApiExit::Return(STATUS_NO_MEMORY));
+    };
+    if !emu.maps.write_dword(output, index as u32) {
+        emu.memory_exception(
+            ExceptionType::BadAddressDereferencing,
+            output,
+            size_of::<u32>(),
+            MemoryAccess::Write,
+        );
+        return Ok(ApiExit::after_exception(emu));
+    }
+    claim_tls_slot(emu, index);
+    log_api!(emu, "output={output:#x} slot={index}");
+    Ok(ApiExit::Return(STATUS_SUCCESS))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TlsAction {
+    Free,
+    Get,
+    GetWithoutLastError,
+    Set,
+}
+
+pub(crate) fn tls_operation(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    action: TlsAction,
+    native: bool,
+) -> ApiResult {
+    let is64 = emu.cfg.arch.is_64bits();
+    let index = call.arg_u32(emu, 0)? as usize;
+    let value = if action == TlsAction::Set {
+        Some(call.arg(emu, 1)?)
     } else {
         None
     };
     let allocated = emu.windows_tls_slots.get(index) == Some(&true);
-    let result = if !allocated {
-        if name != "TlsGetValue2" {
+    let valid = if native && value.is_some() {
+        index < TLS_MAXIMUM_AVAILABLE
+    } else {
+        allocated
+    };
+    let success = if native { STATUS_SUCCESS } else { 1 };
+    let result = if native && !valid {
+        STATUS_INVALID_PARAMETER
+    } else if !valid {
+        if action != TlsAction::GetWithoutLastError {
             emu.set_last_error(ERROR_INVALID_PARAMETER);
         }
         0
@@ -715,13 +668,13 @@ pub(crate) fn tls(emu: &mut Emu, api: &str) {
             }
             slots[index] = value as u32;
         }
-        1
-    } else if name == "TlsFree" {
+        success
+    } else if action == TlsAction::Free {
         emu.windows_tls_slots[index] = false;
         clear_tls_cell(emu, index);
-        1
+        success
     } else {
-        if name != "TlsGetValue2" {
+        if action != TlsAction::GetWithoutLastError {
             emu.set_last_error(ERROR_SUCCESS);
         }
         if is64 {
@@ -730,55 +683,27 @@ pub(crate) fn tls(emu: &mut Emu, api: &str) {
             emu.tls32().get(index).copied().map_or(0, u64::from)
         }
     };
-    log_red!(emu, "{api} slot={index} result={result:#x}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, if value.is_some() { 2 } else { 1 });
+    log_api!(emu, "slot={index} result={result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn vectored(emu: &mut Emu, api: &str, add: bool) {
-    let call = WinApi(Stdcall);
-    let first = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn vectored(emu: &mut Emu, call: WindowsAbi, add: bool) -> ApiResult {
+    let first = call.arg(emu, 0)?;
     let result = if add {
-        let callback = api_try!(emu, call.arg(emu, 1));
+        let callback = call.arg(emu, 1)?;
         emu.register_veh(first != 0, callback)
     } else {
         u64::from(emu.unregister_veh(first))
     };
-    log_red!(emu, "{api} result={result:#x}");
-    call.set_return(emu, result);
-    call.cleanup_args(emu, if add { 2 } else { 1 });
+    log_api!(emu, "result={result:#x}");
+    Ok(ApiExit::Return(result))
 }
 
-pub fn TlsAlloc(emu: &mut Emu) {
-    tls(emu, "TlsAlloc");
-}
-
-pub fn TlsGetValue(emu: &mut Emu) {
-    tls(emu, "TlsGetValue");
-}
-
-pub fn TlsSetValue(emu: &mut Emu) {
-    tls(emu, "TlsSetValue");
-}
-
-pub fn TlsFree(emu: &mut Emu) {
-    tls(emu, "TlsFree");
-}
-
-pub fn AddVectoredExceptionHandler(emu: &mut Emu) {
-    vectored(emu, "AddVectoredExceptionHandler", true);
-}
-
-pub fn RemoveVectoredExceptionHandler(emu: &mut Emu) {
-    vectored(emu, "RemoveVectoredExceptionHandler", false);
-}
-
-pub fn OpenThreadToken(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [thread, access, open_as_self, output] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn OpenThreadToken(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [thread, access, open_as_self, output] = call.args(emu)?;
+    log_api!(
         emu,
-        "OpenThreadToken thread={thread:#x} access={access:#x} open_as_self={open_as_self} token_handle={output:#x}"
+        "thread={thread:#x} access={access:#x} open_as_self={open_as_self} token_handle={output:#x}"
     );
     // Guest threads have no impersonation token.
     let error = if thread_index(emu, thread).is_none() {
@@ -787,34 +712,27 @@ pub fn OpenThreadToken(emu: &mut Emu) {
         ERROR_NO_TOKEN
     };
     emu.set_last_error(error);
-    call.set_return(emu, 0);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(0))
 }
 
-pub(crate) fn create_remote(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let process = api_try!(emu, call.arg(emu, 0));
-    let attributes = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, call.arg(emu, 2));
-    let start = api_try!(emu, call.arg(emu, 3));
-    let parameter = api_try!(emu, call.arg(emu, 4));
-    let flags = api_try!(emu, call.arg_u32(emu, 5));
-    let (attribute_list, thread_id, arguments) = if api == "CreateRemoteThreadEx" {
-        (
-            api_try!(emu, call.arg(emu, 6)),
-            api_try!(emu, call.arg(emu, 7)),
-            8,
-        )
+pub(crate) fn create_remote(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let attributes = call.arg(emu, 1)?;
+    let size = call.arg(emu, 2)?;
+    let start = call.arg(emu, 3)?;
+    let parameter = call.arg(emu, 4)?;
+    let flags = call.arg_u32(emu, 5)?;
+    let (attribute_list, thread_id) = if extended {
+        (call.arg(emu, 6)?, call.arg(emu, 7)?)
     } else {
-        (0, api_try!(emu, call.arg(emu, 6)), 7)
+        (0, call.arg(emu, 6)?)
     };
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{api} process={process:#x} stack_size={size} start={start:#x} parameter={parameter:#x} flags={flags:#x} thread_id={thread_id:#x}"
+        "process={process:#x} stack_size={size} start={start:#x} parameter={parameter:#x} flags={flags:#x} thread_id={thread_id:#x}"
     );
     if attributes != 0 || attribute_list != 0 {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let rights = PROCESS_CREATE_THREAD
         | PROCESS_QUERY_INFORMATION
@@ -826,5 +744,35 @@ pub(crate) fn create_remote(emu: &mut Emu, library: &str, api: &str) {
         Err(STATUS_INVALID_HANDLE) => Err(ERROR_INVALID_HANDLE),
         Err(_) => Err(ERROR_ACCESS_DENIED),
     };
-    finish(emu, result, 0, arguments);
+    finish(emu, result, 0)
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        TlsAlloc => allocate_tls(),
+        TlsFree => tls_operation(TlsAction::Free, false),
+        TlsGetValue => tls_operation(TlsAction::Get, false),
+        TlsGetValue2 => tls_operation(TlsAction::GetWithoutLastError, false),
+        TlsSetValue => tls_operation(TlsAction::Set, false),
+        AddVectoredExceptionHandler => vectored(true),
+        RemoveVectoredExceptionHandler => vectored(false),
+        CreateThread => create_thread() trace("attributes stack_size start parameter flags thread_id", true),
+        ResumeThread => change_suspend_count(false) trace("thread", true),
+        SuspendThread => change_suspend_count(true) trace("thread", true),
+        OpenThread => OpenThread() trace("access inherit thread_id", true),
+        GetThreadId => GetThreadId() trace("thread", true),
+        GetCurrentThreadId => GetCurrentThreadId() trace("", true),
+        SetThreadContext => set_thread_context() trace("thread context", true),
+        GetThreadContext => get_thread_context() trace("thread context", true),
+        ExitProcess => terminate_process(),
+        RtlExitUserProcess => terminate_process(),
+        ExitThread => exit_thread() trace("exit_code", false),
+    }
+}
+
+windows_exports! {
+    KernelBase, CRT_TERMINATION, {
+        exit => terminate_process(),
+        _exit => terminate_process(),
+    }
 }

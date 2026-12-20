@@ -1,11 +1,10 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
-use crate::winapi::common::trace;
-use crate::winapi::policy::api_try;
+use crate::winapi::catalog::windows_exports;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Operation {
+enum Operation {
     Copy,
     Fill,
     Zero,
@@ -24,72 +23,56 @@ pub(crate) fn matching_prefix(emu: &Emu, left: u64, right: u64, length: u64) -> 
     Some(length)
 }
 
-pub(crate) fn run(emu: &mut Emu, operation: Operation) {
-    let call = WinApi(Stdcall);
-    let dest = api_try!(emu, call.arg(emu, 0));
-    let (result, count) = match operation {
+fn memory_operation(emu: &mut Emu, call: WindowsAbi, operation: Operation) -> ApiResult {
+    let dest = call.arg(emu, 0)?;
+    let result = match operation {
         Operation::Copy => {
-            let source = api_try!(emu, call.arg(emu, 1));
-            let size = api_try!(emu, call.arg(emu, 2));
-            (
-                emu.maps
-                    .copy_range(dest, source, size as usize)
-                    .then_some(0),
-                3,
-            )
+            let source = call.arg(emu, 1)?;
+            let size = call.arg(emu, 2)?;
+            emu.maps
+                .copy_range(dest, source, size as usize)
+                .then_some(0)
         }
         Operation::Fill => {
-            let size = api_try!(emu, call.arg(emu, 1));
-            let value = api_try!(emu, call.arg_u8(emu, 2));
-            (
-                emu.maps.fill_range(dest, value, size as usize).then_some(0),
-                3,
-            )
+            let size = call.arg(emu, 1)?;
+            let value = call.arg_u8(emu, 2)?;
+            emu.maps.fill_range(dest, value, size as usize).then_some(0)
         }
         Operation::Zero | Operation::SecureZero => {
-            let size = api_try!(emu, call.arg(emu, 1));
+            let size = call.arg(emu, 1)?;
             let result = if matches!(operation, Operation::SecureZero) {
                 dest
             } else {
                 0
             };
-            (
-                emu.maps
-                    .fill_range(dest, 0, size as usize)
-                    .then_some(result),
-                2,
-            )
+            emu.maps
+                .fill_range(dest, 0, size as usize)
+                .then_some(result)
         }
         Operation::Compare => {
-            let other = api_try!(emu, call.arg(emu, 1));
-            let size = api_try!(emu, call.arg(emu, 2));
-            (matching_prefix(emu, dest, other, size), 3)
+            let other = call.arg(emu, 1)?;
+            let size = call.arg(emu, 2)?;
+            matching_prefix(emu, dest, other, size)
         }
     };
     if let Some(result) = result {
-        call.set_return(emu, result);
-        call.cleanup_args(emu, count);
-    } else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
+        return Ok(ApiExit::Return(result));
     }
+    Ok(ApiExit::bad_address(emu))
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    let (operation, parameters) = match api {
-        "CopyMemoryNonTemporal"
-        | "RtlCopyMemory"
-        | "RtlMoveMemory"
-        | "CopyMemory"
-        | "MoveMemory" => (Operation::Copy, "destination source size"),
-        "RtlFillMemory" | "FillMemory" => (Operation::Fill, "destination size value"),
-        "RtlZeroMemory" | "ZeroMemory" => (Operation::Zero, "destination size"),
-        "RtlSecureZeroMemory" => (Operation::SecureZero, "destination size"),
-        "RtlCompareMemory" => (Operation::Compare, "source1 source2 size"),
-        _ => return false,
-    };
-    let returns_value = matches!(operation, Operation::SecureZero | Operation::Compare);
-    trace::api(emu, api, parameters, returns_value, |emu| {
-        run(emu, operation)
-    });
-    true
+windows_exports! {
+    Ntdll, EXPORTS, {
+        CopyMemoryNonTemporal => memory_operation(Operation::Copy) trace("destination source size", false),
+        RtlCopyMemory => memory_operation(Operation::Copy) trace("destination source size", false),
+        RtlMoveMemory => memory_operation(Operation::Copy) trace("destination source size", false),
+        CopyMemory => memory_operation(Operation::Copy) trace("destination source size", false),
+        MoveMemory => memory_operation(Operation::Copy) trace("destination source size", false),
+        RtlFillMemory => memory_operation(Operation::Fill) trace("destination size value", false),
+        FillMemory => memory_operation(Operation::Fill) trace("destination size value", false),
+        RtlZeroMemory => memory_operation(Operation::Zero) trace("destination size", false),
+        ZeroMemory => memory_operation(Operation::Zero) trace("destination size", false),
+        RtlSecureZeroMemory => memory_operation(Operation::SecureZero) trace("destination size", true),
+        RtlCompareMemory => memory_operation(Operation::Compare) trace("source1 source2 size", true),
+    }
 }

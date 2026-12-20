@@ -1,4 +1,5 @@
-use crate::api::windows::export_index::{self, ModuleExportIndex};
+use crate::api::windows::common::modules::module_stem;
+use crate::api::windows::export_index::ModuleExportIndex;
 use crate::emu::Emu;
 use crate::maps::image::ImageRegion;
 use crate::maps::mem64::Permission;
@@ -30,16 +31,7 @@ impl Emu {
     pub fn create_stub_pe32(&mut self, dll_name: &str, exports: &[&str]) -> u32 {
         let n = exports.len() as u32;
 
-        let map_name = dll_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(dll_name)
-            .rsplit('\\')
-            .next()
-            .unwrap_or(dll_name)
-            .trim_end_matches(".dll")
-            .trim_end_matches(".DLL")
-            .to_string();
+        let map_name = module_stem(dll_name).to_string();
 
         // Compute sizes: .text needs FUNC_SLOT bytes per export,
         // .edata needs the export directory (40 bytes), three tables
@@ -227,12 +219,7 @@ impl Emu {
             ordinal_targets,
             named_exports,
         };
-        let index = ModuleExportIndex::from_parsed(
-            map_name.clone(),
-            export_index::normalize_module_name(&map_name),
-            base as u64,
-            &parsed,
-        );
+        let index = ModuleExportIndex::from_parsed(map_name, base as u64, parsed);
         self.export_indexes.register(index);
 
         log::info!(
@@ -248,16 +235,7 @@ impl Emu {
     pub fn create_stub_pe64(&mut self, dll_name: &str, exports: &[&str]) -> u64 {
         let n = exports.len() as u32;
 
-        let map_name = dll_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(dll_name)
-            .rsplit('\\')
-            .next()
-            .unwrap_or(dll_name)
-            .trim_end_matches(".dll")
-            .trim_end_matches(".DLL")
-            .to_string();
+        let map_name = module_stem(dll_name).to_string();
 
         let text_size = align_page(n * FUNC_SLOT);
         let edata_rva = TEXT_RVA + text_size;
@@ -425,12 +403,7 @@ impl Emu {
             ordinal_targets,
             named_exports: named_exports_vec,
         };
-        let index = ModuleExportIndex::from_parsed(
-            map_name.clone(),
-            export_index::normalize_module_name(&map_name),
-            base,
-            &parsed,
-        );
+        let index = ModuleExportIndex::from_parsed(map_name, base, parsed);
         self.export_indexes.register(index);
 
         log::info!(

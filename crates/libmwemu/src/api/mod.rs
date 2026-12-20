@@ -4,6 +4,7 @@ use crate::err::MwemuError;
 
 pub mod abi;
 pub mod banzai;
+pub(crate) mod dispatch;
 pub mod linux;
 pub mod macos;
 pub mod printf;
@@ -26,29 +27,28 @@ impl HandlerRegistry {
 
 // Keep exact names and guarded partial models in the same declaration as lookup.
 macro_rules! api_handlers {
-    (|$emu:ident, $symbol:ident| { $($($name:literal)|+ => $body:expr,)* }) => {
-        $crate::api::api_handlers! {
-            $($($name)|+ => |$emu, $symbol| $body,)*
-        }
-    };
     (
-        $($($name:literal)|+ => $handler:expr,)*
+        $($($name:literal)|+ => $handler:ident $(($($arg:expr),+))?,)*
         $(guarded { $($predicate:path => $guarded:path,)* })?
     ) => {
         $crate::api::HandlerRegistry {
             names: &[$($($name,)+)*],
             resolve: |name| match name {
-                $($($name)|+ => Some($handler),)*
+                $($($name)|+ => Some($crate::api::api_handlers!(@bind $handler $(, $($arg),+)?)),)*
                 $($(name if $predicate(name) => Some($guarded),)*)?
                 _ => None,
             },
         }
     };
+    (@bind $handler:ident) => { $handler };
+    (@bind $handler:ident, $($arg:expr),+) => {
+        |emu, symbol| $handler(emu, symbol, $($arg),+)
+    };
 }
 
 pub(crate) use api_handlers;
 
-// The caller owns completion and fallback; matching never changes API policy.
+// Kernel registries, library sections and explicit syscall frames.
 macro_rules! dispatch_api {
     (
         $name:expr,
@@ -78,6 +78,10 @@ macro_rules! dispatch_api {
             None => $fallback,
         }
     }};
+    ($emu:expr, $layout:expr => $($handler:ident)::+ ($($arg:expr),* $(,)?)) => {
+        ($layout).invoke($emu, |emu, call| $($handler)::+(emu, call $(, $arg)*))
+    };
+
 }
 
 pub(crate) use dispatch_api;

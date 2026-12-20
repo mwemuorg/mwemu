@@ -1,30 +1,26 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::crt_stdio::{set_errno, stream_handle, with_stream};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::*;
 
-pub(super) fn fgets(emu: &mut Emu, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let capacity = api_try!(emu, call.arg_i32(emu, 1));
-    let file = api_try!(emu, call.arg(emu, 2));
+pub(super) fn fgets(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let capacity = call.arg_i32(emu, 1)?;
+    let file = call.arg(emu, 2)?;
     let Some(handle) =
         stream_handle(emu, runtime, file).filter(|_| destination != 0 && capacity > 0)
     else {
         set_errno(emu, runtime, EINVAL);
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     };
     if !emu
         .maps
         .can_access_range(destination, capacity as usize, Permission::WRITE)
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     let mut written = 0;
     let mut failed = false;
@@ -63,10 +59,9 @@ pub(super) fn fgets(emu: &mut Emu, runtime: Runtime) {
     if returns_line {
         emu.maps.write_byte(destination + written as u64, 0);
     }
-    log_red!(
+    log_api!(
         emu,
-        "{}!fgets destination={destination:#x} capacity={capacity} file={file:#x} => {written}",
-        runtime.library()
+        "destination={destination:#x} capacity={capacity} file={file:#x} => {written}"
     );
-    call.set_return(emu, if returns_line { destination } else { 0 });
+    Ok(ApiExit::Return(if returns_line { destination } else { 0 }))
 }

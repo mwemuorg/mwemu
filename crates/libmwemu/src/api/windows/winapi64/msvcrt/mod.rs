@@ -1,31 +1,6 @@
-use crate::api::windows::common::fallback;
-use crate::emu;
-use crate::maps::buffers::BufferKind;
-use crate::winapi::common::crt::Runtime::Msvcrt;
-use crate::winapi::common::{buffers, crt, crt_stdio};
-use crate::winapi::winapi64::kernel32;
-
-mod io;
-mod math;
-mod memory;
-mod runtime;
-mod strings;
-
-pub use io::*;
-pub use math::*;
-pub use memory::*;
-pub use runtime::*;
-pub use strings::*;
-
-fn allocate_memory(emu: &mut emu::Emu, size: u64) -> Option<u64> {
-    buffers::allocate(emu, size, 16, 0, BufferKind::Crt)
-}
-
-fn release(emu: &mut emu::Emu, addr: u64) {
-    buffers::free(emu, addr, BufferKind::Crt);
-}
-
-// --- Native execution helpers (kept from the original 64-bit msvcrt) ---
+use crate::emu::Emu;
+use crate::winapi::catalog::Library;
+use crate::winapi::common::trace::Export;
 
 pub(crate) const SYNTHETIC_TEXT: &str = "msvcrt.stub";
 
@@ -46,41 +21,22 @@ pub(crate) fn is_native_section(section_name: &str) -> bool {
     NATIVE_SECTIONS.contains(&section_name)
 }
 
-pub(crate) fn log_native_call(emu: &mut emu::Emu, addr: u64) {
-    let Some(fn_name) = emu.export_indexes.resolve_address_module("msvcrt", addr) else {
+pub(crate) fn log_native_call(emu: &mut Emu, addr: u64) {
+    let library = Library::Msvcrt.name();
+    let Some(fn_name) = emu.export_indexes.resolve_address_module(library, addr) else {
         return;
     };
     if !LOGGED_FUNCTIONS.contains(&fn_name) {
         return;
     }
-    log_red!(emu, "executing msvcrt!{}", fn_name);
-}
-
-// --- 64-bit CRT gateway ---
-
-pub fn gateway(addr: u64, emu: &mut emu::Emu) -> String {
-    let api = kernel32::guess_api_name(emu, addr);
-    let api = api.split("!").last().unwrap_or(&api);
-    gateway_by_name(api, emu)
-}
-
-pub fn gateway_by_name(api: &str, emu: &mut emu::Emu) -> String {
-    if crt::dispatch(api, emu)
-        || crt::dispatch_runtime(api, emu, Msvcrt)
-        || crt_stdio::gateway(api, emu, Msvcrt)
-    {
-        return String::new();
-    }
-    if runtime::dispatch(api, emu)
-        || strings::dispatch(api, emu)
-        || io::dispatch(api, emu)
-        || memory::dispatch(api, emu)
-        || math::dispatch(api, emu)
-    {
-        return String::new();
-    }
-
-    fallback::unimplemented(0u64, api, emu)
+    log_red!(
+        emu,
+        "executing {}",
+        Export {
+            library,
+            name: fn_name
+        }
+    );
 }
 
 #[cfg(test)]

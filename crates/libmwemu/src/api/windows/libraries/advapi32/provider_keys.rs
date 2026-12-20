@@ -1,10 +1,10 @@
 use super::provider_crypto::{is_csp_hash, is_csp_key, return_bool};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::common::crypto_state::{CSP_PROVIDERS, DEFAULT_CSP_NAME};
+use crate::winapi::common::crypto_state::DEFAULT_CSP_NAME;
 use crate::winapi::common::{memory, trace};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 
@@ -18,9 +18,8 @@ fn valid_object(emu: &Emu, handle: u64, is_hash: bool) -> bool {
     }
 }
 
-fn destroy(emu: &mut Emu, name: &str, is_hash: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn destroy(emu: &mut Emu, call: WindowsAbi, is_hash: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let ok = if is_hash {
         is_csp_hash(emu, handle) && emu.crypto.destroy_hash(handle)
     } else {
@@ -29,7 +28,7 @@ fn destroy(emu: &mut Emu, name: &str, is_hash: bool) {
     if ok {
         emu.crypto.close(handle);
     }
-    log_red!(emu, "advapi32!{name} handle={handle:#x}");
+    log_api!(emu, "handle={handle:#x}");
     return_bool(
         emu,
         if ok {
@@ -37,24 +36,14 @@ fn destroy(emu: &mut Emu, name: &str, is_hash: bool) {
         } else {
             Err(ERROR_INVALID_HANDLE)
         },
-        1,
-    );
+    )
 }
 
-pub fn CryptDestroyKey(emu: &mut Emu) {
-    destroy(emu, "CryptDestroyKey", false);
-}
-
-pub fn CryptDestroyHash(emu: &mut Emu) {
-    destroy(emu, "CryptDestroyHash", true);
-}
-
-fn parameter(emu: &mut Emu, name: &str, is_hash: bool) {
-    let call = WinApi(Stdcall);
-    let [handle, parameter, output, size, flags] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn parameter(emu: &mut Emu, call: WindowsAbi, is_hash: bool) -> ApiResult {
+    let [handle, parameter, output, size, flags] = call.args(emu)?;
+    log_api!(
         emu,
-        "advapi32!{name} handle={handle:#x} parameter={parameter} output={output:#x} size={size:#x} flags={flags:#x}"
+        "handle={handle:#x} parameter={parameter} output={output:#x} size={size:#x} flags={flags:#x}"
     );
     let result = (|| {
         if flags as u32 != 0
@@ -105,23 +94,14 @@ fn parameter(emu: &mut Emu, name: &str, is_hash: bool) {
         }
         Ok(())
     })();
-    return_bool(emu, result, 5);
+    return_bool(emu, result)
 }
 
-pub fn CryptGetHashParam(emu: &mut Emu) {
-    parameter(emu, "CryptGetHashParam", true);
-}
-
-pub fn CryptGetKeyParam(emu: &mut Emu) {
-    parameter(emu, "CryptGetKeyParam", false);
-}
-
-pub fn CryptGenKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [provider, alg_id, flags, output] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn CryptGenKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, alg_id, flags, output] = call.args(emu)?;
+    log_api!(
         emu,
-        "advapi32!CryptGenKey provider={provider:#x} algorithm={alg_id:#x} flags={flags:#x} output={output:#x}"
+        "provider={provider:#x} algorithm={alg_id:#x} flags={flags:#x} output={output:#x}"
     );
     let bits = flags as u32 >> u16::BITS;
     let options = flags as u32 & u16::MAX as u32;
@@ -131,12 +111,10 @@ pub fn CryptGenKey(emu: &mut Emu) {
         || !bits.is_multiple_of(u8::BITS)
         || (requested != 0 && !(RC4_BASE_KEY_BYTES..=MAX_RC4_KEY_BYTES).contains(&requested))
     {
-        policy::unsupported(emu, "advapi32", "CryptGenKey", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let Some(default_length) = emu.crypto.rc4_key_bytes(provider) else {
-        return_bool(emu, Err(ERROR_INVALID_HANDLE), 4);
-        return;
+        return return_bool(emu, Err(ERROR_INVALID_HANDLE));
     };
     let result = if !memory::writable_pointer(emu, output) {
         Err(ERROR_NOACCESS)
@@ -159,19 +137,17 @@ pub fn CryptGenKey(emu: &mut Emu) {
         memory::write_pointer(emu, output, handle);
         Ok(())
     };
-    return_bool(emu, result, 4);
+    return_bool(emu, result)
 }
 
-pub fn CryptDeriveKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [provider, alg_id, base_hash, flags, output] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn CryptDeriveKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, alg_id, base_hash, flags, output] = call.args(emu)?;
+    log_api!(
         emu,
-        "advapi32!CryptDeriveKey provider={provider:#x} algorithm={alg_id:#x} hash={base_hash:#x} flags={flags:#x} output={output:#x}"
+        "provider={provider:#x} algorithm={alg_id:#x} hash={base_hash:#x} flags={flags:#x} output={output:#x}"
     );
     if alg_id as u32 != CALG_RC4 || flags as u32 & !CRYPT_EXPORTABLE != 0 {
-        policy::unsupported(emu, "advapi32", "CryptDeriveKey", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = if emu.crypto.provider(provider).is_none() || !is_csp_hash(emu, base_hash) {
         Err(ERROR_INVALID_HANDLE)
@@ -189,44 +165,11 @@ pub fn CryptDeriveKey(emu: &mut Emu) {
             Err(NTE_BAD_HASH_STATE)
         }
     };
-    return_bool(emu, result, 5);
+    return_bool(emu, result)
 }
 
-const PROVIDER_TYPES: &[(u32, &str)] = &[(PROV_RSA_FULL, "RSA Full (Signature and Key Exchange)")];
-
-pub fn CryptEnumProviderTypesA(emu: &mut Emu) {
-    enumerate_providers(
-        emu,
-        "CryptEnumProviderTypesA",
-        Encoding::Ansi,
-        PROVIDER_TYPES,
-    );
-}
-
-pub fn CryptEnumProviderTypesW(emu: &mut Emu) {
-    enumerate_providers(
-        emu,
-        "CryptEnumProviderTypesW",
-        Encoding::Wide,
-        PROVIDER_TYPES,
-    );
-}
-
-pub fn CryptEnumProvidersA(emu: &mut Emu) {
-    enumerate_providers(emu, "CryptEnumProvidersA", Encoding::Ansi, CSP_PROVIDERS);
-}
-
-pub fn CryptEnumProvidersW(emu: &mut Emu) {
-    enumerate_providers(emu, "CryptEnumProvidersW", Encoding::Wide, CSP_PROVIDERS);
-}
-
-pub fn CryptGetDefaultProviderA(emu: &mut Emu) {
-    default_provider(emu, "CryptGetDefaultProviderA", Encoding::Ansi);
-}
-
-pub fn CryptGetDefaultProviderW(emu: &mut Emu) {
-    default_provider(emu, "CryptGetDefaultProviderW", Encoding::Wide);
-}
+pub(crate) const PROVIDER_TYPES: &[(u32, &str)] =
+    &[(PROV_RSA_FULL, "RSA Full (Signature and Key Exchange)")];
 
 fn put_bytes(emu: &mut Emu, output: u64, size: u64, data: &[u8]) -> Result<(), u64> {
     if size == 0 || !emu.maps.validate_write_range(size, size_of::<u32>() as u64) {
@@ -258,15 +201,19 @@ fn write_provider_name(
     put_bytes(emu, output, size, &encoding.encode(&name))
 }
 
-fn enumerate_providers(emu: &mut Emu, api: &str, encoding: Encoding, entries: &[(u32, &str)]) {
-    let call = WinApi(Stdcall);
-    let index = api_try!(emu, call.arg_u32(emu, 0)) as usize;
-    let reserved = api_try!(emu, call.arg(emu, 1));
-    let flags = api_try!(emu, call.arg_u32(emu, 2));
-    let kind_out = api_try!(emu, call.arg(emu, 3));
-    let output = api_try!(emu, call.arg(emu, 4));
-    let size = api_try!(emu, call.arg(emu, 5));
-    trace::export(emu, call, "advapi32", api);
+pub(crate) fn enumerate_providers(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    encoding: Encoding,
+    entries: &[(u32, &str)],
+) -> ApiResult {
+    let index = call.arg_u32(emu, 0)? as usize;
+    let reserved = call.arg(emu, 1)?;
+    let flags = call.arg_u32(emu, 2)?;
+    let kind_out = call.arg(emu, 3)?;
+    let output = call.arg(emu, 4)?;
+    let size = call.arg(emu, 5)?;
+    trace::export(emu, call);
 
     let result = (|| {
         if reserved != 0 || flags != 0 {
@@ -284,13 +231,12 @@ fn enumerate_providers(emu: &mut Emu, api: &str, encoding: Encoding, entries: &[
         emu.maps.write_dword(kind_out, kind);
         Ok(())
     })();
-    return_bool(emu, result, 6);
+    return_bool(emu, result)
 }
 
-fn default_provider(emu: &mut Emu, api: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
-    let [kind, reserved, flags, output, size] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", api);
+pub(crate) fn default_provider(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    let [kind, reserved, flags, output, size] = call.args(emu)?;
+    trace::export(emu, call);
 
     let result = if reserved != 0 {
         Err(ERROR_INVALID_PARAMETER)
@@ -301,16 +247,14 @@ fn default_provider(emu: &mut Emu, api: &str, encoding: Encoding) {
     } else {
         write_provider_name(emu, encoding, DEFAULT_CSP_NAME, output, size)
     };
-    return_bool(emu, result, 5);
+    return_bool(emu, result)
 }
 
-pub fn CryptGetProvParam(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [provider, parameter, output, size, flags] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", "CryptGetProvParam");
+pub(crate) fn CryptGetProvParam(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, parameter, output, size, flags] = call.args(emu)?;
+    trace::export(emu, call);
     if !matches!(parameter as u32, PP_NAME | PP_PROVTYPE) || flags as u32 != 0 {
-        policy::unsupported(emu, "advapi32", "CryptGetProvParam", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = if emu.crypto.provider(provider).is_none() {
         Err(ERROR_INVALID_HANDLE)
@@ -321,13 +265,12 @@ pub fn CryptGetProvParam(emu: &mut Emu) {
         bytes.push(0);
         put_bytes(emu, output, size, &bytes)
     };
-    return_bool(emu, result, 5);
+    return_bool(emu, result)
 }
 
-fn copy_object(emu: &mut Emu, api: &str, is_hash: bool) {
-    let call = WinApi(Stdcall);
-    let [source, reserved, flags, output] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", api);
+pub(crate) fn copy_object(emu: &mut Emu, call: WindowsAbi, is_hash: bool) -> ApiResult {
+    let [source, reserved, flags, output] = call.args(emu)?;
+    trace::export(emu, call);
     let result = (|| {
         if reserved != 0 || flags as u32 != 0 {
             return Err(ERROR_INVALID_PARAMETER);
@@ -346,28 +289,19 @@ fn copy_object(emu: &mut Emu, api: &str, is_hash: bool) {
         memory::write_pointer(emu, output, copy);
         Ok(())
     })();
-    return_bool(emu, result, 4);
-}
-
-pub fn CryptDuplicateHash(emu: &mut Emu) {
-    copy_object(emu, "CryptDuplicateHash", true);
-}
-
-pub fn CryptDuplicateKey(emu: &mut Emu) {
-    copy_object(emu, "CryptDuplicateKey", false);
+    return_bool(emu, result)
 }
 
 const KEY_BLOB_VERSION: u8 = 2;
 const PLAINTEXT_KEY_HEADER: usize = 12;
 
-pub fn CryptImportKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [provider, blob] = api_try!(emu, call.args(emu));
-    let size = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    let wrapping_key = api_try!(emu, call.arg(emu, 3));
-    let flags = api_try!(emu, call.arg_u32(emu, 4));
-    let output = api_try!(emu, call.arg(emu, 5));
-    trace::export(emu, call, "advapi32", "CryptImportKey");
+pub(crate) fn CryptImportKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, blob] = call.args(emu)?;
+    let size = call.arg_u32(emu, 2)? as usize;
+    let wrapping_key = call.arg(emu, 3)?;
+    let flags = call.arg_u32(emu, 4)?;
+    let output = call.arg(emu, 5)?;
+    trace::export(emu, call);
     let result = (|| {
         if emu.crypto.provider(provider).is_none() {
             return Err(ERROR_INVALID_HANDLE);
@@ -413,20 +347,16 @@ pub fn CryptImportKey(emu: &mut Emu) {
         Ok(Some(()))
     })();
     match result {
-        Ok(None) => {
-            policy::unsupported(emu, "advapi32", "CryptImportKey", emu.pc());
-        }
-        other => return_bool(emu, other.map(|_| ()), 6),
+        Ok(None) => Ok(ApiExit::Unsupported),
+        other => return_bool(emu, other.map(|_| ())),
     }
 }
 
-pub fn CryptExportKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [source, wrapping_key, blob_type, flags, output, size] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", "CryptExportKey");
+pub(crate) fn CryptExportKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [source, wrapping_key, blob_type, flags, output, size] = call.args(emu)?;
+    trace::export(emu, call);
     if blob_type as u32 != u32::from(PLAINTEXTKEYBLOB) || wrapping_key != 0 || flags as u32 != 0 {
-        policy::unsupported(emu, "advapi32", "CryptExportKey", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         if !is_csp_key(emu, source) {
@@ -443,5 +373,5 @@ pub fn CryptExportKey(emu: &mut Emu) {
         blob.extend(material);
         put_bytes(emu, output, size, &blob)
     })();
-    return_bool(emu, result, 6);
+    return_bool(emu, result)
 }

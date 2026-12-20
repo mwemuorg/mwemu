@@ -1,12 +1,14 @@
-use crate::api::abi::windows::WindowsAbi::WinSyscall;
+use crate::api::abi::windows::{WindowsAbi, WindowsAbi::WinSyscall};
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE};
+use crate::winapi::common::memory::{pointer_size, write_pointer};
 use crate::winapi::common::ntdll::read_unicode_string;
 use crate::winapi::common::process::current_process_id;
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::SYSTEM_PROCESS_ID;
 use crate::windows::constants::syscalls::*;
-use crate::windows::constants::system;
 
 /// Synthetic kernel image base/size/full path used by `SystemModuleInformation`
 /// and `SystemModuleInformationEx`. The values are stable across runs.
@@ -62,7 +64,8 @@ const SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES2: u64 = 0xE6;
 /// Fixed payload sizes for the classes we model directly. The values are the
 /// authoritative native x64 sizes from PHNT `ntexapi.h`. Callers must accept at
 /// least these sizes.
-const SYSTEM_BASIC_INFO_SIZE: u32 = 0x40;
+const SYSTEM_BASIC_INFO_SIZE_32: u32 = 44;
+const SYSTEM_BASIC_INFO_SIZE_64: u32 = 64;
 const SYSTEM_PROCESSOR_INFO_SIZE: u32 = 0x0C;
 const SYSTEM_TIME_OF_DAY_INFO_SIZE: u32 = 0x30;
 const SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE: u32 = 0x30;
@@ -139,73 +142,62 @@ fn bulk_write_zero(emu: &mut Emu, addr: u64, n: u32) -> bool {
     emu.maps.write_bytes(addr, &zeros)
 }
 
-/// Reject short buffers and report the required size in `ReturnLength`.
-/// Returns `true` when the caller's buffer is too small and the dispatcher
-/// must return immediately. `ret_len_ptr` may be null; in that case the
-/// required size is simply not reported.
-fn short_buffer(emu: &mut Emu, ret_len_ptr: u64, required: u32, len: u32) -> bool {
-    if len < required {
-        emu.regs_mut().rax = if write_return_length(emu, ret_len_ptr, required) {
-            STATUS_INFO_LENGTH_MISMATCH
-        } else {
-            STATUS_ACCESS_VIOLATION
-        };
-        return true;
-    }
-    false
-}
-
-/// Validate the native output range for a modeled class after handling a short
-/// buffer. Unsupported and unknown classes intentionally bypass this helper.
 fn validate_modeled_output_buffer(
     emu: &mut Emu,
     info: u64,
     len: u32,
     ret_len_ptr: u64,
     required: u32,
-) -> bool {
-    if short_buffer(emu, ret_len_ptr, required, len) {
-        return false;
+) -> Result<(), u64> {
+    if len < required {
+        return Err(if write_return_length(emu, ret_len_ptr, required) {
+            STATUS_INFO_LENGTH_MISMATCH
+        } else {
+            STATUS_ACCESS_VIOLATION
+        });
     }
-    validate_output_buffer(emu, info, required)
+    if info == 0 && required != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if required != 0 && !emu.maps.validate_write_range(info, required as u64) {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    Ok(())
 }
 
-/// Validate the caller-provided output pointer and length. On failure writes
-/// the appropriate NTSTATUS into `rax` and returns `false`; the dispatcher
-/// must then early-return.
-fn validate_output_buffer(emu: &mut Emu, info: u64, len: u32) -> bool {
-    if info == 0 && len > 0 {
-        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-        return false;
-    }
-    if len > 0 && !emu.maps.validate_write_range(info, u64::from(len)) {
-        emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-        return false;
-    }
-    true
-}
-
-/// Fill a 0x40-byte x64 `SYSTEM_BASIC_INFORMATION`. Field offsets follow the
-/// native 64-bit layout: the `ULONG_PTR` members are 8-byte aligned, so
-/// `MinimumUserModeAddress` is at +0x20 and `MaximumUserModeAddress` at +0x28
-/// (not +0x1c/+0x24 as in the 32-bit struct). ntdll reads
-/// `MaximumUserModeAddress` to size loader bitmaps, so it must be the real
-/// top-of-user-VA value.
-fn fill_system_basic_information(emu: &mut Emu, info: u64) -> bool {
-    if !bulk_write_zero(emu, info, SYSTEM_BASIC_INFO_SIZE) {
-        return false;
-    }
-    emu.maps.write_dword(info + 0x08, 0x1000) // PageSize
-        && emu.maps.write_dword(info + 0x0C, 0x0010_0000) // NumberOfPhysicalPages (~4GB)
-        && emu.maps.write_dword(info + 0x18, 0x0001_0000) // AllocationGranularity (64KB)
-        && emu
+fn fill_system_basic_information(emu: &mut Emu, info: u64, size: u32) -> bool {
+    const PAGE_SIZE_OFFSET: u64 = 8;
+    const PHYSICAL_PAGE_COUNT_OFFSET: u64 = 12;
+    const ALLOCATION_GRANULARITY_OFFSET: u64 = 24;
+    const PHYSICAL_PAGE_COUNT: u32 = 0x10_0000;
+    const MAX_USER_ADDRESS_32: u32 = 0x7ffe_ffff;
+    const MAX_USER_ADDRESS_64: u64 = 0x0000_7fff_fffe_ffff;
+    if !bulk_write_zero(emu, info, size)
+        || !emu
             .maps
-            .write_qword(info + 0x20, 0x0000_0000_0001_0000) // MinimumUserModeAddress
-        && emu
+            .write_dword(info + PAGE_SIZE_OFFSET, PAGE_SIZE as u32)
+        || !emu
             .maps
-            .write_qword(info + 0x28, 0x0000_7fff_fffe_ffff) // MaximumUserModeAddress
-        && emu.maps.write_qword(info + 0x30, 1) // ActiveProcessorsAffinityMask
-        && emu.maps.write_byte(info + 0x38, 1) // NumberOfProcessors
+            .write_dword(info + PHYSICAL_PAGE_COUNT_OFFSET, PHYSICAL_PAGE_COUNT)
+        || !emu.maps.write_dword(
+            info + ALLOCATION_GRANULARITY_OFFSET,
+            ALLOCATION_GRANULARITY as u32,
+        )
+    {
+        return false;
+    }
+    // The last three pointer-sized fields are naturally aligned on each ABI.
+    let width = pointer_size(emu);
+    let minimum = info + size as u64 - 4 * width;
+    let maximum = if width == 8 {
+        MAX_USER_ADDRESS_64
+    } else {
+        MAX_USER_ADDRESS_32 as u64
+    };
+    write_pointer(emu, minimum, ALLOCATION_GRANULARITY)
+        && write_pointer(emu, minimum + width, maximum)
+        && write_pointer(emu, minimum + 2 * width, 1)
+        && emu.maps.write_byte(minimum + 3 * width, 1)
 }
 
 /// Fill a 0x0C-byte x64 `SYSTEM_PROCESSOR_INFORMATION`:
@@ -350,124 +342,70 @@ fn fill_system_code_integrity_policy_information(emu: &mut Emu, info: u64) -> bo
     true
 }
 
-/// `NtQuerySystemInformation` — x64: RCX `Class`, RDX `Buffer`, R8 `Length`, R9 `ReturnLength`.
-///
-/// Dispatcher policy:
-/// - `correctly modeled` branches validate the native required size, write only
-///   the native response, return the native response size through `ReturnLength`,
-///   and propagate any write failure as an error status.
-/// - `recognized but unsupported` branches return `STATUS_NOT_SUPPORTED`.
-/// - Unknown classes return `STATUS_INVALID_INFO_CLASS`.
-/// - A failed non-null `ReturnLength` write takes precedence over either class
-///   status and returns `STATUS_ACCESS_VIOLATION`.
-pub fn nt_query_system_information(emu: &mut Emu) {
-    let class = emu.regs().rcx;
-    let info = emu.regs().rdx;
-    let len = match u32::try_from(emu.regs().r8) {
-        Ok(len) => len,
-        Err(_) => {
-            emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-            return;
-        }
+pub(crate) fn query_system_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let class = call.arg_u32(emu, 0)? as u64;
+    let info = call.arg(emu, 1)?;
+    let len = call.arg_u32(emu, 2)?;
+    let returned = call.arg(emu, 3)?;
+    let status = match write_system_information(emu, class, info, len, returned) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(status) => status,
     };
-    let ret_len_ptr = emu.regs().r9;
-    query_system_information(emu, class, info, len, ret_len_ptr);
+    log_orange!(
+        emu,
+        "NtQuerySystemInformation class={class:#x} buffer={info:#x} length={len} return_length={returned:#x} => {status:#x}"
+    );
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn query_system_information(
+fn write_system_information(
     emu: &mut Emu,
     class: u64,
     info: u64,
     len: u32,
     ret_len_ptr: u64,
-) {
-    if !emu.cfg.arch.is_64bits() {
-        const BASIC_INFO_SIZE_32: u32 = 44;
-        if matches!(
-            class,
-            SYSTEM_BASIC_INFORMATION | SYSTEM_EMULATION_BASIC_INFORMATION
-        ) {
-            if !validate_modeled_output_buffer(emu, info, len, ret_len_ptr, BASIC_INFO_SIZE_32) {
-                return;
-            }
-            let mut basic = [0; BASIC_INFO_SIZE_32 as usize];
-            for (offset, value) in [
-                (8, 0x1000u32),
-                (12, 0x10_0000),
-                (24, 0x1_0000),
-                (28, 0x1_0000),
-                (32, 0x7ffe_ffff),
-                (36, 1),
-            ] {
-                basic[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            }
-            basic[40] = 1;
-            let ok = emu.maps.write_bytes(info, &basic)
-                && write_return_length(emu, ret_len_ptr, BASIC_INFO_SIZE_32);
-            emu.regs_mut().rax = if ok {
-                STATUS_SUCCESS
-            } else {
-                STATUS_ACCESS_VIOLATION
-            };
-            return;
-        }
-        if !matches!(
-            class,
-            SYSTEM_DEVICE_INFORMATION
-                | SYSTEM_TIME_OF_DAY_INFORMATION
-                | SYSTEM_KERNEL_DEBUGGER_INFORMATION
-        ) {
-            emu.regs_mut().rax = if write_return_length(emu, ret_len_ptr, 0) {
-                STATUS_NOT_SUPPORTED
-            } else {
-                STATUS_ACCESS_VIOLATION
-            };
-            return;
-        }
-    }
-
-    log_orange!(
-        emu,
-        "syscall 0x{:x}: NtQuerySystemInformation class=0x{:x}, buf=0x{:x}, len=0x{:x}, ret_len=0x{:x}",
-        WIN64_NTQUERYSYSTEMINFORMATION,
-        class,
-        info,
-        len,
-        ret_len_ptr
-    );
-
+) -> Result<(), u64> {
     match class {
-        system::SYSTEM_BASIC_INFORMATION | SYSTEM_EMULATION_BASIC_INFORMATION => {
-            if !validate_modeled_output_buffer(emu, info, len, ret_len_ptr, SYSTEM_BASIC_INFO_SIZE)
+        SYSTEM_BASIC_INFORMATION | SYSTEM_EMULATION_BASIC_INFORMATION => {
+            let size = if emu.cfg.arch.is_64bits() {
+                SYSTEM_BASIC_INFO_SIZE_64
+            } else {
+                SYSTEM_BASIC_INFO_SIZE_32
+            };
+            validate_modeled_output_buffer(emu, info, len, ret_len_ptr, size)?;
+            if !fill_system_basic_information(emu, info, size)
+                || !write_return_length(emu, ret_len_ptr, size)
             {
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            if !fill_system_basic_information(emu, info)
-                || !write_return_length(emu, ret_len_ptr, SYSTEM_BASIC_INFO_SIZE)
-            {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
-            }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
-
+        // Only these additional classes have the same guest layout on x86.
+        _ if !emu.cfg.arch.is_64bits()
+            && !matches!(
+                class,
+                SYSTEM_DEVICE_INFORMATION
+                    | SYSTEM_TIME_OF_DAY_INFORMATION
+                    | SYSTEM_KERNEL_DEBUGGER_INFORMATION
+            ) =>
+        {
+            if !write_return_length(emu, ret_len_ptr, 0) {
+                return Err(STATUS_ACCESS_VIOLATION);
+            }
+            return Err(STATUS_NOT_SUPPORTED);
+        }
         SYSTEM_PROCESSOR_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_PROCESSOR_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !fill_system_processor_information(emu, info)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_PROCESSOR_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         // `SystemPerformanceInformation` is OS-version-dependent and not
@@ -475,67 +413,43 @@ pub(crate) fn query_system_information(
         // buffer and report zero through a valid `ReturnLength` pointer.
         SYSTEM_PERFORMANCE_INFORMATION => {
             if !write_return_length(emu, ret_len_ptr, 0) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_NOT_SUPPORTED;
+            return Err(STATUS_NOT_SUPPORTED);
         }
 
         SYSTEM_TIME_OF_DAY_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_TIME_OF_DAY_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_TIME_OF_DAY_INFO_SIZE) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
             // CurrentTime at +0x08, TimeZoneId at +0x18.
             if !emu.maps.write_qword(info + 0x08, 1)
                 || !emu.maps.write_dword(info + 0x18, 0x2)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_TIME_OF_DAY_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_PROCESS_INFORMATION => {
-            let thread_count = match u32::try_from(emu.threads.len()) {
-                Ok(count) => count,
-                Err(_) => {
-                    emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                    return;
-                }
-            };
-            let thread_bytes = match thread_count.checked_mul(SYSTEM_THREAD_INFO_SIZE) {
-                Some(bytes) => bytes,
-                None => {
-                    emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                    return;
-                }
-            };
-            let total = match SYSTEM_PROCESS_INFO_PREFIX_SIZE.checked_add(thread_bytes) {
-                Some(total) => total,
-                None => {
-                    emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                    return;
-                }
-            };
-            if !validate_modeled_output_buffer(emu, info, len, ret_len_ptr, total) {
-                return;
-            }
+            let thread_count =
+                u32::try_from(emu.threads.len()).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let total = thread_count
+                .checked_mul(SYSTEM_THREAD_INFO_SIZE)
+                .and_then(|bytes| SYSTEM_PROCESS_INFO_PREFIX_SIZE.checked_add(bytes))
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            validate_modeled_output_buffer(emu, info, len, ret_len_ptr, total)?;
             if !bulk_write_zero(emu, info, total)
                 || !write_system_process_information(emu, info, thread_count)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
 
             let entries: Vec<(u64, u32, u32)> = emu
@@ -548,56 +462,29 @@ pub(crate) fn query_system_information(
                 })
                 .collect();
             for (i, (tid, state, reason)) in entries.into_iter().enumerate() {
-                let index = match u64::try_from(i) {
-                    Ok(index) => index,
-                    Err(_) => {
-                        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                        return;
-                    }
-                };
-                let thread_offset = match index
-                    .checked_mul(u64::from(SYSTEM_THREAD_INFO_SIZE))
-                    .and_then(|offset| {
-                        u64::from(SYSTEM_PROCESS_INFO_PREFIX_SIZE).checked_add(offset)
-                    }) {
-                    Some(offset) => offset,
-                    None => {
-                        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                        return;
-                    }
-                };
-                let thread_addr = match info.checked_add(thread_offset) {
-                    Some(addr) => addr,
-                    None => {
-                        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
-                        return;
-                    }
-                };
+                // The validated output range includes every thread entry.
+                let thread_addr = info
+                    + SYSTEM_PROCESS_INFO_PREFIX_SIZE as u64
+                    + i as u64 * SYSTEM_THREAD_INFO_SIZE as u64;
                 if !write_system_thread_information(emu, thread_addr, tid, state, reason) {
-                    emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                    return;
+                    return Err(STATUS_ACCESS_VIOLATION);
                 }
             }
             if !write_return_length(emu, ret_len_ptr, total) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
             // IdleTime +0x00, KernelTime +0x08; user/dpc/interrupt remain 0.
             let tick = emu.pos;
@@ -605,126 +492,98 @@ pub(crate) fn query_system_information(
                 || !emu.maps.write_qword(info + 0x08, tick)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_DEVICE_INFORMATION => {
-            if !validate_modeled_output_buffer(emu, info, len, ret_len_ptr, SYSTEM_DEVICE_INFO_SIZE)
-            {
-                return;
-            }
+            validate_modeled_output_buffer(emu, info, len, ret_len_ptr, SYSTEM_DEVICE_INFO_SIZE)?;
             if !bulk_write_zero(emu, info, SYSTEM_DEVICE_INFO_SIZE) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
             // NumberOfDisks at +0x00.
             if !emu.maps.write_dword(info, 1)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_DEVICE_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_EXCEPTION_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_EXCEPTION_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_EXCEPTION_INFO_SIZE)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_EXCEPTION_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_FILE_CACHE_INFORMATION | SYSTEM_FILE_CACHE_INFORMATION_EX => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_FILE_CACHE_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_FILE_CACHE_INFO_SIZE)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_FILE_CACHE_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_MEMORY_LIST_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_MEMORY_LIST_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_MEMORY_LIST_INFO_SIZE)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_MEMORY_LIST_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_MODULE_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_MODULE_INFO_REQUIRED,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_MODULE_INFO_REQUIRED) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
             // NumberOfModules at +0x00; the module array starts at +0x08.
             if !emu.maps.write_dword(info, 1)
                 || !write_rtl_process_module_information(emu, info + 0x08)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_MODULE_INFO_REQUIRED)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_MODULE_INFORMATION_EX => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_MODULE_INFO_EX_REQUIRED,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_MODULE_INFO_EX_REQUIRED) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
             // Native x64 `RTL_PROCESS_MODULE_INFORMATION_EX` (0x140 bytes):
             //   +0x000  NextOffset     ULONG
@@ -742,64 +601,51 @@ pub(crate) fn query_system_information(
                     .write_qword(info + 0x138, FAKE_KERNEL_BASE) // DefaultBase
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_MODULE_INFO_EX_REQUIRED)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_EXTENDED_HANDLE_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_EXTENDED_HANDLE_HEADER_SIZE,
-            ) {
-                return;
-            }
+            )?;
             // 16-byte header: NumberOfHandles (8) + Reserved (8) = 0 handles.
             if !bulk_write_zero(emu, info, SYSTEM_EXTENDED_HANDLE_HEADER_SIZE)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_EXTENDED_HANDLE_HEADER_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_ERROR_PORT_TIMEOUTS => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_ERROR_PORT_TIMEOUTS_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_ERROR_PORT_TIMEOUTS_SIZE)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_ERROR_PORT_TIMEOUTS_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_SIZE) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
             if !emu.maps.write_dword(info, 64)
                 || !write_return_length(
@@ -808,43 +654,35 @@ pub(crate) fn query_system_information(
                     SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_SIZE,
                 )
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_KERNEL_DEBUGGER_INFORMATION => {
             // SYSTEM_KERNEL_DEBUGGER_INFORMATION: { DebuggerEnabled: BOOLEAN, DebuggerNotPresent: BOOLEAN }
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_KERNEL_DEBUGGER_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !emu.maps.write_byte(info, 0) // DebuggerEnabled = FALSE
                 || !emu.maps.write_byte(info + 1, 1) // DebuggerNotPresent = TRUE
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_KERNEL_DEBUGGER_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_CODE_INTEGRITY_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_CODE_INTEGRITY_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             // Length at +0x00, CodeIntegrityOptions at +0x04.
             if !emu.maps.write_dword(info, SYSTEM_CODE_INTEGRITY_INFO_SIZE)
                 || !emu
@@ -852,49 +690,39 @@ pub(crate) fn query_system_information(
                     .write_dword(info + 0x04, CODE_INTEGRITY_OPTION_ENABLED)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_CODE_INTEGRITY_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_CODE_INTEGRITY_POLICY_INFORMATION => {
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !fill_system_code_integrity_policy_information(emu, info)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX => {
             // 3-byte response: { DebuggerAllowed, DebuggerEnabled, DebuggerPresent }.
-            if !validate_modeled_output_buffer(
+            validate_modeled_output_buffer(
                 emu,
                 info,
                 len,
                 ret_len_ptr,
                 SYSTEM_KERNEL_DEBUGGER_INFO_EX_SIZE,
-            ) {
-                return;
-            }
+            )?;
             if !bulk_write_zero(emu, info, SYSTEM_KERNEL_DEBUGGER_INFO_EX_SIZE)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_KERNEL_DEBUGGER_INFO_EX_SIZE)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         // `LdrInitializeThunk` probes these two during process init and treats a
@@ -908,16 +736,12 @@ pub(crate) fn query_system_information(
             } else {
                 SYSTEM_HYPERVISOR_SHARED_PAGE_INFO_SIZE
             };
-            if !validate_modeled_output_buffer(emu, info, len, ret_len_ptr, required) {
-                return;
-            }
+            validate_modeled_output_buffer(emu, info, len, ret_len_ptr, required)?;
             if !bulk_write_zero(emu, info, required)
                 || !write_return_length(emu, ret_len_ptr, required)
             {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_SUCCESS;
         }
 
         SYSTEM_FULL_MEMORY_INFORMATION
@@ -939,10 +763,9 @@ pub(crate) fn query_system_information(
                 class
             );
             if !write_return_length(emu, ret_len_ptr, 0) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_NOT_SUPPORTED;
+            return Err(STATUS_NOT_SUPPORTED);
         }
 
         _ => {
@@ -952,12 +775,12 @@ pub(crate) fn query_system_information(
                 class
             );
             if !write_return_length(emu, ret_len_ptr, 0) {
-                emu.regs_mut().rax = STATUS_ACCESS_VIOLATION;
-                return;
+                return Err(STATUS_ACCESS_VIOLATION);
             }
-            emu.regs_mut().rax = STATUS_INVALID_INFO_CLASS;
+            return Err(STATUS_INVALID_INFO_CLASS);
         }
     }
+    Ok(())
 }
 
 /// `NtQueryDebugFilterState(ComponentId, Level)` — returns FALSE (0) to indicate

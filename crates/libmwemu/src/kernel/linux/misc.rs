@@ -30,8 +30,11 @@ pub const fn handlers() -> HandlerRegistry {
         // --- deferred work ----------------------------------------------------
         // struct work_struct { atomic_long_t data; struct list_head entry;
         //                      work_func_t func; }  -> func at offset 0x18
-        "queue_work_on" | "schedule_work" | "queue_work" => queue_work,
-        "queue_delayed_work_on" | "schedule_delayed_work" => queue_work,
+        "queue_work_on" => queue_work(2, false),
+        "schedule_work" => queue_work(0, false),
+        "queue_work" => queue_work(1, false),
+        "queue_delayed_work_on" => queue_work(2, true),
+        "schedule_delayed_work" => queue_work(0, true),
         "flush_work"
         | "cancel_work_sync"
         | "cancel_delayed_work"
@@ -74,12 +77,13 @@ pub const fn handlers() -> HandlerRegistry {
         | "__udelay"
         | "__ndelay"
         | "fsleep" => delay_stub,
-        "ktime_get"
-        | "ktime_get_real"
-        | "ktime_get_boottime"
-        | "ktime_get_ns"
-        | "ktime_get_real_ns" => ktime_get,
-        "ktime_get_coarse_real_ts64" | "ktime_get_real_ts64" | "ktime_get_ts64" | "getnstimeofday64" => ktime_get_ts64,
+        "ktime_get" => ktime_get(false),
+        "ktime_get_real" => ktime_get(true),
+        "ktime_get_boottime" | "ktime_get_ns" => ktime_get(false),
+        "ktime_get_real_ns" => ktime_get(true),
+        "ktime_get_coarse_real_ts64" | "ktime_get_real_ts64" => ktime_get_ts64(false),
+        "ktime_get_ts64" => ktime_get_ts64(true),
+        "getnstimeofday64" => ktime_get_ts64(false),
         "jiffies_to_msecs" | "msecs_to_jiffies" => jiffies_to_msecs,
 
         // --- randomness and identity ------------------------------------------------
@@ -123,20 +127,11 @@ pub fn has_handler(symbol: &str) -> bool {
     handlers().find(symbol).is_some()
 }
 
-fn queue_work(emu: &mut Emu, symbol: &str) {
+fn queue_work(emu: &mut Emu, _symbol: &str, index: usize, delayed: bool) {
     let call = UnixApi;
-    let index = match symbol {
-        "queue_work_on" | "queue_delayed_work_on" => 2,
-        "queue_work" => 1,
-        _ => 0,
-    };
     let work = api_try!(emu, call.arg(emu, index));
     let func = api_try!(emu, memory::read_u64(emu, work, WORK_FUNC_OFFSET));
-    let kind = if symbol.contains("delayed") {
-        "delayed_work"
-    } else {
-        "work"
-    };
+    let kind = if delayed { "delayed_work" } else { "work" };
     emu.kernel_defer(DeferredCall {
         kind: kind.to_string(),
         func,
@@ -210,19 +205,20 @@ fn delay_stub(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn ktime_get(emu: &mut Emu, symbol: &str) {
+fn ktime_get(emu: &mut Emu, _symbol: &str, real_time: bool) {
     let call = UnixApi;
-    let time = match symbol {
-        "ktime_get_real" | "ktime_get_real_ns" => emu.guest_unix_time(),
-        _ => emu.guest_elapsed(),
+    let time = if real_time {
+        emu.guest_unix_time()
+    } else {
+        emu.guest_elapsed()
     };
     call.set_return(emu, time.as_nanos() as u64);
 }
 
-fn ktime_get_ts64(emu: &mut Emu, symbol: &str) {
+fn ktime_get_ts64(emu: &mut Emu, _symbol: &str, monotonic: bool) {
     let call = UnixApi;
     let ts = api_try!(emu, call.arg(emu, 0));
-    let time = if symbol == "ktime_get_ts64" {
+    let time = if monotonic {
         emu.guest_elapsed()
     } else {
         emu.guest_unix_time()

@@ -1,13 +1,4 @@
-use crate::emu::Emu;
-
-mod marshaling;
-mod objects;
-mod runtime;
-mod storage;
-
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    objects::dispatch(api, emu)
-        || runtime::dispatch(api, emu)
-        || marshaling::dispatch(api, emu)
-        || storage::dispatch(api, emu)
-}
+pub(crate) mod marshaling;
+pub(crate) mod objects;
+pub(crate) mod runtime;
+pub(crate) mod storage;

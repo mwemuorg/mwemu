@@ -1,9 +1,10 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::crt::{Runtime, record_errno};
 use crate::winapi::common::memory::read_array;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::{_TRUNCATE, EINVAL, ERANGE, STRUNCATE};
 
 #[derive(Clone, Copy)]
@@ -106,33 +107,21 @@ impl Destination {
     }
 }
 
-pub(crate) fn dispatch_bounded(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    let operation = match api {
-        "strcpy_s" | "wcscpy_s" => Operation::Copy,
-        "strncpy_s" | "wcsncpy_s" => Operation::CopyCounted,
-        "strcat_s" | "wcscat_s" => Operation::Append,
-        _ => return false,
-    };
-    let width = if api.starts_with('w') {
-        size_of::<u16>()
-    } else {
-        1
-    };
-    log_red!(emu, "{}!{api}", runtime.library());
-    bounded(emu, runtime, operation, width);
-    true
-}
-
-fn bounded(emu: &mut Emu, runtime: Runtime, operation: Operation, width: usize) {
-    let call = WinApi(Cdecl);
+fn bounded(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    operation: Operation,
+    width: usize,
+) -> ApiResult {
     let dest = Destination {
-        start: api_try!(emu, call.arg(emu, 0)),
-        capacity: api_try!(emu, call.arg(emu, 1)),
+        start: call.arg(emu, 0)?,
+        capacity: call.arg(emu, 1)?,
         width,
     };
-    let source = api_try!(emu, call.arg(emu, 2));
+    let source = call.arg(emu, 2)?;
     let count = if matches!(operation, Operation::CopyCounted) {
-        let n = api_try!(emu, call.arg(emu, 3));
+        let n = call.arg(emu, 3)?;
         Some(if !emu.cfg.arch.is_64bits() && n == u32::MAX as u64 {
             _TRUNCATE
         } else {
@@ -144,9 +133,9 @@ fn bounded(emu: &mut Emu, runtime: Runtime, operation: Operation, width: usize) 
     match dest.copy(emu, source, operation, count) {
         Ok(error) => {
             if matches!(error, EINVAL | ERANGE) && !record_errno(emu, runtime, error) {
-                return;
+                return Ok(ApiExit::after_exception(emu));
             }
-            call.set_return(emu, error as u64);
+            return Ok(ApiExit::Return(error as u64));
         }
         Err((address, access)) => {
             emu.memory_exception(
@@ -156,5 +145,17 @@ fn bounded(emu: &mut Emu, runtime: Runtime, operation: Operation, width: usize) 
                 access,
             );
         }
+    }
+    Ok(ApiExit::after_exception(emu))
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        strcpy_s => bounded(Runtime::from(library), Operation::Copy, 1) trace(),
+        wcscpy_s => bounded(Runtime::from(library), Operation::Copy, size_of::<u16>()) trace(),
+        strncpy_s => bounded(Runtime::from(library), Operation::CopyCounted, 1) trace(),
+        wcsncpy_s => bounded(Runtime::from(library), Operation::CopyCounted, size_of::<u16>()) trace(),
+        strcat_s => bounded(Runtime::from(library), Operation::Append, 1) trace(),
+        wcscat_s => bounded(Runtime::from(library), Operation::Append, size_of::<u16>()) trace(),
     }
 }

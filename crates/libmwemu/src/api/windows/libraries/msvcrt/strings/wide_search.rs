@@ -1,9 +1,9 @@
-use crate::api::abi::windows::CallingConvention::Cdecl;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::read_array;
-use crate::winapi::policy::api_try;
 
 const WCHAR_BYTES: u64 = size_of::<u16>() as u64;
 
@@ -91,23 +91,9 @@ fn compare(emu: &Emu, mut left: u64, mut right: u64, count: u64) -> Result<u64, 
     Ok(0)
 }
 
-pub(crate) fn dispatch_wide_search(api: &str, library: &str, emu: &mut Emu) -> bool {
-    let handler = match api {
-        "wcschr" => wcschr,
-        "wcsrchr" => wcsrchr,
-        "wcsstr" => wcsstr,
-        "wcsncmp" => wcsncmp,
-        _ => return false,
-    };
-    log_red!(emu, "{library}!{api}");
-    handler(emu);
-    true
-}
-
-fn return_search(emu: &mut Emu, result: Result<u64, u64>) {
-    let call = WinApi(Cdecl);
+fn return_search(emu: &mut Emu, result: Result<u64, u64>) -> ApiResult {
     match result {
-        Ok(value) => call.set_return(emu, value),
+        Ok(value) => Ok(ApiExit::Return(value)),
         Err(address) => {
             emu.memory_exception(
                 ExceptionType::BadAddressDereferencing,
@@ -115,39 +101,38 @@ fn return_search(emu: &mut Emu, result: Result<u64, u64>) {
                 size_of::<u16>(),
                 MemoryAccess::Read,
             );
+            Ok(ApiExit::after_exception(emu))
         }
     }
 }
 
-fn find_character(emu: &mut Emu, last: bool) {
-    let call = WinApi(Cdecl);
-    let text = api_try!(emu, call.arg(emu, 0));
-    let wanted = api_try!(emu, call.arg_u16(emu, 1));
+fn find_character(emu: &mut Emu, call: WindowsAbi, last: bool) -> ApiResult {
+    let text = call.arg(emu, 0)?;
+    let wanted = call.arg_u16(emu, 1)?;
     let result = character(emu, text, wanted, last);
-    return_search(emu, result);
+    return_search(emu, result)
 }
 
-fn wcschr(emu: &mut Emu) {
-    find_character(emu, false);
-}
-
-fn wcsrchr(emu: &mut Emu) {
-    find_character(emu, true);
-}
-
-fn wcsstr(emu: &mut Emu) {
-    let call = WinApi(Cdecl);
-    let text = api_try!(emu, call.arg(emu, 0));
-    let needle = api_try!(emu, call.arg(emu, 1));
+fn wcsstr(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let text = call.arg(emu, 0)?;
+    let needle = call.arg(emu, 1)?;
     let result = substring(emu, text, needle);
-    return_search(emu, result);
+    return_search(emu, result)
 }
 
-fn wcsncmp(emu: &mut Emu) {
-    let call = WinApi(Cdecl);
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn wcsncmp(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     let result = compare(emu, left, right, count);
-    return_search(emu, result);
+    return_search(emu, result)
+}
+
+windows_exports! {
+    Msvcrt, EXPORTS, {
+        wcschr => find_character(false) trace(),
+        wcsrchr => find_character(true) trace(),
+        wcsstr => wcsstr() trace(),
+        wcsncmp => wcsncmp() trace(),
+    }
 }

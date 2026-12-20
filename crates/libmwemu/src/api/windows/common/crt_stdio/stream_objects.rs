@@ -1,14 +1,13 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::unix::memory::length;
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::crt_stdio::{
     FIRST_FD, Stream, close_descriptor, descriptors, mode_descriptor, read_text, set_errno,
     with_stream,
 };
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::crt::*;
 
 fn standard_base(emu: &mut Emu, runtime: Runtime) -> Result<u64, i32> {
@@ -51,60 +50,52 @@ fn standard_base(emu: &mut Emu, runtime: Runtime) -> Result<u64, i32> {
     Ok(base)
 }
 
-pub(super) fn iob(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let index = if api == "__acrt_iob_func" {
-        api_try!(emu, call.arg_u32(emu, 0))
-    } else {
-        0
-    };
-    log_red!(emu, "{}!{api} index={index}", runtime.library());
+pub(super) fn iob(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, indexed: bool) -> ApiResult {
+    let index = if indexed { call.arg_u32(emu, 0)? } else { 0 };
+    log_api!(emu, "index={index}");
     if index >= FIRST_FD as u32 {
         set_errno(emu, runtime, EINVAL);
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     match standard_base(emu, runtime) {
-        Ok(base) => call.set_return(emu, base + runtime.stream_layout(emu).0 * index as u64),
+        Ok(base) => Ok(ApiExit::Return(
+            base + runtime.stream_layout(emu).0 * index as u64,
+        )),
         Err(error) => {
             set_errno(emu, runtime, error);
-            call.set_return(emu, 0);
+            Ok(ApiExit::Return(0))
         }
     }
 }
 
-pub(super) fn setvbuf(emu: &mut Emu, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let file = api_try!(emu, call.arg(emu, 0));
-    let buffer = api_try!(emu, call.arg(emu, 1));
-    let mode = api_try!(emu, call.arg_i32(emu, 2));
-    let size = api_try!(emu, call.arg(emu, 3));
-    log_red!(
+pub(super) fn setvbuf(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let file = call.arg(emu, 0)?;
+    let buffer = call.arg(emu, 1)?;
+    let mode = call.arg_i32(emu, 2)?;
+    let size = call.arg(emu, 3)?;
+    log_api!(
         emu,
-        "{}!setvbuf stream={file:#x} buffer={buffer:#x} mode={mode:#x} size={size}",
-        runtime.library()
+        "stream={file:#x} buffer={buffer:#x} mode={mode:#x} size={size}"
     );
 
     if file == 0 || !matches!(mode, _IONBF | _IOFBF | _IOLBF) {
         set_errno(emu, runtime, EINVAL);
-        call.set_return(emu, EOF);
+        return Ok(ApiExit::Return(EOF));
     } else if with_stream(emu, runtime, file, |stream| stream.fd >= 0) != Some(true) {
         set_errno(emu, runtime, EBADF);
-        call.set_return(emu, EOF);
+        return Ok(ApiExit::Return(EOF));
     } else if mode == _IONBF {
         // Streams already perform direct I/O. The CRT ignores buffer and size in this mode.
-        call.set_return(emu, 0);
-    } else {
-        policy::unsupported_with_abi(emu, runtime.library(), "setvbuf", emu.pc(), call);
+        return Ok(ApiExit::Return(0));
     }
+    Ok(ApiExit::Unsupported)
 }
 
-pub(super) fn reopen(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
-    let call = WinApi(Cdecl);
-    let path = api_try!(emu, call.arg(emu, 0));
-    let mode = api_try!(emu, call.arg(emu, 1));
-    let file = api_try!(emu, call.arg(emu, 2));
-    log_red!(emu, "{}!{api} stream={file:#x}", runtime.library());
+pub(super) fn reopen(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    let path = call.arg(emu, 0)?;
+    let mode = call.arg(emu, 1)?;
+    let file = call.arg(emu, 2)?;
+    log_api!(emu, "stream={file:#x}");
     let result = (|| {
         let path = read_text(emu, path, wide).ok_or(EINVAL)?;
         let mode = read_text(emu, mode, wide).ok_or(EINVAL)?;
@@ -136,22 +127,21 @@ pub(super) fn reopen(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
         Ok(file)
     })();
     match result {
-        Ok(file) => call.set_return(emu, file),
+        Ok(file) => Ok(ApiExit::Return(file)),
         Err(error) => {
             set_errno(emu, runtime, error);
-            call.set_return(emu, 0);
+            Ok(ApiExit::Return(0))
         }
     }
 }
 
-pub(super) fn put(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let file = api_try!(emu, call.arg(emu, 1));
-    log_red!(emu, "{}!{api} stream={file:#x}", runtime.library());
+pub(super) fn put(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, string: bool) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let file = call.arg(emu, 1)?;
+    log_api!(emu, "stream={file:#x}");
     let fd = with_stream(emu, runtime, file, |s| s.fd);
     let result = if let Some(fd) = fd {
-        if api == "fputs" {
+        if string {
             let mut length = 0usize;
             loop {
                 match input
@@ -161,8 +151,7 @@ pub(super) fn put(emu: &mut Emu, runtime: Runtime, api: &str) {
                     Some(0) => break,
                     Some(_) => length += 1,
                     None => {
-                        emu.exception(ExceptionType::BadAddressDereferencing);
-                        return;
+                        return Ok(ApiExit::bad_address(emu));
                     }
                 }
             }
@@ -177,25 +166,28 @@ pub(super) fn put(emu: &mut Emu, runtime: Runtime, api: &str) {
         Err(EBADF)
     };
     match result {
-        Ok(value) => call.set_return(emu, value),
+        Ok(value) => Ok(ApiExit::Return(value)),
         Err(error) => {
             with_stream(emu, runtime, file, |s| s.error = true);
             set_errno(emu, runtime, error);
-            call.set_return(emu, EOF);
+            Ok(ApiExit::Return(EOF))
         }
     }
 }
 
-pub(super) fn standard_output(emu: &mut Emu, runtime: Runtime, api: &str) {
-    let call = WinApi(Cdecl);
-    let input = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{}!{api}", runtime.library());
-    let result = if api == "puts" {
+pub(super) fn standard_output(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    string: bool,
+) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    log_api!(emu);
+    let result = if string {
         let count = match length(emu, input, u64::MAX) {
             Ok(len) => len as usize,
             Err(_) => {
-                emu.exception(ExceptionType::BadAddressDereferencing);
-                return;
+                return Ok(ApiExit::bad_address(emu));
             }
         };
         descriptors::write_bytes(emu, runtime, 1, input, count)
@@ -218,10 +210,10 @@ pub(super) fn standard_output(emu: &mut Emu, runtime: Runtime, api: &str) {
         })
     };
     match result {
-        Ok(value) => call.set_return(emu, value),
+        Ok(value) => Ok(ApiExit::Return(value)),
         Err(error) => {
             set_errno(emu, runtime, error);
-            call.set_return(emu, EOF);
+            Ok(ApiExit::Return(EOF))
         }
     }
 }

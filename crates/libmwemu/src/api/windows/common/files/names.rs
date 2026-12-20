@@ -1,18 +1,17 @@
 use std::{fs, io};
 
 use super::{absolute_guest_path, attribute_bits, file_names, io_error, query_metadata};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::catalog::windows_exports;
 use crate::windows::constants::{errors::*, files::*};
 
-fn temp_file(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let directory = api_try!(emu, call.arg(emu, 0));
-    let prefix = api_try!(emu, call.arg(emu, 1));
-    let unique = api_try!(emu, call.arg_u32(emu, 2)) as u16;
-    let out = api_try!(emu, call.arg(emu, 3));
-    let wide = api.ends_with('W');
+fn temp_file(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let directory = call.arg(emu, 0)?;
+    let prefix = call.arg(emu, 1)?;
+    let unique = call.arg_u32(emu, 2)? as u16;
+    let out = call.arg(emu, 3)?;
     let codec = file_names::encoding(emu, wide);
     let result = (|| {
         let dir = absolute_guest_path(emu, directory, wide)?;
@@ -65,24 +64,21 @@ fn temp_file(emu: &mut Emu, library: &str, api: &str) {
             return Ok(u64::from(id));
         }
     })();
-    log_red!(emu, "{library}!{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     let value = result.unwrap_or_else(|e| {
         emu.set_last_error(e);
         0
     });
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(value))
 }
 
-fn attributes(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let attrs = api_try!(emu, call.arg_u32(emu, 1)) as usize;
+fn attributes(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let attrs = call.arg_u32(emu, 1)? as usize;
     if !matches!(attrs, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL) {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    let result = absolute_guest_path(emu, address, api.ends_with('W')).and_then(|path| {
+    let result = absolute_guest_path(emu, address, wide).and_then(|path| {
         let host = emu
             .guest_operation_path(&path, true)
             .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
@@ -108,20 +104,18 @@ fn attributes(emu: &mut Emu, library: &str, api: &str) {
         permissions.set_readonly(readonly);
         fs::set_permissions(host, permissions).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))
     });
-    log_red!(emu, "{library}!{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     if let Err(e) = result {
         emu.set_last_error(e);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-fn existing_path(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let out = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    let codec = file_names::encoding(emu, api.ends_with('W'));
+fn existing_path(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let out = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)? as usize;
+    let codec = file_names::encoding(emu, wide);
     let result = (|| {
         // The guest file system does not generate alternate 8.3 names.
         let spelling = codec.read(emu, input)?;
@@ -142,20 +136,18 @@ fn existing_path(emu: &mut Emu, library: &str, api: &str) {
         }
         Ok(needed - 1)
     })();
-    log_red!(emu, "{library}!{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     let length = result.unwrap_or_else(|e| {
         emu.set_last_error(e);
         0
     });
-    call.set_return(emu, length as u64);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(length as u64))
 }
 
-fn compressed_size(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let high = api_try!(emu, call.arg(emu, 1));
-    let result = query_metadata(emu, input, api.ends_with('W')).and_then(|meta| {
+fn compressed_size(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let high = call.arg(emu, 1)?;
+    let result = query_metadata(emu, input, wide).and_then(|meta| {
         let flags = attribute_bits(&meta);
         if flags
             & (FILE_ATTRIBUTE_COMPRESSED as u32
@@ -177,7 +169,7 @@ fn compressed_size(emu: &mut Emu, library: &str, api: &str) {
         }
         Ok(Some(u64::from(size as u32)))
     });
-    log_red!(emu, "{library}!{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     let value = match result {
         Ok(Some(value)) => {
             if value == INVALID_FILE_SIZE {
@@ -186,16 +178,14 @@ fn compressed_size(emu: &mut Emu, library: &str, api: &str) {
             value
         }
         Ok(None) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => {
             emu.set_last_error(error);
             INVALID_FILE_SIZE
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(value))
 }
 
 fn executable_kind(emu: &Emu, name: &str) -> Result<Option<u32>, u64> {
@@ -246,59 +236,51 @@ fn executable_kind(emu: &Emu, name: &str) -> Result<Option<u32>, u64> {
     }
 }
 
-fn binary_type(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let out = api_try!(emu, call.arg(emu, 1));
-    let result = absolute_guest_path(emu, input, api.ends_with('W'))
-        .and_then(|name| executable_kind(emu, &name));
-    log_red!(emu, "{library}!{api} => {result:?}");
+fn binary_type(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let out = call.arg(emu, 1)?;
+    let result = absolute_guest_path(emu, input, wide).and_then(|name| executable_kind(emu, &name));
+    log_api!(emu, "=> {result:?}");
     match result {
-        Ok(None) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
-        }
+        Ok(None) => Ok(ApiExit::Unsupported),
         Ok(Some(kind))
             if out != 0
                 && emu.maps.validate_write_range(out, size_of::<u32>() as u64)
                 && emu.maps.write_dword(out, kind) =>
         {
-            call.set_return(emu, 1)
+            Ok(ApiExit::Return(1))
         }
         other => {
             emu.set_last_error(other.err().unwrap_or(ERROR_NOACCESS));
-            call.set_return(emu, 0);
+            Ok(ApiExit::Return(0))
         }
     }
-    call.cleanup_args(emu, 2);
 }
 
-fn needs_current_directory(emu: &mut Emu, library: &str, api: &str) {
+fn needs_current_directory(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     use crate::winapi::environment_store;
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let name = file_names::read_path(emu, address, api.ends_with('W'));
+
+    let address = call.arg(emu, 0)?;
+    let name = file_names::read_path(emu, address, wide);
     let key: Vec<_> = "NoDefaultCurrentDirectoryInExePath"
         .encode_utf16()
         .collect();
     let value = name.is_ok_and(|name| {
         name.contains('\\') || environment_store::process(emu).get(&key).is_none()
     });
-    log_red!(emu, "{library}!{api} => {value}");
-    call.set_return(emu, u64::from(value));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "=> {value}");
+    Ok(ApiExit::Return(u64::from(value)))
 }
 
-fn search_path(emu: &mut Emu, library: &str, api: &str) {
+fn search_path(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     use crate::winapi::common::memory::{writable_pointer, write_pointer};
-    let call = WinApi(Stdcall);
-    let dirs = api_try!(emu, call.arg(emu, 0));
-    let input = api_try!(emu, call.arg(emu, 1));
-    let extension = api_try!(emu, call.arg(emu, 2));
-    let size = api_try!(emu, call.arg_u32(emu, 3)) as usize;
-    let out = api_try!(emu, call.arg(emu, 4));
-    let part = api_try!(emu, call.arg(emu, 5));
-    let wide = api.ends_with('W');
+
+    let dirs = call.arg(emu, 0)?;
+    let input = call.arg(emu, 1)?;
+    let extension = call.arg(emu, 2)?;
+    let size = call.arg_u32(emu, 3)? as usize;
+    let out = call.arg(emu, 4)?;
+    let part = call.arg(emu, 5)?;
     let codec = file_names::encoding(emu, wide);
     let result = (|| {
         let mut name = file_names::read_path(emu, input, wide)?;
@@ -358,36 +340,41 @@ fn search_path(emu: &mut Emu, library: &str, api: &str) {
         }
         Err(ERROR_FILE_NOT_FOUND)
     })();
-    log_red!(emu, "{library}!{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     match result {
-        Ok(Some(length)) => call.set_return(emu, length as u64),
-        Ok(None) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
-        }
+        Ok(Some(length)) => Ok(ApiExit::Return(length as u64)),
+        Ok(None) => Ok(ApiExit::Unsupported),
         Err(error) => {
             emu.set_last_error(error);
-            call.set_return(emu, 0);
+            Ok(ApiExit::Return(0))
         }
     }
-    call.cleanup_args(emu, 6);
 }
 
-pub(super) fn dispatch(library: &str, api: &str, emu: &mut Emu) -> bool {
-    match api {
-        "GetShortPathNameA" | "GetShortPathNameW" | "GetLongPathNameA" | "GetLongPathNameW" => {
-            existing_path(emu, library, api)
-        }
-        "GetCompressedFileSizeA" | "GetCompressedFileSizeW" => compressed_size(emu, library, api),
-        "NeedCurrentDirectoryForExePathA" | "NeedCurrentDirectoryForExePathW" => {
-            needs_current_directory(emu, library, api)
-        }
-        "SearchPathA" | "SearchPathW" => search_path(emu, library, api),
-        "GetBinaryType" | "GetBinaryTypeA" | "GetBinaryTypeW" => binary_type(emu, library, api),
-        "GetTempFileNameA" | "GetTempFileNameW" => temp_file(emu, library, api),
-        "SetFileAttributesA" | "SetFileAttributesW" => attributes(emu, library, api),
-        "SetFileAttributesFromAppW" if library == "kernelbase" => attributes(emu, library, api),
-        _ => return false,
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetShortPathNameA => existing_path(false),
+        GetShortPathNameW => existing_path(true),
+        GetLongPathNameA => existing_path(false),
+        GetLongPathNameW => existing_path(true),
+        GetCompressedFileSizeA => compressed_size(false),
+        GetCompressedFileSizeW => compressed_size(true),
+        NeedCurrentDirectoryForExePathA => needs_current_directory(false),
+        NeedCurrentDirectoryForExePathW => needs_current_directory(true),
+        SearchPathA => search_path(false),
+        SearchPathW => search_path(true),
+        GetBinaryType => binary_type(false),
+        GetBinaryTypeA => binary_type(false),
+        GetBinaryTypeW => binary_type(true),
+        GetTempFileNameA => temp_file(false),
+        GetTempFileNameW => temp_file(true),
+        SetFileAttributesA => attributes(false),
+        SetFileAttributesW => attributes(true),
     }
-    true
+}
+
+windows_exports! {
+    Kernel32, BASE_ONLY, {
+        SetFileAttributesFromAppW => attributes(true),
+    }
 }

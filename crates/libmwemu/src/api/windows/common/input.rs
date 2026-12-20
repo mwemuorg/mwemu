@@ -1,6 +1,6 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::nls::EN_US_LOCALE;
 use crate::windows::constants::system::*;
 
@@ -52,15 +52,10 @@ fn virtual_key(scan: u32) -> u32 {
     }
 }
 
-pub(crate) fn map_virtual_key(emu: &mut Emu, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
-    let code = api_try!(emu, call.arg_u32(emu, 0));
-    let kind = api_try!(emu, call.arg_u32(emu, 1));
-    let layout = if extended {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        0
-    };
+pub(crate) fn map_virtual_key(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let code = call.arg_u32(emu, 0)?;
+    let kind = call.arg_u32(emu, 1)?;
+    let layout = if extended { call.arg(emu, 2)? } else { 0 };
     let result = if layout != 0 && layout as u16 as u32 != EN_US_LOCALE {
         0
     } else {
@@ -77,15 +72,13 @@ pub(crate) fn map_virtual_key(emu: &mut Emu, api: &str, extended: bool) {
             _ => 0,
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "user32!{} code=0x{:x} type={} layout=0x{:x} result=0x{:x}",
-        api,
+        "code=0x{:x} type={} layout=0x{:x} result=0x{:x}",
         code,
         kind,
         layout,
         result
     );
-    call.set_return(emu, result as u64);
-    call.cleanup_args(emu, if extended { 3 } else { 2 });
+    Ok(ApiExit::Return(result as u64))
 }

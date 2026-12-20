@@ -9,7 +9,7 @@ use std::{env, fs, io};
 
 use crate::emu::Emu;
 use crate::emu::object_handle::windows_path::WindowsPath;
-use crate::winapi::winapi64::kernel32::main_module_path;
+use crate::winapi::common::modules::main_module_path;
 use crate::windows::constants::files::*;
 
 pub use crate::windows::constants::files::{

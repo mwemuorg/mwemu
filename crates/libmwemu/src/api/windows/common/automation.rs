@@ -7,10 +7,11 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 
 use crate::api::abi::windows::ArgumentError;
 use crate::api::abi::windows::CallingConvention::Stdcall;
+use crate::api::abi::windows::WindowsAbi;
 use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::time::*;
 
@@ -132,21 +133,23 @@ pub(crate) fn argument_at(emu: &Emu, index: usize, x86_word: usize) -> Result<u6
     )
 }
 
-pub(crate) fn convert(emu: &mut Emu, api: &str, width: FloatWidth, number: Number) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, width.read(emu));
-    let destination = api_try!(emu, argument_at(emu, 1, width.words()));
+pub(crate) fn convert(
+    emu: &mut Emu,
+    _call: WindowsAbi,
+    width: FloatWidth,
+    number: Number,
+) -> ApiResult {
+    let value = width.read(emu)?;
+    let destination = argument_at(emu, 1, width.words())?;
     let result = numeric_bytes(value, number).and_then(|bytes| output(emu, destination, &bytes));
-    log_red!(
+    log_api!(
         emu,
-        "oleaut32!{} value={} destination=0x{:x} result={:?}",
-        api,
+        "value={} destination=0x{:x} result={:?}",
         value,
         destination,
         result
     );
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, width.words() + 1);
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
 
 /// Locale-dependent formatting and full DECIMAL rounding remain unmodelled.
@@ -160,36 +163,20 @@ fn compare(left: f64, right: f64) -> u64 {
     }
 }
 
-pub(crate) fn compare_single(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let left = api_try!(emu, call.arg_f32(emu, 0, 0)) as f64;
-    let right = api_try!(emu, call.arg_f64(emu, 1, 1));
+pub(crate) fn compare_single(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let left = call.arg_f32(emu, 0, 0)? as f64;
+    let right = call.arg_f64(emu, 1, 1)?;
     let value = compare(left, right);
-    log_red!(
-        emu,
-        "oleaut32!VarR4CmpR8 left={} right={} result={}",
-        left,
-        right,
-        value
-    );
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
+    log_api!(emu, "left={} right={} result={}", left, right, value);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn compare_currency(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let left = api_try!(emu, call.arg_i64(emu, 0)) as f64 / CURRENCY_SCALE;
-    let right = api_try!(emu, call.arg_f64(emu, 1, 2));
+pub(crate) fn compare_currency(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let left = call.arg_i64(emu, 0)? as f64 / CURRENCY_SCALE;
+    let right = call.arg_f64(emu, 1, 2)?;
     let value = compare(left, right);
-    log_red!(
-        emu,
-        "oleaut32!VarCyCmpR8 left={} right={} result={}",
-        left,
-        right,
-        value
-    );
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 4);
+    log_api!(emu, "left={} right={} result={}", left, right, value);
+    Ok(ApiExit::Return(value))
 }
 
 pub(crate) struct Decimal {
@@ -237,50 +224,39 @@ fn read_decimal(emu: &Emu, address: u64) -> Option<f64> {
     Some(if dec.negative { -value } else { value })
 }
 
-pub(crate) fn compare_decimal(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg_f64(emu, 1, 1));
+pub(crate) fn compare_decimal(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let right = call.arg_f64(emu, 1, 1)?;
     let value =
         read_decimal(emu, address).map_or(HRESULT_E_INVALID_ARG, |left| compare(left, right));
-    log_red!(
+    log_api!(
         emu,
-        "oleaut32!VarDecCmpR8 decimal=0x{:x} right={} result={}",
+        "decimal=0x{:x} right={} result={}",
         address,
         right,
         value
     );
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn power(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let left = api_try!(emu, call.arg_f64(emu, 0, 0));
-    let right = api_try!(emu, call.arg_f64(emu, 1, 2));
-    let destination = api_try!(emu, argument_at(emu, 2, 4));
+pub(crate) fn power(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let left = call.arg_f64(emu, 0, 0)?;
+    let right = call.arg_f64(emu, 1, 2)?;
+    let destination = argument_at(emu, 2, 4)?;
     let value = left.powf(right);
     let result = if value.is_finite() {
         output(emu, destination, &value.to_le_bytes())
     } else {
         Err(DISP_E_OVERFLOW)
     };
-    log_red!(
-        emu,
-        "oleaut32!VarR8Pow base={} exponent={} result={:?}",
-        left,
-        right,
-        result
-    );
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, 5);
+    log_api!(emu, "base={} exponent={} result={:?}", left, right, result);
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
 
-pub(crate) fn round(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, call.arg_f64(emu, 0, 0));
-    let decimals = api_try!(emu, argument_at(emu, 1, 2)) as i32;
-    let destination = api_try!(emu, argument_at(emu, 2, 3));
+pub(crate) fn round(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let value = call.arg_f64(emu, 0, 0)?;
+    let decimals = argument_at(emu, 1, 2)? as i32;
+    let destination = argument_at(emu, 2, 3)?;
     let result = if decimals < 0 {
         Err(HRESULT_E_INVALID_ARG)
     } else {
@@ -293,15 +269,14 @@ pub(crate) fn round(emu: &mut Emu) {
         };
         output(emu, destination, &rounded.to_le_bytes())
     };
-    log_red!(
+    log_api!(
         emu,
-        "oleaut32!VarR8Round value={} decimals={} result={:?}",
+        "value={} decimals={} result={:?}",
         value,
         decimals,
         result
     );
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
 
 fn variant_date(value: f64) -> Option<NaiveDateTime> {
@@ -334,25 +309,20 @@ fn system_time_bytes(date: NaiveDateTime) -> Vec<u8> {
     .collect()
 }
 
-pub(crate) fn to_system_time(emu: &mut Emu, unpacked: bool) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, call.arg_f64(emu, 0, 0));
-    let destination = api_try!(
+pub(crate) fn to_system_time(emu: &mut Emu, call: WindowsAbi, unpacked: bool) -> ApiResult {
+    let value = call.arg_f64(emu, 0, 0)?;
+    let destination = argument_at(
         emu,
-        argument_at(
-            emu,
-            if unpacked { 2 } else { 1 },
-            if unpacked { 3 } else { 2 },
-        )
-    );
+        if unpacked { 2 } else { 1 },
+        if unpacked { 3 } else { 2 },
+    )?;
     let flags = if unpacked {
-        api_try!(emu, argument_at(emu, 1, 2)) as u32
+        argument_at(emu, 1, 2)? as u32
     } else {
         0
     };
     if flags != 0 {
-        policy::unsupported(emu, "oleaut32", "VarUdateFromDate", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = variant_date(value)
         .ok_or(HRESULT_E_INVALID_ARG)
@@ -363,15 +333,9 @@ pub(crate) fn to_system_time(emu: &mut Emu, unpacked: bool) {
             }
             output(emu, destination, &bytes)
         });
-    let api = if unpacked {
-        "VarUdateFromDate"
-    } else {
-        "VariantTimeToSystemTime"
-    };
-    log_red!(
+    log_api!(
         emu,
-        "oleaut32!{} value={} destination=0x{:x} result={:?}",
-        api,
+        "value={} destination=0x{:x} result={:?}",
         value,
         destination,
         result
@@ -381,15 +345,13 @@ pub(crate) fn to_system_time(emu: &mut Emu, unpacked: bool) {
     } else {
         result.is_ok() as u64
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, if unpacked { 4 } else { 3 });
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn to_dos_time(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, call.arg_f64(emu, 0, 0));
-    let date_pointer = api_try!(emu, argument_at(emu, 1, 2));
-    let time_pointer = api_try!(emu, argument_at(emu, 2, 3));
+pub(crate) fn to_dos_time(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let value = call.arg_f64(emu, 0, 0)?;
+    let date_pointer = argument_at(emu, 1, 2)?;
+    let time_pointer = argument_at(emu, 2, 3)?;
     let result = variant_date(value)
         .filter(|d| (DOS_YEAR_START..=DOS_YEAR_END).contains(&d.year()))
         .ok_or(HRESULT_E_INVALID_ARG)
@@ -414,12 +376,6 @@ pub(crate) fn to_dos_time(emu: &mut Emu) {
             output(emu, date_pointer, &day.to_le_bytes())?;
             output(emu, time_pointer, &time.to_le_bytes())
         });
-    log_red!(
-        emu,
-        "oleaut32!VariantTimeToDosDateTime date={} result={:?}",
-        value,
-        result
-    );
-    call.set_return(emu, result.is_ok() as u64);
-    call.cleanup_args(emu, 4);
+    log_api!(emu, "date={} result={:?}", value, result);
+    Ok(ApiExit::Return(result.is_ok() as u64))
 }

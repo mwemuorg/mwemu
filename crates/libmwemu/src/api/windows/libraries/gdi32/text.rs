@@ -1,8 +1,7 @@
 use super::objects::{self, GraphicObject};
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::{self, api_try};
 
 // Deterministic metrics for the virtual system font. Arbitrary guest fonts need a font engine.
 const CELL_WIDTH: u32 = 8;
@@ -18,13 +17,11 @@ fn system_font(emu: &mut Emu, dc: u64) -> Option<bool> {
     Some(face.is_empty() || face.eq_ignore_ascii_case("System"))
 }
 
-fn metrics(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [dc, output] = api_try!(emu, call.args(emu));
+pub(crate) fn metrics(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [dc, output] = call.args(emu)?;
     let supported = system_font(emu, dc);
     if supported == Some(false) {
-        policy::unsupported(emu, "gdi32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let mut data = vec![
         0;
@@ -60,30 +57,16 @@ fn metrics(emu: &mut Emu, api: &str, wide: bool) {
         data[at..at + 4].copy_from_slice(&characters.map(|c| c as u8));
     }
     let success = supported.is_some() && emu.maps.write_bytes(output, &data);
-    log_red!(
-        emu,
-        "gdi32!{api} dc={dc:#x} metrics={output:#x} success={success}"
-    );
-    call.set_return(emu, success.into());
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "dc={dc:#x} metrics={output:#x} success={success}");
+    Ok(ApiExit::Return(success.into()))
 }
 
-pub fn GetTextMetricsA(emu: &mut Emu) {
-    metrics(emu, "GetTextMetricsA", false);
-}
-
-pub fn GetTextMetricsW(emu: &mut Emu) {
-    metrics(emu, "GetTextMetricsW", true);
-}
-
-fn extent(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [dc, text, count, output] = api_try!(emu, call.args(emu));
+pub(crate) fn extent(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [dc, text, count, output] = call.args(emu)?;
     let count = count as i32;
     let supported = system_font(emu, dc);
     if supported == Some(false) {
-        policy::unsupported(emu, "gdi32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let width = u32::try_from(count)
         .ok()
@@ -103,31 +86,20 @@ fn extent(emu: &mut Emu, api: &str, wide: bool) {
             size[4..].copy_from_slice(&CELL_HEIGHT.to_le_bytes());
             emu.maps.write_bytes(output, &size)
         });
-    log_red!(
+    log_api!(
         emu,
-        "gdi32!{api} dc={dc:#x} text={text:#x} count={count} size={output:#x} success={success}"
+        "dc={dc:#x} text={text:#x} count={count} size={output:#x} success={success}"
     );
-    call.set_return(emu, success.into());
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(success.into()))
 }
 
-pub fn GetTextExtentPoint32A(emu: &mut Emu) {
-    extent(emu, "GetTextExtentPoint32A", false);
-}
-
-pub fn GetTextExtentPoint32W(emu: &mut Emu) {
-    extent(emu, "GetTextExtentPoint32W", true);
-}
-
-fn widths(emu: &mut Emu, api: &str, abc: bool) {
-    let call = WinApi(Stdcall);
-    let [dc, first, last, output] = api_try!(emu, call.args(emu));
+pub(crate) fn widths(emu: &mut Emu, call: WindowsAbi, abc: bool) -> ApiResult {
+    let [dc, first, last, output] = call.args(emu)?;
     let first = first as u32;
     let last = last as u32;
     let supported = system_font(emu, dc);
     if supported == Some(false) {
-        policy::unsupported(emu, "gdi32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     // GetCharABCWidths only supports TrueType fonts, not the virtual raster font.
     let success = !abc && supported.is_some() && last <= u16::MAX.into() && first <= last && {
@@ -137,26 +109,9 @@ fn widths(emu: &mut Emu, api: &str, abc: bool) {
             .validate_write_range(output, (count * width.len()) as u64)
             && emu.maps.write_bytes(output, &width.repeat(count))
     };
-    log_red!(
+    log_api!(
         emu,
-        "gdi32!{api} dc={dc:#x} first_character={first} last_character={last} widths={output:#x} success={success}"
+        "dc={dc:#x} first_character={first} last_character={last} widths={output:#x} success={success}"
     );
-    call.set_return(emu, success.into());
-    call.cleanup_args(emu, 4);
-}
-
-pub fn GetCharWidth32A(emu: &mut Emu) {
-    widths(emu, "GetCharWidth32A", false);
-}
-
-pub fn GetCharWidth32W(emu: &mut Emu) {
-    widths(emu, "GetCharWidth32W", false);
-}
-
-pub fn GetCharABCWidthsA(emu: &mut Emu) {
-    widths(emu, "GetCharABCWidthsA", true);
-}
-
-pub fn GetCharABCWidthsW(emu: &mut Emu) {
-    widths(emu, "GetCharABCWidthsW", true);
+    Ok(ApiExit::Return(success.into()))
 }

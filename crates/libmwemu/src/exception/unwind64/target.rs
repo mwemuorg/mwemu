@@ -2,12 +2,14 @@ use super::{
     DispatcherContext, FRAME_LIMIT, FrameResult, RSP, StackStep, WORD, add, capture_context,
     copy_context, load, restore_context, walk_frame,
 };
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::exception::handlers::{release_x64_callbacks_through, x64_callback_origin};
 use crate::exception::types::ExceptionRecord;
-use crate::winapi::policy::{ApiStopReason, api_try, invalid_unwind};
+use crate::winapi::log_api;
+use crate::winapi::policy::{ApiStopReason, invalid_unwind};
 use crate::windows::constants::errors::STATUS_UNWIND;
 use crate::windows::constants::exceptions::*;
 
@@ -201,11 +203,16 @@ pub(super) fn unwind_to_scope(
     .walk(emu, record, emu.sp())
 }
 
-pub(crate) fn unwind(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
+pub(crate) fn unwind(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    library: &str,
+    api: &str,
+    extended: bool,
+) -> ApiResult {
     let sp = emu.sp();
-    let ([stack, ip, record, result], context, history, scratch_top) = if api == "RtlUnwindEx" {
-        let [stack, ip, record, result, context, history] = api_try!(emu, call.args(emu));
+    let ([stack, ip, record, result], context, history, scratch_top) = if extended {
+        let [stack, ip, record, result, context, history] = call.args(emu)?;
         ([stack, ip, record, result], context, history, sp)
     } else {
         // RtlUnwind owns its CONTEXT. Keep callback stacks below it during the walk.
@@ -214,13 +221,13 @@ pub(crate) fn unwind(emu: &mut Emu, library: &str, api: &str) {
             .map(|address| address & !15)
         else {
             invalid_unwind(emu, library, api, ApiStopReason::InvalidFrame);
-            return;
+            return Ok(ApiExit::Stopped);
         };
-        (api_try!(emu, call.args(emu)), context, 0, context)
+        (call.args(emu)?, context, 0, context)
     };
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{api} target_frame={stack:#x} target_ip={ip:#x} context={context:#x}"
+        "target_frame={stack:#x} target_ip={ip:#x} context={context:#x}"
     );
     if let Err(reason) = (Target {
         stack,
@@ -235,4 +242,5 @@ pub(crate) fn unwind(emu: &mut Emu, library: &str, api: &str) {
     {
         invalid_unwind(emu, library, api, reason);
     }
+    Ok(ApiExit::after_exception(emu))
 }

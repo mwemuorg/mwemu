@@ -1,12 +1,12 @@
 //! Windows function-hook and syscall entry conventions.
 
-use CallingConvention::{Stdcall, Thiscall};
+use CallingConvention::Thiscall;
 use WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter};
 use serde::{Deserialize, Serialize};
 
 use crate::api::abi::{
     self, ARM64_REGISTER_ARGS, ArgumentFault, BYTE_BYTES, CallFrame, DWORD_BYTES, QWORD_BYTES,
-    WORD_BYTES, set_f64_return, set_integer_return, set_u64_return,
+    WORD_BYTES, set_integer_return,
 };
 use crate::arch::Arch;
 use crate::emu::Emu;
@@ -130,26 +130,6 @@ impl WindowsAbi {
 
     pub fn set_return(self, emu: &mut Emu, value: u64) {
         set_integer_return(emu, value);
-    }
-
-    /// Return in EDX:EAX on x86, otherwise in the integer return register.
-    pub fn set_return_u64(self, emu: &mut Emu, value: u64) {
-        set_u64_return(emu, value);
-    }
-
-    pub fn set_return_f64(self, emu: &mut Emu, value: f64) {
-        set_f64_return(emu, value);
-    }
-
-    /// Discard x86 callee-owned DWORD slots; exclude the register-passed `this` pointer.
-    /// The hook dispatcher has already consumed the return address.
-    pub fn cleanup_args(self, emu: &mut Emu, words: usize) {
-        if matches!(self, WinApi(Stdcall | Thiscall)) && !emu.cfg.arch.is_64bits() {
-            // RET's immediate adjusts ESP without reading the discarded arguments.
-            let bytes = (words as u32).wrapping_mul(DWORD_BYTES as u32);
-            let sp = (emu.sp() as u32).wrapping_add(bytes);
-            emu.set_sp(sp as u64);
-        }
     }
 
     fn integer_arg(self, emu: &Emu, index: usize, size: usize) -> Result<u64, ArgumentError> {

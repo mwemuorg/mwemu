@@ -24,14 +24,15 @@ For instruction, loader, memory, or exception defects beneath the handler, use t
 
 ## Adapt the ABI at the boundary
 
-- Bind the platform adapter at handler entry and select the calling convention explicitly where required. Library and kernel handlers can share an adapter when they see the same frame. Check callers before removing an adapter or alias.
+- Bind each library export directly to its typed handler or the platform’s unsupported-call policy. Check imports, mapped exports, aliases and syscall entry separately. Use typed exports in handler tests. Keep string lookups in tests of guest imports, mapped exports and fallback behavior.
 - Keep reusable frame reads and scalar storage separate from platform placement and calling conventions. Shared semantics can accept an entry adapter. Do not force function hooks, syscalls, drivers, and runtimes through one layout merely because their pointers have the same width.
 - Check who consumed the return address and how the ABI passes each argument. Count slots for wide integers, by-value aggregates and hidden arguments. Distinguish the declared width, the promoted width and the slot stride. A narrow x86 stack argument may require a full DWORD read.
 - Use typed readers when widths or signedness matter. `From` expresses lossless conversion. Narrowing and signed reinterpretation can deliberately require `as`. `TryFrom` adds a rejection path and is not a cosmetic replacement. Preserve required sign extension and partial-register behavior.
-- Determine who owns argument cleanup and perform it exactly once. Discarding callee-owned slots advances the stack pointer without reading their contents. Read required arguments before cleanup, output writes, allocation, result writes, or callbacks that could overwrite the frame.
+- Keep registration outside the handler. Accept the supplied `call`, read required arguments before changing guest state and return `ApiResult`. The adapter stores the result and releases callee-owned slots. Exercise early success, ordinary API failure, a frame fault and any transfer or fallback. A zero result can still require cleanup.
+- Return `ApiExit::Unsupported` before changing guest state if the operation falls outside the model. Let the dispatcher apply the platform policy. Use `ControlTransferred` only when another path owns execution. Use `Stopped` for an existing stop or termination. A callback that returns normally still needs the outer return, including `Void`. Use `resume` for work that requires a completed return.
 - Preserve nonvolatile registers and the correct result location: scalar registers, register pairs, floating-point/vector state, or a hidden output buffer. Raw register access is appropriate for context capture, unwind state, and intrinsic conventions whose registers are themselves the subject.
 - Treat a failed frame read separately from a readable zero or NULL. Check address arithmetic and complete read ranges, including adjacent mappings and holes. Do not hide errors with `unwrap_or(0)`, an empty value, or invented platform status during a refactor.
-- Use the platform's `api_try!` in unit-returning handlers and `?` in fallible helpers. A selected handler can still record a fault. Check it before fallback or completion and verify that the failing entry context reaches the caller.
+- Propagate failed reads with `?` in library hooks. Use `api_try!` at unit-returning kernel and syscall boundaries. Verify that a stop retains the failing entry context without running fallback or committing a return.
 
 ## Preserve memory and environment contracts
 
@@ -45,11 +46,11 @@ For instruction, loader, memory, or exception defects beneath the handler, use t
 
 ## Keep the change maintainable
 
-- Keep dispatch tables focused on selection and put behavior in named functions. Name a shared stub for what it does. Preserve alias precedence, guards, early returns and failures when extracting a handler.
+- Select the operation and encoding in the table. Pass typed parameters to shared handlers. Keep the guest spelling for diagnostics. Name a shared stub for what it does. Preserve alias precedence, guards, early returns and failures when extracting a handler.
 - Reuse subsystem modules and semantic helpers. Split large general-purpose dispatchers by responsibility. Keep small cohesive libraries together. Avoid catchall helper or test files grouped only by the current PR, and keep shared implementation details private.
 - Use coherent platform constant groups, meaningful type names, and consistent imports. Avoid a magic value followed by a comment that merely names it, partial constant moves, redundant aliases, or comments that restate the code.
 - Group explicit leaf reexports. Wildcard reexports can suit intentional aggregation modules. Check module ownership, reachable dispatch, case-sensitive paths, ignored sources, and the publishable file set after moves.
-- Trace the invoked provider and export. Use verified parameter names, bounded guest strings and output addresses. Omit credentials. If only arity or cleanup is known, log that metadata. Check aliases, declarations and actual effects before labeling an entry a stub or removing its diagnostics.
+- In Windows handlers, pass only the details to `log_api!`. The dispatcher supplies the DLL and export name. Use verified parameter names, bounded guest strings and output addresses. Omit credentials. If only arity or cleanup is known, log that metadata. Check aliases, declarations and actual effects before labeling an entry a stub or removing its diagnostics.
 
 ## Validate the route and behavior
 

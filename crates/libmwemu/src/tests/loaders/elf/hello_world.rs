@@ -130,10 +130,16 @@ fn dynamic_elfs_share_the_libc_registry_and_return_to_the_guest() {
     assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
     for (index, &name) in names.iter().enumerate() {
         let offset = index as u64 * HOOK_STRIDE;
-        assert_eq!(libc::symbol_at(offset), Some(name));
-        assert_eq!(libc::symbol_at(offset + 1), None);
+        assert_eq!(
+            libc::export_at(offset).map(|export| export.name),
+            Some(name)
+        );
+        assert_eq!(libc::export_at(offset + 1).map(|export| export.name), None);
     }
-    assert_eq!(libc::symbol_at(names.len() as u64 * HOOK_STRIDE), None);
+    assert_eq!(
+        libc::export_at(names.len() as u64 * HOOK_STRIDE).map(|export| export.name),
+        None
+    );
 
     for (arch, label, bytes) in [
         (Arch::X86, "libc_i386", HELLO_LINUX_X86),
@@ -153,7 +159,10 @@ fn dynamic_elfs_share_the_libc_registry_and_return_to_the_guest() {
                 emu.maps.read_qword(slot)
             }
             .expect("read GOT entry");
-            assert_eq!(libc::symbol_at(target - base), Some("atol"));
+            assert_eq!(
+                libc::export_at(target - base).map(|export| export.name),
+                Some("atol")
+            );
             let text = stack - 256;
             assert!(emu.maps.write_bytes(text, b"197bytes\0"));
             // Exercise a shared string operation and a libc-to-kernel call through

@@ -8,7 +8,7 @@ use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE
 use std::fmt;
 use std::fs;
 
-use crate::api::windows::export_index::{ModuleExportIndex, normalize_module_name};
+use crate::api::windows::export_index::ModuleExportIndex;
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::image::ImageRegion;
@@ -114,9 +114,8 @@ impl Emu {
         if !parsed.is_empty() {
             self.export_indexes.register(ModuleExportIndex::from_parsed(
                 module_name.to_string(),
-                normalize_module_name(module_name),
                 base,
-                &parsed,
+                parsed,
             ));
         }
     }

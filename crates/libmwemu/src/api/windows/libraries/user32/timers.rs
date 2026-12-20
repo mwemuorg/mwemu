@@ -1,7 +1,8 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::{pointer_size, read_pointer};
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::policy;
 use crate::winapi::window_table::UserTimer;
 use crate::windows::constants::controls::{USER_TIMER_MAXIMUM, USER_TIMER_MINIMUM, WM_TIMER};
 use crate::windows::constants::errors::{
@@ -16,9 +17,8 @@ fn timer_thread(emu: &Emu, hwnd: u64) -> Option<u64> {
     }
 }
 
-pub fn SetTimer(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [hwnd, requested, millis, callback] = api_try!(emu, call.args(emu));
+pub fn SetTimer(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [hwnd, requested, millis, callback] = call.args(emu)?;
     let period = (millis as u32).clamp(USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM);
     let result = timer_thread(emu, hwnd)
         .ok_or(ERROR_INVALID_WINDOW_HANDLE)
@@ -37,34 +37,27 @@ pub fn SetTimer(emu: &mut Emu) {
         emu.set_last_error(error);
         0
     });
-    log_red!(
+    log_api!(
         emu,
-        "user32!SetTimer hwnd={hwnd:#x} timer_id={requested:#x} interval={period} callback={callback:#x} => {id:#x}"
+        "hwnd={hwnd:#x} timer_id={requested:#x} interval={period} callback={callback:#x} => {id:#x}"
     );
-    call.set_return(emu, id);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(id))
 }
 
-pub fn KillTimer(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [hwnd, id] = api_try!(emu, call.args(emu));
+pub fn KillTimer(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [hwnd, id] = call.args(emu)?;
     let killed = if hwnd == 0 || emu.guest_windows.contains(hwnd) {
         emu.user_timers.kill(hwnd, id)
     } else {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         false
     };
-    log_red!(
-        emu,
-        "user32!KillTimer hwnd={hwnd:#x} timer_id={id:#x} => {killed}"
-    );
-    call.set_return(emu, u64::from(killed));
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "hwnd={hwnd:#x} timer_id={id:#x} => {killed}");
+    Ok(ApiExit::Return(u64::from(killed)))
 }
 
-fn dispatch(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let message = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn dispatch(emu: &mut Emu, call: WindowsAbi, api: &str) -> ApiResult {
+    let message = call.arg(emu, 0)?;
     let word = pointer_size(emu);
     let fields = (|| {
         message.checked_add(4 * word)?;
@@ -77,13 +70,11 @@ fn dispatch(emu: &mut Emu, api: &str) {
     })();
     let Some((hwnd, id, wparam, lparam)) = fields else {
         emu.set_last_error(ERROR_NOACCESS);
-        call.set_return(emu, 0);
-        call.cleanup_args(emu, 1);
-        return;
+        return Ok(ApiExit::Return(0));
     };
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
+        "hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
     );
     let mut result = 0;
     if id == WM_TIMER && lparam != 0 {
@@ -96,30 +87,18 @@ fn dispatch(emu: &mut Emu, api: &str) {
                 u64::from(emu.tick as u32),
             ];
             let Some(value) = policy::invoke_callback(emu, "user32", api, lparam, args) else {
-                return;
+                return Ok(ApiExit::Stopped);
             };
             result = value;
         }
     } else if hwnd != 0 {
         let Some(window) = emu.guest_windows.get(hwnd) else {
             emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-            call.set_return(emu, 0);
-            call.cleanup_args(emu, 1);
-            return;
+            return Ok(ApiExit::Return(0));
         };
         if id != WM_TIMER || emu.guest_windows.class_wide(&window.class).is_some() {
-            policy::unsupported(emu, "user32", api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     }
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
-}
-
-pub fn DispatchMessageA(emu: &mut Emu) {
-    dispatch(emu, "DispatchMessageA");
-}
-
-pub fn DispatchMessageW(emu: &mut Emu) {
-    dispatch(emu, "DispatchMessageW");
+    Ok(ApiExit::Return(result))
 }

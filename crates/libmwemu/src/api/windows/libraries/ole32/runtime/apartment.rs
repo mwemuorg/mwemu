@@ -2,10 +2,9 @@ use std::collections::btree_map::Entry;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{
     E_OUTOFMEMORY, HRESULT_E_INVALID_ARG, RPC_E_CALL_COMPLETE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
@@ -23,11 +22,10 @@ const COINIT_SPEED_OVER_MEMORY: u32 = 8;
 const OLE_MAJOR_VERSION: u64 = 23;
 const OLE_BUILD: u64 = 639;
 
-fn initialize(emu: &mut Emu, api: &str, extended: bool, ole: bool) {
-    let call = WinApi(Stdcall);
-    let reserved = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn initialize(emu: &mut Emu, call: WindowsAbi, extended: bool, ole: bool) -> ApiResult {
+    let reserved = call.arg(emu, 0)?;
     let flags = if extended {
-        api_try!(emu, call.arg_u32(emu, 1))
+        call.arg_u32(emu, 1)?
     } else {
         COINIT_APARTMENTTHREADED
     };
@@ -65,15 +63,15 @@ fn initialize(emu: &mut Emu, api: &str, extended: bool, ole: bool) {
             }
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "ole32!{api} reserved={reserved:#x} flags={flags:#x} thread={thread} status={status:#x}"
+        "reserved={reserved:#x} flags={flags:#x} thread={thread} status={status:#x}"
     );
-    call.cleanup_args(emu, 1 + usize::from(extended));
-    call.set_return(emu, status);
+
+    Ok(ApiExit::Return(status))
 }
 
-fn uninitialize(emu: &mut Emu, api: &str, ole: bool) {
+pub(crate) fn uninitialize(emu: &mut Emu, _call: WindowsAbi, ole: bool) -> ApiResult {
     let thread = emu.current_thread().id;
     if let Entry::Occupied(mut slot) = emu.com_apartments.entry(thread)
         && (!ole || slot.get().ole_references != 0)
@@ -87,37 +85,16 @@ fn uninitialize(emu: &mut Emu, api: &str, ole: bool) {
             slot.get_mut().references -= 1;
         }
     }
-    log_red!(emu, "ole32!{api} thread={thread}");
+    log_api!(emu, "thread={thread}");
+    Ok(ApiExit::Void)
 }
 
-pub fn OleInitialize(emu: &mut Emu) {
-    initialize(emu, "OleInitialize", false, true);
+pub fn OleBuildVersion(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu);
+    Ok(ApiExit::Return((OLE_MAJOR_VERSION << 16) | OLE_BUILD))
 }
 
-pub fn CoInitialize(emu: &mut Emu) {
-    initialize(emu, "CoInitialize", false, false);
-}
-
-pub fn CoInitializeEx(emu: &mut Emu) {
-    initialize(emu, "CoInitializeEx", true, false);
-}
-
-pub fn CoUninitialize(emu: &mut Emu) {
-    uninitialize(emu, "CoUninitialize", false);
-}
-
-pub fn OleUninitialize(emu: &mut Emu) {
-    uninitialize(emu, "OleUninitialize", true);
-}
-
-pub fn OleBuildVersion(emu: &mut Emu) {
-    log_red!(emu, "ole32!OleBuildVersion");
-    let call = WinApi(Stdcall);
-    call.set_return(emu, (OLE_MAJOR_VERSION << 16) | OLE_BUILD);
-}
-
-pub fn CoTestCancel(emu: &mut Emu) {
-    log_red!(emu, "ole32!CoTestCancel");
-    let call = WinApi(Stdcall);
-    call.set_return(emu, RPC_E_CALL_COMPLETE);
+pub fn CoTestCancel(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu);
+    Ok(ApiExit::Return(RPC_E_CALL_COMPLETE))
 }

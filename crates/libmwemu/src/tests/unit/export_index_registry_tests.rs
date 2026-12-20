@@ -7,8 +7,11 @@ use crate::api::windows::export_index::{
     ExportIndexRegistry, IndexedExport, MAX_FORWARDER_DEPTH, ModuleExportIndex,
     normalize_module_name,
 };
+use crate::arch::Arch;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{call_winapi_export, prepare_winapi};
+use crate::winapi::catalog::{Kernel32, Library};
+use crate::winapi::libraries::import_address;
 use crate::windows::constants::errors::{ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
 use crate::windows::peb::{peb32, peb64};
 
@@ -45,7 +48,7 @@ fn module_index(
             })
             .collect(),
     };
-    ModuleExportIndex::from_parsed(module.into(), normalize_module_name(module), base, &parsed)
+    ModuleExportIndex::from_parsed(module.into(), base, parsed)
 }
 
 fn direct_module(module: &str, base: u64) -> ModuleExportIndex {
@@ -171,6 +174,7 @@ fn rebase_updates_direct_addresses_and_preserves_names_and_forwarders() {
         EXPORT_BASE,
         &[
             ("MixedCase", ExportTarget::Direct { rva: FIRST_RVA }),
+            ("Alias", ExportTarget::Direct { rva: FIRST_RVA }),
             (
                 "Forwarded",
                 ExportTarget::Forwarder {
@@ -178,6 +182,10 @@ fn rebase_updates_direct_addresses_and_preserves_names_and_forwarders() {
                 },
             ),
         ],
+    );
+    assert_eq!(
+        index.resolve_address(FIRST_BASE + FIRST_RVA as u64),
+        Some("MixedCase")
     );
     index.rebase(REPLACEMENT_BASE);
     index.rebase(REPLACEMENT_BASE);
@@ -532,6 +540,41 @@ fn pe_loader_resolves_ordinals_within_the_requested_module() {
 }
 
 #[test]
+fn api_set_imports_follow_the_current_provider_on_both_architectures() {
+    const CONTRACT: &str = "API-MS-Win-Core-File-L1-1-0.DLL";
+    for (is64, _) in GUEST_MODULES {
+        let (mut emu, _) = prepare_winapi(is64);
+        let mut check = |module, base, expected| {
+            if let Some(base) = base {
+                emu.export_indexes.register(direct_module(module, base));
+            } else {
+                assert!(emu.export_indexes.remove(module));
+            }
+            assert_eq!(
+                emu.resolve_api_name_in_module(CONTRACT, "fIrSt"),
+                expected,
+                "is64={is64}, provider={module}"
+            );
+            assert!(emu.export_indexes.imports.is_empty());
+            for _ in 0..2 {
+                assert_eq!(import_address(&mut emu, CONTRACT, "fIrSt"), expected);
+            }
+            assert_eq!(emu.export_indexes.imports.is_empty(), expected == 0);
+        };
+
+        let fallback = FIRST_BASE + FIRST_RVA as u64;
+        let preferred = SECOND_BASE + FIRST_RVA as u64;
+        let explicit = REPLACEMENT_BASE + FIRST_RVA as u64;
+        check("kernel32.dll", Some(FIRST_BASE), fallback);
+        check("KernelBase.dll", Some(SECOND_BASE), preferred);
+        check(CONTRACT, Some(REPLACEMENT_BASE), explicit);
+        check(CONTRACT, None, preferred);
+        check("kernelbase", None, fallback);
+        check("kernel32", None, 0);
+    }
+}
+
+#[test]
 fn synthetic_system_dll_exports_match_the_guest_architecture() -> io::Result<()> {
     let maps = tempfile::tempdir()?;
     for is64 in [false, true] {
@@ -760,4 +803,34 @@ fn get_proc_address_preserves_name_case_and_rejects_unknown_module_handles() {
             assert_eq!(emu.get_last_error(), error);
         }
     }
+}
+
+#[test]
+fn replacing_or_unloading_a_module_discards_all_address_bindings() {
+    let mut registry = ExportIndexRegistry::new();
+    let address = FIRST_BASE + FIRST_RVA as u64;
+    let module = |name| {
+        module_index(
+            "kernel32.dll",
+            FIRST_BASE,
+            EXPORT_BASE,
+            &[(name, ExportTarget::Direct { rva: FIRST_RVA })],
+        )
+    };
+    let resolve = |registry: &mut ExportIndexRegistry| {
+        registry
+            .binding(Library::Kernel32, address, Arch::X86)
+            .map(|api| api.name)
+    };
+
+    registry.register(module(Kernel32::GetTickCount.name));
+    assert_eq!(resolve(&mut registry), Some("GetTickCount"));
+    registry
+        .address_names
+        .insert(address, "GetTickCount".into());
+    registry.register(module(Kernel32::GetLastError.name));
+    assert_eq!(resolve(&mut registry), Some("GetLastError"));
+    assert!(!registry.address_names.contains_key(&address));
+    assert!(registry.remove("kernel32"));
+    assert_eq!(resolve(&mut registry), None);
 }

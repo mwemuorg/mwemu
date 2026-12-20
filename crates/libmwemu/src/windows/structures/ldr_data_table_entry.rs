@@ -28,6 +28,7 @@ impl LdrDataTableEntry {
     pub(crate) const IN_MEMORY_ORDER_LINKS_OFFSET: u64 = 0x08;
     pub(crate) const IN_INITIALIZATION_ORDER_LINKS_OFFSET: u64 = 0x10;
     pub(crate) const DLL_BASE_OFFSET: u64 = 0x18;
+    pub(crate) const HASH_LINKS_OFFSET: u64 = 0x3c;
 
     const ENTRY_POINT_OFFSET: u64 = 0x1c;
     const SIZE_OF_IMAGE_OFFSET: u64 = 0x20;
@@ -36,7 +37,6 @@ impl LdrDataTableEntry {
     const FLAGS_OFFSET: u64 = 0x34;
     const LOAD_COUNT_OFFSET: u64 = 0x38;
     const TLS_INDEX_OFFSET: u64 = 0x3a;
-    const HASH_LINKS_OFFSET: u64 = 0x3c;
     const TIME_DATE_STAMP_OFFSET: u64 = 0x44;
 
     pub fn size() -> usize {

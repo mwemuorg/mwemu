@@ -46,24 +46,7 @@ pub fn dump_module_iat(emu: &mut emu::Emu, module: &str) {
 }
 
 pub fn resolve_api_name_in_module(emu: &mut emu::Emu, module: &str, name: &str) -> u64 {
-    let module = module.trim().to_ascii_lowercase();
-    let mut modules = vec![module.as_str()];
-    if modules::is_api_set_contract(&module) {
-        modules.extend(modules::api_set_hosts(&module));
-    }
-    for module in modules {
-        let address = emu.export_indexes.resolve_name_in_module(module, name);
-        if address != 0 {
-            return address;
-        }
-        if emu.export_indexes.is_empty() && emu.maps.get_map_by_name("peb").is_some() {
-            let address = resolve_in_module_exports(emu, module, name);
-            if address != 0 {
-                return address;
-            }
-        }
-    }
-    0
+    modules::resolve_import(emu, module, name, resolve_in_module_exports)
 }
 
 fn resolve_in_module_exports(emu: &mut emu::Emu, module: &str, name: &str) -> u64 {

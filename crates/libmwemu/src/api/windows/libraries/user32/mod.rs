@@ -1,103 +1,60 @@
-mod dispatch;
-pub(crate) use dispatch::dispatch;
-pub mod exports;
-
-mod map_virtual_key_ex;
-pub use map_virtual_key_ex::{MapVirtualKeyExA, MapVirtualKeyExW};
+pub(crate) mod dispatch;
 
 mod get_async_key_state;
-pub use get_async_key_state::GetAsyncKeyState;
+pub(crate) use get_async_key_state::GetAsyncKeyState;
 
-mod map_virtual_key;
-pub use map_virtual_key::{MapVirtualKeyA, MapVirtualKeyW};
+pub(crate) mod rectangles;
+pub use rectangles::{CopyRect, EqualRect, IsRectEmpty, PtInRect, SetRect, SetRectEmpty};
 
-mod wsprintf;
-pub use wsprintf::{wsprintfA, wsprintfW};
+pub(crate) mod window_text;
 
-mod rectangles;
-pub use rectangles::{
-    CopyRect, EqualRect, InflateRect, IntersectRect, IsRectEmpty, OffsetRect, PtInRect, SetRect,
-    SetRectEmpty, SubtractRect, UnionRect,
-};
+pub(crate) mod enumerate_windows;
 
-mod window_text;
-pub use window_text::{
-    GetClassNameA, GetClassNameW, GetDlgItemTextA, GetDlgItemTextW, GetWindowTextA,
-    GetWindowTextLengthA, GetWindowTextLengthW, GetWindowTextW, SetWindowTextA, SetWindowTextW,
-};
+pub(crate) mod window_classes;
+pub use window_classes::DestroyWindow;
 
-mod enumerate_windows;
-pub use enumerate_windows::{EnumChildWindows, EnumWindows};
-
-mod window_classes;
-pub use window_classes::{
-    CreateWindowExA, CreateWindowExW, DestroyWindow, FindWindowA, FindWindowExA, FindWindowExW,
-    FindWindowW, RegisterClassA, RegisterClassExA, RegisterClassExW, RegisterClassW,
-    UnregisterClassA, UnregisterClassW,
-};
-
-mod window_relations;
+pub(crate) mod window_relations;
 pub use window_relations::{
-    EnableWindow, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongA, GetWindowLongPtrA,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, IsChild, IsWindow,
-    IsWindowEnabled, IsWindowUnicode, SetParent, SetWindowLongA, SetWindowLongPtrA,
-    SetWindowLongPtrW, SetWindowLongW,
+    EnableWindow, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowThreadProcessId, IsChild, IsWindow,
+    IsWindowEnabled, IsWindowUnicode, SetParent,
 };
 
-mod char_conversion;
-pub use char_conversion::{
-    CharToOemA, CharToOemBuffA, CharToOemBuffW, CharToOemW, OemToCharA, OemToCharBuffA,
-    OemToCharBuffW, OemToCharW,
+pub(crate) mod char_conversion;
+
+pub(crate) mod input_state;
+pub(crate) use input_state::{
+    BlockInput, GetKeyState, GetKeyboardState, IsGUIThread, IsProcessDPIAware, SetKeyboardState,
+    SetProcessDPIAware, WaitForInputIdle,
 };
 
-mod input_state;
-pub use input_state::{
-    BlockInput, GetCursorPos, GetKeyState, GetKeyboardState, GetPhysicalCursorPos, IsGUIThread,
-    IsProcessDPIAware, SetKeyboardState, SetProcessDPIAware, WaitForInputIdle,
-};
+pub(crate) mod timers;
+pub use timers::{KillTimer, SetTimer};
 
-mod load_string;
-pub use load_string::{LoadStringA, LoadStringW};
-
-mod timers;
-pub use timers::{DispatchMessageA, DispatchMessageW, KillTimer, SetTimer};
-
-mod messages;
+pub(crate) mod messages;
 pub(crate) use messages::registered_message;
 pub use messages::{
-    DefWindowProcA, DefWindowProcW, GetMessageA, GetMessageTime, GetMessageW,
-    MsgWaitForMultipleObjects, MsgWaitForMultipleObjectsEx, PeekMessageA, PeekMessageW,
-    PostMessageA, PostMessageW, PostQuitMessage, RegisterWindowMessageA, RegisterWindowMessageW,
-    SendMessageA, SendMessageW, TranslateMessage, WaitMessage,
+    GetMessageTime, MsgWaitForMultipleObjects, MsgWaitForMultipleObjectsEx, PostQuitMessage,
+    TranslateMessage, WaitMessage,
 };
 
-mod window_state;
+pub(crate) mod window_state;
 pub use window_state::{
-    CloseWindow, GetClientRect, GetDesktopWindow, GetFocus, GetForegroundWindow, GetTopWindow,
-    GetWindowRect, IsWindowVisible, SetFocus, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetDesktopWindow, GetFocus, GetForegroundWindow, GetTopWindow, IsWindowVisible, SetFocus,
+    SetForegroundWindow, SetWindowPos,
 };
 
-mod dialogs;
-pub use dialogs::{MessageBoxA, MessageBoxExA, MessageBoxExW, MessageBoxW};
+pub(crate) mod dialogs;
 
-mod display_profile;
+pub(crate) mod display_profile;
 pub use display_profile::{
-    AdjustWindowRect, AdjustWindowRectEx, EnumDisplayMonitors, GetCaretBlinkTime,
-    GetDoubleClickTime, GetKeyboardLayout, GetKeyboardType, GetMonitorInfoA, GetMonitorInfoW,
-    GetSysColor, GetSystemMetrics, MonitorFromPoint, MonitorFromWindow, SystemParametersInfoA,
-    SystemParametersInfoW,
+    EnumDisplayMonitors, GetCaretBlinkTime, GetDoubleClickTime, GetKeyboardLayout, GetKeyboardType,
+    GetSysColor, GetSystemMetrics,
 };
 
-mod user_objects;
+pub(crate) mod user_objects;
 pub use user_objects::{
-    CloseDesktop, CopyIcon, CreateMenu, CreatePopupMenu, DeleteMenu, DestroyCursor, DestroyIcon,
-    DestroyMenu, GetCursor, GetMenu, GetMenuItemCount, GetProcessWindowStation, GetSubMenu,
-    GetUserObjectInformationA, GetUserObjectInformationW, LoadCursorA, LoadCursorW, LoadIconA,
-    LoadIconW, LoadImageA, LoadImageW, OpenInputDesktop, SetCursor, SetCursorPos, ShowCursor,
+    CopyIcon, DeleteMenu, DestroyMenu, GetCursor, GetMenu, GetMenuItemCount,
+    GetProcessWindowStation, GetSubMenu, OpenInputDesktop, SetCursor, SetCursorPos, ShowCursor,
 };
 
-mod input_text;
-pub use input_text::{
-    CharLowerA, CharLowerBuffA, CharLowerBuffW, CharLowerW, CharUpperA, CharUpperBuffA,
-    CharUpperBuffW, CharUpperW, ToAscii, ToAsciiEx, ToUnicode, ToUnicodeEx,
-};
+pub(crate) mod input_text;

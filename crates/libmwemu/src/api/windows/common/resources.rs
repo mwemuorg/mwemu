@@ -1,26 +1,26 @@
 //! Resource lookup in loaded guest images. External MUI files are not modeled.
 
-use crate::emu::object_handle::FileHandle;
-use goblin::pe::section_table::{SIZEOF_SECTION_TABLE, SectionTable};
 use std::io::SeekFrom;
 use std::mem::offset_of;
 
 use goblin::pe::header::{
     CoffHeader, DOS_MAGIC, Header, PE_MAGIC, PE_POINTER_OFFSET, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
 };
+use goblin::pe::section_table::{SIZEOF_SECTION_TABLE, SectionTable};
 use rs_header::pe::resource::{Resource, ResourceDirectory, ResourceError, ResourceKey};
 use rs_header::pe::structures::ImageResourceDataEntry32;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::api::dispatch_api;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::emu::object_handle::FileHandle;
 use crate::exception::types::{ExceptionType, MemoryAccess};
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{
     read_guest_bytes, read_pointer, writable_pointer, write_pointer,
 };
 use crate::winapi::common::strings;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::nls::EN_US_LOCALE;
@@ -446,10 +446,9 @@ fn check_activation_context<Ptr>(emu: &Emu, address: u64) -> Result<(), ActCtxEr
     }
 }
 
-pub(crate) fn create_activation_context(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{library}!{api} act_ctx={address:#x}");
+pub(crate) fn create_activation_context(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    log_api!(emu, "act_ctx={address:#x}");
     let checked = if emu.cfg.arch.is_64bits() {
         check_activation_context::<u64>(emu, address)
     } else {
@@ -458,8 +457,8 @@ pub(crate) fn create_activation_context(emu: &mut Emu, library: &str, api: &str)
     match checked {
         Err(ActCtxError::Win32(error)) => {
             emu.set_last_error(error);
-            call.cleanup_args(emu, 1);
-            call.set_return(emu, INVALID_HANDLE_VALUE_64);
+
+            return Ok(ApiExit::Return(INVALID_HANDLE_VALUE_64));
         }
         Err(ActCtxError::ReadFault(address, size)) => emu.memory_exception(
             ExceptionType::BadAddressDereferencing,
@@ -467,8 +466,9 @@ pub(crate) fn create_activation_context(emu: &mut Emu, library: &str, api: &str)
             size,
             MemoryAccess::Read,
         ),
-        Ok(()) => policy::unsupported(emu, library, api, emu.pc()),
+        Ok(()) => return Ok(ApiExit::Unsupported),
     }
+    Ok(ApiExit::after_exception(emu))
 }
 
 enum ResourceName {
@@ -500,19 +500,14 @@ impl ResourceName {
     }
 }
 
-fn find(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let module = api_try!(emu, call.arg(emu, 0));
-    let name = api_try!(emu, call.arg(emu, if extended { 2 } else { 1 }));
-    let kind = api_try!(emu, call.arg(emu, if extended { 1 } else { 2 }));
-    let language = if extended {
-        api_try!(emu, call.arg_u16(emu, 3))
-    } else {
-        0
-    };
-    log_red!(
+fn find(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
+    let module = call.arg(emu, 0)?;
+    let name = call.arg(emu, if extended { 2 } else { 1 })?;
+    let kind = call.arg(emu, if extended { 1 } else { 2 })?;
+    let language = if extended { call.arg_u16(emu, 3)? } else { 0 };
+    log_api!(
         emu,
-        "{api} module=0x{module:x} type=0x{kind:x} name=0x{name:x} language=0x{language:x}"
+        "module=0x{module:x} type=0x{kind:x} name=0x{name:x} language=0x{language:x}"
     );
     let result = (|| {
         let name = ResourceName::read(emu, name, wide)?;
@@ -532,15 +527,13 @@ fn find(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
             0
         }
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, if extended { 4 } else { 3 });
+    Ok(ApiExit::Return(result))
 }
 
-fn load(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let module = api_try!(emu, call.arg(emu, 0));
-    let resource = api_try!(emu, call.arg(emu, 1));
-    log_red!(emu, "{api} module=0x{module:x} resource=0x{resource:x}");
+fn load(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let module = call.arg(emu, 0)?;
+    let resource = call.arg(emu, 1)?;
+    log_api!(emu, "module=0x{module:x} resource=0x{resource:x}");
     let result = ResourceImage::load(emu, module).and_then(|image| {
         image
             .data(emu, resource)
@@ -553,15 +546,13 @@ fn load(emu: &mut Emu, api: &str) {
             0
         }
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result))
 }
 
-fn size(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let module = api_try!(emu, call.arg(emu, 0));
-    let resource = api_try!(emu, call.arg(emu, 1));
-    log_red!(emu, "{api} module=0x{module:x} resource=0x{resource:x}");
+fn size(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let module = call.arg(emu, 0)?;
+    let resource = call.arg(emu, 1)?;
+    log_api!(emu, "module=0x{module:x} resource=0x{resource:x}");
     let result = ResourceImage::load(emu, module).and_then(|image| image.data(emu, resource));
     let result = match result {
         Ok(data) => data.size as u64,
@@ -570,58 +561,37 @@ fn size(emu: &mut Emu, api: &str) {
             0
         }
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result))
 }
 
-fn lock(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let resource = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{api} resource=0x{resource:x}");
+fn lock(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let resource = call.arg(emu, 0)?;
+    log_api!(emu, "resource=0x{resource:x}");
     let address = if resource != 0 && emu.maps.read_byte(resource).is_some() {
         resource
     } else {
         0
     };
-    call.set_return(emu, address);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(address))
 }
 
-fn free(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let resource = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{api} resource=0x{resource:x}");
+fn free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let resource = call.arg(emu, 0)?;
+    log_api!(emu, "resource=0x{resource:x}");
     // Win32 keeps the resource in its module; this obsolete API always returns FALSE.
-    call.set_return(emu, 0);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(0))
 }
 
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    let label = format!("{library}!{api}");
-    dispatch_api!(api, {
-        "LoadStringA" | "LoadStringW" if library == "kernelbase" => load_string(emu,library,api),
-        "FindResourceA" => find(emu, &label, false, false),
-        "FindResourceW" => find(emu, &label, true, false),
-        "FindResourceExA" => find(emu, &label, false, true),
-        "FindResourceExW" => find(emu, &label, true, true),
-        "LoadResource" => load(emu, &label),
-        "SizeofResource" => size(emu, &label),
-        "LockResource" => lock(emu, &label),
-        "FreeResource" => free(emu, &label),
-    }, handled(()) => true, fallback => false)
-}
-
-pub(crate) fn load_string(emu: &mut Emu, library: &str, api: &str) {
+pub(crate) fn load_string(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     const STRINGS_PER_BLOCK: u32 = 16;
-    let call = WinApi(Stdcall);
-    let module = api_try!(emu, call.arg(emu, 0));
-    let id = api_try!(emu, call.arg_u32(emu, 1)) & u16::MAX as u32;
-    let buffer = api_try!(emu, call.arg(emu, 2));
-    let capacity = api_try!(emu, call.arg_i32(emu, 3));
-    let wide = api.ends_with('W');
-    log_red!(
+
+    let module = call.arg(emu, 0)?;
+    let id = call.arg_u32(emu, 1)? & u16::MAX as u32;
+    let buffer = call.arg(emu, 2)?;
+    let capacity = call.arg_i32(emu, 3)?;
+    log_api!(
         emu,
-        "{library}!{api} module={module:#x} id={id} buffer={buffer:#x} capacity={capacity}"
+        "module={module:#x} id={id} buffer={buffer:#x} capacity={capacity}"
     );
     let result = (|| {
         if buffer == 0 || capacity < 0 || capacity == 0 && !wide {
@@ -674,6 +644,25 @@ pub(crate) fn load_string(emu: &mut Emu, library: &str, api: &str) {
         emu.set_last_error(e);
         0
     });
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result))
+}
+
+windows_exports! {
+    Kernel32, BASE_ONLY, {
+        LoadStringA => load_string(false),
+        LoadStringW => load_string(true),
+    }
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        FindResourceA => find(false, false),
+        FindResourceW => find(true, false),
+        FindResourceExA => find(false, true),
+        FindResourceExW => find(true, true),
+        LoadResource => load(),
+        SizeofResource => size(),
+        LockResource => lock(),
+        FreeResource => free(),
+    }
 }

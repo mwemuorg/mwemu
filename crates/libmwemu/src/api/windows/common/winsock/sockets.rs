@@ -3,13 +3,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::common::strings;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
 
@@ -186,8 +185,7 @@ fn output_capacity(emu: &Emu, output: u64, length: u64, needed: usize) -> Result
     Ok(())
 }
 
-fn return_result(emu: &mut Emu, slots: usize, result: Result<u64, u64>, socket_result: bool) {
-    let call = WinApi(Stdcall);
+fn return_result(emu: &mut Emu, result: Result<u64, u64>, socket_result: bool) -> ApiResult {
     let value = match result {
         Ok(value) => value,
         Err(error) => {
@@ -199,60 +197,48 @@ fn return_result(emu: &mut Emu, slots: usize, result: Result<u64, u64>, socket_r
             }
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(value))
 }
 
-pub fn socket(emu: &mut Emu) {
-    create_socket(emu, "socket", false);
-}
-
-pub(crate) fn create_socket(emu: &mut Emu, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
-    let family = api_try!(emu, call.arg_u32(emu, 0));
-    let kind = api_try!(emu, call.arg_u32(emu, 1));
-    let protocol = api_try!(emu, call.arg_u32(emu, 2));
+pub(crate) fn create_socket(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let family = call.arg_u32(emu, 0)?;
+    let kind = call.arg_u32(emu, 1)?;
+    let protocol = call.arg_u32(emu, 2)?;
     if extended {
-        let info = api_try!(emu, call.arg(emu, 3));
-        let group = api_try!(emu, call.arg_u32(emu, 4));
-        let flags = api_try!(emu, call.arg_u32(emu, 5));
+        let info = call.arg(emu, 3)?;
+        let group = call.arg_u32(emu, 4)?;
+        let flags = call.arg_u32(emu, 5)?;
         if info != 0
             || group != 0
             || flags & !(WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) != 0
         {
-            policy::unsupported(emu, "ws2_32", api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     }
-    log_red!(
-        emu,
-        "ws2_32!{api} family={family} type={kind} protocol={protocol}"
-    );
+    log_api!(emu, "family={family} type={kind} protocol={protocol}");
     let result = emu.sockets.create(family, kind, protocol);
-    return_result(emu, if extended { 6 } else { 3 }, result, true);
+    return_result(emu, result, true)
 }
 
-pub fn closesocket(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "ws2_32!closesocket socket={handle:#x}");
+pub(crate) fn closesocket(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    log_api!(emu, "socket={handle:#x}");
     let result = emu
         .sockets
         .sockets
         .remove(&handle)
         .map(|_| 0)
         .ok_or(WSAENOTSOCK);
-    return_result(emu, 1, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn bind(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
-    let length = api_try!(emu, call.arg_i32(emu, 2));
-    log_red!(
+pub(crate) fn bind(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
+    let length = call.arg_i32(emu, 2)?;
+    log_api!(
         emu,
-        "ws2_32!bind socket={handle:#x} address={address:#x} length={length}"
+        "socket={handle:#x} address={address:#x} length={length}"
     );
     let result = (|| {
         let family = emu.sockets.get(handle)?.family;
@@ -260,14 +246,13 @@ pub fn bind(emu: &mut Emu) {
         emu.sockets.bind(handle, address)?;
         Ok(0)
     })();
-    return_result(emu, 3, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn listen(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let backlog = api_try!(emu, call.arg_i32(emu, 1));
-    log_red!(emu, "ws2_32!listen socket={handle:#x} backlog={backlog}");
+pub(crate) fn listen(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let backlog = call.arg_i32(emu, 1)?;
+    log_api!(emu, "socket={handle:#x} backlog={backlog}");
     let result = (|| {
         let socket = emu.sockets.get_mut(handle)?;
         if socket.kind != SOCK_STREAM {
@@ -279,30 +264,21 @@ pub fn listen(emu: &mut Emu) {
         socket.listening = true;
         Ok(0)
     })();
-    return_result(emu, 2, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn accept(emu: &mut Emu) {
-    accept_socket(emu, false);
-}
-
-pub fn WSAAccept(emu: &mut Emu) {
-    accept_socket(emu, true);
-}
-
-fn accept_socket(emu: &mut Emu, extended: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
-    let length = api_try!(emu, call.arg(emu, 2));
+pub(crate) fn accept_socket(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
+    let length = call.arg(emu, 2)?;
     if extended {
-        api_try!(emu, call.arg(emu, 3));
-        api_try!(emu, call.arg(emu, 4));
+        call.arg(emu, 3)?;
+        call.arg(emu, 4)?;
     }
     let api = if extended { "WSAAccept" } else { "accept" };
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} socket={handle:#x} address={address:#x} length={length:#x}"
+        "socket={handle:#x} address={address:#x} length={length:#x}"
     );
     let result = (|| {
         let socket = emu.sockets.get(handle)?;
@@ -322,29 +298,19 @@ fn accept_socket(emu: &mut Emu, extended: bool) {
     })();
     if result.is_ok() {
         // No incoming network or blocking-wait model exists.
-        policy::unsupported(emu, "ws2_32", api, emu.pc());
+        Ok(ApiExit::Unsupported)
     } else {
-        return_result(emu, if extended { 5 } else { 3 }, result, true);
+        return_result(emu, result, true)
     }
 }
 
-pub fn getsockname(emu: &mut Emu) {
-    socket_name(emu, false);
-}
-
-pub fn getpeername(emu: &mut Emu) {
-    socket_name(emu, true);
-}
-
-fn socket_name(emu: &mut Emu, peer: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let length = api_try!(emu, call.arg(emu, 2));
-    let api = if peer { "getpeername" } else { "getsockname" };
-    log_red!(
+pub(crate) fn socket_name(emu: &mut Emu, call: WindowsAbi, peer: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let length = call.arg(emu, 2)?;
+    log_api!(
         emu,
-        "ws2_32!{api} socket={handle:#x} output={output:#x} length={length:#x}"
+        "socket={handle:#x} output={output:#x} length={length:#x}"
     );
     let result = (|| {
         let socket = emu.sockets.get(handle)?;
@@ -364,36 +330,25 @@ fn socket_name(emu: &mut Emu, peer: bool) {
         }
         Ok(0)
     })();
-    return_result(emu, 3, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn connect(emu: &mut Emu) {
-    connect_socket(emu, false);
-}
-
-pub fn WSAConnect(emu: &mut Emu) {
-    connect_socket(emu, true);
-}
-
-fn connect_socket(emu: &mut Emu, extended: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let address = api_try!(emu, call.arg(emu, 1));
-    let length = api_try!(emu, call.arg_i32(emu, 2));
+pub(crate) fn connect_socket(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
+    let length = call.arg_i32(emu, 2)?;
     if extended {
-        let caller_data = api_try!(emu, call.arg(emu, 3));
-        let callee_data = api_try!(emu, call.arg(emu, 4));
-        let send_qos = api_try!(emu, call.arg(emu, 5));
-        let receive_qos = api_try!(emu, call.arg(emu, 6));
+        let caller_data = call.arg(emu, 3)?;
+        let callee_data = call.arg(emu, 4)?;
+        let send_qos = call.arg(emu, 5)?;
+        let receive_qos = call.arg(emu, 6)?;
         if caller_data != 0 || callee_data != 0 || send_qos != 0 || receive_qos != 0 {
-            policy::unsupported(emu, "ws2_32", "WSAConnect", emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     }
-    let api = if extended { "WSAConnect" } else { "connect" };
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} socket={handle:#x} address={address:#x} length={length}"
+        "socket={handle:#x} address={address:#x} length={length}"
     );
     let result = (|| {
         let socket = emu.sockets.get(handle)?;
@@ -406,14 +361,13 @@ fn connect_socket(emu: &mut Emu, extended: bool) {
         emu.sockets.get_mut(handle)?.peer = Some(address);
         Ok(0)
     })();
-    return_result(emu, if extended { 7 } else { 3 }, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn shutdown(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let how = api_try!(emu, call.arg_u32(emu, 1));
-    log_red!(emu, "ws2_32!shutdown socket={handle:#x} how={how}");
+pub(crate) fn shutdown(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let how = call.arg_u32(emu, 1)?;
+    log_api!(emu, "socket={handle:#x} how={how}");
     let result = (|| {
         let socket = emu.sockets.get_mut(handle)?;
         if !matches!(how, SD_RECEIVE | SD_SEND | SD_BOTH) {
@@ -426,7 +380,7 @@ pub fn shutdown(emu: &mut Emu) {
         socket.send_shutdown |= matches!(how, SD_SEND | SD_BOTH);
         Ok(0)
     })();
-    return_result(emu, 2, result, false);
+    return_result(emu, result, false)
 }
 
 fn option_kind(socket: &Socket, level: u32, option: u32, write: bool) -> Result<bool, u64> {
@@ -439,25 +393,15 @@ fn option_kind(socket: &Socket, level: u32, option: u32, write: bool) -> Result<
     }
 }
 
-pub fn getsockopt(emu: &mut Emu) {
-    socket_option(emu, false);
-}
-
-pub fn setsockopt(emu: &mut Emu) {
-    socket_option(emu, true);
-}
-
-fn socket_option(emu: &mut Emu, write: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let level = api_try!(emu, call.arg_u32(emu, 1));
-    let option = api_try!(emu, call.arg_u32(emu, 2));
-    let value = api_try!(emu, call.arg(emu, 3));
-    let length = api_try!(emu, call.arg(emu, 4));
-    let api = if write { "setsockopt" } else { "getsockopt" };
-    log_red!(
+pub(crate) fn socket_option(emu: &mut Emu, call: WindowsAbi, write: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let level = call.arg_u32(emu, 1)?;
+    let option = call.arg_u32(emu, 2)?;
+    let value = call.arg(emu, 3)?;
+    let length = call.arg(emu, 4)?;
+    log_api!(
         emu,
-        "ws2_32!{api} socket={handle:#x} level={level:#x} option={option:#x}"
+        "socket={handle:#x} level={level:#x} option={option:#x}"
     );
     let result = (|| {
         let socket = emu.sockets.get(handle)?;
@@ -496,17 +440,16 @@ fn socket_option(emu: &mut Emu, write: bool) {
         }
         Ok(0)
     })();
-    return_result(emu, 5, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn WSAEventSelect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let socket = api_try!(emu, call.arg(emu, 0));
-    let event = api_try!(emu, call.arg(emu, 1));
-    let network_events = api_try!(emu, call.arg_i32(emu, 2));
-    log_red!(
+pub fn WSAEventSelect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let socket = call.arg(emu, 0)?;
+    let event = call.arg(emu, 1)?;
+    let network_events = call.arg_i32(emu, 2)?;
+    log_api!(
         emu,
-        "ws2_32!WSAEventSelect socket={socket:#x} event={event:#x} network_events={network_events:#x}"
+        "socket={socket:#x} event={event:#x} network_events={network_events:#x}"
     );
     let result = match emu.sockets.get_mut(socket) {
         Err(error) => Err(error),
@@ -515,21 +458,19 @@ pub fn WSAEventSelect(emu: &mut Emu) {
             Ok(0)
         }
         Ok(_) => {
-            policy::unsupported(emu, "ws2_32", "WSAEventSelect", emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     };
-    return_result(emu, 3, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn ioctlsocket(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let command = api_try!(emu, call.arg_u32(emu, 1));
-    let argument = api_try!(emu, call.arg(emu, 2));
-    log_red!(
+pub(crate) fn ioctlsocket(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let command = call.arg_u32(emu, 1)?;
+    let argument = call.arg(emu, 2)?;
+    log_api!(
         emu,
-        "ws2_32!ioctlsocket socket={handle:#x} command={command:#x} argument={argument:#x}"
+        "socket={handle:#x} command={command:#x} argument={argument:#x}"
     );
     let result = (|| {
         emu.sockets.get(handle)?;
@@ -550,27 +491,18 @@ pub fn ioctlsocket(emu: &mut Emu) {
         }
         Ok(0)
     })();
-    return_result(emu, 3, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn send(emu: &mut Emu) {
-    transfer(emu, false);
-}
-
-pub fn recv(emu: &mut Emu) {
-    transfer(emu, true);
-}
-
-fn transfer(emu: &mut Emu, receive: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let buffer = api_try!(emu, call.arg(emu, 1));
-    let length = api_try!(emu, call.arg_i32(emu, 2));
-    let flags = api_try!(emu, call.arg_u32(emu, 3));
+pub(crate) fn transfer(emu: &mut Emu, call: WindowsAbi, receive: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let buffer = call.arg(emu, 1)?;
+    let length = call.arg_i32(emu, 2)?;
+    let flags = call.arg_u32(emu, 3)?;
     let api = if receive { "recv" } else { "send" };
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} socket={handle:#x} buffer={buffer:#x} length={length} flags={flags:#x}"
+        "socket={handle:#x} buffer={buffer:#x} length={length} flags={flags:#x}"
     );
     let result = (|| {
         let socket = emu.sockets.get(handle)?;
@@ -623,20 +555,19 @@ fn transfer(emu: &mut Emu, receive: bool) {
         Ok(Some(length as u64))
     })();
     match result {
-        Ok(None) => policy::unsupported(emu, "ws2_32", api, emu.pc()),
-        Ok(Some(value)) => return_result(emu, 4, Ok(value), false),
-        Err(error) => return_result(emu, 4, Err(error), false),
+        Ok(None) => Ok(ApiExit::Unsupported),
+        Ok(Some(value)) => return_result(emu, Ok(value), false),
+        Err(error) => return_result(emu, Err(error), false),
     }
 }
 
-fn convert_byte_order(emu: &mut Emu, api: &str, short: bool) {
-    let call = WinApi(Stdcall);
-    let socket = api_try!(emu, call.arg(emu, 0));
-    let value = api_try!(emu, call.arg_u32(emu, 1));
-    let result = api_try!(emu, call.arg(emu, 2));
-    log_red!(
+pub(crate) fn convert_byte_order(emu: &mut Emu, call: WindowsAbi, short: bool) -> ApiResult {
+    let socket = call.arg(emu, 0)?;
+    let value = call.arg_u32(emu, 1)?;
+    let result = call.arg(emu, 2)?;
+    log_api!(
         emu,
-        "ws2_32!{api} socket={socket:#x} value={value:#x} result_ptr={result:#x}"
+        "socket={socket:#x} value={value:#x} result_ptr={result:#x}"
     );
     let status = if !emu.sockets.contains(socket) {
         Err(WSAENOTSOCK)
@@ -650,56 +581,29 @@ fn convert_byte_order(emu: &mut Emu, api: &str, short: bool) {
         };
         written.then_some(0).ok_or(WSAEFAULT)
     };
-    return_result(emu, 3, status, false);
+    return_result(emu, status, false)
 }
 
-pub fn WSAHtons(emu: &mut Emu) {
-    convert_byte_order(emu, "WSAHtons", true);
-}
-
-pub fn WSANtohs(emu: &mut Emu) {
-    convert_byte_order(emu, "WSANtohs", true);
-}
-
-pub fn WSAHtonl(emu: &mut Emu) {
-    convert_byte_order(emu, "WSAHtonl", false);
-}
-
-pub fn WSANtohl(emu: &mut Emu) {
-    convert_byte_order(emu, "WSANtohl", false);
-}
-
-fn datagram(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [socket, buffer, length, flags, address, address_length] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn datagram(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [socket, buffer, length, flags, address, address_length] = call.args(emu)?;
+    log_api!(
         emu,
-        "ws2_32!{api} socket={socket:#x} buffer={buffer:#x} length={length} flags={flags:#x} address={address:#x} address_length={address_length:#x}",
+        "socket={socket:#x} buffer={buffer:#x} length={length} flags={flags:#x} address={address:#x} address_length={address_length:#x}",
         length = length as i32
     );
     if !emu.sockets.contains(socket) {
-        return_result(emu, 6, Err(WSAENOTSOCK), false);
+        return_result(emu, Err(WSAENOTSOCK), false)
     } else if (length as i32) < 0 {
-        return_result(emu, 6, Err(WSAEINVAL), false);
+        return_result(emu, Err(WSAEINVAL), false)
     } else {
-        policy::unsupported(emu, "ws2_32", api, emu.pc());
+        Ok(ApiExit::Unsupported)
     }
 }
 
-pub fn sendto(emu: &mut Emu) {
-    datagram(emu, "sendto");
-}
-
-pub fn recvfrom(emu: &mut Emu) {
-    datagram(emu, "recvfrom");
-}
-
-fn wsa_endpoint(emu: &mut Emu, api: &str, wide: bool, parse: bool) {
-    let call = WinApi(Stdcall);
-    let [source, size_or_family, provider, output, length] = api_try!(emu, call.args(emu));
+pub(crate) fn wsa_endpoint(emu: &mut Emu, call: WindowsAbi, wide: bool, parse: bool) -> ApiResult {
+    let [source, size_or_family, provider, output, length] = call.args(emu)?;
     if provider != 0 {
-        policy::unsupported(emu, "ws2_32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         let (bytes, units) = if parse {
@@ -770,30 +674,14 @@ fn wsa_endpoint(emu: &mut Emu, api: &str, wide: bool, parse: bool) {
         emu.maps.write_dword(length, units as u32);
         Ok(0)
     })();
-    log_red!(
+    log_api!(
         emu,
-        "ws2_32!{api} input={source:#x} family_or_length={size_or_family} output={output:#x} output_length={length:#x} result={result:?}"
+        "input={source:#x} family_or_length={size_or_family} output={output:#x} output_length={length:#x} result={result:?}"
     );
-    return_result(emu, 5, result, false);
+    return_result(emu, result, false)
 }
 
-pub fn WSAAddressToStringA(emu: &mut Emu) {
-    wsa_endpoint(emu, "WSAAddressToStringA", false, false);
-}
-
-pub fn WSAAddressToStringW(emu: &mut Emu) {
-    wsa_endpoint(emu, "WSAAddressToStringW", true, false);
-}
-
-pub fn WSAStringToAddressA(emu: &mut Emu) {
-    wsa_endpoint(emu, "WSAStringToAddressA", false, true);
-}
-
-pub fn WSAStringToAddressW(emu: &mut Emu) {
-    wsa_endpoint(emu, "WSAStringToAddressW", true, true);
-}
-
-pub fn WSACleanup(emu: &mut Emu) {
+pub fn WSACleanup(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let result = if emu.sockets.startups == 0 {
         Err(WSANOTINITIALISED)
     } else {
@@ -803,6 +691,6 @@ pub fn WSACleanup(emu: &mut Emu) {
         }
         Ok(0)
     };
-    log_red!(emu, "ws2_32!WSACleanup result={result:?}");
-    return_result(emu, 0, result, false);
+    log_api!(emu, "result={result:?}");
+    return_result(emu, result, false)
 }

@@ -1,10 +1,9 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::{read_array, read_guest_bytes};
 use crate::winapi::common::strings;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::ERROR_NOACCESS;
 
 const MAX_CASE_UNITS: usize = 1 << 20;
@@ -28,19 +27,23 @@ fn case_unit(unit: u16, upper: bool) -> u16 {
         .unwrap_or(unit)
 }
 
-fn change_case(emu: &mut Emu, api: &str, wide: bool, upper: bool, counted: bool) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn change_case(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    upper: bool,
+    counted: bool,
+) -> ApiResult {
+    let input = call.arg(emu, 0)?;
     let count = if counted {
-        Some(api_try!(emu, call.arg_u32(emu, 1)) as usize)
+        Some(call.arg_u32(emu, 1)? as usize)
     } else {
         None
     };
     let encoding = if wide { Encoding::Wide } else { Encoding::Ansi };
-    log_red!(emu, "user32!{api} input={input:#x} count={count:?}");
+    log_api!(emu, "input={input:#x} count={count:?}");
     if count.is_some_and(|len| len > MAX_CASE_UNITS) {
-        policy::unsupported(emu, "user32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = if !counted && input <= u16::MAX as u64 {
         let unit = if wide {
@@ -92,31 +95,29 @@ fn change_case(emu: &mut Emu, api: &str, wide: bool, upper: bool, counted: bool)
             0
         }
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1 + usize::from(counted));
+    Ok(ApiExit::Return(result))
 }
 
-fn keyboard_text(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let [key, scan, state, output] = api_try!(emu, call.args(emu));
-    let capacity = if wide {
-        api_try!(emu, call.arg_i32(emu, 4))
-    } else {
-        1
-    };
-    let flags = api_try!(emu, call.arg_u32(emu, if wide { 5 } else { 4 }));
+pub(crate) fn keyboard_text(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    extended: bool,
+) -> ApiResult {
+    let [key, scan, state, output] = call.args(emu)?;
+    let capacity = if wide { call.arg_i32(emu, 4)? } else { 1 };
+    let flags = call.arg_u32(emu, if wide { 5 } else { 4 })?;
     let layout = if extended {
-        api_try!(emu, call.arg(emu, if wide { 6 } else { 5 }))
+        call.arg(emu, if wide { 6 } else { 5 })?
     } else {
         0
     };
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} virtual_key={key:#x} scan_code={scan:#x} keyboard_state={state:#x} output={output:#x} capacity={capacity} flags={flags:#x} layout={layout:#x}"
+        "virtual_key={key:#x} scan_code={scan:#x} keyboard_state={state:#x} output={output:#x} capacity={capacity} flags={flags:#x} layout={layout:#x}"
     );
     if layout != 0 && layout as u16 != 0x0409 {
-        policy::unsupported(emu, "user32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let amount = if let Some(keys) = read_array::<256>(emu, state).filter(|_| state != 0) {
         let shift = keys[VK_SHIFT] & 0x80 != 0;
@@ -151,54 +152,5 @@ fn keyboard_text(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
         emu.set_last_error(ERROR_NOACCESS);
         0
     };
-    call.set_return(emu, amount);
-    call.cleanup_args(emu, 5 + usize::from(wide) + usize::from(extended));
-}
-
-pub fn CharLowerA(emu: &mut Emu) {
-    change_case(emu, "CharLowerA", false, false, false);
-}
-
-pub fn CharLowerW(emu: &mut Emu) {
-    change_case(emu, "CharLowerW", true, false, false);
-}
-
-pub fn CharUpperA(emu: &mut Emu) {
-    change_case(emu, "CharUpperA", false, true, false);
-}
-
-pub fn CharUpperW(emu: &mut Emu) {
-    change_case(emu, "CharUpperW", true, true, false);
-}
-
-pub fn CharLowerBuffA(emu: &mut Emu) {
-    change_case(emu, "CharLowerBuffA", false, false, true);
-}
-
-pub fn CharLowerBuffW(emu: &mut Emu) {
-    change_case(emu, "CharLowerBuffW", true, false, true);
-}
-
-pub fn CharUpperBuffA(emu: &mut Emu) {
-    change_case(emu, "CharUpperBuffA", false, true, true);
-}
-
-pub fn CharUpperBuffW(emu: &mut Emu) {
-    change_case(emu, "CharUpperBuffW", true, true, true);
-}
-
-pub fn ToAscii(emu: &mut Emu) {
-    keyboard_text(emu, "ToAscii", false, false);
-}
-
-pub fn ToAsciiEx(emu: &mut Emu) {
-    keyboard_text(emu, "ToAsciiEx", false, true);
-}
-
-pub fn ToUnicode(emu: &mut Emu) {
-    keyboard_text(emu, "ToUnicode", true, false);
-}
-
-pub fn ToUnicodeEx(emu: &mut Emu) {
-    keyboard_text(emu, "ToUnicodeEx", true, true);
+    Ok(ApiExit::Return(amount))
 }

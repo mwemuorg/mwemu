@@ -4,12 +4,11 @@ use std::str::from_utf8;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::common::strings;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 
@@ -203,12 +202,11 @@ fn decode(
     Err(ERROR_INVALID_PARAMETER)
 }
 
-fn string_to_binary(emu: &mut Emu, name: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [input, count, flags, output, size, skipped, format] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn string_to_binary(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [input, count, flags, output, size, skipped, format] = call.args(emu)?;
+    log_api!(
         emu,
-        "crypt32!{name} input={input:#x} characters={count} flags={flags:#x} output={output:#x}"
+        "input={input:#x} characters={count} flags={flags:#x} output={output:#x}"
     );
     let result = (|| {
         if size == 0
@@ -244,16 +242,7 @@ fn string_to_binary(emu: &mut Emu, name: &str, wide: bool) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 7);
-}
-
-pub fn CryptStringToBinaryA(emu: &mut Emu) {
-    string_to_binary(emu, "CryptStringToBinaryA", false);
-}
-
-pub fn CryptStringToBinaryW(emu: &mut Emu) {
-    string_to_binary(emu, "CryptStringToBinaryW", true);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
 fn encode(data: &[u8], flags: u64) -> Result<String, u64> {
@@ -310,13 +299,12 @@ fn encode(data: &[u8], flags: u64) -> Result<String, u64> {
     Ok(text)
 }
 
-fn binary_to_string(emu: &mut Emu, name: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [input, count, flags, output, size] = api_try!(emu, call.args(emu));
+pub(crate) fn binary_to_string(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [input, count, flags, output, size] = call.args(emu)?;
     let flags = u64::from(flags as u32);
-    log_red!(
+    log_api!(
         emu,
-        "crypt32!{name} input={input:#x} bytes={count} flags={flags:#x} output={output:#x}"
+        "input={input:#x} bytes={count} flags={flags:#x} output={output:#x}"
     );
     let result = (|| {
         if input == 0 || size == 0 || !emu.maps.validate_write_range(size, 4) {
@@ -356,24 +344,14 @@ fn binary_to_string(emu: &mut Emu, name: &str, wide: bool) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub fn CryptBinaryToStringA(emu: &mut Emu) {
-    binary_to_string(emu, "CryptBinaryToStringA", false);
-}
-
-pub fn CryptBinaryToStringW(emu: &mut Emu) {
-    binary_to_string(emu, "CryptBinaryToStringW", true);
-}
-
-pub fn CryptHashCertificate(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [provider, algorithm, flags, input, length, output, size] = api_try!(emu, call.args(emu));
-    log_red!(
+pub fn CryptHashCertificate(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, algorithm, flags, input, length, output, size] = call.args(emu)?;
+    log_api!(
         emu,
-        "crypt32!CryptHashCertificate provider={provider:#x} algorithm={algorithm:#x} flags={flags:#x} input={input:#x} bytes={length} output={output:#x}"
+        "provider={provider:#x} algorithm={algorithm:#x} flags={flags:#x} input={input:#x} bytes={length} output={output:#x}"
     );
     let result = (|| {
         if flags as u32 != 0 || size == 0 || !emu.maps.validate_write_range(size, 4) {
@@ -402,6 +380,5 @@ pub fn CryptHashCertificate(emu: &mut Emu) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 7);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }

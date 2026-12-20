@@ -1,14 +1,13 @@
 use std::io::{ErrorKind, SeekFrom};
 
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::crt_stdio::{
     Descriptor, FIRST_FD, IO_CHUNK_BYTES, close_descriptor, open_descriptor, read_text, set_errno,
 };
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::security::*;
@@ -140,87 +139,70 @@ pub(super) fn write_slice(
     }
 }
 
-pub(super) fn read(emu: &mut Emu, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let fd = api_try!(emu, call.arg_i32(emu, 0));
-    let destination = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg_u32(emu, 2));
-    log_red!(
-        emu,
-        "{}!_read fd={fd} buffer={destination:#x} count={count}",
-        runtime.library()
-    );
+pub(super) fn read(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let fd = call.arg_i32(emu, 0)?;
+    let destination = call.arg(emu, 1)?;
+    let count = call.arg_u32(emu, 2)?;
+    log_api!(emu, "fd={fd} buffer={destination:#x} count={count}");
     if count > i32::MAX as u32 || (destination == 0 && count != 0) {
         set_errno(emu, runtime, EINVAL);
-        call.set_return(emu, EOF);
-        return;
+        return Ok(ApiExit::Return(EOF));
     }
     if !emu
         .maps
         .can_access_range(destination, count as usize, Permission::WRITE)
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     let result = read_bytes(emu, runtime, fd, destination, count as usize);
-    return_io_result(emu, runtime, result);
+    return_io_result(emu, runtime, result)
 }
 
-pub(super) fn write(emu: &mut Emu, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let fd = api_try!(emu, call.arg_i32(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg_u32(emu, 2));
-    log_red!(
-        emu,
-        "{}!_write fd={fd} buffer={source:#x} count={count}",
-        runtime.library()
-    );
+pub(super) fn write(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let fd = call.arg_i32(emu, 0)?;
+    let source = call.arg(emu, 1)?;
+    let count = call.arg_u32(emu, 2)?;
+    log_api!(emu, "fd={fd} buffer={source:#x} count={count}");
     if count > i32::MAX as u32 || (source == 0 && count != 0) {
         set_errno(emu, runtime, EINVAL);
-        call.set_return(emu, EOF);
-        return;
+        return Ok(ApiExit::Return(EOF));
     }
     if !emu
         .maps
         .can_access_range(source, count as usize, Permission::READ)
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     let result = write_bytes(emu, runtime, fd, source, count as usize);
-    return_io_result(emu, runtime, result);
+    return_io_result(emu, runtime, result)
 }
 
-fn return_io_result(emu: &mut Emu, runtime: Runtime, result: Result<usize, i32>) {
-    let call = WinApi(Cdecl);
+fn return_io_result(emu: &mut Emu, runtime: Runtime, result: Result<usize, i32>) -> ApiResult {
     match result {
-        Ok(count) => call.set_return(emu, count as u64),
+        Ok(count) => Ok(ApiExit::Return(count as u64)),
         Err(error) => {
             set_errno(emu, runtime, error);
-            call.set_return(emu, EOF);
+            Ok(ApiExit::Return(EOF))
         }
     }
 }
 
-pub(super) fn close(emu: &mut Emu, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let fd = api_try!(emu, call.arg_i32(emu, 0));
-    log_red!(emu, "{}!_close fd={fd}", runtime.library());
+pub(super) fn close(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let fd = call.arg_i32(emu, 0)?;
+    log_api!(emu, "fd={fd}");
     if close_descriptor(emu, runtime, fd) {
-        call.set_return(emu, 0);
+        Ok(ApiExit::Return(0))
     } else {
         set_errno(emu, runtime, EBADF);
-        call.set_return(emu, EOF);
+        Ok(ApiExit::Return(EOF))
     }
 }
 
-pub(super) fn open(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
-    let call = WinApi(Cdecl);
-    let path = api_try!(emu, call.arg(emu, 0));
-    let flags = api_try!(emu, call.arg_i32(emu, 1));
+pub(super) fn open(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    let path = call.arg(emu, 0)?;
+    let flags = call.arg_i32(emu, 1)?;
     let permissions = if flags & _O_CREAT != 0 {
-        api_try!(emu, call.arg_i32(emu, 2))
+        call.arg_i32(emu, 2)?
     } else {
         _S_IREAD | _S_IWRITE
     };
@@ -230,8 +212,7 @@ pub(super) fn open(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
         _O_RDWR => GENERIC_READ | GENERIC_WRITE,
         _ => {
             set_errno(emu, runtime, EINVAL);
-            call.set_return(emu, EOF);
-            return;
+            return Ok(ApiExit::Return(EOF));
         }
     };
     let supported = _O_WRONLY
@@ -248,19 +229,13 @@ pub(super) fn open(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
         | _O_SHORT_LIVED;
     if flags & !supported != 0 || permissions & !(_S_IREAD | _S_IWRITE) != 0 {
         set_errno(emu, runtime, EINVAL);
-        call.set_return(emu, EOF);
-        return;
+        return Ok(ApiExit::Return(EOF));
     }
     let path = read_text(emu, path, wide);
-    log_red!(
-        emu,
-        "{}!{api} path={path:?} flags={flags:#x}",
-        runtime.library()
-    );
+    log_api!(emu, "path={path:?} flags={flags:#x}");
     let Some(path) = path else {
         set_errno(emu, runtime, EINVAL);
-        call.set_return(emu, EOF);
-        return;
+        return Ok(ApiExit::Return(EOF));
     };
     let disposition = if flags & _O_CREAT != 0 {
         if flags & _O_EXCL != 0 {
@@ -283,5 +258,5 @@ pub(super) fn open(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
         disposition as u32,
         flags & _O_APPEND != 0,
     );
-    return_io_result(emu, runtime, result.map(|fd| fd as usize));
+    return_io_result(emu, runtime, result.map(|fd| fd as usize))
 }

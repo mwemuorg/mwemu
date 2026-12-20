@@ -1,8 +1,9 @@
 use crate::api::abi::windows::{WindowsAbi, WindowsAbi::WinInterrupt};
-use crate::api::windows::common::{handles, ntdll, process, wait};
+use crate::api::windows::common::ntdll;
 use crate::api::windows::policy;
 use crate::emu::Emu;
 use crate::syscall::windows;
+use crate::winapi::common::nt_api::NtApi;
 
 pub fn gateway(emu: &mut Emu) {
     dispatch_service(emu, emu.regs().get_eax(), WinInterrupt);
@@ -17,16 +18,17 @@ pub(crate) fn dispatch_service(emu: &mut Emu, number: u64, call: WindowsAbi) {
     }
     .unwrap_or_else(|| format!("syscall 0x{number:x}"));
     windows::dispatch(emu, "ntdll", number, &name, |emu| {
-        if call != WinInterrupt && name == "NtManageHotPatch" {
-            ntdll::manage_hot_patch(emu, call);
-            return;
-        }
-        if call == WinInterrupt
-            || !(handles::dispatch_nt(&name, emu, call)
-                || process::dispatch_nt(&name, emu, call)
-                || wait::dispatch_nt(&name, emu, call))
+        if call != WinInterrupt
+            && let Some(service) = NtApi::resolve(&name)
         {
-            policy::unsupported_with_abi(emu, "ntdll", &name, emu.pc(), call);
+            if service == NtApi::NtManageHotPatch {
+                service.layout(call).invoke(emu, ntdll::manage_hot_patch);
+                return;
+            }
+            if service.invoke(emu, call) {
+                return;
+            }
         }
+        policy::unsupported_with_abi(emu, "ntdll", &name, emu.pc(), call);
     });
 }

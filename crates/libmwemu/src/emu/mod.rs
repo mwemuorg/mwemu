@@ -319,8 +319,6 @@ pub struct Emu {
     pub(crate) syscall_name_by_real: HashMap<u64, String>, // real_nr → "Nt<Name>" as exported by the loaded ntdll. Used in diagnostics so unimplemented-syscall logs name the right function (the static `what_syscall()` table is tied to a single Windows build and would otherwise mislabel cross-build syscalls).
     pub(crate) known_dll_dir_handles: HashSet<u64>, // handles returned by NtOpenDirectoryObject for \KnownDlls / \KnownDlls32; used by NtOpenSection to recognise relative DLL opens
     pub(crate) last_closed_section_dll: Option<String>, // DLL name from the most recently NtClose'd section handle — used to resolve NULL-handle NtMapViewOfSection for clean module views
-    pub(crate) api_resolve_cache: HashMap<String, u64>, // memoizes resolve_api_name_in_module: "module_lc\x01name" -> resolved VA. The resolver does an O(exports) string-read+lowercase scan per call; the loader resolves the same apiset imports ~100x (the kernelbase dance), so this dominated CPU without the cache. Only successful (non-zero) resolutions are cached.
-    pub(crate) api_addr_name_cache: HashMap<u64, String>, // memoizes resolve_api_addr_to_name: VA -> export name. Same O(exports) scan; cached because module addresses are stable for a run.
     /// Persistent, host-side export-name index per mapped PE module. Built
     /// once at mapping/relocation time and used as the fast path for
     /// named/ordinal/address lookups. The PEB/export scanner remains as a

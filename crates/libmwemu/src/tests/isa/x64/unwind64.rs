@@ -2,7 +2,7 @@ use super::exception_pdata64::build_minimal_pe64;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionRecord, MemoryAccess};
-use crate::tests::helpers::{call_winapi64, invoke_winapi_export, prepare_winapi};
+use crate::tests::helpers::{invoke_winapi_export, prepare_winapi, with_winapi_args};
 use crate::windows::constants::errors::STATUS_UNWIND;
 use crate::windows::constants::exceptions::*;
 
@@ -40,7 +40,7 @@ fn image(emu: &mut Emu, flags: u8, prolog: &[u8], unwind_codes: &[[u8; 2]]) {
 
 fn ntdll_call(emu: &mut Emu, api: &str, args: &[u64]) {
     emu.gateway_return = emu.pc();
-    call_winapi64(emu, |emu| invoke_winapi_export(emu, "ntdll.dll", api), args);
+    with_winapi_args(emu, |emu| invoke_winapi_export(emu, "ntdll.dll", api), args);
     assert!(
         !emu.api_policy.stopped(),
         "{api}: {:?}",

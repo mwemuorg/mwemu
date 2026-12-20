@@ -3,7 +3,6 @@ use std::mem::offset_of;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
-#[cfg(feature = "asset-tests")]
 use crate::tests::helpers;
 use crate::windows::peb::{peb32, peb64};
 use crate::windows::structures::{self, ImageExportDirectory, Structure};
@@ -192,6 +191,56 @@ fn peb_round_trip_preserves_guest_layout_on_both_architectures() {
             assert_eq!(emu.maps.read_dword(OUTPUT + POST_INIT32), Some(0x1234_5000));
             assert_eq!(emu.maps.read_dword(OUTPUT + SESSION32), Some(7));
             assert_eq!(emu.maps.read_dword(OUTPUT + 0x38), Some(0xcccc_cccc));
+        }
+    }
+}
+
+#[test]
+fn x64_loader_leaves_private_ntdll_state_to_the_guest() {
+    const IMAGE_BASE: u64 = 0x1_8000_0000;
+    const IMAGE_SIZE: usize = 2 * 1024 * 1024;
+    const RET: u8 = 0xc3;
+
+    for guest_loader in [false, true] {
+        let (mut emu, entry_point) = helpers::prepare_winapi(true);
+        emu.cfg.emulate_winapi = guest_loader;
+        peb64::init_peb(&mut emu).unwrap();
+        emu.maps
+            .create_map(
+                "ntdll.pe",
+                IMAGE_BASE,
+                IMAGE_SIZE as u64,
+                Permission::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        let thunk = helpers::register_single_export(
+            &mut emu,
+            "ntdll.dll",
+            IMAGE_BASE,
+            "LdrInitializeThunk",
+        );
+        assert!(emu.maps.write_byte(thunk, RET));
+        let before = emu.maps.read_bytes(IMAGE_BASE, IMAGE_SIZE).into_owned();
+
+        peb64::dynamic_link_module(IMAGE_BASE, 0, "ntdll.dll", &mut emu);
+        assert_eq!(
+            peb64::get_module_base("ntdll.dll", &mut emu),
+            Some(IMAGE_BASE)
+        );
+        assert_eq!(emu.maps.exists_mapname("ldr_hash_table"), !guest_loader);
+        if guest_loader {
+            emu.bootstrap_loader_init(entry_point).unwrap();
+            assert!(emu.ldr_init_done && emu.pos > 0);
+            assert_eq!(emu.regs().rip, entry_point);
+        }
+        peb64::dynamic_unlink_module("ntdll.dll", &mut emu);
+        assert_eq!(peb64::get_module_base("ntdll.dll", &mut emu), None);
+
+        // The guest thunk only returns. Any change to its image came from the host loader.
+        let after = emu.maps.read_bytes(IMAGE_BASE, IMAGE_SIZE);
+        assert_eq!(after.len(), IMAGE_SIZE);
+        if let Some(rva) = before.iter().zip(after.iter()).position(|(a, b)| a != b) {
+            panic!("host loader wrote to ntdll+{rva:#x}");
         }
     }
 }

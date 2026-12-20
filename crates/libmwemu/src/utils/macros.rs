@@ -43,7 +43,7 @@ macro_rules! log_red {
                     tid,
                     $emu.pos,
                     $emu.regs().rip,
-                    format!($($arg)*)
+                    format_args!($($arg)*)
                 );
             } else {
                 log::trace!(
@@ -52,7 +52,7 @@ macro_rules! log_red {
                     tid,
                     $emu.pos,
                     $emu.regs().rip,
-                    format!($($arg)*),
+                    format_args!($($arg)*),
                     $emu.colors.nc
                 );
             }

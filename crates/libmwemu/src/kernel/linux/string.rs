@@ -32,20 +32,37 @@ pub const fn handlers() -> HandlerRegistry {
         "memcmp" | "bcmp" => memcmp,
         "strlen" => strlen,
         "strnlen" => strnlen,
-        "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" => strcmp,
+        "strcmp" => strcmp(false, false),
+        "strncmp" => strcmp(true, false),
+        "strcasecmp" => strcmp(false, true),
+        "strncasecmp" => strcmp(true, true),
         "strcpy" => strcpy,
-        "strncpy" | "strscpy" | "sized_strscpy" | "strlcpy" | "strscpy_pad" => strncpy,
-        "strcat" | "strncat" => strcat,
-        "strchr" | "strrchr" => strchr,
+        "strncpy" => strncpy(CopyKind::Fixed),
+        "strscpy" | "sized_strscpy" => strncpy(CopyKind::Counted),
+        "strlcpy" => strncpy(CopyKind::ReturnLength),
+        "strscpy_pad" => strncpy(CopyKind::Pad),
+        "strcat" => strcat(false),
+        "strncat" => strcat(true),
+        "strchr" => strchr(false),
+        "strrchr" => strchr(true),
         "strstr" => strstr,
 
         // --- formatted output ------------------------------------------------
-        "snprintf" | "scnprintf" | "sprintf" => formatted_output,
+        "snprintf" => formatted_output(PrintLimit::WouldWrite),
+        "scnprintf" => formatted_output(PrintLimit::Written),
+        "sprintf" => formatted_output(PrintLimit::Unbounded),
 
         // --- string to number -------------------------------------------------
-        "simple_strtoul" | "simple_strtol" | "simple_strtoull" => simple_strtoul,
-        "kstrtoint" | "kstrtol" | "kstrtoul" | "kstrtouint" | "kstrtou32" | "kstrtou64"
-        | "kstrtoll" | "kstrtoull" => kstrtoint,
+        "simple_strtoul" => simple_strtoul(false),
+        "simple_strtol" => simple_strtoul(true),
+        "simple_strtoull" => simple_strtoul(false),
+        "kstrtoint" => kstrtoint(true, true),
+        "kstrtol" => kstrtoint(true, false),
+        "kstrtoul" => kstrtoint(false, false),
+        "kstrtouint" | "kstrtou32" => kstrtoint(false, true),
+        "kstrtou64" => kstrtoint(false, false),
+        "kstrtoll" => kstrtoint(true, false),
+        "kstrtoull" => kstrtoint(false, false),
     }
 }
 
@@ -102,16 +119,15 @@ fn strnlen(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, n);
 }
 
-fn strcmp(emu: &mut Emu, symbol: &str) {
+fn strcmp(emu: &mut Emu, _symbol: &str, bounded: bool, fold: bool) {
     let call = UnixApi;
     let left = api_try!(emu, call.arg(emu, 0));
     let right = api_try!(emu, call.arg(emu, 1));
-    let count = if matches!(symbol, "strncmp" | "strncasecmp") {
+    let count = if bounded {
         api_try!(emu, call.arg(emu, 2))
     } else {
         u64::MAX
     };
-    let fold = matches!(symbol, "strcasecmp" | "strncasecmp");
     let result = api_try!(emu, memory::compare_strings(emu, left, right, count, fold));
     call.set_return(emu, result as u64);
 }
@@ -125,29 +141,37 @@ fn strcpy(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, dst);
 }
 
-fn strncpy(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyKind {
+    Fixed,
+    ReturnLength,
+    Pad,
+    Counted,
+}
+
+fn strncpy(emu: &mut Emu, _symbol: &str, kind: CopyKind) {
     let call = UnixApi;
     let destination = api_try!(emu, call.arg(emu, 0));
     let source = api_try!(emu, call.arg(emu, 1));
     let capacity = api_try!(emu, call.arg(emu, 2));
-    let counted = symbol.contains("strscpy");
+    let counted = matches!(kind, CopyKind::Pad | CopyKind::Counted);
     if counted && capacity == 0 {
         call.set_return(emu, E2BIG);
         return;
     }
-    let limit = if symbol == "strlcpy" {
+    let limit = if kind == CopyKind::ReturnLength {
         u64::MAX
     } else {
         capacity
     };
     let length = api_try!(emu, memory::length(emu, source, limit));
     guard_range(emu, source, length + u64::from(length < limit), false);
-    let copied = if symbol == "strncpy" {
+    let copied = if kind == CopyKind::Fixed {
         length
     } else {
         length.min(capacity.saturating_sub(1))
     };
-    let write_size = if symbol == "strncpy" || symbol == "strscpy_pad" {
+    let write_size = if kind == CopyKind::Fixed || kind == CopyKind::Pad {
         capacity
     } else if capacity == 0 {
         0
@@ -166,20 +190,20 @@ fn strncpy(emu: &mut Emu, symbol: &str) {
             memory::fill(emu, destination + copied, 0, write_size - copied)
         );
     }
-    let result = match symbol {
-        "strncpy" => destination,
-        "strlcpy" => length,
+    let result = match kind {
+        CopyKind::Fixed => destination,
+        CopyKind::ReturnLength => length,
         _ if length == capacity => E2BIG,
         _ => copied,
     };
     call.set_return(emu, result);
 }
 
-fn strcat(emu: &mut Emu, symbol: &str) {
+fn strcat(emu: &mut Emu, _symbol: &str, bounded: bool) {
     let call = UnixApi;
     let destination = api_try!(emu, call.arg(emu, 0));
     let source = api_try!(emu, call.arg(emu, 1));
-    let limit = if symbol == "strncat" {
+    let limit = if bounded {
         api_try!(emu, call.arg(emu, 2))
     } else {
         u64::MAX
@@ -196,14 +220,11 @@ fn strcat(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, destination);
 }
 
-fn strchr(emu: &mut Emu, symbol: &str) {
+fn strchr(emu: &mut Emu, _symbol: &str, reverse: bool) {
     let call = UnixApi;
     let address = api_try!(emu, call.arg(emu, 0));
     let byte = api_try!(emu, call.arg_u8(emu, 1));
-    let found = api_try!(
-        emu,
-        memory::find_character(emu, address, byte, symbol == "strrchr")
-    );
+    let found = api_try!(emu, memory::find_character(emu, address, byte, reverse));
     call.set_return(emu, found);
 }
 
@@ -215,10 +236,17 @@ fn strstr(emu: &mut Emu, _symbol: &str) {
     call.set_return(emu, found);
 }
 
-fn formatted_output(emu: &mut Emu, symbol: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintLimit {
+    WouldWrite,
+    Written,
+    Unbounded,
+}
+
+fn formatted_output(emu: &mut Emu, _symbol: &str, mode: PrintLimit) {
     let call = UnixApi;
     let dst = api_try!(emu, call.arg(emu, 0));
-    let bounded = symbol != "sprintf";
+    let bounded = mode != PrintLimit::Unbounded;
     let limit = if bounded {
         api_try!(emu, call.arg(emu, 1))
     } else {
@@ -240,7 +268,7 @@ fn formatted_output(emu: &mut Emu, symbol: &str) {
     }
     call.set_return(
         emu,
-        if symbol == "scnprintf" {
+        if mode == PrintLimit::Written {
             written
         } else {
             required
@@ -290,13 +318,12 @@ fn digits(emu: &Emu, mut at: u64, mut base: u32) -> Result<Digits, MemoryError> 
     Ok(result)
 }
 
-fn simple_strtoul(emu: &mut Emu, symbol: &str) {
+fn simple_strtoul(emu: &mut Emu, _symbol: &str, signed: bool) {
     let call = UnixApi;
     let source = api_try!(emu, call.arg(emu, 0));
     let end = api_try!(emu, call.arg(emu, 1));
     let base = api_try!(emu, call.arg_u32(emu, 2));
-    let negative =
-        symbol == "simple_strtol" && api_try!(emu, memory::byte_at(emu, source, 0)) == b'-';
+    let negative = signed && api_try!(emu, memory::byte_at(emu, source, 0)) == b'-';
     let parsed = api_try!(
         emu,
         digits(emu, source.saturating_add(u64::from(negative)), base)
@@ -314,13 +341,11 @@ fn simple_strtoul(emu: &mut Emu, symbol: &str) {
     );
 }
 
-fn kstrtoint(emu: &mut Emu, symbol: &str) {
+fn kstrtoint(emu: &mut Emu, _symbol: &str, signed: bool, narrow: bool) {
     let call = UnixApi;
     let source = api_try!(emu, call.arg(emu, 0));
     let base = api_try!(emu, call.arg_u32(emu, 1));
     let output = api_try!(emu, call.arg(emu, 2));
-    let signed = matches!(symbol, "kstrtoint" | "kstrtol" | "kstrtoll");
-    let narrow = matches!(symbol, "kstrtoint" | "kstrtouint" | "kstrtou32");
     let first = api_try!(emu, memory::byte_at(emu, source, 0));
     let negative = signed && first == b'-';
     let skip = first == b'+' || negative;

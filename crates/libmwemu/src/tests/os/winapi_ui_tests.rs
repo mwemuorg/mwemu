@@ -1,10 +1,9 @@
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
+use crate::winapi::catalog::{Gdi32, User32};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-use crate::winapi::libraries::gdi32;
 use crate::winapi::window_table::Window;
-use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::{
@@ -20,7 +19,7 @@ use crate::{ApiMode, emu, emu32, emu64};
 fn gdi32_64_create_compatible_dc() {
     helpers::setup();
     let mut emu = emu64();
-    let ret = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
     assert_ne!(ret, 0, "CreateCompatibleDC should return non-zero handle");
 }
 
@@ -28,8 +27,8 @@ fn gdi32_64_create_compatible_dc() {
 fn gdi32_64_create_compatible_bitmap() {
     helpers::setup();
     let mut emu = emu64();
-    let hdc = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
-    let ret = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleBitmap, &[hdc, 800, 600]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleBitmap, &[hdc, 800, 600]);
     assert_ne!(
         ret, 0,
         "CreateCompatibleBitmap should return non-zero handle"
@@ -40,16 +39,16 @@ fn gdi32_64_create_compatible_bitmap() {
 fn gdi32_64_select_delete_object() {
     helpers::setup();
     let mut emu = emu64();
-    let hdc = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
-    let brush = helpers::call_winapi64(&mut emu, gdi32::CreateSolidBrush, &[0xFF0000]);
-    let old = helpers::call_winapi64(&mut emu, gdi32::SelectObject, &[hdc, brush]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
+    let brush = helpers::call_winapi(&mut emu, Gdi32::CreateSolidBrush, &[0xFF0000]);
+    let old = helpers::call_winapi(&mut emu, Gdi32::SelectObject, &[hdc, brush]);
     assert_ne!(
         old, 0,
         "SelectObject returns non-zero previous object handle"
     );
 
-    helpers::call_winapi64(&mut emu, gdi32::SelectObject, &[hdc, old]);
-    let ret = helpers::call_winapi64(&mut emu, gdi32::DeleteObject, &[brush]);
+    helpers::call_winapi(&mut emu, Gdi32::SelectObject, &[hdc, old]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::DeleteObject, &[brush]);
     assert_eq!(ret, 1, "DeleteObject returns TRUE");
 }
 
@@ -57,7 +56,7 @@ fn gdi32_64_select_delete_object() {
 fn gdi32_64_delete_dc() {
     helpers::setup();
     let mut emu = emu64();
-    let ret = helpers::call_winapi64(&mut emu, gdi32::DeleteDC, &[0x1337_dc01]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::DeleteDC, &[0x1337_dc01]);
     assert_eq!(ret, 0, "DeleteDC rejects an unknown handle");
 }
 
@@ -81,7 +80,11 @@ fn bitblt_rejects_an_unknown_destination_and_reports_unmodeled_pixels() {
 fn gdi32_64_create_font_a() {
     helpers::setup();
     let mut emu = emu64();
-    let ret = helpers::call_winapi64(&mut emu, gdi32::CreateFontA, &[]);
+    let ret = helpers::call_winapi(
+        &mut emu,
+        Gdi32::CreateFontA,
+        &[16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    );
     assert_ne!(ret, 0, "CreateFontA should return a non-zero handle");
 }
 
@@ -111,7 +114,7 @@ fn dc_attributes_follow_the_handle_and_saved_level() {
 fn gdi32_64_stock_object() {
     helpers::setup();
     let mut emu = emu64();
-    let ret = helpers::call_winapi64(&mut emu, gdi32::GetStockObject, &[13]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::GetStockObject, &[13]);
     assert_ne!(ret, 0, "GetStockObject returns non-zero handle");
 }
 
@@ -120,10 +123,10 @@ fn gdi32_64_create_brush_pen() {
     helpers::setup();
     let mut emu = emu64();
 
-    let brush = helpers::call_winapi64(&mut emu, gdi32::CreateSolidBrush, &[0xFF0000]);
+    let brush = helpers::call_winapi(&mut emu, Gdi32::CreateSolidBrush, &[0xFF0000]);
     assert_ne!(brush, 0, "CreateSolidBrush returns non-zero handle");
 
-    let pen = helpers::call_winapi64(&mut emu, gdi32::CreatePen, &[0, 1, 0x00FF00]);
+    let pen = helpers::call_winapi(&mut emu, Gdi32::CreatePen, &[0, 1, 0x00FF00]);
     assert_ne!(pen, 0, "CreatePen returns non-zero handle");
 }
 
@@ -175,13 +178,13 @@ fn gdi32_64_save_restore_dc() {
     helpers::setup();
     let mut emu = emu64();
 
-    let hdc = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
     assert_ne!(hdc, 0, "CreateCompatibleDC returns non-zero handle");
 
-    let ret = helpers::call_winapi64(&mut emu, gdi32::SaveDC, &[hdc]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::SaveDC, &[hdc]);
     assert_eq!(ret, 1, "SaveDC returns 1");
 
-    let ret = helpers::call_winapi64(&mut emu, gdi32::RestoreDC, &[hdc, 1]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::RestoreDC, &[hdc, 1]);
     assert_eq!(ret, 1, "RestoreDC returns TRUE");
 }
 
@@ -191,7 +194,7 @@ fn gdi32_64_save_restore_dc() {
 fn gdi32_32_create_compatible_dc() {
     helpers::setup();
     let mut emu = emu32();
-    let ret = helpers::call_winapi32(&mut emu, gdi32::CreateCompatibleDC, &[0]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
     assert_ne!(ret, 0, "32-bit CreateCompatibleDC returns non-zero handle");
 }
 
@@ -199,8 +202,8 @@ fn gdi32_32_create_compatible_dc() {
 fn gdi32_32_create_compatible_bitmap() {
     helpers::setup();
     let mut emu = emu32();
-    let hdc = helpers::call_winapi32(&mut emu, gdi32::CreateCompatibleDC, &[0]);
-    let ret = helpers::call_winapi32(&mut emu, gdi32::CreateCompatibleBitmap, &[hdc, 640, 480]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleBitmap, &[hdc, 640, 480]);
     assert_ne!(
         ret, 0,
         "32-bit CreateCompatibleBitmap returns non-zero handle"
@@ -211,16 +214,16 @@ fn gdi32_32_create_compatible_bitmap() {
 fn gdi32_32_select_delete_object() {
     helpers::setup();
     let mut emu = emu32();
-    let hdc = helpers::call_winapi32(&mut emu, gdi32::CreateCompatibleDC, &[0]);
-    let brush = helpers::call_winapi32(&mut emu, gdi32::CreateSolidBrush, &[0xFF0000]);
-    let old = helpers::call_winapi32(&mut emu, gdi32::SelectObject, &[hdc, brush]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
+    let brush = helpers::call_winapi(&mut emu, Gdi32::CreateSolidBrush, &[0xFF0000]);
+    let old = helpers::call_winapi(&mut emu, Gdi32::SelectObject, &[hdc, brush]);
     assert_ne!(
         old, 0,
         "32-bit SelectObject returns non-zero previous object"
     );
 
-    helpers::call_winapi32(&mut emu, gdi32::SelectObject, &[hdc, old]);
-    let ret = helpers::call_winapi32(&mut emu, gdi32::DeleteObject, &[brush]);
+    helpers::call_winapi(&mut emu, Gdi32::SelectObject, &[hdc, old]);
+    let ret = helpers::call_winapi(&mut emu, Gdi32::DeleteObject, &[brush]);
     assert_eq!(ret, 1, "32-bit DeleteObject returns TRUE");
 }
 
@@ -290,9 +293,9 @@ fn window_and_display_dcs_keep_their_matching_release_operations() {
 fn gdi32_32_create_font_a() {
     helpers::setup();
     let mut emu = emu32();
-    let ret = helpers::call_winapi32(
+    let ret = helpers::call_winapi(
         &mut emu,
-        gdi32::CreateFontA,
+        Gdi32::CreateFontA,
         &[16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, 0],
     );
     assert_ne!(ret, 0, "32-bit CreateFontA should return a non-zero handle");
@@ -309,37 +312,37 @@ fn display_objects_and_saved_dc_can_be_released() {
     helpers::setup();
     let mut emu = emu64();
 
-    let hdc = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleDC, &[0]);
+    let hdc = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
     assert_ne!(hdc, 0);
 
-    let hbmp = helpers::call_winapi64(&mut emu, gdi32::CreateCompatibleBitmap, &[hdc, 1024, 768]);
+    let hbmp = helpers::call_winapi(&mut emu, Gdi32::CreateCompatibleBitmap, &[hdc, 1024, 768]);
     assert_ne!(hbmp, 0);
 
-    let old_obj = helpers::call_winapi64(&mut emu, gdi32::SelectObject, &[hdc, hbmp]);
+    let old_obj = helpers::call_winapi(&mut emu, Gdi32::SelectObject, &[hdc, hbmp]);
     assert_ne!(old_obj, 0, "SelectObject returns non-zero previous object");
 
-    helpers::call_winapi64(&mut emu, gdi32::SaveDC, &[hdc]);
+    helpers::call_winapi(&mut emu, Gdi32::SaveDC, &[hdc]);
 
-    let brush = helpers::call_winapi64(&mut emu, gdi32::CreateSolidBrush, &[0xFF0000]);
+    let brush = helpers::call_winapi(&mut emu, Gdi32::CreateSolidBrush, &[0xFF0000]);
     assert_ne!(brush, 0);
 
-    let pen = helpers::call_winapi64(&mut emu, gdi32::CreatePen, &[0, 2, 0x00FF00]);
+    let pen = helpers::call_winapi(&mut emu, Gdi32::CreatePen, &[0, 2, 0x00FF00]);
     assert_ne!(pen, 0);
 
-    helpers::call_winapi64(&mut emu, gdi32::MoveToEx, &[hdc, 0, 0, 0]);
-    helpers::call_winapi64(&mut emu, gdi32::RestoreDC, &[hdc, 1]);
+    helpers::call_winapi(&mut emu, Gdi32::MoveToEx, &[hdc, 0, 0, 0]);
+    helpers::call_winapi(&mut emu, Gdi32::RestoreDC, &[hdc, 1]);
 
-    let del_brush = helpers::call_winapi64(&mut emu, gdi32::DeleteObject, &[brush]);
+    let del_brush = helpers::call_winapi(&mut emu, Gdi32::DeleteObject, &[brush]);
     assert_eq!(del_brush, 1);
 
-    let del_pen = helpers::call_winapi64(&mut emu, gdi32::DeleteObject, &[pen]);
+    let del_pen = helpers::call_winapi(&mut emu, Gdi32::DeleteObject, &[pen]);
     assert_eq!(del_pen, 1);
 
-    helpers::call_winapi64(&mut emu, gdi32::SelectObject, &[hdc, old_obj]);
-    let del_bmp = helpers::call_winapi64(&mut emu, gdi32::DeleteObject, &[hbmp]);
+    helpers::call_winapi(&mut emu, Gdi32::SelectObject, &[hdc, old_obj]);
+    let del_bmp = helpers::call_winapi(&mut emu, Gdi32::DeleteObject, &[hbmp]);
     assert_eq!(del_bmp, 1);
 
-    let del_dc = helpers::call_winapi64(&mut emu, gdi32::DeleteDC, &[hdc]);
+    let del_dc = helpers::call_winapi(&mut emu, Gdi32::DeleteDC, &[hdc]);
     assert_eq!(del_dc, 1);
 }
 
@@ -382,9 +385,9 @@ fn message_box_w_64() {
         emu.maps.write_byte(text_addr + i as u64, b);
     }
 
-    let ret = helpers::call_winapi64(
+    let ret = helpers::call_winapi(
         &mut emu,
-        winapi64::user32::MessageBoxW,
+        User32::MessageBoxW,
         &[0, text_addr, caption_addr, 0],
     );
     assert_eq!(ret, 1, "MessageBoxW must return IDOK (1)");
@@ -401,7 +404,7 @@ fn find_window_a_64() {
         .unwrap();
     emu.maps.write_string(class_addr, "Notepad");
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::user32::FindWindowA, &[class_addr, 0]);
+    let ret = helpers::call_winapi(&mut emu, User32::FindWindowA, &[class_addr, 0]);
     assert_eq!(ret, 0, "FindWindowA must return NULL (window not found)");
 }
 
@@ -410,10 +413,10 @@ fn get_key_state_64() {
     helpers::setup();
     let mut emu = emu64();
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::user32::GetKeyState, &[b'A' as u64]);
+    let ret = helpers::call_winapi(&mut emu, User32::GetKeyState, &[b'A' as u64]);
     assert_eq!(ret, 0, "GetKeyState must return 0 (not pressed)");
 
-    let ret = helpers::call_winapi64(&mut emu, winapi64::user32::GetAsyncKeyState, &[0x41]);
+    let ret = helpers::call_winapi(&mut emu, User32::GetAsyncKeyState, &[0x41]);
     assert_eq!(ret, 0, "GetAsyncKeyState must return 0");
 }
 
@@ -533,27 +536,10 @@ fn shared_libraries_dispatch_named_imports_and_mapped_exports() {
     for is64 in [false, true] {
         for by_import in [true, false] {
             let (mut emu, data) = helpers::prepare_winapi(is64);
-            let invoke = |emu: &mut emu::Emu, dll: &str, api: &str, args: &[u64]| {
-                if !by_import {
-                    return helpers::call_winapi_export(emu, dll, api, args);
-                }
-                let sp = emu.regs().rsp;
-                let result = if is64 {
-                    helpers::call_winapi64(
-                        emu,
-                        |emu| winapi64::gateway_by_import(emu, dll, api, 0),
-                        args,
-                    )
-                } else {
-                    helpers::call_winapi32(
-                        emu,
-                        |emu| winapi32::gateway_by_import(emu, dll, api, 0),
-                        &args.iter().map(|arg| *arg as u32).collect::<Vec<_>>(),
-                    ) as u64
-                };
-                assert_eq!(emu.regs().rsp, sp);
-                assert!(!emu.api_policy.stopped(), "{dll}!{api}");
-                result
+            let invoke = if by_import {
+                helpers::call_winapi_import
+            } else {
+                helpers::call_winapi_export
             };
             // A fresh emulator has no entry in the export index on the named-import pass.
             let desktop = invoke(&mut emu, "user32.dll", "GetDesktopWindow", &[]);
@@ -936,6 +922,34 @@ fn shell_argument_array_uses_guest_pointers_and_local_free() {
         }
         assert_eq!(read_pointer(&emu, array + 4 * width), Some(0));
         assert_eq!(call(&mut emu, "kernel32.dll", "LocalFree", &[array]), 0);
+    }
+}
+
+#[test]
+fn failed_enumeration_callbacks_do_not_return_false_to_the_guest() {
+    use crate::winapi::policy::{ApiDisposition, ApiStopReason};
+
+    const CALLBACK: u64 = 0x2800_0000;
+    for is64 in [false, true] {
+        for (export, args) in [
+            (User32::EnumWindows, &[CALLBACK, 0][..]),
+            (User32::EnumChildWindows, &[0, CALLBACK, 0]),
+            (User32::EnumDisplayMonitors, &[0, 0, CALLBACK, 0]),
+        ] {
+            let (mut emu, _) = prepare_winapi(is64);
+            create_test_window(&mut emu, "Callback test");
+            // Refuse the nested call before any callback instruction runs.
+            emu.call_depth = u32::MAX;
+            helpers::with_winapi_args(&mut emu, |emu| export.invoke(emu), args);
+            let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
+            assert_eq!(outcome.call.name, export.name);
+            assert_eq!(
+                outcome.disposition,
+                ApiDisposition::Stopped(ApiStopReason::CallbackFailed)
+            );
+            assert_eq!(emu.sp(), outcome.call.stack_pointer);
+            assert!(!emu.process_terminated);
+        }
     }
 }
 

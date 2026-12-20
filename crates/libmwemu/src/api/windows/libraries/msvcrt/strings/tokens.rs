@@ -1,20 +1,19 @@
-use crate::api::abi::windows::{CallingConvention::Cdecl, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::{
     crt::{Runtime, record_errno},
     memory::{pointer_size, read_pointer, write_pointer},
 };
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::{EINVAL, ENOMEM};
 
-pub(super) fn tokenize(emu: &mut Emu, api: &str, runtime: Runtime) {
-    let call = WinApi(Cdecl);
-    let text = api_try!(emu, call.arg(emu, 0));
-    let delimiters = api_try!(emu, call.arg(emu, 1));
-    let context = if api == "strtok_s" {
-        api_try!(emu, call.arg(emu, 2))
+fn tokenize(emu: &mut Emu, call: WindowsAbi, secure: bool, runtime: Runtime) -> ApiResult {
+    let text = call.arg(emu, 0)?;
+    let delimiters = call.arg(emu, 1)?;
+    let context = if secure {
+        call.arg(emu, 2)?
     } else {
         let name = format!("{}_strtok_{}", runtime.library(), emu.current_thread().id);
         if let Some(map) = emu.maps.get_map_by_name(&name) {
@@ -27,19 +26,19 @@ pub(super) fn tokenize(emu: &mut Emu, api: &str, runtime: Runtime) {
                     .is_ok()
             }) else {
                 if record_errno(emu, runtime, ENOMEM) {
-                    call.set_return(emu, 0);
+                    return Ok(ApiExit::Return(0));
                 }
-                return;
+                return Ok(ApiExit::after_exception(emu));
             };
             cell
         }
     };
-    log_red!(emu, "{}!{api}", runtime.library());
+    log_api!(emu);
     if delimiters == 0 || context == 0 {
         if record_errno(emu, runtime, EINVAL) {
-            call.set_return(emu, 0);
+            return Ok(ApiExit::Return(0));
         }
-        return;
+        return Ok(ApiExit::after_exception(emu));
     }
     let cursor = if text != 0 {
         Some(text)
@@ -47,15 +46,13 @@ pub(super) fn tokenize(emu: &mut Emu, api: &str, runtime: Runtime) {
         read_pointer(emu, context)
     };
     let Some(cursor) = cursor else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     };
     if cursor == 0 {
-        if api == "strtok_s" && !record_errno(emu, runtime, EINVAL) {
-            return;
+        if secure && !record_errno(emu, runtime, EINVAL) {
+            return Ok(ApiExit::after_exception(emu));
         }
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let mut run = || -> Option<u64> {
         let mut set = [false; 256];
@@ -93,18 +90,14 @@ pub(super) fn tokenize(emu: &mut Emu, api: &str, runtime: Runtime) {
         }
     };
     if let Some(token) = run() {
-        call.set_return(emu, token);
-    } else {
-        emu.exception(ExceptionType::BadAddressDereferencing);
+        return Ok(ApiExit::Return(token));
     }
+    Ok(ApiExit::bad_address(emu))
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    if !matches!(api, "strtok" | "strtok_s") {
-        return false;
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        strtok => tokenize(false, Runtime::from(library)),
+        strtok_s => tokenize(true, Runtime::from(library)),
     }
-    tokenize(emu, api, runtime);
-    true
 }
-
-msvcrt_exports!(strtok, strtok_s);

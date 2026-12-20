@@ -87,7 +87,7 @@ fn file_provider(is64: bool, mode: FileProvider, expected_share: u32) -> (Emu, u
             ordinal_index: i as u32,
         });
     }
-    helpers::register_export_module(&mut emu, "ntdll.dll", FILE_EXPORT_BASE, &exports);
+    helpers::register_export_module(&mut emu, "ntdll.dll", FILE_EXPORT_BASE, exports);
     let original_pc = FILE_PROVIDER_CODE + 1024;
     emu.regs_mut().rip = original_pc;
     emu.maps.write_byte(original_pc, 0x90);
@@ -2947,15 +2947,9 @@ fn unsupported_file_operations_stop_without_closing_the_input_handle() {
         emu.set_api_mode(ApiMode::Strict);
         let handle = helper::handler_create("file-policy://caller-owned");
         let invoke = |emu: &mut Emu| helpers::invoke_winapi_export(emu, library, name);
-        if is64 {
-            let mut args = vec![0; slots];
-            args[0] = handle;
-            helpers::call_winapi64(&mut emu, invoke, &args);
-        } else {
-            let mut args = vec![0; slots];
-            args[0] = handle as u32;
-            helpers::call_winapi32(&mut emu, invoke, &args);
-        }
+        let mut args = vec![0; slots];
+        args[0] = handle;
+        helpers::with_winapi_args(&mut emu, invoke, &args);
         let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
         assert_eq!(
             outcome.disposition,

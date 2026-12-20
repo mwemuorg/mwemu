@@ -1,347 +1,368 @@
-use crate::api::abi::windows::{
-    CallingConvention::{Cdecl, Stdcall},
-    WindowsAbi::WinApi,
-};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::arch::x86::XCR0_ENABLED_MASK;
 use crate::emu::Emu;
-use crate::exception::unwind64;
+use crate::maps::mem64::Permission;
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::catalog::{Kernel32, KernelBase, Library, WindowsApi};
+use crate::winapi::common::toolhelp;
 use crate::winapi::common::{
-    critical_section, crt, crt_arguments, files, fls, handles, heap, ipc, memory as virtual_memory,
-    memory_ops, modules, ntdll, paths, process, resources, sections, security, shell_strings,
-    strings, threads, wait,
+    critical_section, crt_arguments, files, fls, handles, heap, memory as virtual_memory, modules,
+    ntdll, process, resources, security, shell_strings, strings, threads, wait,
 };
-use crate::winapi::libraries::{advapi32, version};
-use crate::winapi::{policy, registry};
+use crate::winapi::environment_store::Encoding;
+use crate::winapi::helper::read_tick_count;
+use crate::winapi::libraries::advapi32;
+use crate::winapi::libraries::advapi32::{access_mask, acl};
+use crate::winapi::registry;
 
 pub(crate) mod atoms;
-pub(crate) mod entry_points;
 pub mod environment;
-pub mod filesystem;
 pub mod library_loader;
-mod locale;
+pub(crate) mod locale;
 pub mod memory;
 mod message;
 pub mod misc;
 pub mod process_thread;
-mod profile;
+pub(crate) mod profile;
 pub mod strings_nls;
-mod sync;
+pub(crate) mod sync;
 pub mod system;
 
-pub use crate::winapi::common::ntdll::event_enabled as EtwEventEnabled;
+pub(crate) use crate::winapi::common::ntdll::event_enabled as EtwEventEnabled;
 
-mod ver_set_condition_mask;
-pub use ver_set_condition_mask::VerSetConditionMask;
-
-mod time_zone;
-pub use time_zone::{FileTimeToLocalFileTime, GetTimeZoneInformation, LocalFileTimeToFileTime};
+pub(crate) mod time_zone;
+pub(crate) use time_zone::GetTimeZoneInformation;
 pub(crate) mod file_time;
-pub use file_time::{
+pub(crate) use file_time::{
     CompareFileTime, DosDateTimeToFileTime, FileTimeToDosDateTime, FileTimeToSystemTime,
-    GetLocalTime, GetSystemTime, GetSystemTimeAsFileTime, GetSystemTimePreciseAsFileTime,
     SystemTimeToFileTime,
 };
 
-pub(crate) fn dispatch_shared(api: &str, library: &str, emu: &mut Emu) -> bool {
-    if registry::kernel_gateway(api, emu)
-        || environment::dispatch(api, emu)
-        || sections::dispatch(api, emu)
-        || memory_ops::dispatch(api, emu)
-        || heap::dispatch(api, emu)
-        || virtual_memory::dispatch(api, emu)
-        || modules::dispatch(api, library, emu)
-        || (library == "kernelbase" && version::dispatch(api, emu))
-        || resources::dispatch(api, library, emu)
-        || (library == "kernelbase" && paths::dispatch(api, library, emu))
-        || wait::dispatch(api, library, emu)
-        || ipc::dispatch(api, library, emu)
-        || process::dispatch(api, library, emu)
-        || files::dispatch(api, library, emu)
-        || strings::dispatch(api, library, emu)
-        || handles::dispatch(api, library, emu)
-        || threads::dispatch(api, library, emu)
-    {
-        return true;
-    }
-    match api {
-        "StringCbCopyW" | "StringCchCatW" | "StringCchCopyNW" | "StringCchCopyW"
-        | "StringCchLengthW" => strings_nls::strsafe::strsafe(emu, library, api),
-        "SetHandleCount" => handles::set_handle_count(emu, library),
-        "DeviceIoControl" => files::device_io_control(emu, library),
-        "GetVersion" => ntdll::packed_version(emu, library),
-        "UnhandledExceptionFilter" if emu.cfg.arch.is_aarch64() => {
-            policy::unsupported(emu, library, api, emu.pc())
-        }
-        "SetUnhandledExceptionFilter" => process::set_unhandled_exception_filter(emu, library),
-        "UnhandledExceptionFilter" => process::unhandled_exception_filter(emu, library),
-        "GetCPInfo" | "IsValidCodePage" => locale::code_page_info(emu, library, api),
-        "GetThreadLocale" | "SetThreadLocale" => locale::thread_locale(emu, library, api),
-        "GetLastError" | "SetLastError" | "RestoreLastError" => {
-            process::last_error(emu, library, api)
-        }
-        "GetProcessWorkingSetSize" => process::working_set(emu, library),
-        "GetExitCodeProcessImplementation" => process::GetExitCodeProcess(emu),
-        "SystemTimeToTzSpecificLocalTime" => time_zone::local_system_time(emu, library),
-        "RaiseException" => process::raise_exception(emu, library),
-        "OutputDebugStringA" | "OutputDebugStringW" => process::debug_output(emu, library, api),
-        "FreeLibrary" => modules::free(emu, library),
-        "DuplicateHandle" => handles::duplicate(emu, library, WinApi(Stdcall)),
-        "SetLocaleInfoA" | "SetLocaleInfoW" | "StringCbCatExW" | "StringCbCopyExW"
-        | "StringCchCopyExW" | "VerifyVersionInfoA" | "VerifyVersionInfoW" => {
-            policy::unsupported(emu, library, api, emu.pc())
-        }
-        "GetPrivateProfileIntA"
-        | "GetPrivateProfileIntW"
-        | "GetPrivateProfileStringA"
-        | "GetPrivateProfileStringW"
-        | "GetProfileIntA"
-        | "GetProfileIntW"
-        | "GetProfileStringA"
-        | "GetProfileStringW"
-        | "WritePrivateProfileStringA"
-        | "WritePrivateProfileStringW"
-        | "WriteProfileStringA"
-        | "WriteProfileStringW" => profile::profile(emu, library, api),
-        "FormatMessageA" | "FormatMessageW" => message::format_message(emu, library, api),
-        "InterlockedCompareExchange" | "InterlockedExchange" | "InterlockedExchangeAdd" => {
-            sync::interlocked(emu, library, api)
-        }
-        "GetActiveProcessorCount" | "GetCurrentProcessorNumber" | "GetMaximumProcessorCount" => {
-            process::processor_count(emu, library, api)
-        }
-        "IsDebuggerPresent" => process::debugger_present(emu, library),
-        "FlushProcessWriteBuffers" => {
-            log_red!(emu, "{library}!FlushProcessWriteBuffers");
-        }
-        "_initterm" | "_initterm_e" => {
-            crt::dispatch_runtime(api, emu, crt::Runtime::Msvcrt);
-        }
-        "__chkstk" => sync::stack_probe(emu, library),
-        "DeleteCriticalSection"
-        | "EnterCriticalSection"
-        | "InitializeCriticalSection"
-        | "InitializeCriticalSectionAndSpinCount"
-        | "InitializeCriticalSectionEx"
-        | "LeaveCriticalSection"
-        | "SetCriticalSectionSpinCount"
-        | "TryEnterCriticalSection" => critical_section::section(emu, library, api),
-        "AcquireSRWLockExclusive"
-        | "AcquireSRWLockShared"
-        | "InitOnceInitialize"
-        | "InitializeConditionVariable"
-        | "InitializeSRWLock"
-        | "ReleaseSRWLockExclusive"
-        | "ReleaseSRWLockShared"
-        | "TryAcquireSRWLockExclusive"
-        | "TryAcquireSRWLockShared"
-        | "WakeAllConditionVariable"
-        | "WakeConditionVariable" => sync::pointer_lock(emu, library, api),
-        "InterlockedCompareExchange64" | "InterlockedDecrement" | "InterlockedIncrement" => {
-            sync::interlocked(emu, library, api)
-        }
-        "Sleep" | "SleepEx" => sync::sleep(emu, library, api),
-        "GetProcessAffinityMask" | "IsProcessCritical" => process::process_masks(emu, library, api),
-        "GetStartupInfoA" | "GetStartupInfoW" => process::startup_info(emu, library, api),
-        "CreateRemoteThread" | "CreateRemoteThreadEx" => threads::create_remote(emu, library, api),
-        "LoadLibraryA" | "LoadLibraryExA" | "LoadLibraryExW" | "LoadLibraryW" => {
-            modules::load(emu, library, api)
-        }
-        "GlobalFlags" | "GlobalLock" | "GlobalUnlock" => heap::local_lock(emu, api),
-        "IsProcessorFeaturePresent" => process::processor_feature(emu, library),
-        "BeginUpdateResourceA"
-        | "BeginUpdateResourceW"
-        | "CloseThreadpoolTimer"
-        | "CloseThreadpoolWait"
-        | "CreateEnclave"
-        | "CreateIoRing"
-        | "CreateProcessA"
-        | "CreateProcessW"
-        | "EndUpdateResourceA"
-        | "EndUpdateResourceW"
-        | "FindActCtxSectionStringA"
-        | "FindActCtxSectionStringW"
-        | "GetConsoleInputExeNameA"
-        | "GetConsoleInputExeNameW"
-        | "InterlockedFlushSList"
-        | "InterlockedPopEntrySList"
-        | "InterlockedPushEntrySList"
-        | "InterlockedPushListSList"
-        | "InterlockedPushListSListEx"
-        | "IsThreadpoolTimerSet"
-        | "LeaveCriticalSectionWhenCallbackReturns"
-        | "NotifyFeatureToggleUsage"
-        | "OpenPackageInfoByFullName"
-        | "OpenState"
-        | "OpenStateExplicit"
-        | "ReadConsoleInputExA"
-        | "ReadConsoleInputExW"
-        | "ReleaseMutexWhenCallbackReturns"
-        | "ReleaseSemaphoreWhenCallbackReturns"
-        | "SetConsoleInputExeNameA"
-        | "SetConsoleInputExeNameW"
-        | "SetEventWhenCallbackReturns"
-        | "SetIoRingCompletionEvent"
-        | "SetLastConsoleEventActive"
-        | "SleepConditionVariableCS"
-        | "SleepConditionVariableSRW"
-        | "UpdateResourceA"
-        | "UpdateResourceW"
-        | "WaitForDebugEventEx"
-        | "WaitForThreadpoolIoCallbacks"
-        | "WaitForThreadpoolTimerCallbacks"
-        | "WaitForThreadpoolWaitCallbacks"
-        | "WaitForThreadpoolWorkCallbacks" => policy::unsupported(emu, library, api, emu.pc()),
-        "__C_specific_handler" if emu.cfg.is_x64() && !emu.cfg.arch.is_aarch64() => {
-            unwind64::c_specific_handler(emu, library)
-        }
-        "__C_specific_handler" if emu.cfg.arch.is_x64() => {
-            unwind64::c_specific_handler(emu, library)
-        }
-        "__C_specific_handler" | "__misaligned_access" | "__wargv" | "_local_unwind" => {
-            policy::unsupported_with_abi(emu, library, api, emu.pc(), WinApi(Cdecl))
-        }
-        "OpenThreadToken" => threads::OpenThreadToken(emu),
-        "IsEnclaveTypeSupported" | "IsUserCetAvailableInEnvironment" => {
-            process::hardware_support(emu, library, api)
-        }
-        "CryptCreateHash" if library == "kernel32" => advapi32::CryptCreateHash(emu),
-        "MultiByteToWideChar" => locale::multi_byte_to_wide(emu, library),
-        "GetConsoleCP" | "GetConsoleOutputCP" => handles::console_code_page(emu, library, api),
-        "HeapSetInformation" => policy::unsupported(emu, library, api, emu.pc()),
-        "TerminateProcess" => process::terminate(emu, library),
-        "GetNativeSystemInfo" | "GetSystemInfo" => process::system_info(emu, library, api),
-        "IsWow64Process" | "IsWow64Process2" | "CheckRemoteDebuggerPresent" => {
-            process::process_platform(emu, library, api)
-        }
-        "GetStringTypeA" | "GetStringTypeW" | "GetStringTypeExA" | "GetStringTypeExW" => {
-            locale::character_types(emu, library, api)
-        }
-        "CompareStringA" | "CompareStringW" | "CompareStringOrdinal" => {
-            locale::compare_text(emu, library, api)
-        }
-        "GetCommandLineA" => crt_arguments::GetCommandLineA(emu),
-        "GetCommandLineW" => crt_arguments::GetCommandLineW(emu),
-        "RtlCaptureContext" if library == "kernel32" => threads::capture_context(emu),
-        "GetDateFormatA" | "GetDateFormatW" | "GetDateFormatEx" | "GetTimeFormatA"
-        | "GetTimeFormatW" | "GetTimeFormatEx" => file_time::format_local(emu, library, api),
-        "WaitOnAddress" | "WakeByAddressAll" | "WakeByAddressSingle" => {
-            wait::address_wait(emu, library, api)
-        }
-        "FindStringOrdinal" => shell_strings::find_ordinal(emu),
-        "LCMapStringEx" | "LCMapStringA" | "LCMapStringW" => {
-            shell_strings::map_locale_case(emu, library, api)
-        }
-        "GetLocaleInfoEx" | "GetLocaleInfoA" | "GetLocaleInfoW" => {
-            locale::locale_info(emu, library, api)
-        }
-        "GetCurrentPackagePath" => process::current_package_path(emu, library),
-        "FlsAlloc" | "FlsFree" | "FlsGetValue" | "FlsGetValue2" | "FlsSetValue" => {
-            fls::dispatch(emu, library, api)
-        }
-        "WriteConsoleA" | "WriteConsoleW" => handles::write_console(emu, library, api),
-        "GetTimeZoneInformationForYear" => time_zone::year(emu, library),
-        "GetSystemFirmwareTable"
-        | "SetThreadStackGuarantee"
-        | "ActivateActCtx"
-        | "InitOnceBeginInitialize"
-        | "InitOnceExecuteOnce"
-        | "SetThreadpoolTimer"
-        | "SetThreadpoolTimerEx"
-        | "SetThreadpoolWait"
-        | "SetThreadpoolWaitEx" => policy::unsupported(emu, library, api, emu.pc()),
-        "CreateActCtxA" if library == "kernel32" => {
-            resources::create_activation_context(emu, library, api)
-        }
-        "CreateActCtxW" => resources::create_activation_context(emu, library, api),
-        "HeapQueryInformation" => heap::query_compatibility(emu, library),
-        "GetThreadUILanguage" => system::GetThreadUILanguage(emu),
-        "SetThreadUILanguage" => system::SetThreadUILanguage(emu),
-        "RtlLookupFunctionEntry" if !emu.cfg.arch.is_64bits() => {
-            policy::unsupported(emu, library, api, emu.pc())
-        }
-        "RtlUnwind" | "RtlUnwindEx" if emu.cfg.arch.is_x64() => unwind64::unwind(emu, library, api),
-        "RtlVirtualUnwind" if emu.cfg.arch.is_x64() => unwind64::virtual_unwind(emu, library),
-        "RtlVirtualUnwind" => policy::unsupported(emu, library, api, emu.pc()),
-        "TraceMessage" | "__wgetmainargs" | "_amsg_exit" | "_c_exit" | "_cexit"
-        | "_invalid_parameter" | "_onexit" | "_purecall" | "_time64" | "atexit" | "time"
-        | "wprintf"
-            if library == "kernelbase" =>
-        {
-            policy::unsupported_with_abi(emu, library, api, emu.pc(), WinApi(Cdecl))
-        }
-        "AddAtomA" | "AddAtomW" | "FindAtomA" | "FindAtomW" | "GetAtomNameA" | "GetAtomNameW"
-        | "GlobalAddAtomA" | "GlobalAddAtomW" | "GlobalFindAtomA" | "GlobalFindAtomW"
-        | "GlobalGetAtomNameA" | "GlobalGetAtomNameW" | "DeleteAtom" | "GlobalDeleteAtom"
-        | "GlobalAddAtomExA" | "GlobalAddAtomExW" => atoms::atom(api, library, emu),
-        "QueryInterruptTime"
-        | "QueryInterruptTimePrecise"
-        | "QueryUnbiasedInterruptTime"
-        | "QueryUnbiasedInterruptTimePrecise" => file_time::interrupt_time(emu, api),
-        "SetConsoleCursorInfo" | "GetConsoleCursorInfo" => {
-            handles::cursor_info(emu, api == "SetConsoleCursorInfo")
-        }
-        "QueryFullProcessImageNameA" | "QueryFullProcessImageNameW" => {
-            process::process_image(emu, api)
-        }
-        "StrRChrA" | "StrRChrW" | "StrRChrIA" | "StrRChrIW" | "StrRStrIA" | "StrRStrIW"
-            if library == "kernelbase" =>
-        {
-            shell_strings::reverse_search(emu, api)
-        }
-        "StrCmpNA" | "StrCmpNW" | "StrCmpNIA" | "StrCmpNIW" if library == "kernelbase" => {
-            shell_strings::compare_bounded(emu, library, api)
-        }
-        "StrChrA" | "StrChrW" | "StrChrIA" | "StrChrIW" | "StrStrA" | "StrStrW" | "StrStrIA"
-        | "StrStrIW" | "StrPBrkA" | "StrPBrkW" | "StrSpnA" | "StrSpnW" | "StrCSpnA"
-        | "StrCSpnW" | "StrCSpnIA" | "StrCSpnIW"
-            if library == "kernelbase" =>
-        {
-            shell_strings::search(emu, api)
-        }
-        "StrTrimA" | "StrTrimW" if library == "kernelbase" => shell_strings::trim(emu, api),
-        "CharLowerA" | "CharLowerW" | "CharLowerBuffA" | "CharLowerBuffW" | "CharUpperA"
-        | "CharUpperW" | "CharUpperBuffA" | "CharUpperBuffW"
-            if library == "kernelbase" =>
-        {
-            shell_strings::char_case(emu, api)
-        }
-        "GetSystemDefaultLCID"
-        | "GetUserDefaultLCID"
-        | "GetSystemDefaultUILanguage"
-        | "GetUserDefaultLangID"
-        | "GetUserDefaultUILanguage"
-        | "GetSystemDefaultLangID"
-        | "GetUserDefaultLocaleName"
-        | "GetSystemDefaultLocaleName"
-        | "LCIDToLocaleName"
-        | "LocaleNameToLCID"
-        | "IsValidLocaleName" => locale::locale(emu, library, api),
-        "IsBadStringPtrA" | "IsBadStringPtrW" => strings::bad_string_pointer(emu, api),
-        "LocalLock" | "LocalUnlock" => heap::local_lock(emu, api),
-        "GetNumberOfConsoleInputEvents" => handles::input_event_count(emu),
-        "GetEnabledXStateFeatures" | "GetThreadEnabledXStateFeatures" => enabled_xstate(emu, api),
-        "GetSystemPreferredUILanguages"
-        | "GetThreadPreferredUILanguages"
-        | "GetUserPreferredUILanguages" => locale::preferred_languages(emu, library, api),
-        "GetPriorityClass" | "GetThreadPriority" | "SetPriorityClass" | "SetThreadPriority" => {
-            process::priority(emu, api)
-        }
-        "GetComputerNameExA" | "GetComputerNameExW" => strings::computer_name_ex(emu, api),
-        "GlobalMemoryStatusEx" | "GetPhysicallyInstalledSystemMemory" => {
-            virtual_memory::memory_status(emu, api)
-        }
-        "lstrcat" => strings::concatenate(emu, api, false),
-        "lstrcmp" => strings::compare(emu, api, false, false),
-        "exit" | "_exit" if library == "kernelbase" => threads::terminate_crt(emu, api),
-        _ if library == "kernelbase" && security::dispatch_sid(api, library, emu) => {}
-        _ => return false,
-    }
-    true
+fn enabled_xstate(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    // The CPU model supplies XCR0 through XGETBV.
+    log_api!(emu);
+    Ok(ApiExit::Return64(XCR0_ENABLED_MASK))
 }
 
-fn enabled_xstate(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    // The CPU model supplies XCR0 through XGETBV.
-    log_red!(emu, "{api}");
-    call.set_return_u64(emu, XCR0_ENABLED_MASK);
+fn tick_count(emu: &mut Emu, _call: WindowsAbi, extended: bool) -> ApiResult {
+    let ticks = read_tick_count(emu);
+    let result = if extended {
+        ApiExit::Return64(ticks)
+    } else {
+        ApiExit::Return(ticks & u32::MAX as u64)
+    };
+    log_api!(emu, "ticks={ticks}");
+    Ok(result)
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, |library| {
+        AppPolicyGetProcessTerminationMethod => security::termination_policy(),
+        GetACP => system::GetACP(),
+        GetOEMCP => system::GetOEMCP(),
+        GetLocalTime => file_time::clock_output(true),
+        GetSystemTime => file_time::clock_output(true),
+        GetSystemTimeAsFileTime => file_time::clock_output(false),
+        GetSystemTimePreciseAsFileTime => file_time::clock_output(false),
+        GetTickCount => tick_count(false),
+        GetTickCount64 => tick_count(true),
+        EtwEventEnabled => self::EtwEventEnabled(),
+        EventEnabled => self::EtwEventEnabled(),
+        FatalExit => process_thread::FatalExit(),
+        GetProcAddress => library_loader::GetProcAddress(),
+        FlushInstructionCache => virtual_memory::flush_instruction_cache(),
+        CreateToolhelp32Snapshot => toolhelp::CreateToolhelp32Snapshot(),
+        Module32First => toolhelp::enumerate(toolhelp::List::Module, true, false),
+        Module32FirstW => toolhelp::enumerate(toolhelp::List::Module, true, true),
+        Module32Next => toolhelp::enumerate(toolhelp::List::Module, false, false),
+        Module32NextW => toolhelp::enumerate(toolhelp::List::Module, false, true),
+        Process32First => toolhelp::enumerate(toolhelp::List::Process, true, false),
+        Process32FirstW => toolhelp::enumerate(toolhelp::List::Process, true, true),
+        Process32Next => toolhelp::enumerate(toolhelp::List::Process, false, false),
+        Process32NextW => toolhelp::enumerate(toolhelp::List::Process, false, true),
+        Thread32First => toolhelp::enumerate(toolhelp::List::Thread, true, false),
+        Thread32Next => toolhelp::enumerate(toolhelp::List::Thread, false, false),
+        IsBadCodePtr => memory::pointer_probe::probe(Permission::READ, true),
+        IsBadHugeReadPtr => memory::pointer_probe::probe(Permission::READ, false),
+        IsBadReadPtr => memory::pointer_probe::probe(Permission::READ, false),
+        IsBadHugeWritePtr => memory::pointer_probe::probe(Permission::WRITE, false),
+        IsBadWritePtr => memory::pointer_probe::probe(Permission::WRITE, false),
+        DecodePointer => ntdll::pointer_round_trip(),
+        EncodePointer => ntdll::pointer_round_trip(),
+        GlobalHandle => memory::GlobalHandle(),
+        LocalHandle => memory::LocalHandle(),
+        GetCurrentProcessId => process::GetCurrentProcessId(),
+        GetActiveProcessorGroupCount => system::GetActiveProcessorGroupCount(),
+        GetMaximumProcessorGroupCount => system::GetMaximumProcessorGroupCount(),
+        RegOpenKeyA => registry::open_key(false, false),
+        RegOpenKeyW => registry::open_key(true, false),
+        OpenProcessToken => security::open_process_token(false),
+        MulDiv => misc::MulDiv(),
+        GetVersionExA => ntdll::version_info(false, false),
+        GetVersionExW => ntdll::version_info(true, false),
+        VerSetConditionMask => ntdll::version_condition_mask(),
+        CompareFileTime => self::CompareFileTime(),
+        SystemTimeToFileTime => self::SystemTimeToFileTime(),
+        FileTimeToDosDateTime => self::FileTimeToDosDateTime(),
+        FileTimeToLocalFileTime => time_zone::convert_file_time(),
+        LocalFileTimeToFileTime => time_zone::convert_file_time(),
+        FileTimeToSystemTime => self::FileTimeToSystemTime(),
+        GetTimeZoneInformation => self::GetTimeZoneInformation(),
+        DosDateTimeToFileTime => self::DosDateTimeToFileTime(),
+        timeGetDevCaps => system::timeGetDevCaps(),
+        timeGetTime => system::timeGetTime(),
+        QueryPerformanceFrequency => file_time::win_performance(true),
+        QueryPerformanceCounter => file_time::win_performance(false),
+        SetHandleCount => handles::set_handle_count(),
+        GetFileAttributesA => files::query_attributes(false, files::FileQuery::Attributes),
+        GetFileAttributesW => files::query_attributes(true, files::FileQuery::Attributes),
+        GetFileAttributesExA => files::query_attributes(false, files::FileQuery::Extended),
+        GetFileAttributesExW => files::query_attributes(true, files::FileQuery::Extended),
+        DeleteCriticalSection => critical_section::section(critical_section::Action::Delete, false),
+        EnterCriticalSection => critical_section::section(critical_section::Action::Enter, false),
+        InitializeCriticalSection => critical_section::section(critical_section::Action::Initialize, false),
+        InitializeCriticalSectionAndSpinCount => critical_section::section(critical_section::Action::InitializeSpin, false),
+        InitializeCriticalSectionEx => critical_section::section(critical_section::Action::InitializeEx, false),
+        LeaveCriticalSection => critical_section::section(critical_section::Action::Leave, false),
+        SetCriticalSectionSpinCount => critical_section::section(critical_section::Action::SetSpin, false),
+        TryEnterCriticalSection => critical_section::section(critical_section::Action::TryEnter, false),
+        DeviceIoControl => files::device_io_control(),
+        GetVersion => ntdll::packed_version(),
+        SetUnhandledExceptionFilter => process::set_unhandled_exception_filter(),
+        UnhandledExceptionFilter => process::unhandled_exception_filter(library.name()),
+        GetThreadLocale => locale::thread_locale(true),
+        SetThreadLocale => locale::thread_locale(false),
+        GetProcessWorkingSetSize => process::working_set(),
+        GetExitCodeProcessImplementation => process::exit_code(false),
+        SystemTimeToTzSpecificLocalTime => time_zone::local_system_time(),
+        RaiseException => process::raise_exception(),
+        OutputDebugStringA => process::debug_output(Encoding::Ansi),
+        OutputDebugStringW => process::debug_output(Encoding::Wide),
+        FreeLibrary => modules::free(),
+        FormatMessageA => message::format_message(Encoding::Ansi),
+        FormatMessageW => message::format_message(Encoding::Wide),
+        GetActiveProcessorCount => process::processor_count(false),
+        GetCurrentProcessorNumber => process::processor_count(true),
+        GetMaximumProcessorCount => process::processor_count(false),
+        IsDebuggerPresent => process::debugger_present(),
+        AcquireSRWLockExclusive => sync::pointer_lock(sync::LockAction::AcquireExclusive),
+        AcquireSRWLockShared => sync::pointer_lock(sync::LockAction::AcquireShared),
+        InitOnceInitialize => sync::pointer_lock(sync::LockAction::Initialize),
+        InitializeConditionVariable => sync::pointer_lock(sync::LockAction::Initialize),
+        InitializeSRWLock => sync::pointer_lock(sync::LockAction::Initialize),
+        ReleaseSRWLockExclusive => sync::pointer_lock(sync::LockAction::ReleaseExclusive),
+        ReleaseSRWLockShared => sync::pointer_lock(sync::LockAction::ReleaseShared),
+        TryAcquireSRWLockExclusive => sync::pointer_lock(sync::LockAction::TryExclusive),
+        TryAcquireSRWLockShared => sync::pointer_lock(sync::LockAction::TryShared),
+        WakeAllConditionVariable => sync::pointer_lock(sync::LockAction::Wake),
+        WakeConditionVariable => sync::pointer_lock(sync::LockAction::Wake),
+        GetStartupInfoA => process::startup_info(),
+        GetStartupInfoW => process::startup_info(),
+        CreateRemoteThread => threads::create_remote(false),
+        CreateRemoteThreadEx => threads::create_remote(true),
+        GlobalFlags => heap::local_lock(heap::LockAction::Flags),
+        GlobalLock => heap::local_lock(heap::LockAction::Lock),
+        GlobalUnlock => heap::local_lock(heap::LockAction::GlobalUnlock),
+        IsProcessorFeaturePresent => process::processor_feature(),
+        OpenThreadToken => threads::OpenThreadToken(),
+        IsEnclaveTypeSupported => process::hardware_support(),
+        IsUserCetAvailableInEnvironment => process::hardware_support(),
+        lstrlen => strings::string_length(false),
+        lstrlenA => strings::string_length(false),
+        lstrlenW => strings::string_length(true),
+        lstrcpy => strings::copy_string(false, false),
+        lstrcpyA => strings::copy_string(false, false),
+        lstrcpyW => strings::copy_string(true, false),
+        lstrcpyn => strings::copy_string(false, true),
+        lstrcpynA => strings::copy_string(false, true),
+        lstrcpynW => strings::copy_string(true, true),
+        lstrcat => strings::concatenate(false),
+        lstrcatA => strings::concatenate(false),
+        lstrcatW => strings::concatenate(true),
+        lstrcmp => strings::compare(false, false),
+        lstrcmpA => strings::compare(false, false),
+        lstrcmpW => strings::compare(true, false),
+        lstrcmpi => strings::compare(false, true),
+        lstrcmpiA => strings::compare(false, true),
+        lstrcmpiW => strings::compare(true, true),
+        GetCalendarInfoA => strings::calendar_info(false),
+        GetCalendarInfoW => strings::calendar_info(true),
+        WideCharToMultiByte => strings_nls::WideCharToMultiByte(),
+        MultiByteToWideChar => locale::multi_byte_to_wide(),
+        GetConsoleCP => handles::console_code_page(),
+        GetConsoleOutputCP => handles::console_code_page(),
+        TerminateProcess => process::terminate(),
+        GetNativeSystemInfo => process::system_info(true),
+        GetSystemInfo => process::system_info(false),
+        GetCommandLineA => crt_arguments::get_command_line(false),
+        GetCommandLineW => crt_arguments::get_command_line(true),
+        WaitOnAddress => wait::address_wait(wait::AddressAction::Wait),
+        WakeByAddressAll => wait::address_wait(wait::AddressAction::WakeAll),
+        WakeByAddressSingle => wait::address_wait(wait::AddressAction::WakeOne),
+        FindStringOrdinal => shell_strings::find_ordinal(),
+        GetLocaleInfoEx => locale::locale_info(true, true),
+        GetLocaleInfoA => locale::locale_info(false, false),
+        GetLocaleInfoW => locale::locale_info(true, false),
+        GetCurrentPackagePath => process::current_package_path(),
+        FlsAlloc => fls::dispatch(library.name(), fls::FlsAction::Allocate),
+        FlsFree => fls::dispatch(library.name(), fls::FlsAction::Free),
+        FlsGetValue => fls::dispatch(library.name(), fls::FlsAction::Get),
+        FlsGetValue2 => fls::dispatch(library.name(), fls::FlsAction::GetWithoutLastError),
+        FlsSetValue => fls::dispatch(library.name(), fls::FlsAction::Set),
+        WriteConsoleA => handles::write_console(false),
+        WriteConsoleW => handles::write_console(true),
+        GetTimeZoneInformationForYear => time_zone::year(),
+        CreateActCtxW => resources::create_activation_context(),
+        HeapQueryInformation => heap::query_compatibility(),
+        GetThreadUILanguage => system::GetThreadUILanguage(),
+        SetThreadUILanguage => system::SetThreadUILanguage(),
+        QueryInterruptTime => file_time::interrupt_time(false),
+        QueryInterruptTimePrecise => file_time::interrupt_time(false),
+        QueryUnbiasedInterruptTime => file_time::interrupt_time(true),
+        QueryUnbiasedInterruptTimePrecise => file_time::interrupt_time(false),
+        SetConsoleCursorInfo => handles::cursor_info(true),
+        GetConsoleCursorInfo => handles::cursor_info(false),
+        QueryFullProcessImageNameA => process::process_image(Encoding::Ansi),
+        QueryFullProcessImageNameW => process::process_image(Encoding::Wide),
+        IsBadStringPtrA => strings::bad_string_pointer(false),
+        IsBadStringPtrW => strings::bad_string_pointer(true),
+        LocalLock => heap::local_lock(heap::LockAction::Lock),
+        LocalUnlock => heap::local_lock(heap::LockAction::LocalUnlock),
+        GetNumberOfConsoleInputEvents => handles::input_event_count(),
+        GetEnabledXStateFeatures => enabled_xstate(),
+        GetThreadEnabledXStateFeatures => enabled_xstate(),
+        GetSystemPreferredUILanguages => locale::preferred_languages(),
+        GetThreadPreferredUILanguages => locale::preferred_languages(),
+        GetUserPreferredUILanguages => locale::preferred_languages(),
+        GetComputerNameExA => strings::computer_name_ex(false),
+        GetComputerNameExW => strings::computer_name_ex(true),
+        GlobalMemoryStatusEx => virtual_memory::memory_status(false),
+        GetPhysicallyInstalledSystemMemory => virtual_memory::memory_status(true),
+    }
+}
+
+windows_exports! {
+    Kernel32, KERNEL_ONLY, {
+        CreateActCtxA => resources::create_activation_context(),
+    }
+}
+
+windows_exports! {
+    KernelBase, KERNELBASE, {
+        GetAce => acl::ace_api(acl::ReturnType::Win32),
+        GetAclInformation => acl::query_api(acl::ReturnType::Win32),
+        InitializeAcl => acl::create_api(acl::ReturnType::Win32),
+        MapGenericMask => advapi32::MapGenericMask(),
+        AreAllAccessesGranted => access_mask::granted(true),
+        AreAnyAccessesGranted => access_mask::granted(false),
+        GetTokenInformation => security::GetTokenInformation(),
+    } unsupported {
+        "__argc",
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl KernelBase {
+    pub(crate) const LoadLibraryA: WindowsApi =
+        Kernel32::LoadLibraryA.with_library(Library::KernelBase);
+    pub(crate) const GetProcAddress: WindowsApi =
+        Kernel32::GetProcAddress.with_library(Library::KernelBase);
+}
+
+windows_exports! {
+    KernelBase, FOR_CALLER, {
+        GetProcAddressForCaller => library_loader::GetProcAddress(),
+    }
+}
+
+windows_exports! {
+    Kernel32, UNSUPPORTED, unsupported {
+        "SetLocaleInfoA",
+        "SetLocaleInfoW",
+        "StringCbCatExW",
+        "StringCbCopyExW",
+        "StringCchCopyExW",
+        "VerifyVersionInfoA",
+        "VerifyVersionInfoW",
+        "BeginUpdateResourceA",
+        "BeginUpdateResourceW",
+        "CloseThreadpoolTimer",
+        "CloseThreadpoolWait",
+        "CreateEnclave",
+        "CreateIoRing",
+        "CreateProcessA",
+        "CreateProcessW",
+        "EndUpdateResourceA",
+        "EndUpdateResourceW",
+        "FindActCtxSectionStringA",
+        "FindActCtxSectionStringW",
+        "GetConsoleInputExeNameA",
+        "GetConsoleInputExeNameW",
+        "InterlockedFlushSList",
+        "InterlockedPopEntrySList",
+        "InterlockedPushEntrySList",
+        "InterlockedPushListSList",
+        "InterlockedPushListSListEx",
+        "IsThreadpoolTimerSet",
+        "LeaveCriticalSectionWhenCallbackReturns",
+        "NotifyFeatureToggleUsage",
+        "OpenPackageInfoByFullName",
+        "OpenState",
+        "OpenStateExplicit",
+        "ReadConsoleInputExA",
+        "ReadConsoleInputExW",
+        "ReleaseMutexWhenCallbackReturns",
+        "ReleaseSemaphoreWhenCallbackReturns",
+        "SetConsoleInputExeNameA",
+        "SetConsoleInputExeNameW",
+        "SetEventWhenCallbackReturns",
+        "SetIoRingCompletionEvent",
+        "SetLastConsoleEventActive",
+        "SleepConditionVariableCS",
+        "SleepConditionVariableSRW",
+        "UpdateResourceA",
+        "UpdateResourceW",
+        "WaitForDebugEventEx",
+        "WaitForThreadpoolIoCallbacks",
+        "WaitForThreadpoolTimerCallbacks",
+        "WaitForThreadpoolWaitCallbacks",
+        "WaitForThreadpoolWorkCallbacks",
+        "HeapSetInformation",
+        "GetSystemFirmwareTable",
+        "SetThreadStackGuarantee",
+        "ActivateActCtx",
+        "InitOnceBeginInitialize",
+        "InitOnceExecuteOnce",
+        "SetThreadpoolTimer",
+        "SetThreadpoolTimerEx",
+        "SetThreadpoolWait",
+        "SetThreadpoolWaitEx",
+    }
+}
+
+windows_exports! {
+    Kernel32, CDECL, unsupported {
+        "__C_specific_handler",
+        "__misaligned_access",
+        "__wargv",
+        "_local_unwind",
+    }
+}
+
+windows_exports! {
+    KernelBase, CDECL_BASE, unsupported {
+        "TraceMessage",
+        "__wgetmainargs",
+        "_amsg_exit",
+        "_c_exit",
+        "_cexit",
+        "_invalid_parameter",
+        "_onexit",
+        "_purecall",
+        "_time64",
+        "atexit",
+        "time",
+        "wprintf",
+    }
 }

@@ -1,41 +1,37 @@
 use super::{data_out, finish, key_path, read_name, write_data};
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::ApiResult;
 use crate::emu;
-use crate::winapi::policy::api_try;
 use crate::winapi::registry_store::{REG_SZ, join};
 use crate::windows::constants::errors::*;
 
-pub(super) fn query_value(emu: &mut emu::Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let slots = 6;
-    let hkey = api_try!(emu, call.arg(emu, 0));
-    let name = match read_name(emu, api_try!(emu, call.arg(emu, 1)), wide) {
+pub(crate) fn query_value(emu: &mut emu::Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let hkey = call.arg(emu, 0)?;
+    let name = match read_name(emu, call.arg(emu, 1)?, wide) {
         Ok(value) => value.unwrap_or_default(),
-        Err(error) => return finish(emu, slots, api, "", error),
+        Err(error) => return finish(emu, "", error),
     };
-    let type_ptr = api_try!(emu, call.arg(emu, 3));
-    let data_ptr = api_try!(emu, call.arg(emu, 4));
-    let size_ptr = api_try!(emu, call.arg(emu, 5));
+    let type_ptr = call.arg(emu, 3)?;
+    let data_ptr = call.arg(emu, 4)?;
+    let size_ptr = call.arg(emu, 5)?;
 
     let path = match key_path(emu, hkey) {
         Ok(path) => path,
-        Err(err) => return finish(emu, slots, api, &name, err),
+        Err(err) => return finish(emu, &name, err),
     };
     let what = format!("{} `{}`", path, name);
     let Some(value) = emu.registry.get_value(&path, &name) else {
-        return finish(emu, slots, api, &what, ERROR_FILE_NOT_FOUND);
+        return finish(emu, &what, ERROR_FILE_NOT_FOUND);
     };
     if type_ptr != 0 {
         emu.maps.write_dword(type_ptr, value.kind);
     }
     let err = write_data(emu, data_ptr, size_ptr, &data_out(&value, wide));
-    finish(emu, slots, api, &what, err);
+    finish(emu, &what, err)
 }
 
-fn query_default(emu: &mut emu::Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [key, sub, output, size] = api_try!(emu, call.args(emu));
+pub(crate) fn query_default(emu: &mut emu::Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [key, sub, output, size] = call.args(emu)?;
     let result = (|| {
         let parent = key_path(emu, key)?;
         let path = join(&parent, &read_name(emu, sub, wide)?.unwrap_or_default());
@@ -49,13 +45,5 @@ fn query_default(emu: &mut emu::Emu, api: &str, wide: bool) {
         };
         Ok(write_data(emu, output, size, &data))
     })();
-    finish(emu, 4, api, "", result.unwrap_or_else(|error| error));
-}
-
-pub fn RegQueryValueA(emu: &mut emu::Emu) {
-    query_default(emu, "RegQueryValueA", false);
-}
-
-pub fn RegQueryValueW(emu: &mut emu::Emu) {
-    query_default(emu, "RegQueryValueW", true);
+    finish(emu, "", result.unwrap_or_else(|error| error))
 }

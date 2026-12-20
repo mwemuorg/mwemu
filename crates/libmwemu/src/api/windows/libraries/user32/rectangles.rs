@@ -1,13 +1,12 @@
 use std::array;
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
-use crate::winapi::policy::api_try;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Rect {
+pub(crate) struct Rect {
     left: i32,
     top: i32,
     right: i32,
@@ -58,7 +57,7 @@ impl Rect {
         if r.empty() { Self::default() } else { r }
     }
 
-    fn union(self, b: Self) -> Self {
+    pub(crate) fn union(self, b: Self) -> Self {
         match (self.empty(), b.empty()) {
             (true, true) => Self::default(),
             (true, false) => b,
@@ -72,7 +71,7 @@ impl Rect {
         }
     }
 
-    fn subtract(mut self, b: Self) -> Self {
+    pub(crate) fn subtract(mut self, b: Self) -> Self {
         let cut = self.intersection(b);
         if self.empty() || cut == self {
             return Self::default();
@@ -97,83 +96,64 @@ impl Rect {
     }
 }
 
-pub fn SetRect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let addr = api_try!(emu, call.arg(emu, 0));
+pub fn SetRect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
     let rect = Rect {
-        left: api_try!(emu, call.arg_i32(emu, 1)),
-        top: api_try!(emu, call.arg_i32(emu, 2)),
-        right: api_try!(emu, call.arg_i32(emu, 3)),
-        bottom: api_try!(emu, call.arg_i32(emu, 4)),
+        left: call.arg_i32(emu, 1)?,
+        top: call.arg_i32(emu, 2)?,
+        right: call.arg_i32(emu, 3)?,
+        bottom: call.arg_i32(emu, 4)?,
     };
     let ok = rect.write(emu, addr);
-    log_red!(emu, "user32!SetRect rect={addr:#x}");
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 5);
+    log_api!(emu, "rect={addr:#x}");
+    Ok(ApiExit::Return(ok.into()))
 }
 
-pub fn SetRectEmpty(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let addr = api_try!(emu, call.arg(emu, 0));
+pub fn SetRectEmpty(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
     let ok = Rect::default().write(emu, addr);
-    log_red!(emu, "user32!SetRectEmpty rect={addr:#x}");
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "rect={addr:#x}");
+    Ok(ApiExit::Return(ok.into()))
 }
 
-pub fn CopyRect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [dest, src] = api_try!(emu, call.args(emu));
+pub fn CopyRect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [dest, src] = call.args(emu)?;
     let ok = Rect::read(emu, src).is_some_and(|r| r.write(emu, dest));
-    log_red!(emu, "user32!CopyRect source={src:#x} destination={dest:#x}");
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "source={src:#x} destination={dest:#x}");
+    Ok(ApiExit::Return(ok.into()))
 }
 
-pub fn IsRectEmpty(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let addr = api_try!(emu, call.arg(emu, 0));
+pub fn IsRectEmpty(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
     let empty = Rect::read(emu, addr).is_none_or(Rect::empty);
-    log_red!(emu, "user32!IsRectEmpty rect={addr:#x} empty={empty}");
-    call.set_return(emu, empty.into());
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "rect={addr:#x} empty={empty}");
+    Ok(ApiExit::Return(empty.into()))
 }
 
-pub fn EqualRect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [a, b] = api_try!(emu, call.args(emu));
+pub fn EqualRect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [a, b] = call.args(emu)?;
     let same = Rect::read(emu, a)
         .zip(Rect::read(emu, b))
         .is_some_and(|(a, b)| a == b);
-    log_red!(
-        emu,
-        "user32!EqualRect first={a:#x} second={b:#x} equal={same}"
-    );
-    call.set_return(emu, same.into());
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "first={a:#x} second={b:#x} equal={same}");
+    Ok(ApiExit::Return(same.into()))
 }
 
-pub fn PtInRect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let addr = api_try!(emu, call.arg(emu, 0));
-    let point = api_try!(emu, call.arg_u64(emu, 1));
+pub fn PtInRect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
+    let point = call.arg_u64(emu, 1)?;
     let x = point as i32;
     let y = (point >> i32::BITS) as i32;
     let inside = Rect::read(emu, addr)
         .is_some_and(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y));
-    log_red!(
-        emu,
-        "user32!PtInRect rect={addr:#x} x={x} y={y} inside={inside}"
-    );
-    call.set_return(emu, inside.into());
-    call.cleanup_args(emu, 3);
+    log_api!(emu, "rect={addr:#x} x={x} y={y} inside={inside}");
+    Ok(ApiExit::Return(inside.into()))
 }
 
-fn adjust(emu: &mut Emu, name: &str, inflate: bool) {
-    let call = WinApi(Stdcall);
-    let addr = api_try!(emu, call.arg(emu, 0));
-    let dx = api_try!(emu, call.arg_i32(emu, 1));
-    let dy = api_try!(emu, call.arg_i32(emu, 2));
+pub(crate) fn adjust(emu: &mut Emu, call: WindowsAbi, inflate: bool) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
+    let dx = call.arg_i32(emu, 1)?;
+    let dy = call.arg_i32(emu, 2)?;
     let ok = Rect::read(emu, addr).is_some_and(|mut r| {
         r.left = r
             .left
@@ -185,44 +165,22 @@ fn adjust(emu: &mut Emu, name: &str, inflate: bool) {
         r.bottom = r.bottom.wrapping_add(dy);
         r.write(emu, addr)
     });
-    log_red!(emu, "user32!{name} rect={addr:#x} dx={dx} dy={dy}");
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 3);
+    log_api!(emu, "rect={addr:#x} dx={dx} dy={dy}");
+    Ok(ApiExit::Return(ok.into()))
 }
 
-pub fn InflateRect(emu: &mut Emu) {
-    adjust(emu, "InflateRect", true);
-}
-
-pub fn OffsetRect(emu: &mut Emu) {
-    adjust(emu, "OffsetRect", false);
-}
-
-fn combine(emu: &mut Emu, name: &str, operation: fn(Rect, Rect) -> Rect) {
-    let call = WinApi(Stdcall);
-    let [dest, a, b] = api_try!(emu, call.args(emu));
+pub(crate) fn combine(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    operation: fn(Rect, Rect) -> Rect,
+) -> ApiResult {
+    let [dest, a, b] = call.args(emu)?;
     let ok = Rect::read(emu, a)
         .zip(Rect::read(emu, b))
         .is_some_and(|(a, b)| {
             let r = operation(a, b);
             r.write(emu, dest) && !r.empty()
         });
-    log_red!(
-        emu,
-        "user32!{name} first={a:#x} second={b:#x} destination={dest:#x}"
-    );
-    call.set_return(emu, ok.into());
-    call.cleanup_args(emu, 3);
-}
-
-pub fn IntersectRect(emu: &mut Emu) {
-    combine(emu, "IntersectRect", Rect::intersection);
-}
-
-pub fn UnionRect(emu: &mut Emu) {
-    combine(emu, "UnionRect", Rect::union);
-}
-
-pub fn SubtractRect(emu: &mut Emu) {
-    combine(emu, "SubtractRect", Rect::subtract);
+    log_api!(emu, "first={a:#x} second={b:#x} destination={dest:#x}");
+    Ok(ApiExit::Return(ok.into()))
 }

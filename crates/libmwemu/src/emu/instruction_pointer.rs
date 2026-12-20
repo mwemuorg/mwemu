@@ -1,9 +1,11 @@
+use crate::api::macos::libsystem;
+use crate::api::unix::UnixExport;
 use std::hint::cold_path;
 
 use crate::api::abi::windows::X64_SHADOW_SPACE;
 use crate::api::linux::libc;
 use crate::api::unix;
-use crate::api::windows::policy::{self, ApiRoute};
+use crate::api::windows::policy::{self, ApiCall, ApiRoute};
 use crate::api::windows::prologue;
 use crate::maps::mem64::Permission;
 use crate::utils::helpers::unlikely;
@@ -48,18 +50,35 @@ impl Emu {
         let Some(map) = self.maps.get_mem_by_addr(addr) else {
             return false;
         };
-        let Some(symbol) = libc::symbol_at(addr - map.get_base()) else {
+        let Some(export) = libc::export_at(addr - map.get_base()) else {
             return false;
         };
-        self.intercept_unix_api_call(addr, libc::HOOK_MAP, symbol)
+        self.intercept_unix_api_call(addr, libc::HOOK_MAP, export.name, Some(export))
     }
 
     fn intercept_unix_x64_api_call(&mut self, addr: u64, section_name: &str) -> bool {
         let symbol = self.resolve_unix_symbol(addr);
-        self.intercept_unix_api_call(addr, section_name, &symbol)
+        let export = self.macos_export(addr, section_name, &symbol);
+        self.intercept_unix_api_call(addr, section_name, &symbol, export)
     }
 
-    fn intercept_unix_api_call(&mut self, addr: u64, section_name: &str, symbol: &str) -> bool {
+    fn macos_export(&self, addr: u64, section: &str, symbol: &str) -> Option<UnixExport> {
+        if section != libsystem::HOOK_MAP {
+            return None;
+        }
+        let base = self.maps.get_mem_by_addr(addr)?.get_base();
+        let export = libsystem::export_at(addr - base)?;
+        // A real dylib or an older snapshot can override a synthetic slot.
+        (symbol.strip_prefix('_') == Some(export.name)).then_some(export)
+    }
+
+    fn intercept_unix_api_call(
+        &mut self,
+        addr: u64,
+        section_name: &str,
+        symbol: &str,
+        export: Option<UnixExport>,
+    ) -> bool {
         if self.skip_apicall {
             self.its_apicall = Some(addr);
             return false;
@@ -79,7 +98,13 @@ impl Emu {
         // The dyld sentinel is reached by RET, which has already popped the frame.
         let returned_to_dyld = self.os.is_macos() && section_name == macosapi::SENTINEL_MAP;
         if returned_to_dyld || unix::consume_return(self) {
-            if self.os.is_macos() {
+            if let Some(export) = export {
+                if self.os.is_linux() {
+                    libc::invoke(export, self);
+                } else {
+                    export.invoke(self);
+                }
+            } else if self.os.is_macos() {
                 macosapi::gateway(addr, section_name, symbol, self);
             } else if self.os.is_linux() {
                 linuxapi::gateway(addr, section_name, symbol, self);
@@ -284,52 +309,57 @@ impl Emu {
             // Anti-hook trampolines run an API's first instructions themselves
             // and jump to API+N. Undo that prologue and serve the export with
             // its winapi stub; library code is never executed for real here.
-            let in_code_section = name.ends_with(".text");
-            let addr =
-                if in_code_section && winapi64::kernel32::guess_api_name(self, addr).is_empty() {
-                    match winapi64::stolen_prologue::unwind(self, addr) {
-                        Some(entry) => {
-                            log::trace!(
-                                "jump to 0x{:x} skips the prologue of the API at 0x{:x}",
-                                addr,
-                                entry
-                            );
+            let library = policy::library_from_map(name);
+            let direct = self
+                .export_indexes
+                .resolve_address_module(library, addr)
+                .map(|symbol| self.api_policy.take_names(library, symbol));
+            let addr = if name.ends_with(".text")
+                && direct.is_none()
+                && winapi64::kernel32::guess_api_name(self, addr).is_empty()
+            {
+                match winapi64::stolen_prologue::unwind(self, addr) {
+                    Some(entry) => {
+                        log::trace!(
+                            "jump to 0x{:x} skips the prologue of the API at 0x{:x}",
+                            addr,
                             entry
-                        }
-                        None => {
-                            let library = self
-                                .maps
-                                .get_addr_name(addr)
-                                .map(policy::library_from_map)
-                                .unwrap_or("unknown")
-                                .to_string();
-                            policy::begin_call(
-                                self,
-                                &library,
-                                "<unresolved export>",
-                                addr,
-                                ApiRoute::Address,
-                            );
-                            policy::unsupported(self, &library, "<unresolved export>", addr);
-                            return true;
-                        }
+                        );
+                        entry
                     }
-                } else {
-                    addr
-                };
+                    None => {
+                        let library = self
+                            .maps
+                            .get_addr_name(addr)
+                            .map(policy::library_from_map)
+                            .unwrap_or("unknown")
+                            .to_string();
+                        policy::begin_call(
+                            self,
+                            &library,
+                            "<unresolved export>",
+                            addr,
+                            ApiRoute::Address,
+                        );
+                        policy::unsupported(self, &library, "<unresolved export>", addr);
+                        return true;
+                    }
+                }
+            } else {
+                addr
+            };
 
             if self.skip_apicall {
                 self.its_apicall = Some(addr);
                 return false;
             }
 
-            let library = self
-                .maps
-                .get_addr_name(addr)
-                .map(policy::library_from_map)
-                .unwrap_or("unknown")
-                .to_string();
-            policy::begin_call(self, &library, "", addr, ApiRoute::Address);
+            let entry = if let Some((library, name)) = direct {
+                ApiCall::new(self, library, name, addr, ApiRoute::Address)
+            } else {
+                ApiCall::at_address(self, addr)
+            };
+            self.api_policy.begin(entry);
             if !policy::consume_return(self) {
                 return true;
             }
@@ -419,7 +449,11 @@ impl Emu {
             let previous = unix::begin_call(self, &name, &symbol, addr);
             if unix::consume_return(self) {
                 if self.os.is_macos() {
-                    macosapi::gateway(addr, &name, &symbol, self);
+                    if let Some(export) = self.macos_export(addr, &name, &symbol) {
+                        export.invoke(self);
+                    } else {
+                        macosapi::gateway(addr, &name, &symbol, self);
+                    }
                 } else {
                     linuxapi::gateway(addr, &name, &symbol, self);
                 }
@@ -582,13 +616,13 @@ impl Emu {
             }
 
             let in_code_section = self.os.is_windows() && name.ends_with(".text");
-            let library = policy::library_from_map(name).to_string();
             let addr = if in_code_section {
                 prologue::unwind_x86(self, addr).unwrap_or(addr)
             } else {
                 addr
             };
-            policy::begin_call(self, &library, "", addr, ApiRoute::Address);
+            let entry = ApiCall::at_address(self, addr);
+            self.api_policy.begin(entry);
             if !policy::consume_return(self) {
                 return true;
             }

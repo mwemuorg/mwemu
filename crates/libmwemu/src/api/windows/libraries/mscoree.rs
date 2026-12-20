@@ -13,7 +13,7 @@ use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::policy;
 
 pub(crate) fn entry(emu: &mut emu::Emu) {
-    log_red!(emu, "mscoree!_CorExeMain inspecting CLR metadata");
+    log_api!(emu, "inspecting CLR metadata");
     parse_dotnet_metadata(emu);
     policy::unsupported(emu, "mscoree", "_CorExeMain", emu.pc());
 }

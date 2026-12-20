@@ -1,11 +1,10 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::{
     pointer_size, read_array, read_pointer, writable_pointer, write_pointer,
 };
 use crate::winapi::common::security::{SID_HEADER_SIZE, read_sid};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::security::*;
 
@@ -25,7 +24,7 @@ fn control(emu: &Emu, sd: u64) -> Result<u16, u64> {
     Ok(u16::from_le_bytes([head[2], head[3]]))
 }
 #[derive(Clone, Copy)]
-enum Field {
+pub(crate) enum Field {
     Owner,
     Group,
     Sacl,
@@ -187,47 +186,58 @@ fn component(
     Ok(())
 }
 
-pub(crate) fn descriptor(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let sd = api_try!(emu, call.arg(emu, 0));
-    if api == "GetSecurityDescriptorLength" {
-        let size = control(emu, sd).and_then(|flags| {
-            let mut length = if flags & SE_SELF_RELATIVE != 0 {
-                20
-            } else {
-                5 * pointer_size(emu)
-            };
-            for field in [Field::Owner, Field::Group, Field::Sacl, Field::Dacl] {
-                if field.present() != 0 && flags & field.present() == 0 {
-                    continue;
-                }
-                let address = field.read(emu, sd, flags)?;
-                if address == 0 {
-                    continue;
-                }
-                let size = if field.present() == 0 {
-                    read_sid(emu, address).ok_or(ERROR_INVALID_SID)?.len() as u64
+#[derive(Clone, Copy)]
+pub(crate) enum DescriptorAction {
+    Length,
+    Initialize,
+    Control,
+    Get(Field),
+    Set(Field),
+}
+
+pub(crate) fn security_descriptor_operation(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    action: DescriptorAction,
+) -> ApiResult {
+    let sd = call.arg(emu, 0)?;
+    let result = match action {
+        DescriptorAction::Length => {
+            let size = control(emu, sd).and_then(|flags| {
+                let mut length = if flags & SE_SELF_RELATIVE != 0 {
+                    20
                 } else {
-                    u64::from(
-                        emu.maps
-                            .read_word(address.checked_add(2).ok_or(ERROR_NOACCESS)?)
-                            .ok_or(ERROR_NOACCESS)?,
-                    )
+                    5 * pointer_size(emu)
                 };
-                length += (size + 3) & !3;
-            }
-            Ok(length)
-        });
-        log_red!(emu, "{api} sd={sd:#x}");
-        call.set_return(emu, size.unwrap_or_default());
-        call.cleanup_args(emu, 1);
-        return;
-    }
-    let (result, slots) = match api {
-        "InitializeSecurityDescriptor" => {
-            let rev = api_try!(emu, call.arg_u32(emu, 1));
+                for field in [Field::Owner, Field::Group, Field::Sacl, Field::Dacl] {
+                    if field.present() != 0 && flags & field.present() == 0 {
+                        continue;
+                    }
+                    let address = field.read(emu, sd, flags)?;
+                    if address == 0 {
+                        continue;
+                    }
+                    let size = if field.present() == 0 {
+                        read_sid(emu, address).ok_or(ERROR_INVALID_SID)?.len() as u64
+                    } else {
+                        u64::from(
+                            emu.maps
+                                .read_word(address.checked_add(2).ok_or(ERROR_NOACCESS)?)
+                                .ok_or(ERROR_NOACCESS)?,
+                        )
+                    };
+                    length += (size + 3) & !3;
+                }
+                Ok(length)
+            });
+            log_api!(emu, "sd={sd:#x}");
+            return Ok(ApiExit::Return(size.unwrap_or_default()));
+        }
+        DescriptorAction::Initialize => {
+            let rev = call.arg_u32(emu, 1)?;
             let len = 5 * pointer_size(emu);
-            let res = if rev != u32::from(SECURITY_DESCRIPTOR_REVISION) {
+
+            if rev != u32::from(SECURITY_DESCRIPTOR_REVISION) {
                 Err(ERROR_UNKNOWN_REVISION)
             } else if !writable(emu, sd, len) {
                 Err(ERROR_NOACCESS)
@@ -236,62 +246,41 @@ pub(crate) fn descriptor(emu: &mut Emu, api: &str) {
                 bytes[0] = SECURITY_DESCRIPTOR_REVISION;
                 emu.maps.write_bytes(sd, &bytes);
                 Ok(())
-            };
-            (res, 2)
+            }
         }
-        "GetSecurityDescriptorControl" => {
-            let out = api_try!(emu, call.arg(emu, 1));
-            let rev = api_try!(emu, call.arg(emu, 2));
-            (
-                control(emu, sd).and_then(|v| {
-                    if !writable(emu, out, 2) || !writable(emu, rev, 4) {
-                        return Err(ERROR_NOACCESS);
-                    }
-                    emu.maps.write_word(out, v);
-                    emu.maps
-                        .write_dword(rev, u32::from(SECURITY_DESCRIPTOR_REVISION));
-                    Ok(())
-                }),
-                3,
-            )
+        DescriptorAction::Control => {
+            let out = call.arg(emu, 1)?;
+            let rev = call.arg(emu, 2)?;
+            control(emu, sd).and_then(|v| {
+                if !writable(emu, out, 2) || !writable(emu, rev, 4) {
+                    return Err(ERROR_NOACCESS);
+                }
+                emu.maps.write_word(out, v);
+                emu.maps
+                    .write_dword(rev, u32::from(SECURITY_DESCRIPTOR_REVISION));
+                Ok(())
+            })
         }
-        _ => {
-            let field = if api.ends_with("Owner") {
-                Field::Owner
-            } else if api.ends_with("Group") {
-                Field::Group
-            } else if api.ends_with("Dacl") {
-                Field::Dacl
-            } else {
-                Field::Sacl
-            };
+        DescriptorAction::Get(field) | DescriptorAction::Set(field) => {
             let acl = field.present() != 0;
             let idx = 1 + usize::from(acl);
-            let present = if acl {
-                api_try!(emu, call.arg(emu, 1))
-            } else {
-                0
-            };
-            let ptr = api_try!(emu, call.arg(emu, idx));
-            let defaulted = api_try!(emu, call.arg(emu, idx + 1));
-            (
-                component(
-                    emu,
-                    sd,
-                    field,
-                    api.starts_with("Set"),
-                    present,
-                    ptr,
-                    defaulted,
-                ),
-                idx + 2,
+            let present = if acl { call.arg(emu, 1)? } else { 0 };
+            let ptr = call.arg(emu, idx)?;
+            let defaulted = call.arg(emu, idx + 1)?;
+            component(
+                emu,
+                sd,
+                field,
+                matches!(action, DescriptorAction::Set(_)),
+                present,
+                ptr,
+                defaulted,
             )
         }
     };
-    log_red!(emu, "{api} descriptor={sd:#x}");
+    log_api!(emu, "descriptor={sd:#x}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }

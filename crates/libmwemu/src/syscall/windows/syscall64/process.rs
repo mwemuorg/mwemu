@@ -1,3 +1,6 @@
+use crate::api::dispatch_api;
+use crate::winapi::common::nt_api::NtApi;
+
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::api::windows::common::{process, threads};
 use crate::arch::x86::context::context64::Context64;
@@ -16,7 +19,7 @@ use crate::windows::structures::TEB64;
 /// `NtQueryPerformanceCounter` — RCX = counter (PLARGE_INTEGER), RDX = frequency (PLARGE_INTEGER, optional).
 /// Matches the usual x64 syscall stub used from `kernelbase!QueryPerformanceCounter` → ntdll.
 pub fn nt_query_performance_counter(emu: &mut Emu) {
-    nt_performance(emu, WinSyscall);
+    dispatch_api!(emu, NtApi::NtQueryPerformanceCounter.layout(WinSyscall) => nt_performance());
 }
 
 pub fn nt_query_information_thread(emu: &mut Emu) {

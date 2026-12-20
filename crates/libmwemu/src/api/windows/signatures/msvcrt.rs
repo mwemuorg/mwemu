@@ -1,77 +1,81 @@
-use super::{Parameter, ReturnType, Signature};
+use super::{
+    CallingConvention, Contract, Layout, Parameter, ReturnType, Signature, Thiscall, WinApi,
+};
 
-pub(super) fn lookup(name: &str) -> Option<Signature> {
-    match name {
-        "_lock" | "_unlock" => signature!(Void,1,1; Dword(lock_number)),
-        "set_unexpected" => signature!(Generic, 1, 1; Pointer(handler)),
-        "set_terminate" => signature!(Generic, 1, 1; Pointer(handler)),
-        "_set_new_mode" => signature!(Generic, 1, 1; Dword(mode)),
-        "_set_new_handler" => signature!(Generic, 1, 1; Pointer(handler)),
-        "__setusermatherr" => signature!(Void, 1, 1; Pointer(handler)),
-        "_set_se_translator" => signature!(Generic, 1, 1; Pointer(translator)),
-        "_set_thread_local_invalid_parameter_handler" => {
-            signature!(Generic, 1, 1; Pointer(handler))
-        }
-        "_set_invalid_parameter_handler" => signature!(Generic, 1, 1; Pointer(handler)),
-        "_set_fmode" => signature!(Generic, 1, 1; Dword(mode)),
-        "_set_error_mode" => signature!(Generic, 1, 1; Dword(mode)),
-        "__set_app_type" => signature!(Void, 1, 1; Dword(app_type)),
-        "_set_app_type" => signature!(Void, 1, 1; Dword(app_type)),
-        "__CppXcptFilter" => {
-            signature!(Generic, 2, 2; Dword(exception_code), Pointer(exception_pointers))
-        }
-        "_XcptFilter" => {
-            signature!(Generic, 2, 2; Dword(exception_code), Pointer(exception_pointers))
-        }
-        "_except_handler4_common" => {
-            signature!(Generic, 6, 6; Pointer(cookie), Pointer(check_cookie), Pointer(exception_record), Pointer(frame), Pointer(context), Pointer(dispatcher))
-        }
-        "_except_handler3" | "_except_handler4" | "__CxxFrameHandler" | "__CxxFrameHandler3"
-        | "__CxxFrameHandler4" => {
-            signature!(Generic, 4, 4; Pointer(exception_record), Pointer(frame), Pointer(context), Pointer(dispatcher))
-        }
-        "_CxxThrowException" => {
-            signature!(Void, 2, 2; Pointer(exception_object), Pointer(throw_info))
-        }
-        "signal" => signature!(Generic, 2, 2; Dword(signal), Pointer(handler)),
-        "sprintf" => signature!(Generic, 2, 2; Pointer(buffer), AnsiString(format)),
-        "swprintf" => signature!(Generic, 2, 2; Pointer(buffer), WideString(format)),
-        "snprintf" | "_snprintf" | "sprintf_s" | "_sprintf_p" => {
-            signature!(Generic, 3, 3; Pointer(buffer), Pointer(capacity), AnsiString(format))
-        }
-        "_snprintf_s" => {
-            signature!(Generic, 4, 4; Pointer(buffer), Pointer(capacity), Pointer(max_count), AnsiString(format))
-        }
-        "sscanf" | "sscanf_s" => signature!(Generic, 2, 2; AnsiString(input), AnsiString(format)),
-        "_sscanf_s_l" => {
-            signature!(Generic, 3, 3; AnsiString(input), AnsiString(format), Pointer(locale))
-        }
-        "vsprintf" => {
-            signature!(Generic, 3, 3; Pointer(buffer), AnsiString(format), Pointer(arguments))
-        }
-        "vsnprintf" | "_vsnprintf" => {
-            signature!(Generic, 4, 4; Pointer(buffer), Pointer(capacity), AnsiString(format), Pointer(arguments))
-        }
-        "_sprintf_l" => {
-            signature!(Generic, 3, 3; Pointer(buffer), AnsiString(format), Pointer(locale))
-        }
-        "vwprintf" => signature!(Generic, 2, 2; WideString(format), Pointer(arguments)),
-        "wprintf" => signature!(Generic, 1, 1; WideString(format)),
-        "__stdio_common_vsprintf" | "__stdio_common_vsprintf_s" => {
-            signature!(Generic, 6, 7; Qword(options), Pointer(buffer), Pointer(capacity), AnsiString(format), Pointer(locale), Pointer(arguments))
-        }
-        "__stdio_common_vsscanf" => {
-            signature!(Generic, 6, 7; Qword(options), Pointer(input), Pointer(input_length), AnsiString(format), Pointer(locale), Pointer(arguments))
-        }
-        "setvbuf" => {
-            signature!(Generic, 4, 4; Pointer(stream), Pointer(buffer), Dword(mode), Pointer(size))
-        }
-        "_setmode" => signature!(Generic, 2, 2; Dword(fd), Dword(mode)),
-        "_localtime64" | "localtime" => signature!(Generic, 1, 1; Pointer(time)),
-        "wcsftime" => {
-            signature!(Generic, 4, 4; Pointer(buffer), Pointer(capacity), WideString(format), Pointer(time))
-        }
-        "_wsystem" => signature!(Generic, 1, 1; WideString(command)),
-        _ => None,
+contracts! {
+    Msvcrt prototypes {
+        _lock | _unlock => signature!(Cdecl, Void, 1; Dword(lock_number)),
+        set_unexpected => signature!(Cdecl, Generic, 1; Pointer(handler)),
+        set_terminate => signature!(Cdecl, Generic, 1; Pointer(handler)),
+        _set_new_mode => signature!(Cdecl, Generic, 1; Dword(mode)),
+        _set_new_handler => signature!(Cdecl, Generic, 1; Pointer(handler)),
+        __setusermatherr => signature!(Cdecl, Void, 1; Pointer(handler)),
+        _set_se_translator => signature!(Cdecl, Generic, 1; Pointer(translator)),
+        _set_thread_local_invalid_parameter_handler => signature!(Cdecl, Generic, 1; Pointer(handler)),
+        _set_invalid_parameter_handler => signature!(Cdecl, Generic, 1; Pointer(handler)),
+        _set_fmode => signature!(Cdecl, Generic, 1; Dword(mode)),
+        _set_error_mode => signature!(Cdecl, Generic, 1; Dword(mode)),
+        __set_app_type => signature!(Cdecl, Void, 1; Dword(app_type)),
+        _set_app_type => signature!(Cdecl, Void, 1; Dword(app_type)),
+        __CppXcptFilter => signature!(Cdecl, Generic, 2; Dword(exception_code), Pointer(exception_pointers)),
+        _XcptFilter => signature!(Cdecl, Generic, 2; Dword(exception_code), Pointer(exception_pointers)),
+        _except_handler4_common => signature!(Cdecl, Generic, 6; Pointer(cookie), Pointer(check_cookie), Pointer(exception_record), Pointer(frame), Pointer(context), Pointer(dispatcher)),
+        _except_handler3 | _except_handler4 | __CxxFrameHandler | __CxxFrameHandler3
+        | __CxxFrameHandler4 => signature!(Cdecl, Generic, 4; Pointer(exception_record), Pointer(frame), Pointer(context), Pointer(dispatcher)),
+        _CxxThrowException => signature!(Cdecl, Void, 2; Pointer(exception_object), Pointer(throw_info)),
+        signal => signature!(Cdecl, Generic, 2; Dword(signal), Pointer(handler)),
+        sprintf => signature!(Cdecl, Generic, 2; Pointer(buffer), AnsiString(format)),
+        swprintf => signature!(Cdecl, Generic, 2; Pointer(buffer), WideString(format)),
+        snprintf | _snprintf | sprintf_s | _sprintf_p => signature!(Cdecl, Generic, 3; Pointer(buffer), Pointer(capacity), AnsiString(format)),
+        _snprintf_s => signature!(Cdecl, Generic, 4; Pointer(buffer), Pointer(capacity), Pointer(max_count), AnsiString(format)),
+        sscanf | sscanf_s => signature!(Cdecl, Generic, 2; AnsiString(input), AnsiString(format)),
+        _sscanf_s_l => signature!(Cdecl, Generic, 3; AnsiString(input), AnsiString(format), Pointer(locale)),
+        vsprintf => signature!(Cdecl, Generic, 3; Pointer(buffer), AnsiString(format), Pointer(arguments)),
+        vsnprintf | _vsnprintf => signature!(Cdecl, Generic, 4; Pointer(buffer), Pointer(capacity), AnsiString(format), Pointer(arguments)),
+        _sprintf_l => signature!(Cdecl, Generic, 3; Pointer(buffer), AnsiString(format), Pointer(locale)),
+        vwprintf => signature!(Cdecl, Generic, 2; WideString(format), Pointer(arguments)),
+        wprintf => signature!(Cdecl, Generic, 1; WideString(format)),
+        __stdio_common_vsprintf | __stdio_common_vsprintf_s => signature!(Cdecl, Generic, 6, words = 7; Qword(options), Pointer(buffer), Pointer(capacity), AnsiString(format), Pointer(locale), Pointer(arguments)),
+        __stdio_common_vsscanf => signature!(Cdecl, Generic, 6, words = 7; Qword(options), Pointer(input), Pointer(input_length), AnsiString(format), Pointer(locale), Pointer(arguments)),
+        setvbuf => signature!(Cdecl, Generic, 4; Pointer(stream), Pointer(buffer), Dword(mode), Pointer(size)),
+        _setmode => signature!(Cdecl, Generic, 2; Dword(fd), Dword(mode)),
+        _localtime64 | localtime => signature!(Cdecl, Generic, 1; Pointer(time)),
+        wcsftime => signature!(Cdecl, Generic, 4; Pointer(buffer), Pointer(capacity), WideString(format), Pointer(time)),
+        _wsystem => signature!(Cdecl, Generic, 1; WideString(command)),
+    } frames {
+        StrCmpCA => Layout::stdcall(2),
+        OperatorDelete32 | OperatorDelete64 | OperatorNew32 | OperatorNew64 | _Exit
+        | __acrt_iob_func | __dllonexit | __getmainargs | __iob_func | __p___argc | __p___argv
+        | __p___wargv | __p__acmdln | __p__commode | __p__environ | __p__fmode | __p__wcmdln
+        | __p__wenviron | __pxcptinfoptrs | __stdio_common_vfprintf | __wgetmainargs
+        | _aligned_free | _aligned_malloc | _amsg_exit | _atof_l | _atoi64 | _beginthread
+        | _beginthreadex | _c_exit | _cexit | _close | _configthreadlocale
+        | _configure_narrow_argv | _configure_wide_argv | _controlfp_s | _crt_atexit | _endthread
+        | _endthreadex | _errno | _execute_onexit_table | _exit | _fgetchar | _filelength
+        | _filelengthi64 | _fileno | _fpreset | _fseeki64 | _fsopen | _ftelli64 | _ftol | _ftol2
+        | _ftol2_sse | _get_errno | _get_initial_narrow_environment
+        | _get_initial_wide_environment | _get_invalid_parameter_handler | _get_osfhandle
+        | _get_thread_local_invalid_parameter_handler | _initialize_narrow_environment
+        | _initialize_onexit_table | _initialize_wide_environment | _initterm | _initterm_e
+        | _itoa | _itow | _mbstowcs_l | _msize | _onexit | _open | _putch | _putenv | _putenv_s
+        | _query_new_mode | _read | _register_onexit_function | _seh_filter_exe | _set_errno
+        | _strcmpi | _strdup | _stricmp | _strlwr | _strlwr_s | _strnicmp | _strupr | _strupr_s
+        | _time32 | _time64 | _wcsdup | _wcsicmp | _wcslwr | _wcslwr_s | _wcsnicmp | _wcstombs_l
+        | _wcsupr | _wcsupr_s | _wfopen | _wfopen_s | _wfreopen | _wfsopen | _wgetenv | _wopen
+        | _wputenv | _wputenv_s | _wrename | _write | _wtof | _wtof_l | _wtoi | _wtoi64 | _wtol
+        | abort | abs | atan | atan2 | atexit | atof | atoi | atol | calloc | ceil | clearerr
+        | clock | cos | exit | exp | fabs | fclose | feof | ferror | fflush | fgetc | fgets
+        | floor | fmod | fopen | fopen_s | fprintf | fputc | fputs | fread | free | freopen
+        | fseek | ftell | fwrite | getc | getchar | getenv | isalnum | isalpha | isdigit
+        | islower | ispunct | isspace | isupper | isxdigit | labs | log | log10 | malloc
+        | mbstowcs | memchr | memcmp | memcpy | memmove | memset | pow | printf | putc | putchar
+        | puts | rand | realloc | rewind | sin | sqrt | srand | str | strcat | strcat_s | strchr
+        | strcmp | strcpy | strcpy_s | strdup | strerror | strftime | strlen | strncat | strncmp
+        | strncpy | strncpy_s | strrchr | strstr | strtok | strtok_s | strtol | strtoul | system
+        | tan | time | tolower | toupper | towlower | towupper | vfprintf | vprintf | wcscat
+        | wcscat_s | wcschr | wcscmp | wcscpy | wcscpy_s | wcslen | wcsncat | wcsncmp | wcsncpy
+        | wcsncpy_s | wcsrchr | wcsstr | wcstol | wcstombs | wcstoul => Layout::CRT,
+        DestroyTypeInfo => Layout::native(WinApi(Thiscall), 0),
+        CopyException => Layout::native(WinApi(Thiscall), 1),
     }
 }

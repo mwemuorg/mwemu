@@ -105,7 +105,7 @@ fn build_native_emu(module: &str, map_name: &str, export_name: &str) -> Emu {
             ordinal_index: 0,
         }],
     };
-    helpers::register_export_module(&mut emu, module, MODULE_BASE, &parsed);
+    helpers::register_export_module(&mut emu, module, MODULE_BASE, parsed);
     emu
 }
 

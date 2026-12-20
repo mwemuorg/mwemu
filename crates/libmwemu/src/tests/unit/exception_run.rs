@@ -1,9 +1,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::api::dispatch::ApiExit;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
+use crate::winapi::catalog::Msvcrt;
 use crate::windows::constants::errors::{STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION};
 use crate::windows::constants::exceptions::*;
 use crate::{emu32, emu64, tests::helpers};
@@ -75,6 +77,34 @@ fn run_access_fault_reaches_x86_seh() {
     emu.maps.write_dword(record + 4, HANDLER as u32);
     emu.set_seh(record);
     assert_handler_runs(&mut emu);
+}
+
+#[test]
+fn api_fault_transfers_to_the_handler_or_stops_without_a_return() {
+    for is64 in [false, true] {
+        for handled in [false, true] {
+            let mut emu = faulting_emu(is64);
+            if handled {
+                emu.set_veh(HANDLER);
+            }
+            helpers::with_winapi_args(
+                &mut emu,
+                |emu| {
+                    let exit = Msvcrt::memcpy.model_exit(emu).unwrap();
+                    if handled {
+                        assert_eq!(exit, ApiExit::ControlTransferred);
+                        assert_eq!(emu.pc(), HANDLER);
+                    } else {
+                        assert_eq!(exit, ApiExit::Stopped);
+                        assert_eq!(emu.pc(), CODE);
+                    }
+                },
+                &[0, CODE, 1],
+            );
+            assert_eq!(emu.process_terminated, !handled);
+            assert_eq!(emu.fault_count, 1);
+        }
+    }
 }
 
 #[test]

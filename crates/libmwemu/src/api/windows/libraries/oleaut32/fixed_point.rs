@@ -1,7 +1,7 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::automation::{self, CURRENCY_UNITS, Decimal, Number};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{DISP_E_OVERFLOW, HRESULT_E_INVALID_ARG, S_OK};
 
 fn rounded_quotient(value: i128, divisor: i128) -> i128 {
@@ -15,7 +15,7 @@ fn rounded_quotient(value: i128, divisor: i128) -> i128 {
 }
 
 #[derive(Clone, Copy)]
-enum CurrencyOp {
+pub(super) enum CurrencyOp {
     Abs,
     Neg,
     Fix,
@@ -54,36 +54,23 @@ impl CurrencyOp {
     }
 }
 
-fn currency(emu: &mut Emu, name: &str, op: CurrencyOp) {
-    let call = WinApi(Stdcall);
-    let a = api_try!(emu, call.arg_i64(emu, 0));
-    let binary = matches!(
-        op,
-        CurrencyOp::Add
-            | CurrencyOp::Sub
-            | CurrencyOp::Mul
-            | CurrencyOp::MulI4
-            | CurrencyOp::MulI8
-            | CurrencyOp::Round
-    );
-    let small = matches!(op, CurrencyOp::MulI4 | CurrencyOp::Round);
-    let mut words = 2;
-    let b = if binary {
-        let idx = if emu.cfg.arch.is_64bits() { 1 } else { 2 };
-        if small {
-            words += 1;
-            i64::from(api_try!(emu, call.arg_i32(emu, idx)))
-        } else {
-            words += 2;
-            api_try!(emu, call.arg_i64(emu, idx))
-        }
-    } else {
-        0
+pub(super) fn currency(emu: &mut Emu, call: WindowsAbi, op: CurrencyOp) -> ApiResult {
+    // CY and i64 consume two DWORDs even though each is a single argument.
+    let second_words = match op {
+        CurrencyOp::MulI4 | CurrencyOp::Round => 1,
+        CurrencyOp::Add | CurrencyOp::Sub | CurrencyOp::Mul | CurrencyOp::MulI8 => 2,
+        _ => 0,
     };
-    let out = api_try!(
-        emu,
-        automation::argument_at(emu, 1 + usize::from(binary), words)
-    );
+    let output_slot = 2 + second_words;
+    let a = call.arg_i64(emu, 0)?;
+    let idx = if emu.cfg.arch.is_64bits() { 1 } else { 2 };
+    let b = match second_words {
+        0 => 0,
+        1 => call.arg_i32(emu, idx)? as i64,
+        _ => call.arg_i64(emu, idx)?,
+    };
+    let output_argument = if second_words == 0 { 1 } else { 2 };
+    let out = automation::argument_at(emu, output_argument, output_slot)?;
     let result = match op {
         CurrencyOp::Date => {
             automation::numeric_bytes(a as f64 / f64::from(CURRENCY_UNITS), Number::Date)
@@ -101,13 +88,12 @@ fn currency(emu: &mut Emu, name: &str, op: CurrencyOp) {
             .apply(a, b)
             .and_then(|value| automation::output(emu, out, &value.to_le_bytes())),
     };
-    log_red!(emu, "oleaut32!{name} output={out:#x} result={result:?}");
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, words + 1);
+    log_api!(emu, "output={out:#x} result={result:?}");
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
 
 #[derive(Clone, Copy)]
-enum DecimalOp {
+pub(super) enum DecimalOp {
     Abs,
     Neg,
     Fix,
@@ -115,17 +101,14 @@ enum DecimalOp {
     Round,
 }
 
-fn decimal(emu: &mut Emu, name: &str, op: DecimalOp) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub(super) fn decimal(emu: &mut Emu, call: WindowsAbi, op: DecimalOp) -> ApiResult {
     let rounding = matches!(op, DecimalOp::Round);
-    let digits = if rounding {
-        api_try!(emu, call.arg_i32(emu, 1))
-    } else {
-        0
-    };
     let last = 1 + usize::from(rounding);
-    let out = api_try!(emu, call.arg(emu, last));
+    let source = call.arg(emu, 0)?;
+
+    let digits = if rounding { call.arg_i32(emu, 1)? } else { 0 };
+
+    let out = call.arg(emu, last)?;
     let result = Decimal::read(emu, source).and_then(|mut value| {
         match op {
             DecimalOp::Abs => value.negative = false,
@@ -145,26 +128,9 @@ fn decimal(emu: &mut Emu, name: &str, op: DecimalOp) {
         }
         value.write(emu, out)
     });
-    log_red!(
-        emu,
-        "oleaut32!{name} decimal={source:#x} output={out:#x} result={result:?}"
-    );
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, last + 1);
+    log_api!(emu, "decimal={source:#x} output={out:#x} result={result:?}");
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
-
-macro_rules! operations {
-    ($handler:ident,$op:ident; $($name:ident => $variant:ident),+ $(,)?) => {
-        $(pub fn $name(emu:&mut Emu){$handler(emu,stringify!($name),$op::$variant);})+
-    }
-}
-operations!(currency,CurrencyOp;
-    VarCyAbs=>Abs, VarCyNeg=>Neg, VarCyFix=>Fix, VarCyInt=>Int, VarCyAdd=>Add,
-    VarCySub=>Sub, VarCyMul=>Mul, VarCyMulI4=>MulI4, VarCyMulI8=>MulI8, VarCyRound=>Round, VarDateFromCy=>Date,
-);
-operations!(decimal,DecimalOp;
-    VarDecAbs=>Abs, VarDecNeg=>Neg,VarDecFix=>Fix,VarDecInt=>Int,VarDecRound=>Round,
-);
 
 pub(super) fn write_fixed(
     emu: &mut Emu,
@@ -208,15 +174,16 @@ pub(super) fn write_fixed(
     }
 }
 
-fn convert_fixed(emu: &mut Emu, api: &str, currency: bool, kind: Option<Number>) {
-    let call = WinApi(Stdcall);
-    let (source, destination, words) = if currency {
-        let raw = api_try!(emu, call.arg_i64(emu, 0));
-        let destination = api_try!(emu, automation::argument_at(emu, 1, 2));
-        log_red!(
-            emu,
-            "oleaut32!{api} currency={raw} destination={destination:#x}"
-        );
+pub(super) fn convert_fixed(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    currency: bool,
+    kind: Option<Number>,
+) -> ApiResult {
+    let (source, destination) = if currency {
+        let raw = call.arg_i64(emu, 0)?;
+        let destination = automation::argument_at(emu, 1, 2)?;
+        log_api!(emu, "currency={raw} destination={destination:#x}");
         (
             Ok(Decimal {
                 magnitude: u128::from(raw.unsigned_abs()),
@@ -224,56 +191,12 @@ fn convert_fixed(emu: &mut Emu, api: &str, currency: bool, kind: Option<Number>)
                 negative: raw < 0,
             }),
             destination,
-            3,
         )
     } else {
-        let [decimal, destination] = api_try!(emu, call.args(emu));
-        log_red!(
-            emu,
-            "oleaut32!{api} decimal={decimal:#x} destination={destination:#x}"
-        );
-        (Decimal::read(emu, decimal), destination, 2)
+        let [decimal, destination] = call.args(emu)?;
+        log_api!(emu, "decimal={decimal:#x} destination={destination:#x}");
+        (Decimal::read(emu, decimal), destination)
     };
     let result = source.and_then(|source| write_fixed(emu, destination, source, kind));
-    call.set_return(emu, result.err().unwrap_or(S_OK));
-    call.cleanup_args(emu, words);
+    Ok(ApiExit::Return(result.err().unwrap_or(S_OK)))
 }
-
-macro_rules! fixed_conversions {
-    ($is_currency:literal; $($name:ident => $output:expr),+ $(,)?) => {
-        $(
-            pub fn $name(emu: &mut Emu) {
-                convert_fixed(emu, stringify!($name), $is_currency, $output);
-            }
-        )+
-    };
-}
-
-fixed_conversions!(true;
-    VarBoolFromCy => Some(Number::Bool),
-    VarR4FromCy => Some(Number::Single),
-    VarR8FromCy => Some(Number::Double),
-    VarI1FromCy => Some(Number::Signed(i8::BITS)),
-    VarUI1FromCy => Some(Number::Unsigned(u8::BITS)),
-    VarI2FromCy => Some(Number::Signed(i16::BITS)),
-    VarUI2FromCy => Some(Number::Unsigned(u16::BITS)),
-    VarI4FromCy => Some(Number::Signed(i32::BITS)),
-    VarUI4FromCy => Some(Number::Unsigned(u32::BITS)),
-    VarI8FromCy => Some(Number::Signed(i64::BITS)),
-    VarUI8FromCy => Some(Number::Unsigned(u64::BITS)),
-    VarDecFromCy => None,
-);
-
-fixed_conversions!(false;
-    VarBoolFromDec => Some(Number::Bool),
-    VarR4FromDec => Some(Number::Single),
-    VarR8FromDec => Some(Number::Double),
-    VarI1FromDec => Some(Number::Signed(i8::BITS)),
-    VarUI1FromDec => Some(Number::Unsigned(u8::BITS)),
-    VarI2FromDec => Some(Number::Signed(i16::BITS)),
-    VarUI2FromDec => Some(Number::Unsigned(u16::BITS)),
-    VarI4FromDec => Some(Number::Signed(i32::BITS)),
-    VarUI4FromDec => Some(Number::Unsigned(u32::BITS)),
-    VarI8FromDec => Some(Number::Signed(i64::BITS)),
-    VarUI8FromDec => Some(Number::Unsigned(u64::BITS)),
-);

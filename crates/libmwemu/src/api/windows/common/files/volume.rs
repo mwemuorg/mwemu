@@ -2,10 +2,10 @@ use super::{
     BYTES_PER_SECTOR, FREE_CLUSTERS, SECTORS_PER_CLUSTER, TOTAL_CLUSTERS, absolute_guest_path,
     file, file_names,
 };
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::api_try;
+use crate::winapi::catalog::windows_exports;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::SYSTEM_VOLUME_DEVICE;
 
@@ -43,24 +43,21 @@ pub(crate) fn drive_number_type(index: i32) -> u64 {
     volume_type(&format!("{}:\\", (b'A' + letter) as char))
 }
 
-fn drive_type(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let root = root_or_current(emu, address, api.ends_with('W'));
+fn drive_type(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let root = root_or_current(emu, address, wide);
     let value = root
         .as_deref()
         .map(volume_type)
         .unwrap_or(DRIVE_NO_ROOT_DIR);
-    log_red!(emu, "{api} => {value}");
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "=> {value}");
+    Ok(ApiExit::Return(value))
 }
 
-fn logical_strings(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let capacity = api_try!(emu, call.arg_u32(emu, 0)) as usize;
-    let output = api_try!(emu, call.arg(emu, 1));
-    let codec = file_names::encoding(emu, api.ends_with('W'));
+fn logical_strings(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let capacity = call.arg_u32(emu, 0)? as usize;
+    let output = call.arg(emu, 1)?;
+    let codec = file_names::encoding(emu, wide);
     let bytes = codec.terminated(&"C:\\\0".encode_utf16().collect::<Vec<_>>());
     let needed = bytes.len() / codec.width();
     let value = if capacity < needed {
@@ -74,9 +71,8 @@ fn logical_strings(emu: &mut Emu, api: &str) {
         emu.set_last_error(ERROR_NOACCESS);
         0
     };
-    log_red!(emu, "{api} capacity={capacity} => {value}");
-    call.set_return(emu, value as u64);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "capacity={capacity} => {value}");
+    Ok(ApiExit::Return(value as u64))
 }
 
 pub(super) fn check_disk_directory(emu: &Emu, address: u64, wide: bool) -> Result<(), u64> {
@@ -96,19 +92,18 @@ pub(super) fn check_disk_directory(emu: &Emu, address: u64, wide: bool) -> Resul
     Ok(())
 }
 
-fn free_space(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+fn free_space(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let cluster = u64::from(BYTES_PER_SECTOR) * u64::from(SECTORS_PER_CLUSTER);
     let free = u64::from(FREE_CLUSTERS) * cluster;
     let total = u64::from(TOTAL_CLUSTERS) * cluster;
     let outputs = [
-        (api_try!(emu, call.arg(emu, 1)), free),
-        (api_try!(emu, call.arg(emu, 2)), total),
-        (api_try!(emu, call.arg(emu, 3)), free),
+        (call.arg(emu, 1)?, free),
+        (call.arg(emu, 2)?, total),
+        (call.arg(emu, 3)?, free),
     ];
     let result = (|| {
-        check_disk_directory(emu, address, api.ends_with('W'))?;
+        check_disk_directory(emu, address, wide)?;
         if outputs
             .iter()
             .any(|(p, _)| *p != 0 && !emu.maps.validate_write_range(*p, size_of::<u64>() as u64))
@@ -122,20 +117,17 @@ fn free_space(emu: &mut Emu, api: &str) {
         }
         Ok::<_, u64>(())
     })();
-    log_red!(emu, "{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     if let Err(e) = result {
         emu.set_last_error(e);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-fn path_name(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let out = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    let wide = api.ends_with('W');
+fn path_name(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let out = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)? as usize;
     let codec = file_names::encoding(emu, wide);
     let result = absolute_guest_path(emu, address, wide).and_then(|path| {
         // A drive or UNC share is the root in the guest's single-mount model.
@@ -163,27 +155,31 @@ fn path_name(emu: &mut Emu, api: &str) {
         }
         Ok(())
     });
-    log_red!(emu, "{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-fn information(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let root = api_try!(emu, call.arg(emu, 0));
-    let label = api_try!(emu, call.arg(emu, 1));
-    let label_len = api_try!(emu, call.arg_u32(emu, 2)) as usize;
+enum VolumeSource {
+    AnsiPath,
+    WidePath,
+    Handle,
+}
+
+fn information(emu: &mut Emu, call: WindowsAbi, source: VolumeSource) -> ApiResult {
+    let wide = !matches!(source, VolumeSource::AnsiPath);
+    let root = call.arg(emu, 0)?;
+    let label = call.arg(emu, 1)?;
+    let label_len = call.arg_u32(emu, 2)? as usize;
     let outputs = [
-        (api_try!(emu, call.arg(emu, 3)), VOLUME_SERIAL),
-        (api_try!(emu, call.arg(emu, 4)), MAX_COMPONENT_LENGTH),
-        (api_try!(emu, call.arg(emu, 5)), FILE_SYSTEM_FLAGS),
+        (call.arg(emu, 3)?, VOLUME_SERIAL),
+        (call.arg(emu, 4)?, MAX_COMPONENT_LENGTH),
+        (call.arg(emu, 5)?, FILE_SYSTEM_FLAGS),
     ];
-    let fs = api_try!(emu, call.arg(emu, 6));
-    let fs_len = api_try!(emu, call.arg_u32(emu, 7)) as usize;
-    let wide = api.ends_with('W');
+    let fs = call.arg(emu, 6)?;
+    let fs_len = call.arg_u32(emu, 7)? as usize;
     let codec = file_names::encoding(emu, wide);
     let texts = [(label, label_len, "Windows"), (fs, fs_len, "NTFS")].map(|(p, n, s)| {
         (
@@ -193,7 +189,7 @@ fn information(emu: &mut Emu, api: &str) {
         )
     });
     let result = (|| {
-        if api.ends_with("GetVolumeInformationByHandleW") {
+        if matches!(source, VolumeSource::Handle) {
             file(emu, root)?;
         } else if !root_or_current(emu, root, wide)?.eq_ignore_ascii_case(ROOT) {
             return Err(ERROR_PATH_NOT_FOUND);
@@ -225,20 +221,17 @@ fn information(emu: &mut Emu, api: &str) {
         }
         Ok(())
     })();
-    log_red!(emu, "{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 8);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-fn dos_device(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let out = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    let wide = api.ends_with('W');
+fn dos_device(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let out = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)? as usize;
     let codec = file_names::encoding(emu, wide);
     let result = (|| {
         let name = if input == 0 {
@@ -260,32 +253,34 @@ fn dos_device(emu: &mut Emu, api: &str) {
         }
         Ok(count as u64)
     })();
-    log_red!(emu, "{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     let value = result.unwrap_or_else(|e| {
         emu.set_last_error(e);
         0
     });
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(value))
 }
 
-pub(super) fn dispatch(library: &str, api: &str, emu: &mut Emu) -> bool {
-    let handler: fn(&mut Emu, &str) = match api {
-        "GetLogicalDrives" => |emu, name| {
-            let call = WinApi(Stdcall);
-            log_red!(emu, "{name}");
-            call.set_return(emu, DRIVE_C_BIT);
-        },
-        "QueryDosDeviceA" | "QueryDosDeviceW" => dos_device,
-        "GetLogicalDriveStringsA" | "GetLogicalDriveStringsW" => logical_strings,
-        "GetDriveTypeA" | "GetDriveTypeW" => drive_type,
-        "GetDiskFreeSpaceExA" | "GetDiskFreeSpaceExW" => free_space,
-        "GetVolumePathNameA" | "GetVolumePathNameW" => path_name,
-        "GetVolumeInformationA" | "GetVolumeInformationW" | "GetVolumeInformationByHandleW" => {
-            information
-        }
-        _ => return false,
-    };
-    handler(emu, &format!("{library}!{api}"));
-    true
+fn logical_drives(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    log_api!(emu);
+    Ok(ApiExit::Return(DRIVE_C_BIT))
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetLogicalDrives => logical_drives(),
+        QueryDosDeviceA => dos_device(false),
+        QueryDosDeviceW => dos_device(true),
+        GetLogicalDriveStringsA => logical_strings(false),
+        GetLogicalDriveStringsW => logical_strings(true),
+        GetDriveTypeA => drive_type(false),
+        GetDriveTypeW => drive_type(true),
+        GetDiskFreeSpaceExA => free_space(false),
+        GetDiskFreeSpaceExW => free_space(true),
+        GetVolumePathNameA => path_name(false),
+        GetVolumePathNameW => path_name(true),
+        GetVolumeInformationA => information(VolumeSource::AnsiPath),
+        GetVolumeInformationW => information(VolumeSource::WidePath),
+        GetVolumeInformationByHandleW => information(VolumeSource::Handle),
+    }
 }

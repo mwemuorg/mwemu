@@ -21,7 +21,7 @@ Start with the behavior a caller or guest can observe. For a bug fix, add a smal
 
 - Propagate failed reads and writes. Reserve defaults such as `unwrap_or(0)` for cases where the contract defines a default. Preserve the difference between a guest error, a debugger stop and an emulator failure.
 - Read guest flags through accessors such as `flags.pf()`. A raw field can still hold the previous value while an instruction has pending flags.
-- Keep dispatch separate from the implementation. Share handlers where guest behavior agrees. Bind the ABI adapter once and use it to read arguments, set the result and clean up the stack. For calling conventions and platform details, see [API emulation](.agents/skills/api-emulation/SKILL.md).
+- Keep dispatch separate from the implementation. Share handlers where guest behavior agrees. Bind the export by name, read arguments through `call` and return `ApiResult`. See [handler ABI](docs/API.md#handler-abi) and the [API review checklist](.agents/skills/api-emulation/SKILL.md).
 - Trace the requested entry name once. Use meaningful `name=value` fields, such as `access_mask={access_mask:#x}`. Decode only valid input bytes. On entry, report the address and capacity of an output buffer. Keep credentials and secrets out of diagnostics.
 
 ## Tests and checks
@@ -50,7 +50,7 @@ prek install
 prek run --all-files
 ```
 
-For Rust changes, `prek` runs the workspace module check (including rustfmt), Clippy and the production panic check. Changes to Python scripts run the script tests. CI runs the same checks directly.
+For Rust changes, `prek` runs the workspace module check (including rustfmt), Clippy and the production panic check. The module check also flags manual argument cleanup and direct result writes in library handlers. Changes to Python scripts run the script tests. CI runs the same checks directly.
 
 `python scripts/check_panics.py` checks the libraries and binaries in every workspace crate. Tests can use assertions and `unwrap`. For an invariant that really must panic in production, document the reason on the narrowest applicable `#[expect]` or `#[allow]` attribute. Review fallback values separately. Clippy cannot tell whether a zero represents a valid guest result or an unreadable argument.
 

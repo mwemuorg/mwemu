@@ -1,14 +1,69 @@
 //! Guest-call diagnostics belong at the ABI boundary, outside the memory operations.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 use crate::api::abi::windows::CallingConvention::{Stdcall, Thiscall};
 use crate::api::abi::windows::WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter};
 use crate::api::abi::windows::{ArgumentError, WindowsAbi};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
+use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::signatures;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Export<'a> {
+    pub library: &'a str,
+    pub name: &'a str,
+}
+
+impl fmt::Display for Export<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}!{}", self.library, self.name)
+    }
+}
+
+// A nested direct call has its own identity for diagnostics and fallback.
+#[inline]
+pub(crate) fn with_export<T>(
+    emu: &mut Emu,
+    export: Option<Export<'static>>,
+    run: impl FnOnce(&mut Emu) -> T,
+) -> T {
+    let previous = emu.api_policy.direct_export;
+    emu.api_policy.direct_export = export;
+    let result = run(emu);
+    emu.api_policy.direct_export = previous;
+    result
+}
+
+fn current(emu: &Emu) -> Option<Export<'_>> {
+    emu.api_policy.direct_export.or_else(|| {
+        let entry = emu.api_policy.entry.as_ref()?;
+        Some(Export {
+            library: entry.library.trim_end_matches(".dll"),
+            name: &entry.name,
+        })
+    })
+}
+
+pub(crate) fn details(emu: &Emu, args: fmt::Arguments<'_>) {
+    if let Some(export) = current(emu) {
+        if args.as_str() == Some("") {
+            log_red!(emu, "{export}");
+        } else {
+            log_red!(emu, "{export} {args}");
+        }
+    }
+}
+
+pub(crate) fn warning(emu: &Emu, args: fmt::Arguments<'_>) {
+    if let Some(export) = current(emu) {
+        log::warn!("{export}: {args}");
+    } else {
+        log::warn!("{args}");
+    }
+}
 
 /// Format a NUL-terminated input for a trace without changing guest fault state.
 pub(crate) fn input_string(emu: &Emu, address: u64, encoding: Encoding) -> String {
@@ -225,15 +280,18 @@ fn format_parameters(emu: &Emu, call: WindowsAbi, parameters: &[Parameter]) -> S
     arguments
 }
 
-pub(crate) fn export(emu: &Emu, call: WindowsAbi, library: &str, name: &str) {
+pub(crate) fn export(emu: &Emu, call: WindowsAbi) {
     if emu.cfg.verbose < 1 || !log::log_enabled!(log::Level::Trace) {
         return;
     }
-    if let Some(parameters) = signatures::lookup(library, name).and_then(|s| s.parameters) {
+    let Some(export) = current(emu) else { return };
+    if let Some(parameters) =
+        signatures::lookup(export.library, export.name).and_then(|s| s.parameters)
+    {
         let arguments = format_parameters(emu, call, parameters);
-        log_red!(emu, "{library}!{name}({arguments})");
+        log_red!(emu, "{export}({arguments})");
     } else {
-        log_red!(emu, "{library}!{name}");
+        log_red!(emu, "{export}");
     }
 }
 
@@ -245,41 +303,31 @@ pub(crate) fn unsupported(
     parameter_count: Option<u32>,
     x86_words: u32,
 ) {
+    let export = Export { library, name };
     let is64 = emu.cfg.arch.is_64bits();
     if let Some(parameters) =
         fallback_parameters(library, name).or_else(|| signatures::lookup(library, name)?.parameters)
     {
         let arguments = format_parameters(emu, call, parameters);
-        log::trace!("unsupported {library}!{name}({arguments})");
+        log::trace!("unsupported {export}({arguments})");
     } else {
         match parameter_count {
             Some(count) if !is64 => log::trace!(
-                "unsupported {library}!{name} ({count} parameters, {x86_words} x86 stack DWORDs)"
+                "unsupported {export} ({count} parameters, {x86_words} x86 stack DWORDs)"
             ),
-            Some(count) => log::trace!("unsupported {library}!{name} ({count} parameters)"),
+            Some(count) => log::trace!("unsupported {export} ({count} parameters)"),
             None if !is64 && matches!(call, WinApi(Stdcall | Thiscall)) => {
-                log::trace!("unsupported {library}!{name} (x86 cleanup={x86_words} stack DWORDs)")
+                log::trace!("unsupported {export} (x86 cleanup={x86_words} stack DWORDs)")
             }
-            None => log::trace!("unsupported {library}!{name}"),
+            None => log::trace!("unsupported {export}"),
         }
     }
-}
-
-pub(crate) fn api(
-    emu: &mut Emu,
-    name: &str,
-    parameters: &str,
-    returns_value: bool,
-    handler: impl FnOnce(&mut Emu),
-) {
-    let call = WinApi(Stdcall);
-    invoke(emu, call, name, parameters, returns_value, handler);
 }
 
 pub(crate) fn invoke(
     emu: &mut Emu,
     call: WindowsAbi,
-    name: &str,
+    service: Option<NtApi>,
     parameters: &str,
     returns_value: bool,
     handler: impl FnOnce(&mut Emu),
@@ -308,14 +356,17 @@ pub(crate) fn invoke(
     };
     match call {
         WinApi(_) => {
-            log_red!(emu, "{}({}){}", name, arguments, result);
+            if let Some(export) = current(emu) {
+                log_red!(emu, "{export}({arguments}){result}");
+            }
         }
         WinSyscall | WinSysenter | WinInterrupt => {
+            let Some(service) = service else { return };
             log_orange!(
                 emu,
                 "syscall 0x{:x}: {}({}){}",
                 number,
-                name,
+                service.name(),
                 arguments,
                 result
             );

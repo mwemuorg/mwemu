@@ -1,11 +1,11 @@
 //! Enumerates the guest process, loaded images, and live emulated threads.
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::toolhelp::{SnapshotModule, ToolhelpSnapshot};
 use crate::winapi::common::memory::pointer_size;
 use crate::winapi::common::{modules, process, strings};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::MAX_PATH;
 use crate::windows::constants::process::*;
@@ -15,16 +15,15 @@ const MODULE_USAGE_UNKNOWN: u32 = 0xffff;
 const BASE_PRIORITY_NORMAL: u32 = 8;
 
 #[derive(Clone, Copy)]
-enum List {
+pub(crate) enum List {
     Process,
     Module,
     Thread,
 }
 
-pub fn CreateToolhelp32Snapshot(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let flags = api_try!(emu, call.arg_u32(emu, 0));
-    let pid = api_try!(emu, call.arg_u32(emu, 1));
+pub(crate) fn CreateToolhelp32Snapshot(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
+    let pid = call.arg_u32(emu, 1)?;
     let result = capture(emu, flags, pid);
     let handle = match result {
         Ok(snapshot) => emu.handle_management.insert_toolhelp_snapshot(snapshot) as u64,
@@ -33,15 +32,9 @@ pub fn CreateToolhelp32Snapshot(emu: &mut Emu) {
             INVALID_HANDLE_VALUE_64
         }
     };
-    log_red!(
-        emu,
-        "kernel32!CreateToolhelp32Snapshot flags=0x{:x} pid={} => 0x{:x}",
-        flags,
-        pid,
-        handle
-    );
-    call.cleanup_args(emu, 2);
-    call.set_return(emu, handle);
+    log_api!(emu, "flags=0x{:x} pid={} => 0x{:x}", flags, pid, handle);
+
+    Ok(ApiExit::Return(handle))
 }
 
 fn capture(emu: &Emu, flags: u32, pid: u32) -> Result<ToolhelpSnapshot, u64> {
@@ -113,64 +106,28 @@ fn module(emu: &Emu, base: u64, name: &str, path: String) -> SnapshotModule {
     }
 }
 
-pub fn Process32First(emu: &mut Emu) {
-    enumerate(emu, "Process32First", List::Process, true, false);
-}
-
-pub fn Process32FirstW(emu: &mut Emu) {
-    enumerate(emu, "Process32FirstW", List::Process, true, true);
-}
-
-pub fn Process32Next(emu: &mut Emu) {
-    enumerate(emu, "Process32Next", List::Process, false, false);
-}
-
-pub fn Process32NextW(emu: &mut Emu) {
-    enumerate(emu, "Process32NextW", List::Process, false, true);
-}
-
-pub fn Module32First(emu: &mut Emu) {
-    enumerate(emu, "Module32First", List::Module, true, false);
-}
-
-pub fn Module32FirstW(emu: &mut Emu) {
-    enumerate(emu, "Module32FirstW", List::Module, true, true);
-}
-
-pub fn Module32Next(emu: &mut Emu) {
-    enumerate(emu, "Module32Next", List::Module, false, false);
-}
-
-pub fn Module32NextW(emu: &mut Emu) {
-    enumerate(emu, "Module32NextW", List::Module, false, true);
-}
-
-pub fn Thread32First(emu: &mut Emu) {
-    enumerate(emu, "Thread32First", List::Thread, true, false);
-}
-
-pub fn Thread32Next(emu: &mut Emu) {
-    enumerate(emu, "Thread32Next", List::Thread, false, false);
-}
-
-fn enumerate(emu: &mut Emu, api: &str, list: List, first: bool, wide: bool) {
-    let call = WinApi(Stdcall);
-    let snapshot = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn enumerate(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    list: List,
+    first: bool,
+    wide: bool,
+) -> ApiResult {
+    let snapshot = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let result = write_entry(emu, snapshot, output, list, first, wide);
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    log_red!(
+    log_api!(
         emu,
-        "kernel32!{} snapshot=0x{:x} entry=0x{:x} => {:?}",
-        api,
+        "snapshot=0x{:x} entry=0x{:x} => {:?}",
         snapshot,
         output,
         result
     );
-    call.cleanup_args(emu, 2);
-    call.set_return(emu, u64::from(result.is_ok()));
+
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
 fn write_entry(

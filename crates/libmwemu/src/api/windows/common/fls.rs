@@ -1,8 +1,9 @@
 use std::mem;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::policy;
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
 };
@@ -109,26 +110,37 @@ pub(crate) fn detach_current(emu: &mut Emu, api: &str) -> bool {
     complete
 }
 
-pub(crate) fn dispatch(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    if api == "FlsAlloc" {
-        let callback = api_try!(emu, call.arg(emu, 0));
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlsAction {
+    Free,
+    Allocate,
+    Get,
+    GetWithoutLastError,
+    Set,
+}
+
+pub(crate) fn dispatch(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    library: &str,
+    operation: FlsAction,
+) -> ApiResult {
+    if operation == FlsAction::Allocate {
+        let callback = call.arg(emu, 0)?;
         let result = allocate(emu, callback);
-        log_red!(emu, "{library}!{api} callback={callback:#x} => {result:#x}");
-        call.set_return(emu, result);
-        call.cleanup_args(emu, 1);
-        return;
+        log_api!(emu, "callback={callback:#x} => {result:#x}");
+        return Ok(ApiExit::Return(result));
     }
-    let index = api_try!(emu, call.arg_u32(emu, 0)) as usize;
-    let value = if api == "FlsSetValue" {
-        Some(api_try!(emu, call.arg(emu, 1)))
+    let index = call.arg_u32(emu, 0)? as usize;
+    let value = if operation == FlsAction::Set {
+        Some(call.arg(emu, 1)?)
     } else {
         None
     };
     let callback = emu.windows_fls_slots.get(index).copied().flatten();
     let result = match (callback, value) {
         (None, _) => {
-            if api != "FlsGetValue2" {
+            if operation != FlsAction::GetWithoutLastError {
                 emu.set_last_error(ERROR_INVALID_PARAMETER);
             }
             0
@@ -141,27 +153,23 @@ pub(crate) fn dispatch(emu: &mut Emu, library: &str, api: &str) {
             values[index] = value;
             1
         }
-        (Some(callback), None) if api == "FlsFree" => {
+        (Some(callback), None) if operation == FlsAction::Free => {
             if !free(emu, library, index, callback) {
-                return;
+                return Ok(ApiExit::Stopped);
             }
             1
         }
         _ => {
-            if api == "FlsGetValue" {
+            if operation == FlsAction::Get {
                 emu.set_last_error(ERROR_SUCCESS);
             }
             emu.fls().get(index).copied().unwrap_or(0)
         }
     };
     if let Some(value) = value {
-        log_red!(
-            emu,
-            "{library}!{api} index={index} value={value:#x} => {result:#x}"
-        );
+        log_api!(emu, "index={index} value={value:#x} => {result:#x}");
     } else {
-        log_red!(emu, "{library}!{api} index={index} => {result:#x}");
+        log_api!(emu, "index={index} => {result:#x}");
     }
-    call.set_return(emu, result);
-    call.cleanup_args(emu, if value.is_some() { 2 } else { 1 });
+    Ok(ApiExit::Return(result))
 }

@@ -1,10 +1,9 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::common::{buffers, memory, strings};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::api_try;
 use crate::winapi::registry_store as registry;
 use crate::windows::constants::errors::*;
 use crate::windows::time::guest_file_time;
@@ -77,19 +76,18 @@ fn parse_fields(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Identifier {
+pub(crate) enum Identifier {
     Class,
     Interface,
     ShellClass,
 }
 
-fn from_text(emu: &mut Emu, api: &str, kind: Identifier) {
-    let call = WinApi(Stdcall);
-    let input = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    log_red!(
+pub(crate) fn from_text(emu: &mut Emu, call: WindowsAbi, kind: Identifier) -> ApiResult {
+    let input = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    log_api!(
         emu,
-        "{api} input={} output={output:#x}",
+        "input={} output={output:#x}",
         input_string(emu, input, Encoding::Wide)
     );
     let mut bytes = [0; 16];
@@ -134,33 +132,14 @@ fn from_text(emu: &mut Emu, api: &str, kind: Identifier) {
     if written != 0 {
         emu.maps.write_bytes(output, &bytes[..written]);
     }
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result))
 }
 
-pub fn CLSIDFromString(emu: &mut Emu) {
-    from_text(emu, "ole32!CLSIDFromString", Identifier::Class);
-}
-
-pub fn IIDFromString(emu: &mut Emu) {
-    from_text(emu, "ole32!IIDFromString", Identifier::Interface);
-}
-
-pub fn SHCLSIDFromString(emu: &mut Emu) {
-    from_text(emu, "shell32!SHCLSIDFromString", Identifier::ShellClass);
-}
-
-pub fn StringFromGUID2(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let guid = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_i32(emu, 2));
-    log_red!(
-        emu,
-        "ole32!StringFromGUID2 guid=0x{:x} capacity={}",
-        guid,
-        capacity
-    );
+pub fn StringFromGUID2(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let guid = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let capacity = call.arg_i32(emu, 2)?;
+    log_api!(emu, "guid=0x{:x} capacity={}", guid, capacity);
     let count = if capacity >= TEXT_CAPACITY as i32
         && output != 0
         && emu
@@ -176,15 +155,13 @@ pub fn StringFromGUID2(emu: &mut Emu) {
     } else {
         0
     };
-    call.set_return(emu, count);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(count))
 }
 
-fn allocate_text(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let guid = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    log_red!(emu, "{} guid=0x{:x} output=0x{:x}", api, guid, output);
+pub(crate) fn allocate_text(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let guid = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    log_api!(emu, "guid=0x{:x} output=0x{:x}", guid, output);
     let result = if output == 0 || !memory::writable_pointer(emu, output) {
         E_POINTER
     } else if let Some(bytes) = memory::read_array(emu, guid) {
@@ -193,42 +170,25 @@ fn allocate_text(emu: &mut Emu, api: &str) {
     } else {
         HRESULT_E_INVALID_ARG
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result))
 }
 
-pub fn StringFromIID(emu: &mut Emu) {
-    allocate_text(emu, "ole32!StringFromIID");
-}
-
-pub fn StringFromCLSID(emu: &mut Emu) {
-    allocate_text(emu, "ole32!StringFromCLSID");
-}
-
-pub fn IsEqualGUID(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let left = api_try!(emu, call.arg(emu, 0));
-    let right = api_try!(emu, call.arg(emu, 1));
+pub fn IsEqualGUID(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let left = call.arg(emu, 0)?;
+    let right = call.arg(emu, 1)?;
     let equal = memory::read_array::<16>(emu, left)
         .zip(memory::read_array(emu, right))
         .is_some_and(|(a, b)| a == b);
-    log_red!(
-        emu,
-        "ole32!IsEqualGUID left=0x{:x} right=0x{:x} equal={}",
-        left,
-        right,
-        equal
-    );
-    call.set_return(emu, u64::from(equal));
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "left=0x{:x} right=0x{:x} equal={}", left, right, equal);
+    Ok(ApiExit::Return(u64::from(equal)))
 }
 
-pub fn CoCreateGuid(emu: &mut Emu) {
+pub fn CoCreateGuid(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const VERSION_4: u8 = 0x40;
     const RFC_VARIANT: u8 = 0x80;
-    let call = WinApi(Stdcall);
-    let guid = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "ole32!CoCreateGuid guid={guid:#x}");
+
+    let guid = call.arg(emu, 0)?;
+    log_api!(emu, "guid={guid:#x}");
     let status = if guid == 0
         || !emu
             .maps
@@ -248,38 +208,30 @@ pub fn CoCreateGuid(emu: &mut Emu) {
             E_POINTER
         }
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(status))
 }
 
-pub fn CoFileTimeNow(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let file_time = api_try!(emu, call.arg(emu, 0));
+pub fn CoFileTimeNow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let file_time = call.arg(emu, 0)?;
     let value = guest_file_time(emu);
-    log_red!(emu, "ole32!CoFileTimeNow file_time={file_time:#x}");
+    log_api!(emu, "file_time={file_time:#x}");
     let status = if file_time != 0 && emu.maps.write_bytes(file_time, &value.to_le_bytes()) {
         S_OK
     } else {
         E_POINTER
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(status))
 }
 
-pub fn CoGetCurrentProcess(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn CoGetCurrentProcess(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let thread = emu.current_thread().id;
-    log_red!(emu, "ole32!CoGetCurrentProcess thread={thread}");
-    call.set_return(emu, thread);
+    log_api!(emu, "thread={thread}");
+    Ok(ApiExit::Return(thread))
 }
 
-pub fn ProgIDFromCLSID(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [class, output] = api_try!(emu, call.args(emu));
-    log_red!(
-        emu,
-        "ole32!ProgIDFromCLSID class={class:#x} output={output:#x}"
-    );
+pub fn ProgIDFromCLSID(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [class, output] = call.args(emu)?;
+    log_api!(emu, "class={class:#x} output={output:#x}");
     let status = if !memory::writable_pointer(emu, output) {
         E_POINTER
     } else if let Some(id) = memory::read_array(emu, class) {
@@ -293,6 +245,5 @@ pub fn ProgIDFromCLSID(emu: &mut Emu) {
     } else {
         HRESULT_E_INVALID_ARG
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(status))
 }

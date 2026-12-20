@@ -1,13 +1,15 @@
+use crate::winapi::catalog::windows_exports;
+
 mod state;
 
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::{
     file_names,
     memory::{writable_pointer, write_pointer},
 };
-use crate::winapi::policy::{api_try, unsupported};
 use crate::windows::constants::{
     errors::*,
     files::*,
@@ -17,14 +19,13 @@ use crate::windows::constants::{
 pub(crate) use state::IpcState;
 use state::{Endpoint, Kind};
 
-fn finish(emu: &mut Emu, result: Result<u64, u64>, failure: u64, slots: usize) {
-    let call = WinApi(Stdcall);
+fn finish(emu: &mut Emu, result: Result<u64, u64>, failure: u64) -> ApiResult {
     let value = result.unwrap_or_else(|err| {
         emu.set_last_error(err);
         failure
     });
-    call.cleanup_args(emu, slots);
-    call.set_return(emu, value);
+
+    Ok(ApiExit::Return(value))
 }
 
 fn endpoint(emu: &mut Emu, channel: u64, server: bool, read: bool, write: bool) -> u64 {
@@ -108,12 +109,11 @@ fn read_name(emu: &Emu, pointer: u64, wide: bool, kind: Kind) -> Result<String, 
     Ok(name)
 }
 
-fn create_pipe(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let read = api_try!(emu, call.arg(emu, 0));
-    let write = api_try!(emu, call.arg(emu, 1));
-    let attributes = api_try!(emu, call.arg(emu, 2));
-    let _size = api_try!(emu, call.arg_u32(emu, 3));
+fn create_pipe(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let read = call.arg(emu, 0)?;
+    let write = call.arg(emu, 1)?;
+    let attributes = call.arg(emu, 2)?;
+    let _size = call.arg_u32(emu, 3)?;
     let result = (|| {
         if read == 0 || write == 0 || !writable_pointer(emu, read) || !writable_pointer(emu, write)
         {
@@ -134,32 +134,30 @@ fn create_pipe(emu: &mut Emu) {
         write_pointer(emu, write, writer);
         Ok(1)
     })();
-    finish(emu, result, 0, 4);
+    finish(emu, result, 0)
 }
 
-fn create_named(emu: &mut Emu, wide: bool, mailslot: bool) {
-    let call = WinApi(Stdcall);
-    let name = api_try!(emu, call.arg(emu, 0));
-    let (kind, mode, max_message, timeout, attrs, supported, slots) = if mailslot {
-        let size = api_try!(emu, call.arg_u32(emu, 1));
-        let timeout = api_try!(emu, call.arg_u32(emu, 2));
+fn create_named(emu: &mut Emu, call: WindowsAbi, wide: bool, mailslot: bool) -> ApiResult {
+    let name = call.arg(emu, 0)?;
+    let (kind, mode, max_message, timeout, attrs, supported) = if mailslot {
+        let size = call.arg_u32(emu, 1)?;
+        let timeout = call.arg_u32(emu, 2)?;
         (
             Kind::Mailslot,
             PIPE_ACCESS_INBOUND,
             size,
             timeout,
-            api_try!(emu, call.arg(emu, 3)),
+            call.arg(emu, 3)?,
             true,
-            4,
         )
     } else {
-        let mode = api_try!(emu, call.arg_u32(emu, 1));
-        let flags = api_try!(emu, call.arg_u32(emu, 2));
-        let instances = api_try!(emu, call.arg_u32(emu, 3));
-        let _output = api_try!(emu, call.arg_u32(emu, 4));
-        let _input = api_try!(emu, call.arg_u32(emu, 5));
-        let timeout = api_try!(emu, call.arg_u32(emu, 6));
-        let attrs = api_try!(emu, call.arg(emu, 7));
+        let mode = call.arg_u32(emu, 1)?;
+        let flags = call.arg_u32(emu, 2)?;
+        let instances = call.arg_u32(emu, 3)?;
+        let _output = call.arg_u32(emu, 4)?;
+        let _input = call.arg_u32(emu, 5)?;
+        let timeout = call.arg_u32(emu, 6)?;
+        let attrs = call.arg(emu, 7)?;
         (
             Kind::Named,
             mode,
@@ -167,7 +165,6 @@ fn create_named(emu: &mut Emu, wide: bool, mailslot: bool) {
             timeout,
             attrs,
             flags == 0 && (1..=3).contains(&mode) && instances == 1,
-            8,
         )
     };
     let result = read_name(emu, name, wide, kind).and_then(|name| {
@@ -185,13 +182,12 @@ fn create_named(emu: &mut Emu, wide: bool, mailslot: bool) {
             mode & PIPE_ACCESS_OUTBOUND != 0,
         ))
     });
-    finish(emu, result, INVALID_HANDLE_VALUE_64, slots);
+    finish(emu, result, INVALID_HANDLE_VALUE_64)
 }
 
-fn connect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let overlapped = api_try!(emu, call.arg(emu, 1));
+fn connect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let overlapped = call.arg(emu, 1)?;
     let error = match emu
         .ipc
         .endpoint(handle)
@@ -204,38 +200,34 @@ fn connect(emu: &mut Emu) {
         Some(c) if c.kind == Kind::Named => ERROR_NOT_SUPPORTED,
         _ => ERROR_INVALID_HANDLE,
     };
-    finish(emu, Err(error), 0, 2);
+    finish(emu, Err(error), 0)
 }
 
-fn disconnect(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let h = api_try!(emu, call.arg(emu, 0));
+fn disconnect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let h = call.arg(emu, 0)?;
     let result = emu.ipc.disconnect(h).map(|()| 1);
-    finish(emu, result, 0, 1);
+    finish(emu, result, 0)
 }
 
-fn mailslot_info(emu: &mut Emu, set: bool) {
-    let call = WinApi(Stdcall);
-    let h = api_try!(emu, call.arg(emu, 0));
+fn mailslot_info(emu: &mut Emu, call: WindowsAbi, set: bool) -> ApiResult {
+    let h = call.arg(emu, 0)?;
     let key = emu.ipc.endpoint(h).filter(|e| e.server).map(|e| e.channel);
-    let (result, slots) = if set {
-        let timeout = api_try!(emu, call.arg_u32(emu, 1));
-        (
-            key.and_then(|id| emu.ipc.channels.get_mut(&id))
-                .filter(|c| c.kind == Kind::Mailslot)
-                .map(|c| {
-                    c.timeout = timeout;
-                    1
-                })
-                .ok_or(ERROR_INVALID_HANDLE),
-            2,
-        )
+    let result = if set {
+        let timeout = call.arg_u32(emu, 1)?;
+        key.and_then(|id| emu.ipc.channels.get_mut(&id))
+            .filter(|c| c.kind == Kind::Mailslot)
+            .map(|c| {
+                c.timeout = timeout;
+                1
+            })
+            .ok_or(ERROR_INVALID_HANDLE)
     } else {
         let mut outputs = [0; 4];
         for (i, p) in outputs.iter_mut().enumerate() {
-            *p = api_try!(emu, call.arg(emu, i + 1));
+            *p = call.arg(emu, i + 1)?;
         }
-        let result = (|| {
+
+        (|| {
             let c = key
                 .and_then(|id| emu.ipc.channels.get(&id))
                 .filter(|c| c.kind == Kind::Mailslot)
@@ -260,22 +252,16 @@ fn mailslot_info(emu: &mut Emu, set: bool) {
                 }
             }
             Ok(1)
-        })();
-        (result, 5)
+        })()
     };
-    finish(emu, result, 0, slots);
+    finish(emu, result, 0)
 }
 
-fn peek(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let buffer = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    let outputs = [
-        api_try!(emu, call.arg(emu, 3)),
-        api_try!(emu, call.arg(emu, 4)),
-        api_try!(emu, call.arg(emu, 5)),
-    ];
+fn peek(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let buffer = call.arg(emu, 1)?;
+    let size = call.arg_u32(emu, 2)? as usize;
+    let outputs = [call.arg(emu, 3)?, call.arg(emu, 4)?, call.arg(emu, 5)?];
     let result = (|| {
         let end = emu.ipc.endpoint(handle).ok_or(ERROR_INVALID_HANDLE)?;
         let c = emu
@@ -313,7 +299,7 @@ fn peek(emu: &mut Emu) {
         }
         Ok(1)
     })();
-    finish(emu, result, 0, 6);
+    finish(emu, result, 0)
 }
 
 pub(crate) fn transfer(
@@ -348,66 +334,35 @@ pub(crate) fn transfer(
     Some(result)
 }
 
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    match api {
-        "CreatePipe" => {
-            log_red!(emu, "{library}!{api}");
-            create_pipe(emu)
-        }
-        "CreateNamedPipeA" => {
-            log_red!(emu, "{library}!{api}");
-            create_named(emu, false, false)
-        }
-        "CreateNamedPipeW" => {
-            log_red!(emu, "{library}!{api}");
-            create_named(emu, true, false)
-        }
-        "CreateMailslotA" => {
-            log_red!(emu, "{library}!{api}");
-            create_named(emu, false, true)
-        }
-        "CreateMailslotW" => {
-            log_red!(emu, "{library}!{api}");
-            create_named(emu, true, true)
-        }
-        "GetMailslotInfo" => {
-            log_red!(emu, "{library}!{api}");
-            mailslot_info(emu, false)
-        }
-        "SetMailslotInfo" => {
-            log_red!(emu, "{library}!{api}");
-            mailslot_info(emu, true)
-        }
-        "DisconnectNamedPipe" => {
-            log_red!(emu, "{library}!{api}");
-            disconnect(emu)
-        }
-        "ConnectNamedPipe" => {
-            log_red!(emu, "{library}!{api}");
-            connect(emu)
-        }
-        "PeekNamedPipe" => {
-            log_red!(emu, "{library}!{api}");
-            peek(emu)
-        }
-        "CallNamedPipeA"
-        | "CallNamedPipeW"
-        | "GetNamedPipeAttribute"
-        | "GetNamedPipeClientComputerNameA"
-        | "GetNamedPipeClientComputerNameW"
-        | "GetNamedPipeClientProcessId"
-        | "GetNamedPipeClientSessionId"
-        | "GetNamedPipeHandleStateA"
-        | "GetNamedPipeHandleStateW"
-        | "GetNamedPipeInfo"
-        | "GetNamedPipeServerProcessId"
-        | "GetNamedPipeServerSessionId"
-        | "SetNamedPipeAttribute"
-        | "SetNamedPipeHandleState"
-        | "TransactNamedPipe"
-        | "WaitNamedPipeA"
-        | "WaitNamedPipeW" => unsupported(emu, library, api, emu.pc()),
-        _ => return false,
+windows_exports! {
+    Kernel32, EXPORTS, {
+        CreatePipe => create_pipe() trace(),
+        CreateNamedPipeA => create_named(false, false) trace(),
+        CreateNamedPipeW => create_named(true, false) trace(),
+        CreateMailslotA => create_named(false, true) trace(),
+        CreateMailslotW => create_named(true, true) trace(),
+        GetMailslotInfo => mailslot_info(false) trace(),
+        SetMailslotInfo => mailslot_info(true) trace(),
+        DisconnectNamedPipe => disconnect() trace(),
+        ConnectNamedPipe => connect() trace(),
+        PeekNamedPipe => peek() trace(),
+    } unsupported {
+        "CallNamedPipeA",
+        "CallNamedPipeW",
+        "GetNamedPipeAttribute",
+        "GetNamedPipeClientComputerNameA",
+        "GetNamedPipeClientComputerNameW",
+        "GetNamedPipeClientProcessId",
+        "GetNamedPipeClientSessionId",
+        "GetNamedPipeHandleStateA",
+        "GetNamedPipeHandleStateW",
+        "GetNamedPipeInfo",
+        "GetNamedPipeServerProcessId",
+        "GetNamedPipeServerSessionId",
+        "SetNamedPipeAttribute",
+        "SetNamedPipeHandleState",
+        "TransactNamedPipe",
+        "WaitNamedPipeA",
+        "WaitNamedPipeW",
     }
-    true
 }

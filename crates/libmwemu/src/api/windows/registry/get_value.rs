@@ -1,8 +1,8 @@
 use super::{data_out, finish, is_string, key_path, read_name, type_flag};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::ApiResult;
 use crate::emu::Emu;
 use crate::winapi::environment_store::{self, Encoding};
-use crate::winapi::policy::api_try;
 use crate::winapi::registry_store::{self as store, Value};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::security::*;
@@ -123,15 +123,14 @@ fn query(
     transfer
 }
 
-pub(super) fn get_value(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let [hkey, sub, name, flags, type_ptr, data_ptr, size_ptr] = api_try!(emu, call.args(emu));
+pub(crate) fn get_value(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [hkey, sub, name, flags, type_ptr, data_ptr, size_ptr] = call.args(emu)?;
     let flags = flags as u32;
     let capacity = if size_ptr == 0 || data_ptr == 0 {
         0
     } else {
         let Some(size) = emu.maps.read_dword(size_ptr) else {
-            return finish(emu, 7, api, "", ERROR_NOACCESS);
+            return finish(emu, "", ERROR_NOACCESS);
         };
         size as usize
     };
@@ -152,11 +151,5 @@ pub(super) fn get_value(emu: &mut Emu, api: &str, wide: bool) {
         }
         Err(error) => error,
     };
-    finish(
-        emu,
-        7,
-        api,
-        &format!("hkey:{hkey:#x} flags:{flags:#x}"),
-        status,
-    );
+    finish(emu, &format!("hkey:{hkey:#x} flags:{flags:#x}"), status)
 }

@@ -1,8 +1,12 @@
+use std::sync::LazyLock;
+
 use crate::api::abi::unix::{UnixApi, VariadicConvention::SystemV};
+use crate::api::dispatch::ApiExit;
 use crate::api::printf;
-use crate::api::strconv::integer;
-use crate::api::unix::{self, HOOK_STRIDE, MemoryAccess, MemoryError, api_try, memory};
-use crate::api::{HandlerRegistry, api_handlers, dispatch_api};
+use crate::api::strconv::{IntegerKind, integer};
+use crate::api::unix::unix_exports;
+use crate::api::unix::{self, ApiResult, MemoryAccess, MemoryError, memory};
+use crate::api::unix::{UnixCatalog, UnixExport};
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::kernel::heap::Region;
@@ -23,78 +27,103 @@ pub(crate) fn models_library(name: &str) -> bool {
             && !name.contains(['/', '\\', ':']))
 }
 
+static LIBC: LazyLock<UnixCatalog> =
+    LazyLock::new(|| UnixCatalog::new(&[EXPORTS, memory::EXPORTS]));
+
 pub(crate) fn exports() -> impl Iterator<Item = &'static str> + Clone {
-    HANDLERS.names.iter().chain(memory::HANDLERS.names).copied()
+    LIBC.names()
 }
 
-pub(crate) fn symbol_at(offset: u64) -> Option<&'static str> {
-    if !offset.is_multiple_of(HOOK_STRIDE) {
-        return None;
+pub(crate) fn export_at(offset: u64) -> Option<UnixExport> {
+    LIBC.at(offset)
+}
+
+unix_exports! {
+    Libc, |_symbol| {
+        __libc_start_main => api_libc_start_main,
+        __cxa_finalize => api_cxa_finalize,
+        __cxa_atexit => api_cxa_atexit,
+        atexit => api_cxa_atexit,
+        __gmon_start__ => api_gmon_start,
+        __stack_chk_fail => api_stack_chk_fail,
+        sysconf => unix::sysconf,
+        getpagesize => unix::getpagesize,
+        __errno_location => unix::errno_location(_symbol),
+        printf => api_printf,
+        fprintf => api_fprintf,
+        sprintf => api_sprintf,
+        snprintf => api_snprintf,
+        puts => put_string(true),
+        putchar => api_putchar,
+        fputs => put_string(false),
+        fputc => api_fputc,
+        putc => api_fputc,
+        fwrite => api_fwrite,
+        fflush => api_fflush,
+        exit => api_exit,
+        _exit => api_exit,
+        abort => api_abort,
+        malloc => api_malloc,
+        calloc => api_calloc,
+        realloc => api_realloc,
+        free => api_free,
+        write => api_write,
+        __write => api_write,
+        read => api_read,
+        __read => api_read,
+        open => api_open,
+        open64 => api_open,
+        __open => api_open,
+        __open64 => api_open,
+        close => api_close,
+        __close => api_close,
+        atoi => integer(_symbol, IntegerKind::Int, true),
+        atol => integer(_symbol, IntegerKind::Long, true),
+        atoll => integer(_symbol, IntegerKind::LongLong, true),
+        strtol => integer(_symbol, IntegerKind::Long, false),
+        strtoll => integer(_symbol, IntegerKind::LongLong, false),
+        strtoimax => integer(_symbol, IntegerKind::LongLong, false),
+        strtoul => integer(_symbol, IntegerKind::UnsignedLong, false),
+        strtoull => integer(_symbol, IntegerKind::UnsignedLongLong, false),
+        strtoumax => integer(_symbol, IntegerKind::UnsignedLongLong, false),
+        strdup => api_strdup,
+        strerror => api_strerror,
+        getenv => api_getenv,
+        secure_getenv => api_getenv,
+        setlocale => api_setlocale,
+        getpid => unix::getpid,
+        getppid => unix::getppid,
+        gettid => api_gettid,
+        getuid => api_getuid,
+        geteuid => api_getuid,
+        getgid => api_getuid,
+        getegid => api_getuid,
+        isatty => api_isatty,
+        ioctl => api_ioctl,
+        signal => api_signal,
+        time => api_time,
+        getopt => api_getopt,
+        getopt_long => api_getopt,
+        syscall => api_syscall,
+        perror => api_perror,
+        mprotect => api_mprotect,
+        mmap => api_mmap(false),
+        mmap64 => api_mmap(true),
+        munmap => api_munmap,
     }
-    exports().nth((offset / HOOK_STRIDE) as usize)
 }
 
-const HANDLERS: HandlerRegistry = api_handlers!(|emu, _symbol| {
-    "__libc_start_main" => api_libc_start_main(emu),
-    "__cxa_finalize" => api_cxa_finalize(emu),
-    "__cxa_atexit" | "atexit" => api_cxa_atexit(emu),
-    "__gmon_start__" => api_gmon_start(emu),
-    "__stack_chk_fail" => api_stack_chk_fail(emu),
-    "sysconf" => unix::sysconf(emu),
-    "getpagesize" => unix::getpagesize(emu),
-    "__errno_location" => unix::errno_location(emu, _symbol),
-    "printf" => api_printf(emu),
-    "fprintf" => api_fprintf(emu),
-    "sprintf" => api_sprintf(emu),
-    "snprintf" => api_snprintf(emu),
-    "puts" => put_string(emu, true),
-    "putchar" => api_putchar(emu),
-    "fputs" => put_string(emu, false),
-    "fputc" | "putc" => api_fputc(emu),
-    "fwrite" => api_fwrite(emu),
-    "fflush" => api_fflush(emu),
-    "exit" | "_exit" => api_exit(emu),
-    "abort" => api_abort(emu),
-    "malloc" => api_malloc(emu),
-    "calloc" => api_calloc(emu),
-    "realloc" => api_realloc(emu),
-    "free" => api_free(emu),
-    "write" | "__write" => api_write(emu),
-    "read" | "__read" => api_read(emu),
-    "open" | "open64" | "__open" | "__open64" => api_open(emu),
-    "close" | "__close" => api_close(emu),
-    "atoi" | "atol" | "atoll" | "strtol" | "strtoll" | "strtoimax" | "strtoul" | "strtoull" | "strtoumax" => integer(emu, _symbol),
-    "strdup" => api_strdup(emu),
-    "strerror" => api_strerror(emu),
-    "getenv" | "secure_getenv" => api_getenv(emu),
-    "setlocale" => api_setlocale(emu),
-    "getpid" => unix::getpid(emu),
-    "getppid" => unix::getppid(emu),
-    "gettid" => api_gettid(emu),
-    "getuid" | "geteuid" | "getgid" | "getegid" => api_getuid(emu),
-    "isatty" => api_isatty(emu),
-    "ioctl" => api_ioctl(emu),
-    "signal" => api_signal(emu),
-    "time" => api_time(emu),
-    "getopt" | "getopt_long" => api_getopt(emu),
-    "syscall" => api_syscall(emu),
-    "perror" => api_perror(emu),
-    "mprotect" => api_mprotect(emu),
-    "mmap" => api_mmap(emu, false),
-    "mmap64" => api_mmap(emu, true),
-    "munmap" => api_munmap(emu),
-});
+pub(crate) fn invoke(export: UnixExport, emu: &mut Emu) {
+    emu.select_linux_descriptors(emu.current_thread().linux.files);
+    export.invoke(emu);
+}
 
 pub fn gateway(symbol: &str, emu: &mut Emu) {
-    emu.select_linux_descriptors(emu.current_thread().linux.files);
-    dispatch_api!(symbol, emu, registry HANDLERS,
-        handled(()) => (),
-        fallback => {
-            if !memory::dispatch(emu, symbol) {
-                unsupported(emu, symbol);
-            }
-        },
-    )
+    if let Some(export) = LIBC.resolve(symbol) {
+        invoke(export, emu);
+    } else {
+        unsupported(emu, symbol);
+    }
 }
 
 fn trace(emu: &Emu, call: &str) {
@@ -114,22 +143,19 @@ fn write_cstring(emu: &mut Emu, address: u64, bytes: &[u8]) -> Result<(), Memory
     memory::write_field(emu, address, len, &[0])
 }
 
-fn return_string(emu: &mut Emu, text: &str) {
-    let call = UnixApi;
+fn return_string(emu: &mut Emu, text: &str) -> ApiResult {
     let address = linux_allocate(emu, text.len() as u64 + 1);
     if address == 0 {
-        allocation_failure(emu);
-        return;
+        return allocation_failure(emu);
     }
-    api_try!(emu, write_cstring(emu, address, text.as_bytes()));
-    call.set_return(emu, address);
+    write_cstring(emu, address, text.as_bytes())?;
+    Ok(ApiExit::Return(address))
 }
 
-fn api_libc_start_main(emu: &mut Emu) {
-    let call = UnixApi;
-    let main_fn = api_try!(emu, call.arg(emu, 0));
-    let argc = api_try!(emu, call.arg(emu, 1));
-    let argv = api_try!(emu, call.arg(emu, 2));
+fn api_libc_start_main(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let main_fn = call.arg(emu, 0)?;
+    let argc = call.arg(emu, 1)?;
+    let argv = call.arg(emu, 2)?;
     let pointer_size = call.word_size(emu);
     let envp = argv.wrapping_add(argc.wrapping_add(1).wrapping_mul(pointer_size as u64));
 
@@ -151,7 +177,7 @@ fn api_libc_start_main(emu: &mut Emu) {
     };
 
     match call_result {
-        Ok(status) => exit(emu, status),
+        Ok(status) => return Ok(exit(emu, status)),
         Err(err) => {
             log::warn!(
                 "linuxapi libc: __libc_start_main failed to run main: {}",
@@ -160,58 +186,54 @@ fn api_libc_start_main(emu: &mut Emu) {
             emu.stop();
         }
     }
+    Ok(ApiExit::Stopped)
 }
 
-fn api_printf(emu: &mut Emu) {
-    let call = UnixApi;
-    let format = api_try!(emu, call.arg(emu, 0));
-    let out = api_try!(emu, printf::format(emu, format, 1, SystemV));
+fn api_printf(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let format = call.arg(emu, 0)?;
+    let out = printf::format(emu, format, 1, SystemV)?;
     trace(emu, &format!("printf -> \"{}\"", out));
     emu.emulated_stdout.extend_from_slice(out.as_bytes());
-    call.set_return(emu, out.len() as u64);
+    Ok(ApiExit::Return(out.len() as u64))
 }
 
-fn api_fprintf(emu: &mut Emu) {
-    let call = UnixApi;
-    let format = api_try!(emu, call.arg(emu, 1));
-    let out = api_try!(emu, printf::format(emu, format, 2, SystemV));
+fn api_fprintf(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let format = call.arg(emu, 1)?;
+    let out = printf::format(emu, format, 2, SystemV)?;
     trace(emu, &format!("fprintf -> \"{}\"", out));
     emu.emulated_stdout.extend_from_slice(out.as_bytes());
-    call.set_return(emu, out.len() as u64);
+    Ok(ApiExit::Return(out.len() as u64))
 }
 
-fn api_sprintf(emu: &mut Emu) {
-    let call = UnixApi;
-    let dst = api_try!(emu, call.arg(emu, 0));
-    let format = api_try!(emu, call.arg(emu, 1));
-    let out = api_try!(emu, printf::format(emu, format, 2, SystemV));
+fn api_sprintf(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let dst = call.arg(emu, 0)?;
+    let format = call.arg(emu, 1)?;
+    let out = printf::format(emu, format, 2, SystemV)?;
     trace(emu, &format!("sprintf(0x{:x}) -> \"{}\"", dst, out));
-    api_try!(emu, write_cstring(emu, dst, out.as_bytes()));
-    call.set_return(emu, out.len() as u64);
+    write_cstring(emu, dst, out.as_bytes())?;
+    Ok(ApiExit::Return(out.len() as u64))
 }
 
-fn api_snprintf(emu: &mut Emu) {
-    let call = UnixApi;
-    let dst = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg_size(emu, 1));
-    let format = api_try!(emu, call.arg(emu, 2));
-    let out = api_try!(emu, printf::format(emu, format, 3, SystemV));
+fn api_snprintf(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let dst = call.arg(emu, 0)?;
+    let size = call.arg_size(emu, 1)?;
+    let format = call.arg(emu, 2)?;
+    let out = printf::format(emu, format, 3, SystemV)?;
     trace(
         emu,
         &format!("snprintf(0x{:x}, {}) -> \"{}\"", dst, size, out),
     );
     if size > 0 {
         let n = out.len().min(size - 1);
-        api_try!(emu, write_cstring(emu, dst, &out.as_bytes()[..n]));
+        write_cstring(emu, dst, &out.as_bytes()[..n])?;
     }
-    call.set_return(emu, out.len() as u64);
+    Ok(ApiExit::Return(out.len() as u64))
 }
 
-fn put_string(emu: &mut Emu, newline: bool) {
-    let call = UnixApi;
-    let address = api_try!(emu, call.arg(emu, 0));
-    let len = api_try!(emu, memory::length(emu, address, call.size_max(emu)));
-    let data = api_try!(emu, memory::bytes(&emu.maps, address, len));
+fn put_string(emu: &mut Emu, call: UnixApi, newline: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let len = memory::length(emu, address, call.size_max(emu))?;
+    let data = memory::bytes(&emu.maps, address, len)?;
     let name = if newline { "puts" } else { "fputs" };
     trace(
         emu,
@@ -221,95 +243,90 @@ fn put_string(emu: &mut Emu, newline: bool) {
     if newline {
         emu.emulated_stdout.push(b'\n');
     }
-    call.set_return(emu, len + u64::from(newline));
+    Ok(ApiExit::Return(len + u64::from(newline)))
 }
 
-fn api_putchar(emu: &mut Emu) {
-    let call = UnixApi;
-    let c = api_try!(emu, call.arg_u8(emu, 0));
+fn api_putchar(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let c = call.arg_u8(emu, 0)?;
     trace(emu, &format!("putchar('{}')", c as char));
     emu.emulated_stdout.push(c);
-    call.set_return(emu, c as u64);
+    Ok(ApiExit::Return(c as u64))
 }
 
-fn api_fputc(emu: &mut Emu) {
-    let call = UnixApi;
-    let c = api_try!(emu, call.arg_u8(emu, 0));
+fn api_fputc(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let c = call.arg_u8(emu, 0)?;
     trace(emu, &format!("fputc('{}')", c as char));
     emu.emulated_stdout.push(c);
-    call.set_return(emu, c as u64);
+    Ok(ApiExit::Return(c as u64))
 }
 
-fn api_fwrite(emu: &mut Emu) {
-    let call = UnixApi;
-    let buf = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg(emu, 1));
-    let nmemb = api_try!(emu, call.arg(emu, 2));
+fn api_fwrite(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let buf = call.arg(emu, 0)?;
+    let size = call.arg(emu, 1)?;
+    let nmemb = call.arg(emu, 2)?;
     let Some(total) = size.checked_mul(nmemb).filter(|&n| n <= call.size_max(emu)) else {
-        api_try!(emu, unix::set_errno(emu, EOVERFLOW.wrapping_neg() as u32));
-        call.set_return(emu, 0);
-        return;
+        unix::set_errno(emu, EOVERFLOW.wrapping_neg() as u32)?;
+        return Ok(ApiExit::Return(0));
     };
     if total == 0 {
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     trace(emu, &format!("fwrite(0x{buf:x}, {size}, {nmemb})"));
-    let data = api_try!(emu, memory::bytes(&emu.maps, buf, total));
+    let data = memory::bytes(&emu.maps, buf, total)?;
     emu.emulated_stdout.extend_from_slice(&data);
-    call.set_return(emu, nmemb);
+    Ok(ApiExit::Return(nmemb))
 }
 
-fn api_fflush(emu: &mut Emu) {
-    let call = UnixApi;
+fn api_fflush(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     trace(emu, "fflush()");
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-fn api_exit(emu: &mut Emu) {
-    let call = UnixApi;
-    let status = api_try!(emu, call.arg_i32(emu, 0));
-    exit(emu, status as u64);
+fn api_exit(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let status = call.arg_i32(emu, 0)?;
+    Ok(exit(emu, status as u64))
 }
 
-fn exit(emu: &mut Emu, status: u64) {
+fn exit(emu: &mut Emu, status: u64) -> ApiExit {
     trace(emu, &format!("exit({})", status as i32));
     unix::print_stdout(emu);
     if emu.process_exit(exit_status(status)).is_some() {
         emu.force_reload = true;
+        ApiExit::ControlTransferred
+    } else {
+        ApiExit::Stopped
     }
 }
 
-fn api_abort(emu: &mut Emu) {
+fn api_abort(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     unix::print_stdout(emu);
     trace(emu, "abort()");
     emu.stop();
+    Ok(ApiExit::Stopped)
 }
 
-fn api_stack_chk_fail(emu: &mut Emu) {
+fn api_stack_chk_fail(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     unix::print_stdout(emu);
     trace(emu, "__stack_chk_fail() -- stack smashing detected");
     emu.stop();
+    Ok(ApiExit::Stopped)
 }
 
-fn api_cxa_finalize(emu: &mut Emu) {
-    let call = UnixApi;
-    let dso_handle = api_try!(emu, call.arg(emu, 0));
+fn api_cxa_finalize(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let dso_handle = call.arg(emu, 0)?;
     trace(emu, &format!("__cxa_finalize(0x{:x})", dso_handle));
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-fn api_cxa_atexit(emu: &mut Emu) {
-    let call = UnixApi;
-    let func = api_try!(emu, call.arg(emu, 0));
+fn api_cxa_atexit(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let func = call.arg(emu, 0)?;
     trace(emu, &format!("atexit(func=0x{:x})", func));
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-fn api_gmon_start(emu: &mut Emu) {
-    let call = UnixApi;
+fn api_gmon_start(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     trace(emu, "__gmon_start__()");
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
 fn linux_allocate(emu: &mut Emu, size: u64) -> u64 {
@@ -336,10 +353,9 @@ fn linux_allocate(emu: &mut Emu, size: u64) -> u64 {
     alloc
 }
 
-fn allocation_failure(emu: &mut Emu) {
-    let call = UnixApi;
-    api_try!(emu, unix::set_errno(emu, ENOMEM.wrapping_neg() as u32));
-    call.set_return(emu, 0);
+fn allocation_failure(emu: &mut Emu) -> ApiResult {
+    unix::set_errno(emu, ENOMEM.wrapping_neg() as u32)?;
+    Ok(ApiExit::Return(0))
 }
 
 fn allocate(emu: &mut Emu, size: u64, api: &str, zeroed: bool) -> Option<u64> {
@@ -378,86 +394,78 @@ fn release(emu: &mut Emu, address: u64, api: &str) {
     }
 }
 
-fn api_malloc(emu: &mut Emu) {
-    let call = UnixApi;
-    let size = api_try!(emu, call.arg(emu, 0));
+fn api_malloc(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let size = call.arg(emu, 0)?;
     trace(emu, &format!("malloc({size})"));
     match allocate(emu, size, "malloc", false) {
-        Some(base) => call.set_return(emu, base),
+        Some(base) => Ok(ApiExit::Return(base)),
         None => allocation_failure(emu),
     }
 }
 
-fn api_calloc(emu: &mut Emu) {
-    let call = UnixApi;
-    let count = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg(emu, 1));
+fn api_calloc(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let count = call.arg(emu, 0)?;
+    let size = call.arg(emu, 1)?;
     trace(emu, &format!("calloc({count}, {size})"));
     match count
         .checked_mul(size)
         .and_then(|total| allocate(emu, total, "calloc", true))
     {
-        Some(base) => call.set_return(emu, base),
+        Some(base) => Ok(ApiExit::Return(base)),
         None => allocation_failure(emu),
     }
 }
 
-fn api_realloc(emu: &mut Emu) {
-    let call = UnixApi;
-    let ptr = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg(emu, 1));
+fn api_realloc(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
+    let size = call.arg(emu, 1)?;
     trace(emu, &format!("realloc({ptr:#x}, {size})"));
     if ptr != 0 && size == 0 {
         release(emu, ptr, "realloc");
-        call.set_return(emu, 0);
-        return;
+        return Ok(ApiExit::Return(0));
     }
     let old_size = if ptr == 0 {
         0
     } else if let Some(length) = allocation_size(emu, ptr) {
         length
     } else {
-        api_try!(emu, unix::set_errno(emu, EINVAL.wrapping_neg() as u32));
-        call.set_return(emu, 0);
-        return;
+        unix::set_errno(emu, EINVAL.wrapping_neg() as u32)?;
+        return Ok(ApiExit::Return(0));
     };
     let Some(base) = allocate(emu, size, "realloc", false) else {
-        allocation_failure(emu);
-        return;
+        return allocation_failure(emu);
     };
     if ptr != 0 {
         if let Err(error) = memory::copy(emu, base, ptr, size.min(old_size)) {
             release(emu, base, "realloc");
-            unix::fault(emu, error);
-            return;
+            return Err(error.into());
         }
         release(emu, ptr, "realloc");
     }
-    call.set_return(emu, base);
+    Ok(ApiExit::Return(base))
 }
 
-fn api_free(emu: &mut Emu) {
-    let call = UnixApi;
-    let ptr = api_try!(emu, call.arg(emu, 0));
+fn api_free(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
     trace(emu, &format!("free({ptr:#x})"));
     release(emu, ptr, "free");
+    Ok(ApiExit::Void)
 }
 
-fn set_io_result(emu: &mut Emu, result: u64) {
+fn set_io_result(emu: &mut Emu, result: u64) -> ApiResult {
     const MAX_ERRNO: u64 = 4095;
     let result = if (1..=MAX_ERRNO).contains(&result.wrapping_neg()) {
         Err(result.wrapping_neg() as u32)
     } else {
         Ok(result)
     };
-    unix::set_libc_result(emu, result);
+    unix::set_libc_result(emu, result)
 }
 
-fn api_write(emu: &mut Emu) {
-    let call = UnixApi;
-    let fd = api_try!(emu, call.arg_u32(emu, 0));
-    let buffer = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn api_write(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let fd = call.arg_u32(emu, 0)?;
+    let buffer = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     let result = files::write(emu, fd, buffer, count).unwrap_or_else(|| {
         io::write_buffers(
             emu,
@@ -477,14 +485,13 @@ fn api_write(emu: &mut Emu) {
             result as i64
         ),
     );
-    set_io_result(emu, result);
+    set_io_result(emu, result)
 }
 
-fn api_read(emu: &mut Emu) {
-    let call = UnixApi;
-    let fd = api_try!(emu, call.arg_u32(emu, 0));
-    let buffer = api_try!(emu, call.arg(emu, 1));
-    let count = api_try!(emu, call.arg(emu, 2));
+fn api_read(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let fd = call.arg_u32(emu, 0)?;
+    let buffer = call.arg(emu, 1)?;
+    let count = call.arg(emu, 2)?;
     let result = files::read(emu, fd, buffer, count)
         .unwrap_or_else(|| io::read_fd(emu, emu.cfg.arch, fd, buffer, count));
     trace(
@@ -494,23 +501,21 @@ fn api_read(emu: &mut Emu) {
             result as i64
         ),
     );
-    set_io_result(emu, result);
+    set_io_result(emu, result)
 }
 
-fn api_open(emu: &mut Emu) {
+fn api_open(emu: &mut Emu, call: UnixApi) -> ApiResult {
     const PATH_MAX: u64 = 4096;
-    let call = UnixApi;
-    let path = api_try!(emu, call.arg(emu, 0));
-    let flags = api_try!(emu, call.arg_u32(emu, 1));
+    let path = call.arg(emu, 0)?;
+    let flags = call.arg_u32(emu, 1)?;
     if emu.linux_files.is_some() {
         let mode = if files::open_needs_mode(emu.cfg.arch, flags) {
-            api_try!(emu, call.arg_u32(emu, 2))
+            call.arg_u32(emu, 2)?
         } else {
             0
         };
         if let Some(result) = files::open(emu, path, flags, mode) {
-            set_io_result(emu, result);
-            return;
+            return set_io_result(emu, result);
         }
     }
     let error = match memory::length(emu, path, PATH_MAX) {
@@ -523,35 +528,31 @@ fn api_open(emu: &mut Emu) {
         emu,
         &format!("open(path={path:#x}, flags={flags:#x}) = {}", error as i64),
     );
-    set_io_result(emu, error);
+    set_io_result(emu, error)
 }
 
-fn api_close(emu: &mut Emu) {
-    let call = UnixApi;
-    let fd = api_try!(emu, call.arg_u32(emu, 0));
+fn api_close(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let fd = call.arg_u32(emu, 0)?;
     let result = files::close(emu, fd).unwrap_or_else(|| io::close_fd(emu, fd));
     trace(emu, &format!("close(fd={fd}) = {}", result as i64));
-    set_io_result(emu, result);
+    set_io_result(emu, result)
 }
 
-fn api_strdup(emu: &mut Emu) {
-    let call = UnixApi;
-    let source = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, memory::length(emu, source, u64::MAX)) + 1;
+fn api_strdup(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let size = memory::length(emu, source, u64::MAX)? + 1;
     let Some(destination) = allocate(emu, size, "strdup", false) else {
-        allocation_failure(emu);
-        return;
+        return allocation_failure(emu);
     };
     trace(emu, &format!("strdup({source:#x}) -> {destination:#x}"));
-    api_try!(emu, memory::copy(emu, destination, source, size));
-    call.set_return(emu, destination);
+    memory::copy(emu, destination, source, size)?;
+    Ok(ApiExit::Return(destination))
 }
 
-fn api_strerror(emu: &mut Emu) {
-    let call = UnixApi;
-    let errnum = api_try!(emu, call.arg_i32(emu, 0));
+fn api_strerror(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let errnum = call.arg_i32(emu, 0)?;
     let msg = errno_message(errnum);
-    return_string(emu, msg);
+    return_string(emu, msg)
 }
 
 fn errno_message(errnum: i32) -> &'static str {
@@ -568,103 +569,90 @@ fn errno_message(errnum: i32) -> &'static str {
     }
 }
 
-fn api_getenv(emu: &mut Emu) {
-    let call = UnixApi;
-    let name = emu.maps.read_string(api_try!(emu, call.arg(emu, 0)));
+fn api_getenv(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let name = emu.maps.read_string(call.arg(emu, 0)?);
     trace(emu, &format!("getenv(\"{}\") -> NULL", name));
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-fn api_setlocale(emu: &mut Emu) {
+fn api_setlocale(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     trace(emu, "setlocale() -> \"C\"");
-    return_string(emu, "C");
+    return_string(emu, "C")
 }
 
-fn api_gettid(emu: &mut Emu) {
-    let call = UnixApi;
+fn api_gettid(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     let tid = current_tid(emu);
     trace(emu, &format!("gettid() -> {tid}"));
-    call.set_return(emu, tid);
+    Ok(ApiExit::Return(tid))
 }
 
-fn api_getuid(emu: &mut Emu) {
-    let call = UnixApi;
+fn api_getuid(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     trace(emu, &format!("getuid() -> {}", GUEST_ID));
-    call.set_return(emu, GUEST_ID.into());
+    Ok(ApiExit::Return(GUEST_ID.into()))
 }
 
-fn api_isatty(emu: &mut Emu) {
-    let call = UnixApi;
-    let fd = api_try!(emu, call.arg(emu, 0));
+fn api_isatty(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let fd = call.arg(emu, 0)?;
     let r = u64::from(fd <= 2);
     trace(emu, &format!("isatty({}) -> {}", fd, r));
-    call.set_return(emu, r);
+    Ok(ApiExit::Return(r))
 }
 
-fn api_ioctl(emu: &mut Emu) {
-    let call = UnixApi;
+fn api_ioctl(emu: &mut Emu, call: UnixApi) -> ApiResult {
     const TIOCGWINSZ: u64 = 0x5413;
     const ROWS: u16 = 24;
     const COLUMNS: u16 = 80;
-    let fd = api_try!(emu, call.arg_u32(emu, 0));
-    let request = api_try!(emu, call.arg(emu, 1));
+    let fd = call.arg_u32(emu, 0)?;
+    let request = call.arg(emu, 1)?;
     trace(emu, &format!("ioctl({fd}, {request:#x})"));
     if request != TIOCGWINSZ || fd > 2 {
-        set_io_result(emu, ENOTTY);
-        return;
+        return set_io_result(emu, ENOTTY);
     }
-    let buf = api_try!(emu, call.arg(emu, 2));
+    let buf = call.arg(emu, 2)?;
     let winsize = [ROWS, COLUMNS, 0, 0].map(u16::to_le_bytes);
     if memory::write(emu, buf, winsize.as_flattened()).is_err() {
-        set_io_result(emu, EFAULT);
-        return;
+        return set_io_result(emu, EFAULT);
     }
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-fn api_signal(emu: &mut Emu) {
-    let call = UnixApi;
-    let sig = api_try!(emu, call.arg(emu, 0));
+fn api_signal(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let sig = call.arg(emu, 0)?;
     trace(emu, &format!("signal({}) -> SIG_DFL", sig));
-    call.set_return(emu, 0);
+    Ok(ApiExit::Return(0))
 }
 
-fn api_time(emu: &mut Emu) {
-    let call = UnixApi;
-    let tloc = api_try!(emu, call.arg(emu, 0));
+fn api_time(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let tloc = call.arg(emu, 0)?;
     let now = emu.guest_unix_time().as_secs();
     if now > call.long_max(emu) {
-        set_io_result(emu, EOVERFLOW);
-        return;
+        return set_io_result(emu, EOVERFLOW);
     }
     if tloc != 0 {
-        api_try!(emu, memory::write_word(emu, tloc, now));
+        memory::write_word(emu, tloc, now)?;
     }
     trace(emu, &format!("time() -> {}", now));
-    call.set_return(emu, now);
+    Ok(ApiExit::Return(now))
 }
 
-fn api_getopt(emu: &mut Emu) {
-    let call = UnixApi;
+fn api_getopt(emu: &mut Emu, _call: UnixApi) -> ApiResult {
     trace(emu, "getopt() -> -1");
-    call.set_return(emu, -1i64 as u64);
+    Ok(ApiExit::Return(-1i64 as u64))
 }
 
-fn api_mmap(emu: &mut Emu, wide_offset: bool) {
-    let call = UnixApi;
-    let address = api_try!(emu, call.arg(emu, 0));
-    let length = api_try!(emu, call.arg(emu, 1));
-    let prot = api_try!(emu, call.arg_u32(emu, 2));
-    let flags = api_try!(emu, call.arg_u32(emu, 3));
-    let fd = api_try!(emu, call.arg_i32(emu, 4));
+fn api_mmap(emu: &mut Emu, call: UnixApi, wide_offset: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let length = call.arg(emu, 1)?;
+    let prot = call.arg_u32(emu, 2)?;
+    let flags = call.arg_u32(emu, 3)?;
+    let fd = call.arg_i32(emu, 4)?;
     let offset = if wide_offset {
-        api_try!(emu, call.arg_i64(emu, 5))
+        call.arg_i64(emu, 5)?
     } else {
-        api_try!(emu, call.arg_long(emu, 5))
+        call.arg_long(emu, 5)?
     };
     if offset < 0 || offset as u64 / PAGE_SIZE > call.size_max(emu) {
-        set_io_result(emu, EINVAL);
-        return;
+        return set_io_result(emu, EINVAL);
     }
     let args = [
         address,
@@ -675,58 +663,59 @@ fn api_mmap(emu: &mut Emu, wide_offset: bool) {
         offset as u64,
     ];
     let result = mappings::map(emu, emu.cfg.arch, args).unwrap_or_else(|errno| errno);
-    set_io_result(emu, result);
+    set_io_result(emu, result)
 }
 
-fn api_mprotect(emu: &mut Emu) {
-    let call = UnixApi;
-    let addr = api_try!(emu, call.arg(emu, 0));
-    let len = api_try!(emu, call.arg(emu, 1));
-    let prot = api_try!(emu, call.arg_u32(emu, 2));
+fn api_mprotect(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
+    let len = call.arg(emu, 1)?;
+    let prot = call.arg_u32(emu, 2)?;
     let value = mappings::protect(emu, addr, len, prot as u64).unwrap_or_else(|errno| errno);
-    set_io_result(emu, value);
+    set_io_result(emu, value)
 }
 
-fn api_syscall(emu: &mut Emu) {
-    let call = UnixApi;
-    let number = api_try!(emu, call.arg(emu, 0));
+fn api_syscall(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let number = call.arg(emu, 0)?;
     let mut args = [0; 6];
     for (i, arg) in args.iter_mut().enumerate() {
-        *arg = api_try!(emu, call.arg(emu, i + 1));
+        *arg = call.arg(emu, i + 1)?;
     }
-    if let Some(result) = call.invoke_syscall(emu, number, args, linux::gateway) {
-        set_io_result(emu, result);
+    let result = call.invoke_syscall(emu, number, args, linux::gateway);
+    if emu.process_terminated || emu.execution_stopped() {
+        return Ok(ApiExit::Stopped);
+    }
+    match result {
+        Some(value) => set_io_result(emu, value),
+        None => Ok(ApiExit::ControlTransferred),
     }
 }
 
-fn api_perror(emu: &mut Emu) {
-    let call = UnixApi;
-    let ptr = api_try!(emu, call.arg(emu, 0));
+fn api_perror(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
     let label = if ptr == 0 {
         String::new()
     } else {
         emu.maps.read_string(ptr)
     };
-    let address = api_try!(emu, unix::errno_address(emu));
-    let errno = api_try!(emu, memory::read_u32(emu, address, 0));
+    let address = unix::errno_address(emu)?;
+    let errno = memory::read_u32(emu, address, 0)?;
     let message = errno_message(errno as i32);
     if label.is_empty() {
         eprintln!("{message}");
     } else {
         eprintln!("{label}: {message}");
     }
+    Ok(ApiExit::Void)
 }
 
-fn api_munmap(emu: &mut Emu) {
-    let call = UnixApi;
-    let addr = api_try!(emu, call.arg(emu, 0));
-    let len = api_try!(emu, call.arg(emu, 1));
+fn api_munmap(emu: &mut Emu, call: UnixApi) -> ApiResult {
+    let addr = call.arg(emu, 0)?;
+    let len = call.arg(emu, 1)?;
     let value = mappings::unmap(emu, addr, len).unwrap_or_else(|errno| errno);
-    set_io_result(emu, value);
+    set_io_result(emu, value)
 }
 
 fn unsupported(emu: &mut Emu, symbol: &str) {
-    let call = UnixApi;
     log::warn!("linuxapi libc: unimplemented API {} -- returning 0", symbol);
-    call.set_return(emu, 0);
+    unix::unsupported(emu);
 }

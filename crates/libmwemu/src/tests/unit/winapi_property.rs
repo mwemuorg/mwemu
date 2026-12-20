@@ -8,13 +8,17 @@ use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{
-    call_winapi_export, call_winapi32, prepare_winapi, register_export_module, setup,
+    call_winapi, call_winapi_export, call_winapi_import, prepare_winapi, register_export_module,
+    setup,
 };
+use crate::winapi::catalog::Kernel32;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::errors::{
-    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
 };
-use crate::windows::constants::nls::CP_ACP;
+use crate::windows::constants::nls::{CP_ACP, CP_UTF8};
+use crate::windows::constants::security::CURRENT_PROCESS_TOKEN;
 use crate::{ApiMode, emu32, emu64};
 
 const MODULE64: u64 = 0x170000000;
@@ -201,7 +205,7 @@ fn register_dll(emu: &mut Emu, dll: &str, api: &str, base: u64) {
             ordinal_index: 0,
         }],
     };
-    register_export_module(emu, &format!("{dll}.dll"), base, &exports);
+    register_export_module(emu, &format!("{dll}.dll"), base, exports);
 }
 
 fn make_emu64_zeroed(dll: &str, api: &str) -> Emu {
@@ -349,13 +353,84 @@ fn large_gateways_fit_a_one_mebibyte_host_stack() {
 }
 
 #[test]
-fn kernelbase_preserves_the_unimplemented_api_result() {
-    let mut emu = make_emu64_zeroed("kernelbase", "MissingKernelbaseApi");
-    emu.cfg.skip_unimplemented = false;
-    assert_eq!(
-        winapi64::kernelbase::gateway(MODULE64 + 0x100, &mut emu),
-        "missingkernelbaseapi"
-    );
+fn kernel_dlls_share_tick_results_and_preserve_last_error() {
+    for (is64, dll, api) in iproduct!(
+        [false, true],
+        ["kernel32.dll", "kernelbase.dll"],
+        ["GetTickCount", "GetTickCount64"]
+    ) {
+        let (mut emu, _) = prepare_winapi(is64);
+        for invoke in [call_winapi_import, call_winapi_export] {
+            emu.cfg.realistic_tick = false;
+            emu.tick = 12345;
+            emu.set_last_error(ERROR_ACCESS_DENIED);
+            assert_eq!(invoke(&mut emu, dll, api, &[]), 12345);
+            assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED, "{dll}!{api}");
+        }
+    }
+}
+
+#[test]
+fn kernel_dlls_report_desktop_termination_policy() {
+    for (is64, dll) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
+        let (mut emu, output) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        for invoke in [call_winapi_import, call_winapi_export] {
+            assert!(emu.maps.write_qword(output, u64::MAX));
+            let args = [CURRENT_PROCESS_TOKEN as u64, output];
+            let api = "AppPolicyGetProcessTerminationMethod";
+            assert_eq!(invoke(&mut emu, dll, api, &args), 0);
+            assert_eq!(emu.maps.read_dword(output), Some(0));
+            assert_eq!(emu.maps.read_dword(output + 4), Some(u32::MAX));
+            assert_eq!(
+                invoke(&mut emu, dll, api, &[args[0], 0]),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                invoke(&mut emu, dll, api, &[0, output]),
+                ERROR_INVALID_HANDLE
+            );
+        }
+    }
+}
+
+#[test]
+fn kernelbase_fallback_preserves_the_requested_export() {
+    let name = "MissingKernelbaseApi";
+    let mut emu = make_emu64_zeroed("kernelbase", name);
+    emu.set_api_mode(ApiMode::Strict);
+    let address = MODULE64 + 0x100;
+    winapi64::gateway(address, "kernelbase.text", &mut emu);
+    assert!(emu.api_policy.stopped());
+    let call = &emu.api_policy.last_outcome.as_ref().unwrap().call;
+    assert_eq!(call.library, "kernelbase");
+    assert_eq!(call.name, name);
+    assert_eq!(call.address, address);
+}
+
+#[test]
+fn heap_enumeration_returns_to_the_caller_on_allocation_failure() {
+    setup();
+    for (is64, (library, api)) in iproduct!(
+        [false, true],
+        [
+            ("kernel32.dll", "GetProcessHeaps"),
+            ("ntdll.dll", "RtlGetProcessHeaps"),
+        ]
+    ) {
+        let (mut emu, data) = prepare_winapi(is64);
+        let used = emu.maps.backing_bytes_used();
+        emu.maps.set_guest_memory_limit(Some(used)).unwrap();
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+        assert_eq!(call_winapi_export(&mut emu, library, api, &[1, data]), 0);
+        assert!(emu.api_policy.last_outcome.is_none());
+        let error = if api == "GetProcessHeaps" {
+            ERROR_NOT_ENOUGH_MEMORY
+        } else {
+            ERROR_ACCESS_DENIED
+        };
+        assert_eq!(emu.get_last_error(), error, "{api}");
+    }
 }
 
 #[test]
@@ -368,15 +443,20 @@ fn winapi_stdcall_discards_sdk_dword_slots() {
         ("advapi32.dll", "AbortSystemShutdownA", 1),
         ("advapi32.dll", "AbortSystemShutdownW", 1),
         ("advapi32.dll", "ControlTraceW", 5),
+        ("kernel32.dll", "GetThreadLocale", 0),
         ("kernel32.dll", "GetEnabledXStateFeatures", 0),
         ("kernel32.dll", "GetThreadEnabledXStateFeatures", 0),
         ("kernel32.dll", "GetPhysicallyInstalledSystemMemory", 1),
         ("user32.dll", "EnumWindows", 2),
         ("user32.dll", "EnumChildWindows", 3),
         ("user32.dll", "SetWindowPos", 7),
+        ("user32.dll", "MsgWaitForMultipleObjects", 5),
+        ("user32.dll", "MsgWaitForMultipleObjectsEx", 5),
         ("user32.dll", "GetDlgItem", 2),
         ("ole32.dll", "CoWaitForMultipleHandles", 5),
         ("oleaut32.dll", "VarI4FromCy", 3),
+        ("oleaut32.dll", "VarCyMulI4", 4),
+        ("oleaut32.dll", "VarCyAdd", 5),
         ("crypt32.dll", "CertCompareCertificate", 3),
         ("crypt32.dll", "CertVerifyCertificateChainPolicy", 4),
         ("wininet.dll", "InternetSetOptionA", 4),
@@ -484,37 +564,65 @@ fn winapi_qword_results_replace_both_halves_on_x86() {
 fn wide_char_conversion_checks_both_buffers_before_writing() {
     setup();
     let mut emu = emu32();
-    const SOURCE: u32 = 0x3000_0000;
-    const TARGET: u32 = 0x3100_0000;
+    const NUL_TERMINATED: u64 = u32::MAX as u64;
+    const SOURCE: u64 = 0x3000_0000;
+    const TARGET: u64 = 0x3100_0000;
     for (name, base, size) in [("wide", SOURCE, 4), ("narrow", TARGET, 2)] {
         emu.maps
-            .create_map(name, base as u64, size, Permission::READ_WRITE)
+            .create_map(name, base, size, Permission::READ_WRITE)
             .unwrap();
     }
-    assert!(emu.maps.write_bytes(SOURCE as u64, b"A\0B\0"));
-    assert!(emu.maps.write_bytes(TARGET as u64, b"??"));
+    assert!(emu.maps.write_bytes(SOURCE, b"A\0B\0"));
+    assert!(emu.maps.write_bytes(TARGET, b"??"));
 
     let convert = |emu: &mut Emu, count, capacity| {
-        call_winapi32(
+        call_winapi(
             emu,
-            winapi32::kernel32::WideCharToMultiByte,
-            &[CP_ACP, 0, SOURCE, count, TARGET, capacity, 0, 0],
+            Kernel32::WideCharToMultiByte,
+            &[CP_ACP as u64, 0, SOURCE, count, TARGET, capacity, 0, 0],
         )
     };
     for (count, capacity, error) in [
         (3, 3, ERROR_NOACCESS),
-        (u32::MAX, 0, ERROR_NOACCESS),
+        (NUL_TERMINATED, 0, ERROR_NOACCESS),
         (2, 1, ERROR_INSUFFICIENT_BUFFER),
     ] {
         assert_eq!(convert(&mut emu, count, capacity), 0);
         assert_eq!(emu.get_last_error(), error);
-        assert_eq!(emu.maps.read_bytes(TARGET as u64, 2).as_ref(), b"??");
+        assert_eq!(emu.maps.read_bytes(TARGET, 2).as_ref(), b"??");
     }
     assert_eq!(convert(&mut emu, 2, 0), 2);
     assert_eq!(convert(&mut emu, 2, 2), 2);
-    assert_eq!(emu.maps.read_bytes(TARGET as u64, 2).as_ref(), b"AB");
+    assert_eq!(emu.maps.read_bytes(TARGET, 2).as_ref(), b"AB");
 
-    assert!(emu.maps.write_word(SOURCE as u64 + 2, 0));
-    assert_eq!(convert(&mut emu, u32::MAX, 2), 2);
-    assert_eq!(emu.maps.read_bytes(TARGET as u64, 2).as_ref(), b"A\0");
+    assert!(emu.maps.write_word(SOURCE + 2, 0));
+    assert_eq!(convert(&mut emu, NUL_TERMINATED, 2), 2);
+    assert_eq!(emu.maps.read_bytes(TARGET, 2).as_ref(), b"A\0");
+}
+
+#[test]
+fn wide_conversion_counts_utf8_bytes_and_respects_the_output_capacity() {
+    for (is64, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
+        let (mut emu, source) = prepare_winapi(is64);
+        let target = emu.sp() - 0x100;
+        emu.maps.write_wide_string(source, "\u{20ac}");
+        let convert = |emu: &mut Emu, count, capacity| {
+            call_winapi_export(
+                emu,
+                library,
+                "WideCharToMultiByte",
+                &[CP_UTF8, 0, source, count, target, capacity, 0, 0],
+            )
+        };
+        let terminated = u32::MAX as u64;
+        assert!(emu.maps.write_bytes(target, b"?????"));
+        assert_eq!(convert(&mut emu, terminated, 0), 4);
+        assert_eq!(convert(&mut emu, terminated, 3), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(emu.maps.read_bytes(target, 5).as_ref(), b"?????");
+        assert_eq!(convert(&mut emu, 1, 3), 3);
+        assert_eq!(emu.maps.read_bytes(target, 5).as_ref(), b"\xe2\x82\xac??");
+        assert_eq!(convert(&mut emu, terminated, 4), 4);
+        assert_eq!(emu.maps.read_bytes(target, 5).as_ref(), b"\xe2\x82\xac\0?");
+    }
 }

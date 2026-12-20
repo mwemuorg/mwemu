@@ -12,7 +12,7 @@ id = "rust-modules"
 name = "Check formatting and Rust modules across the workspace"
 language = "python"
 entry = "python scripts/check_rust_modules.py"
-files = '\.rs$|(^|/)(Cargo\.(toml|lock)|\.gitignore|\.?rustfmt\.toml)$|^(\.cargo/config|rust-toolchain|prek)\.toml$|^scripts/(check_rust_modules|windows_modules)\.py$'
+files = '\.rs$|(^|/)(Cargo\.(toml|lock)|\.gitignore|\.?rustfmt\.toml)$|^(\.cargo/config|rust-toolchain|prek)\.toml$|^scripts/(check_rust_modules|api_modules)\.py$'
 pass_filenames = false
 priority = 0
 

@@ -1,14 +1,18 @@
 use std::fmt::Write;
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::{self, WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::api::dispatch_api;
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
-use crate::winapi::common::security_descriptor::{descriptor, membership_sid};
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::nt_api::NtApi;
+use crate::winapi::common::security_descriptor::{
+    DescriptorAction, Field, membership_sid, security_descriptor_operation,
+};
 use crate::winapi::common::{buffers, heap, memory, process, trace};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::libraries::advapi32::add_access_ace;
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::libraries::advapi32::acl::append_access_ace;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::{
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -71,18 +75,9 @@ pub(crate) fn sid_string(sid: &[u8]) -> String {
     text
 }
 
-pub fn ConvertSidToStringSidA(emu: &mut Emu) {
-    convert_sid_to_string(emu, false);
-}
-
-pub fn ConvertSidToStringSidW(emu: &mut Emu) {
-    convert_sid_to_string(emu, true);
-}
-
-fn convert_sid_to_string(emu: &mut Emu, wide: bool) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn convert_sid_to_string(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let result = (|| {
         if output == 0 || !memory::writable_pointer(emu, output) {
             return Err(ERROR_INVALID_PARAMETER);
@@ -104,37 +99,22 @@ fn convert_sid_to_string(emu: &mut Emu, wide: bool) {
         }
         Ok(())
     })();
-    log_red!(
-        emu,
-        "ConvertSidToStringSid{} sid=0x{:x}",
-        if wide { "W" } else { "A" },
-        address
-    );
+    log_api!(emu, "sid=0x{:x}", address);
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 2);
-}
-
-pub fn OpenProcessToken(emu: &mut Emu) {
-    open_process_token(emu, WinApi(Stdcall), false);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
 pub(crate) fn native_open_process_token(emu: &mut Emu, call: WindowsAbi) {
-    open_process_token(emu, call, true);
+    dispatch_api!(emu, NtApi::NtOpenProcessToken.layout(call) => open_process_token(true));
 }
 
-fn open_process_token(emu: &mut Emu, call: WindowsAbi, native: bool) {
-    let [process_handle, rights, output] = api_try!(emu, call.args(emu));
-    let api = if native {
-        "ntdll!NtOpenProcessToken"
-    } else {
-        "advapi32!OpenProcessToken"
-    };
-    log_red!(
+pub(crate) fn open_process_token(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiResult {
+    let [process_handle, rights, output] = call.args(emu)?;
+    log_api!(
         emu,
-        "{api} process={process_handle:#x} desired_access={rights:#x} token_handle={output:#x}"
+        "process={process_handle:#x} desired_access={rights:#x} token_handle={output:#x}"
     );
     let status = if !memory::writable_pointer(emu, output) {
         STATUS_ACCESS_VIOLATION
@@ -163,7 +143,7 @@ fn open_process_token(emu: &mut Emu, call: WindowsAbi, native: bool) {
         STATUS_SUCCESS
     };
     if native {
-        call.set_return(emu, status);
+        Ok(ApiExit::Return(status))
     } else {
         if status != STATUS_SUCCESS {
             emu.set_last_error(match status {
@@ -172,9 +152,8 @@ fn open_process_token(emu: &mut Emu, call: WindowsAbi, native: bool) {
                 _ => ERROR_INVALID_HANDLE,
             });
         }
-        call.set_return(emu, u64::from(status == STATUS_SUCCESS));
+        Ok(ApiExit::Return(u64::from(status == STATUS_SUCCESS)))
     }
-    call.cleanup_args(emu, 3);
 }
 
 fn token_rights(emu: &Emu, handle: u64) -> Option<u32> {
@@ -190,9 +169,29 @@ fn token_rights(emu: &Emu, handle: u64) -> Option<u32> {
     }
 }
 
-pub fn AdjustTokenPrivileges(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [token, disable_all, new_state, length, previous, returned] = api_try!(emu, call.args(emu));
+pub(crate) fn termination_policy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [token, output] = call.args(emu)?;
+    let status = match token_rights(emu, token) {
+        None => ERROR_INVALID_HANDLE,
+        Some(mask) if mask & (TOKEN_QUERY | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED) == 0 => {
+            ERROR_ACCESS_DENIED
+        }
+        Some(_) if output == 0 => ERROR_INVALID_PARAMETER,
+        Some(_)
+            if !emu
+                .maps
+                .write_dword(output, APP_POLICY_PROCESS_TERMINATION_METHOD_EXIT_PROCESS) =>
+        {
+            ERROR_NOACCESS
+        }
+        Some(_) => ERROR_SUCCESS,
+    };
+    log_api!(emu, "token={token:#x} policy={output:#x} => {status}");
+    Ok(ApiExit::Return(status))
+}
+
+pub fn AdjustTokenPrivileges(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [token, disable_all, new_state, length, previous, returned] = call.args(emu)?;
     let error = match token_rights(emu, token) {
         None => ERROR_INVALID_HANDLE,
         Some(rights)
@@ -206,23 +205,20 @@ pub fn AdjustTokenPrivileges(emu: &mut Emu) {
             ERROR_ACCESS_DENIED
         }
         Some(_) if disable_all as u32 != 0 => {
-            policy::unsupported(emu, "advapi32", "AdjustTokenPrivileges", emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Some(_) => match emu.maps.read_dword(new_state) {
             None if new_state == 0 => ERROR_INVALID_PARAMETER,
             None => ERROR_NOACCESS,
             Some(0) => empty_previous_privileges(emu, previous, length as u32, returned),
             Some(_) => {
-                policy::unsupported(emu, "advapi32", "AdjustTokenPrivileges", emu.pc());
-                return;
+                return Ok(ApiExit::Unsupported);
             }
         },
     };
-    trace::export(emu, call, "advapi32", "AdjustTokenPrivileges");
+    trace::export(emu, call);
     emu.set_last_error(error);
-    call.set_return(emu, u64::from(error == ERROR_SUCCESS));
-    call.cleanup_args(emu, 6);
+    Ok(ApiExit::Return(u64::from(error == ERROR_SUCCESS)))
 }
 
 fn empty_previous_privileges(emu: &mut Emu, previous: u64, length: u32, returned: u64) -> u64 {
@@ -266,19 +262,17 @@ fn supported_token_information(class: u32) -> bool {
     )
 }
 
-pub fn GetTokenInformation(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let class = api_try!(emu, call.arg_u32(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 2));
-    let size = api_try!(emu, call.arg_u32(emu, 3));
-    let returned = api_try!(emu, call.arg(emu, 4));
+pub(crate) fn GetTokenInformation(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let class = call.arg_u32(emu, 1)?;
+    let output = call.arg(emu, 2)?;
+    let size = call.arg_u32(emu, 3)?;
+    let returned = call.arg(emu, 4)?;
     if !supported_token_information(class) {
-        policy::unsupported(emu, "advapi32", "GetTokenInformation", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let status = query_token(emu, handle, class, output, size, returned);
-    log_red!(emu, "GetTokenInformation token={handle:#x} class={class}");
+    log_api!(emu, "token={handle:#x} class={class}");
     if status != STATUS_SUCCESS {
         let error = match status {
             STATUS_INVALID_HANDLE => ERROR_INVALID_HANDLE,
@@ -289,29 +283,21 @@ pub fn GetTokenInformation(emu: &mut Emu) {
         };
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(status == STATUS_SUCCESS));
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(u64::from(status == STATUS_SUCCESS)))
 }
 
-pub(crate) fn native_query_token(emu: &mut Emu, call: WindowsAbi) {
-    let [handle, class, output, size, returned] = api_try!(emu, call.args(emu));
+pub(crate) fn native_query_token(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, class, output, size, returned] = call.args(emu)?;
     if !supported_token_information(class as u32) {
-        return policy::unsupported_with_abi(
-            emu,
-            "ntdll",
-            "NtQueryInformationToken",
-            emu.pc(),
-            call,
-        );
+        return Ok(ApiExit::Unsupported);
     }
     let status = query_token(emu, handle, class as u32, output, size as u32, returned);
-    log_red!(
+    log_api!(
         emu,
-        "NtQueryInformationToken token={handle:#x} class={} => {status:#x}",
+        "token={handle:#x} class={} => {status:#x}",
         class as u32
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(status))
 }
 
 fn query_token(
@@ -414,10 +400,10 @@ fn desktop_token_membership(sid: &[u8]) -> Option<bool> {
         .then(|| well_known_sid(WIN_BUILTIN_USERS_SID).is_some_and(|group| group == sid))
 }
 
-pub(crate) fn native_access_check(emu: &mut Emu, call: WindowsAbi) {
+pub(crate) fn native_access_check(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const MEMBERSHIP_ACCESS: u32 = 1;
     const PRIVILEGE_SET_SIZE: u32 = 20; // sizeof(PRIVILEGE_SET), including one LUID_AND_ATTRIBUTES.
-    let [sd, token, desired, mapping] = api_try!(emu, call.args(emu));
+    let [sd, token, desired, mapping] = call.args(emu)?;
     let pseudo = if memory::pointer_size(emu) == 8 {
         token as i64
     } else {
@@ -430,17 +416,15 @@ pub(crate) fn native_access_check(emu: &mut Emu, call: WindowsAbi) {
     .contains(&pseudo)
         || desired as u32 != MEMBERSHIP_ACCESS
     {
-        return policy::unsupported_with_abi(emu, "ntdll", "NtAccessCheck", emu.pc(), call);
+        return Ok(ApiExit::Unsupported);
     }
-    let [_, _, _, _, privileges, length, granted, access_status] = api_try!(emu, call.args(emu));
+    let [_, _, _, _, privileges, length, granted, access_status] = call.args(emu)?;
     let status = match membership_sid(emu, sd, MEMBERSHIP_ACCESS)
         .map(|sid| sid.and_then(|sid| desktop_token_membership(&sid)))
     {
         Ok(Some(member)) => {
             let Some(capacity) = emu.maps.read_dword(length) else {
-                call.set_return(emu, STATUS_ACCESS_VIOLATION);
-                call.cleanup_args(emu, 8);
-                return;
+                return Ok(ApiExit::Return(STATUS_ACCESS_VIOLATION));
             };
             if memory::read_array::<16>(emu, mapping).is_none()
                 || !emu.maps.validate_write_range(length, 4)
@@ -472,47 +456,56 @@ pub(crate) fn native_access_check(emu: &mut Emu, call: WindowsAbi) {
             }
         }
         Ok(None) => {
-            return policy::unsupported_with_abi(emu, "ntdll", "NtAccessCheck", emu.pc(), call);
+            return Ok(ApiExit::Unsupported);
         }
         Err(status) => status,
     };
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!NtAccessCheck token={token:#x} descriptor={sd:#x} desired_access={desired:#x} => {status:#x}"
+        "token={token:#x} descriptor={sd:#x} desired_access={desired:#x} => {status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 8);
+    Ok(ApiExit::Return(status))
 }
 
 fn sid_size(count: u8) -> usize {
     SID_HEADER_SIZE + usize::from(count) * size_of::<u32>()
 }
 
-pub(crate) fn sid_api(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let first = api_try!(emu, call.arg(emu, 0));
-    let (result, slots) = match api {
-        "IsValidSid" => (Ok(u64::from(read_sid(emu, first).is_some())), 1),
-        "GetLengthSid" => (Ok(read_sid(emu, first).map_or(0, |v| v.len() as u64)), 1),
-        "GetSidLengthRequired" => (Ok(sid_size(first as u8) as u64), 1),
-        "GetSidIdentifierAuthority" => (Ok(first.wrapping_add(2)), 1),
-        "GetSidSubAuthorityCount" => (Ok(first.wrapping_add(1)), 1),
-        "GetSidSubAuthority" => {
-            let index = api_try!(emu, call.arg_u32(emu, 1));
-            (
-                Ok(first
-                    .wrapping_add(SID_HEADER_SIZE as u64)
-                    .wrapping_add(u64::from(index) * size_of::<u32>() as u64)),
-                2,
-            )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidOperation {
+    Validate,
+    Length,
+    RequiredLength,
+    Authority,
+    Count,
+    SubAuthority,
+    Equal,
+    EqualPrefix,
+    Copy,
+    Initialize,
+}
+
+fn sid_operation(emu: &mut Emu, call: WindowsAbi, operation: SidOperation) -> ApiResult {
+    let first = call.arg(emu, 0)?;
+    let result = match operation {
+        SidOperation::Validate => Ok(u64::from(read_sid(emu, first).is_some())),
+        SidOperation::Length => Ok(read_sid(emu, first).map_or(0, |v| v.len() as u64)),
+        SidOperation::RequiredLength => Ok(sid_size(first as u8) as u64),
+        SidOperation::Authority => Ok(first.wrapping_add(2)),
+        SidOperation::Count => Ok(first.wrapping_add(1)),
+        SidOperation::SubAuthority => {
+            let index = call.arg_u32(emu, 1)?;
+            Ok(first
+                .wrapping_add(SID_HEADER_SIZE as u64)
+                .wrapping_add(u64::from(index) * size_of::<u32>() as u64))
         }
-        "EqualSid" | "EqualPrefixSid" => {
-            let second = api_try!(emu, call.arg(emu, 1));
+        SidOperation::Equal | SidOperation::EqualPrefix => {
+            let second = call.arg(emu, 1)?;
             let equal =
                 read_sid(emu, first)
                     .zip(read_sid(emu, second))
                     .is_some_and(|(left, right)| {
-                        if api == "EqualSid" {
+                        if operation == SidOperation::Equal {
                             left == right
                         } else {
                             left.len() == right.len()
@@ -520,12 +513,13 @@ pub(crate) fn sid_api(emu: &mut Emu, api: &str) {
                                 && left[..left.len() - 4] == right[..right.len() - 4]
                         }
                     });
-            (Ok(u64::from(equal)), 2)
+            Ok(u64::from(equal))
         }
-        "CopySid" => {
-            let dest = api_try!(emu, call.arg(emu, 1));
-            let src = api_try!(emu, call.arg(emu, 2));
-            let result = read_sid(emu, src).ok_or(ERROR_INVALID_SID).and_then(|sid| {
+        SidOperation::Copy => {
+            let dest = call.arg(emu, 1)?;
+            let src = call.arg(emu, 2)?;
+
+            read_sid(emu, src).ok_or(ERROR_INVALID_SID).and_then(|sid| {
                 if u64::from(first as u32) < sid.len() as u64 {
                     return Err(ERROR_INSUFFICIENT_BUFFER);
                 }
@@ -536,13 +530,13 @@ pub(crate) fn sid_api(emu: &mut Emu, api: &str) {
                     return Err(ERROR_NOACCESS);
                 }
                 Ok(1)
-            });
-            (result, 3)
+            })
         }
-        "InitializeSid" => {
-            let authority = api_try!(emu, call.arg(emu, 1));
-            let count = api_try!(emu, call.arg_u8(emu, 2));
-            let result = (|| {
+        SidOperation::Initialize => {
+            let authority = call.arg(emu, 1)?;
+            let count = call.arg_u8(emu, 2)?;
+
+            (|| {
                 if count > SID_MAX_SUB_AUTHORITIES {
                     return Err(ERROR_INVALID_PARAMETER);
                 }
@@ -558,40 +552,34 @@ pub(crate) fn sid_api(emu: &mut Emu, api: &str) {
                     return Err(ERROR_NOACCESS);
                 }
                 Ok(1)
-            })();
-            (result, 3)
+            })()
         }
-        _ => return,
     };
     let value = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    log_red!(emu, "{api} => {value:#x}");
-    call.set_return(emu, value);
-    call.cleanup_args(emu, slots);
+    log_api!(emu, "=> {value:#x}");
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn sid_storage(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    if api == "FreeSid" {
-        let sid = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn sid_storage(emu: &mut Emu, call: WindowsAbi, free: bool) -> ApiResult {
+    if free {
+        let sid = call.arg(emu, 0)?;
         let freed = buffers::free(emu, sid, BufferKind::Sid);
         if !freed {
             emu.set_last_error(ERROR_INVALID_PARAMETER);
         }
-        log_red!(emu, "FreeSid sid={sid:#x}");
-        call.set_return(emu, if freed { 0 } else { sid });
-        call.cleanup_args(emu, 1);
-        return;
+        log_api!(emu, "sid={sid:#x}");
+        return Ok(ApiExit::Return(if freed { 0 } else { sid }));
     }
-    let authority = api_try!(emu, call.arg(emu, 0));
-    let count = api_try!(emu, call.arg_u8(emu, 1));
+    let authority = call.arg(emu, 0)?;
+    let count = call.arg_u8(emu, 1)?;
     let mut subs = [0u32; 8];
     for (i, sub) in subs.iter_mut().enumerate().take(usize::from(count)) {
-        *sub = api_try!(emu, call.arg_u32(emu, i + 2));
+        *sub = call.arg_u32(emu, i + 2)?;
     }
-    let output = api_try!(emu, call.arg(emu, 10));
+    let output = call.arg(emu, 10)?;
     let result = (|| {
         if usize::from(count) > subs.len() {
             return Err(ERROR_INVALID_SID);
@@ -613,12 +601,11 @@ pub(crate) fn sid_storage(emu: &mut Emu, api: &str) {
         }
         Ok(())
     })();
-    log_red!(emu, "{api} subauthorities={count}");
+    log_api!(emu, "subauthorities={count}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 11);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
 fn well_known_sid(kind: u32) -> Option<Vec<u8>> {
@@ -651,17 +638,14 @@ fn well_known_sid(kind: u32) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-pub(crate) fn well_known(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let create = api == "CreateWellKnownSid";
-    let kind = api_try!(emu, call.arg_u32(emu, usize::from(!create)));
+fn well_known_sid_operation(emu: &mut Emu, call: WindowsAbi, create: bool) -> ApiResult {
+    let kind = call.arg_u32(emu, usize::from(!create))?;
     let Some(sid) = well_known_sid(kind) else {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     };
     let result = if create {
-        let dest = api_try!(emu, call.arg(emu, 2));
-        let size = api_try!(emu, call.arg(emu, 3));
+        let dest = call.arg(emu, 2)?;
+        let size = call.arg(emu, 3)?;
         (|| {
             let capacity = emu.maps.read_dword(size).ok_or(ERROR_NOACCESS)?;
             if !emu.maps.validate_write_range(size, 4) {
@@ -679,53 +663,19 @@ pub(crate) fn well_known(emu: &mut Emu, library: &str, api: &str) {
             Ok(1)
         })()
     } else {
-        let address = api_try!(emu, call.arg(emu, 0));
+        let address = call.arg(emu, 0)?;
         Ok(u64::from(read_sid(emu, address).as_ref() == Some(&sid)))
     };
     let value = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    log_red!(emu, "{api} kind={kind}");
-    call.set_return(emu, value);
-    call.cleanup_args(emu, if create { 4 } else { 2 });
+    log_api!(emu, "kind={kind}");
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn dispatch_sid(api: &str, library: &str, emu: &mut Emu) -> bool {
-    match api {
-        "AllocateLocallyUniqueId" => allocate_luid(emu),
-        "IsValidSid"
-        | "GetLengthSid"
-        | "GetSidLengthRequired"
-        | "GetSidIdentifierAuthority"
-        | "GetSidSubAuthorityCount"
-        | "GetSidSubAuthority"
-        | "EqualSid"
-        | "EqualPrefixSid"
-        | "CopySid"
-        | "InitializeSid" => sid_api(emu, api),
-        "AllocateAndInitializeSid" | "FreeSid" => sid_storage(emu, api),
-        "CreateWellKnownSid" | "IsWellKnownSid" => well_known(emu, library, api),
-        "AddAccessAllowedAce" | "AddAccessDeniedAce" => add_access_ace(emu, api),
-        "GetSecurityDescriptorLength"
-        | "InitializeSecurityDescriptor"
-        | "GetSecurityDescriptorControl"
-        | "GetSecurityDescriptorGroup"
-        | "GetSecurityDescriptorOwner"
-        | "GetSecurityDescriptorSacl"
-        | "GetSecurityDescriptorDacl"
-        | "SetSecurityDescriptorGroup"
-        | "SetSecurityDescriptorOwner"
-        | "SetSecurityDescriptorSacl"
-        | "SetSecurityDescriptorDacl" => descriptor(emu, api),
-        _ => return false,
-    }
-    true
-}
-
-fn allocate_luid(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn allocate_luid(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
     let next = emu.last_luid.checked_add(1);
     let ok = next.is_some_and(|id| {
         ptr != 0 && emu.maps.validate_write_range(ptr, 8) && emu.maps.write_qword(ptr, id)
@@ -739,57 +689,8 @@ fn allocate_luid(emu: &mut Emu) {
             ERROR_NOACCESS
         });
     }
-    log_red!(emu, "AllocateLocallyUniqueId output={ptr:#x}");
-    call.set_return(emu, u64::from(ok));
-    call.cleanup_args(emu, 1);
-}
-
-pub fn AllocateLocallyUniqueId(emu: &mut Emu) {
-    allocate_luid(emu);
-}
-
-pub fn InitializeSid(emu: &mut Emu) {
-    sid_api(emu, "InitializeSid");
-}
-
-pub fn GetSecurityDescriptorDacl(emu: &mut Emu) {
-    descriptor(emu, "GetSecurityDescriptorDacl");
-}
-
-pub fn IsValidSid(emu: &mut Emu) {
-    sid_api(emu, "IsValidSid");
-}
-
-pub fn GetLengthSid(emu: &mut Emu) {
-    sid_api(emu, "GetLengthSid");
-}
-
-pub fn GetSidLengthRequired(emu: &mut Emu) {
-    sid_api(emu, "GetSidLengthRequired");
-}
-
-pub fn GetSidIdentifierAuthority(emu: &mut Emu) {
-    sid_api(emu, "GetSidIdentifierAuthority");
-}
-
-pub fn GetSidSubAuthorityCount(emu: &mut Emu) {
-    sid_api(emu, "GetSidSubAuthorityCount");
-}
-
-pub fn GetSidSubAuthority(emu: &mut Emu) {
-    sid_api(emu, "GetSidSubAuthority");
-}
-
-pub fn EqualSid(emu: &mut Emu) {
-    sid_api(emu, "EqualSid");
-}
-
-pub fn EqualPrefixSid(emu: &mut Emu) {
-    sid_api(emu, "EqualPrefixSid");
-}
-
-pub fn CopySid(emu: &mut Emu) {
-    sid_api(emu, "CopySid");
+    log_api!(emu, "output={ptr:#x}");
+    Ok(ApiExit::Return(u64::from(ok)))
 }
 
 fn parse_sid(text: &str) -> Option<Vec<u8>> {
@@ -823,10 +724,13 @@ fn parse_sid(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn convert_string_to_sid(emu: &mut Emu, api: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
-    let [input, output] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", api);
+pub(crate) fn convert_string_to_sid(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    encoding: Encoding,
+) -> ApiResult {
+    let [input, output] = call.args(emu)?;
+    trace::export(emu, call);
     let result = (|| {
         if input == 0 || output == 0 || !memory::writable_pointer(emu, output) {
             return Err(ERROR_INVALID_PARAMETER);
@@ -853,78 +757,38 @@ fn convert_string_to_sid(emu: &mut Emu, api: &str, encoding: Encoding) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub fn ConvertStringSidToSidA(emu: &mut Emu) {
-    convert_string_to_sid(emu, "ConvertStringSidToSidA", Encoding::Ansi);
-}
-
-pub fn ConvertStringSidToSidW(emu: &mut Emu) {
-    convert_string_to_sid(emu, "ConvertStringSidToSidW", Encoding::Wide);
-}
-
-pub fn AllocateAndInitializeSid(emu: &mut Emu) {
-    sid_storage(emu, "AllocateAndInitializeSid");
-}
-
-pub fn CreateWellKnownSid(emu: &mut Emu) {
-    well_known(emu, "advapi32", "CreateWellKnownSid");
-}
-
-pub fn InitializeSecurityDescriptor(emu: &mut Emu) {
-    descriptor(emu, "InitializeSecurityDescriptor");
-}
-
-pub fn GetSecurityDescriptorControl(emu: &mut Emu) {
-    descriptor(emu, "GetSecurityDescriptorControl");
-}
-
-pub fn GetSecurityDescriptorGroup(emu: &mut Emu) {
-    descriptor(emu, "GetSecurityDescriptorGroup");
-}
-
-pub fn GetSecurityDescriptorLength(emu: &mut Emu) {
-    descriptor(emu, "GetSecurityDescriptorLength");
-}
-
-pub fn GetSecurityDescriptorOwner(emu: &mut Emu) {
-    descriptor(emu, "GetSecurityDescriptorOwner");
-}
-
-pub fn GetSecurityDescriptorSacl(emu: &mut Emu) {
-    descriptor(emu, "GetSecurityDescriptorSacl");
-}
-
-pub fn SetSecurityDescriptorGroup(emu: &mut Emu) {
-    descriptor(emu, "SetSecurityDescriptorGroup");
-}
-
-pub fn SetSecurityDescriptorOwner(emu: &mut Emu) {
-    descriptor(emu, "SetSecurityDescriptorOwner");
-}
-
-pub fn SetSecurityDescriptorSacl(emu: &mut Emu) {
-    descriptor(emu, "SetSecurityDescriptorSacl");
-}
-
-pub fn SetSecurityDescriptorDacl(emu: &mut Emu) {
-    descriptor(emu, "SetSecurityDescriptorDacl");
-}
-
-pub fn AddAccessAllowedAce(emu: &mut Emu) {
-    add_access_ace(emu, "AddAccessAllowedAce");
-}
-
-pub fn AddAccessDeniedAce(emu: &mut Emu) {
-    add_access_ace(emu, "AddAccessDeniedAce");
-}
-
-pub fn IsWellKnownSid(emu: &mut Emu) {
-    well_known(emu, "advapi32", "IsWellKnownSid");
-}
-
-pub fn FreeSid(emu: &mut Emu) {
-    sid_storage(emu, "FreeSid");
+windows_exports! {
+    Advapi32, EXPORTS, {
+        AllocateLocallyUniqueId => allocate_luid(),
+        IsValidSid => sid_operation(SidOperation::Validate),
+        GetLengthSid => sid_operation(SidOperation::Length),
+        GetSidLengthRequired => sid_operation(SidOperation::RequiredLength),
+        GetSidIdentifierAuthority => sid_operation(SidOperation::Authority),
+        GetSidSubAuthorityCount => sid_operation(SidOperation::Count),
+        GetSidSubAuthority => sid_operation(SidOperation::SubAuthority),
+        EqualSid => sid_operation(SidOperation::Equal),
+        EqualPrefixSid => sid_operation(SidOperation::EqualPrefix),
+        CopySid => sid_operation(SidOperation::Copy),
+        InitializeSid => sid_operation(SidOperation::Initialize),
+        AllocateAndInitializeSid => sid_storage(false),
+        FreeSid => sid_storage(true),
+        CreateWellKnownSid => well_known_sid_operation(true),
+        IsWellKnownSid => well_known_sid_operation(false),
+        AddAccessAllowedAce => append_access_ace(false, false),
+        AddAccessDeniedAce => append_access_ace(true, false),
+        GetSecurityDescriptorLength => security_descriptor_operation(DescriptorAction::Length),
+        InitializeSecurityDescriptor => security_descriptor_operation(DescriptorAction::Initialize),
+        GetSecurityDescriptorControl => security_descriptor_operation(DescriptorAction::Control),
+        GetSecurityDescriptorGroup => security_descriptor_operation(DescriptorAction::Get(Field::Group)),
+        GetSecurityDescriptorOwner => security_descriptor_operation(DescriptorAction::Get(Field::Owner)),
+        GetSecurityDescriptorSacl => security_descriptor_operation(DescriptorAction::Get(Field::Sacl)),
+        GetSecurityDescriptorDacl => security_descriptor_operation(DescriptorAction::Get(Field::Dacl)),
+        SetSecurityDescriptorGroup => security_descriptor_operation(DescriptorAction::Set(Field::Group)),
+        SetSecurityDescriptorOwner => security_descriptor_operation(DescriptorAction::Set(Field::Owner)),
+        SetSecurityDescriptorSacl => security_descriptor_operation(DescriptorAction::Set(Field::Sacl)),
+        SetSecurityDescriptorDacl => security_descriptor_operation(DescriptorAction::Set(Field::Dacl)),
+    }
 }

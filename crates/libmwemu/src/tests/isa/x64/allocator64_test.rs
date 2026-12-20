@@ -1,11 +1,11 @@
 use crate::emu64;
 use crate::tests::helpers;
-use crate::winapi::winapi64;
+use crate::winapi::catalog::Kernel32;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
+use crate::windows::constants::process::NT_CURRENT_PROCESS;
 
 #[test]
-// test 64bits allocators
 pub fn allocator64_test() {
     helpers::setup();
 
@@ -26,23 +26,33 @@ pub fn allocator64_test() {
     emu.maps.clear();
 
     // VirtualAlloc(addr, sz, flAllocationType, flProtect)
-    let p = helpers::call_winapi64(
+    let p = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
-        &[0, 1024, MEM_RESERVE as u64, 0x40],
+        Kernel32::VirtualAlloc,
+        &[0, 1024, MEM_RESERVE as u64, PAGE_EXECUTE_READWRITE as u64],
     );
     assert!(emu.maps.is_allocated(p));
 
-    helpers::call_winapi64(
+    helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
-        &[0x30000000, 1024, (MEM_RESERVE | MEM_COMMIT) as u64, 0x40],
+        Kernel32::VirtualAlloc,
+        &[
+            0x30000000,
+            1024,
+            (MEM_RESERVE | MEM_COMMIT) as u64,
+            PAGE_EXECUTE_READWRITE as u64,
+        ],
     );
 
-    let committed = helpers::call_winapi64(
+    let committed = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
-        &[0x30000000, 1024, MEM_COMMIT as u64, 0x40],
+        Kernel32::VirtualAlloc,
+        &[
+            0x30000000,
+            1024,
+            MEM_COMMIT as u64,
+            PAGE_EXECUTE_READWRITE as u64,
+        ],
     );
     assert_eq!(committed, 0x30000000);
 
@@ -57,36 +67,49 @@ fn virtual_alloc_zero_size_64() {
     emu.cfg.maps_folder = helpers::fixture_maps64();
     emu.init_win32(false, false).unwrap();
 
-    let r = helpers::call_winapi64(
+    let r = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
-        &[0, 0, MEM_COMMIT as u64, 0x40],
+        Kernel32::VirtualAlloc,
+        &[0, 0, MEM_COMMIT as u64, PAGE_EXECUTE_READWRITE as u64],
     );
     assert_eq!(r, 0);
     assert_eq!(
-        helpers::call_winapi64(&mut emu, winapi64::kernel32::GetLastError, &[]),
+        helpers::call_winapi(&mut emu, Kernel32::GetLastError, &[]),
         ERROR_INVALID_PARAMETER
     );
 
-    let r = helpers::call_winapi64(
+    let r = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAllocEx,
-        &[0xffff_ffff_ffff_ffff, 0, 0, MEM_COMMIT as u64, 0x40],
+        Kernel32::VirtualAllocEx,
+        &[
+            NT_CURRENT_PROCESS,
+            0,
+            0,
+            MEM_COMMIT as u64,
+            PAGE_EXECUTE_READWRITE as u64,
+        ],
     );
     assert_eq!(r, 0);
     assert_eq!(
-        helpers::call_winapi64(&mut emu, winapi64::kernel32::GetLastError, &[]),
+        helpers::call_winapi(&mut emu, Kernel32::GetLastError, &[]),
         ERROR_INVALID_PARAMETER
     );
 
-    let r = helpers::call_winapi64(
+    let r = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAllocExNuma,
-        &[0xffff_ffff_ffff_ffff, 0, 0, MEM_COMMIT as u64, 0x40, 0],
+        Kernel32::VirtualAllocExNuma,
+        &[
+            NT_CURRENT_PROCESS,
+            0,
+            0,
+            MEM_COMMIT as u64,
+            PAGE_EXECUTE_READWRITE as u64,
+            0,
+        ],
     );
     assert_eq!(r, 0);
     assert_eq!(
-        helpers::call_winapi64(&mut emu, winapi64::kernel32::GetLastError, &[]),
+        helpers::call_winapi(&mut emu, Kernel32::GetLastError, &[]),
         ERROR_INVALID_PARAMETER
     );
 }
@@ -99,14 +122,19 @@ fn virtual_alloc_commit_unmapped_64() {
     emu.init_win32(false, false).unwrap();
 
     // MEM_COMMIT at a fresh, never-mapped fixed address must fail.
-    let r = helpers::call_winapi64(
+    let r = helpers::call_winapi(
         &mut emu,
-        winapi64::kernel32::VirtualAlloc,
-        &[0x40000000, 0x1000, MEM_COMMIT as u64, 0x40],
+        Kernel32::VirtualAlloc,
+        &[
+            0x40000000,
+            0x1000,
+            MEM_COMMIT as u64,
+            PAGE_EXECUTE_READWRITE as u64,
+        ],
     );
     assert_eq!(r, 0);
     assert_eq!(
-        helpers::call_winapi64(&mut emu, winapi64::kernel32::GetLastError, &[]),
+        helpers::call_winapi(&mut emu, Kernel32::GetLastError, &[]),
         ERROR_INVALID_PARAMETER
     );
 }

@@ -1,10 +1,12 @@
+use std::collections::VecDeque;
+
 use super::{absolute_guest_path, attribute_bits, file_names, io_error, to_filetime};
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::emu::object_handle::FoundFile;
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::catalog::windows_exports;
 use crate::windows::constants::{errors::*, files::MAX_PATH, process::*};
-use std::collections::VecDeque;
 
 const FIND_EX_INFO_BASIC: u32 = 1;
 const FIND_EX_SEARCH_LIMIT_TO_DIRECTORIES: u32 = 1;
@@ -100,26 +102,23 @@ fn write_entry(emu: &mut Emu, output: u64, wide: bool, entry: &FoundFile) -> Res
         .ok_or(ERROR_NOACCESS)
 }
 
-fn first(emu: &mut Emu, library: &str, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
-    let path = api_try!(emu, call.arg(emu, 0));
-    let wide = api.ends_with('W');
+fn first(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
+    let path = call.arg(emu, 0)?;
     let (output, level, mode, filter, flags) = if extended {
         (
-            api_try!(emu, call.arg(emu, 2)),
-            api_try!(emu, call.arg_u32(emu, 1)),
-            api_try!(emu, call.arg_u32(emu, 3)),
-            api_try!(emu, call.arg(emu, 4)),
-            api_try!(emu, call.arg_u32(emu, 5)),
+            call.arg(emu, 2)?,
+            call.arg_u32(emu, 1)?,
+            call.arg_u32(emu, 3)?,
+            call.arg(emu, 4)?,
+            call.arg_u32(emu, 5)?,
         )
     } else {
-        (api_try!(emu, call.arg(emu, 1)), 0, 0, 0, 0)
+        (call.arg(emu, 1)?, 0, 0, 0, 0)
     };
     if mode > FIND_EX_SEARCH_LIMIT_TO_DIRECTORIES
         || flags & !(FIND_FIRST_EX_CASE_SENSITIVE | FIND_FIRST_EX_LARGE_FETCH) != 0
     {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         if level > FIND_EX_INFO_BASIC || filter != 0 {
@@ -140,7 +139,7 @@ fn first(emu: &mut Emu, library: &str, api: &str, extended: bool) {
         )?;
         Ok(u64::from(emu.handle_management.insert_file_search(entries)))
     })();
-    log_red!(emu, "{library}!{api} => {result:?}");
+    log_api!(emu, "=> {result:?}");
     let handle = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         if emu.cfg.arch.is_64bits() {
@@ -149,54 +148,55 @@ fn first(emu: &mut Emu, library: &str, api: &str, extended: bool) {
             INVALID_HANDLE_VALUE_32
         }
     });
-    call.set_return(emu, handle);
-    call.cleanup_args(emu, if extended { 6 } else { 2 });
+    Ok(ApiExit::Return(handle))
 }
 
-fn next(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
+fn next(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
     let result = (|| {
         let entries = emu
             .handle_management
             .file_search(handle)
             .ok_or(ERROR_INVALID_HANDLE)?;
         let entry = entries.front().ok_or(ERROR_NO_MORE_FILES)?.clone();
-        write_entry(emu, output, api.ends_with('W'), &entry)?;
+        write_entry(emu, output, wide, &entry)?;
         if let Some(entries) = emu.handle_management.file_search(handle) {
             entries.pop_front();
         }
         Ok::<_, u64>(())
     })();
-    log_red!(emu, "{library}!{api} handle={handle:#x} => {result:?}");
+    log_api!(emu, "handle={handle:#x} => {result:?}");
     if let Err(e) = result {
         emu.set_last_error(e);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-fn close(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
+fn close(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
     let closed = emu.handle_management.close_file_search(handle);
-    log_red!(emu, "{library}!{api} handle={handle:#x} => {closed}");
+    log_api!(emu, "handle={handle:#x} => {closed}");
     if !closed {
         emu.set_last_error(ERROR_INVALID_HANDLE);
     }
-    call.set_return(emu, u64::from(closed));
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(u64::from(closed)))
 }
 
-pub(super) fn dispatch(library: &str, api: &str, emu: &mut Emu) -> bool {
-    match api {
-        "FindFirstFileA" | "FindFirstFileW" => first(emu, library, api, false),
-        "FindFirstFileExA" | "FindFirstFileExW" => first(emu, library, api, true),
-        "FindFirstFileExFromAppW" if library == "kernelbase" => first(emu, library, api, true),
-        "FindNextFileA" | "FindNextFileW" => next(emu, library, api),
-        "FindClose" => close(emu, library, api),
-        _ => return false,
+windows_exports! {
+    Kernel32, EXPORTS, {
+        FindFirstFileA => first(false, false),
+        FindFirstFileW => first(true, false),
+        FindFirstFileExA => first(false, true),
+        FindFirstFileExW => first(true, true),
+        FindNextFileA => next(false),
+        FindNextFileW => next(true),
+        FindClose => close(),
     }
-    true
+}
+
+windows_exports! {
+    Kernel32, BASE_ONLY, {
+        FindFirstFileExFromAppW => first(true, true),
+    }
 }

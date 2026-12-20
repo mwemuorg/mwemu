@@ -7,7 +7,7 @@ use crate::maps::mem64::Permission;
 use crate::tests::helpers::{
     self, call_winapi_export as call, prepare_winapi as prepare, roundtrip_snapshot,
 };
-use crate::winapi::winapi32;
+use crate::winapi::catalog::Kernel32;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 use crate::windows::constants::system::{
@@ -308,22 +308,14 @@ fn lstrcmpiw_32() {
     emu.maps.write_wide_string(a, "HELLO");
     emu.maps.write_wide_string(b, "hello");
 
-    let eq = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::lstrcmpiW,
-        &[a as u32, b as u32],
-    ) as i32;
+    let eq = helpers::call_winapi(&mut emu, Kernel32::lstrcmpiW, &[a, b]) as i32;
     assert_eq!(
         eq, 0,
         "case-insensitive compare of HELLO/hello should be equal"
     );
 
     emu.maps.write_wide_string(b, "world");
-    let ne = helpers::call_winapi32(
-        &mut emu,
-        winapi32::kernel32::lstrcmpiW,
-        &[a as u32, b as u32],
-    ) as i32;
+    let ne = helpers::call_winapi(&mut emu, Kernel32::lstrcmpiW, &[a, b]) as i32;
     assert!(ne < 0, "'hello' should sort before 'world'");
 }
 
@@ -338,12 +330,12 @@ fn get_locale_info_a_32() {
     // Keep the query ID independent of the emulator table for this SDK regression.
     const CALENDAR_TYPE_LCTYPE: u64 = 0x1009;
     for (lctype, expected) in [(LOCALE_SMONTHNAME1, "January"), (CALENDAR_TYPE_LCTYPE, "1")] {
-        let n = helpers::call_winapi32(
+        let n = helpers::call_winapi(
             &mut emu,
-            winapi32::kernel32::GetLocaleInfoA,
-            &[LOCALE_USER_DEFAULT as u32, lctype as u32, buf as u32, 0x100],
+            Kernel32::GetLocaleInfoA,
+            &[LOCALE_USER_DEFAULT, lctype, buf, 0x100],
         );
-        assert_eq!(n, expected.len() as u32 + 1, "GetLocaleInfoA wrong length");
+        assert_eq!(n, expected.len() as u64 + 1, "GetLocaleInfoA wrong length");
         assert_eq!(emu.maps.read_string(buf), expected);
     }
 }
@@ -712,17 +704,16 @@ fn wsprintf_aw_reads_variadic_slots_without_callee_cleanup() {
             if is64 {
                 helpers::call_winapi_export(&mut emu, "user32.dll", api, &arguments);
             } else {
-                let words: Vec<u32> = arguments.iter().map(|&arg| arg as u32).collect();
-                helpers::call_winapi32(
+                helpers::with_winapi_args(
                     &mut emu,
                     |e| helpers::invoke_winapi_export(e, "user32.dll", api),
-                    &words,
+                    &arguments,
                 );
                 assert_eq!(
                     emu.regs().rsp,
-                    stack - (words.len() * size_of::<u32>()) as u64
+                    stack - (arguments.len() * size_of::<u32>()) as u64
                 );
-                for _ in &words {
+                for _ in &arguments {
                     emu.stack_pop32(false);
                 }
             }
@@ -896,7 +887,7 @@ fn call_counted_string(emu: &mut Emu, name: &str, args: &[u64], library: Option<
     if let Some(library) = library {
         call(emu, library, name, args)
     } else {
-        helpers::call_winapi64(emu, |emu| assert!(rtl::dispatch(name, emu)), args)
+        helpers::with_winapi_args(emu, |emu| assert!(rtl::dispatch(name, emu)), args)
     }
 }
 
@@ -1069,10 +1060,10 @@ fn kernel_atoms_share_names_and_keep_table_references_across_snapshots() {
         assert_eq!(call(&mut emu, "kernelbase.dll", "DeleteAtom", &[id]), 0);
         assert_eq!(call(&mut emu, "kernel32.dll", "FindAtomA", &[text]), 0);
         if !is64 {
-            let local_atom = call(&mut emu, "kernel32.dll", "AddAtomA", &[text]) as u32;
+            let local_atom = call(&mut emu, "kernel32.dll", "AddAtomA", &[text]);
             assert_ne!(local_atom, 0);
             assert_eq!(
-                helpers::call_winapi32(&mut emu, winapi32::kernel32::DeleteAtom, &[local_atom]),
+                helpers::call_winapi(&mut emu, Kernel32::DeleteAtom, &[local_atom]),
                 0
             );
             assert_eq!(call(&mut emu, "kernel32.dll", "FindAtomA", &[text]), 0);

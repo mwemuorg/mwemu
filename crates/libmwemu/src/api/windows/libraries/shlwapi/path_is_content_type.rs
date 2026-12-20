@@ -1,22 +1,13 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::strings;
-use crate::winapi::policy::api_try;
 use crate::winapi::registry_store::{self, HKEY_CLASSES_ROOT, REG_SZ};
 
-pub fn PathIsContentTypeA(emu: &mut Emu) {
-    invoke(emu, false, "PathIsContentTypeA");
-}
-
-pub fn PathIsContentTypeW(emu: &mut Emu) {
-    invoke(emu, true, "PathIsContentTypeW");
-}
-
-fn invoke(emu: &mut Emu, wide: bool, api: &str) {
-    let call = WinApi(Stdcall);
-    let path = strings::read_text(emu, api_try!(emu, call.arg(emu, 0)), wide);
-    let expected = strings::read_text(emu, api_try!(emu, call.arg(emu, 1)), wide);
-    log_red!(emu, "shlwapi!{api} path={path:?} content_type={expected:?}");
+pub(crate) fn invoke(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let path = strings::read_text(emu, call.arg(emu, 0)?, wide);
+    let expected = strings::read_text(emu, call.arg(emu, 1)?, wide);
+    log_api!(emu, "path={path:?} content_type={expected:?}");
     let matched = path
         .rsplit_once('.')
         .filter(|(_, extension)| !extension.contains(['\\', '/']))
@@ -38,6 +29,5 @@ fn invoke(emu: &mut Emu, wide: bool, api: &str) {
                 .collect();
             String::from_utf16_lossy(&words).eq_ignore_ascii_case(&expected)
         });
-    call.set_return(emu, matched as u64);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(matched as u64))
 }

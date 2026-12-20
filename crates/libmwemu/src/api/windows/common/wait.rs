@@ -1,14 +1,16 @@
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::abi::windows::{ArgumentError, WindowsAbi};
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::api::dispatch_api;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
-use crate::winapi::common::{completion, memory, nt_api};
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::nt_api::NtApi;
+use crate::winapi::common::{completion, memory};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::libraries::kernel32::file_time::native_delay;
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::signatures::Layout;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED};
@@ -151,14 +153,12 @@ fn arguments(call: WindowsAbi, emu: &Emu, slots: usize) -> Result<Vec<u64>, Argu
     (0..slots).map(|i| call.arg(emu, i)).collect()
 }
 
-fn return_win(emu: &mut Emu, slots: usize, result: Result<u64, u64>, failure: u64) {
-    let call = WinApi(Stdcall);
+fn return_win(emu: &mut Emu, result: Result<u64, u64>, failure: u64) -> ApiResult {
     let value = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         failure
     });
-    call.set_return(emu, value);
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(value))
 }
 
 fn object(
@@ -193,19 +193,22 @@ fn object(
     ))
 }
 
-fn open_or_create(emu: &mut Emu, api: &str, kind: Kind, create: bool, ex: bool) {
-    let call = WinApi(Stdcall);
-    let (name_index, slots) = if !create {
-        (2, 3)
-    } else {
-        match kind {
-            Kind::Event | Kind::Mutex | Kind::Timer | Kind::Timer2 if ex => (1, 4),
-            Kind::Event => (3, 4),
-            Kind::Mutex | Kind::Timer | Kind::Timer2 => (2, 3),
-            Kind::Semaphore => (3, if ex { 6 } else { 4 }),
-        }
-    };
-    let args = api_try!(emu, arguments(call, emu, slots));
+struct ObjectArguments {
+    name_index: usize,
+    count: usize,
+}
+
+fn create_or_open_object(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    codec: Encoding,
+    kind: Kind,
+    create: bool,
+    ex: bool,
+    layout: ObjectArguments,
+) -> ApiResult {
+    let args = arguments(call, emu, layout.count)?;
+    let name_index = layout.name_index;
     let inherit = if !create {
         args[1] as u32 != 0
     } else if args[0] == 0 {
@@ -217,23 +220,23 @@ fn open_or_create(emu: &mut Emu, api: &str, kind: Kind, create: bool, ex: bool) 
             .maps
             .can_access_range(sa, (3 * width) as usize, Permission::READ)
         {
-            return return_win(emu, slots, Err(ERROR_NOACCESS), 0);
+            return return_win(emu, Err(ERROR_NOACCESS), 0);
         }
         if emu.maps.read_dword(sa) != Some((3 * width) as u32) {
-            return return_win(emu, slots, Err(ERROR_INVALID_PARAMETER), 0);
+            return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
         }
         if memory::read_pointer(emu, sa + width) != Some(0) {
-            return policy::unsupported(emu, "kernel32", api, emu.pc());
+            return Ok(ApiExit::Unsupported);
         }
         emu.maps.read_dword(sa + 2 * width) != Some(0)
     };
     let name = if args[name_index] == 0 {
         None
     } else {
-        match Encoding::from_wide(api.ends_with('W')).read(emu, args[name_index]) {
+        match codec.read(emu, args[name_index]) {
             Ok(value) if !value.is_empty() => Some(value),
             Ok(_) => None,
-            Err(e) => return return_win(emu, slots, Err(e), 0),
+            Err(e) => return return_win(emu, Err(e), 0),
         }
     };
     let initial = if !create {
@@ -243,7 +246,7 @@ fn open_or_create(emu: &mut Emu, api: &str, kind: Kind, create: bool, ex: bool) 
         let state = match kind {
             Kind::Event => {
                 if ex && flags & !(MANUAL_RESET | INITIALLY_SIGNALED) != 0 {
-                    return return_win(emu, slots, Err(ERROR_INVALID_PARAMETER), 0);
+                    return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
                 }
                 State::Event {
                     manual: if ex {
@@ -260,7 +263,7 @@ fn open_or_create(emu: &mut Emu, api: &str, kind: Kind, create: bool, ex: bool) 
             }
             Kind::Mutex => {
                 if ex && flags & !1 != 0 {
-                    return return_win(emu, slots, Err(ERROR_INVALID_PARAMETER), 0);
+                    return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
                 }
                 let owned = if ex { flags != 0 } else { args[1] as u32 != 0 };
                 State::Mutex {
@@ -272,14 +275,13 @@ fn open_or_create(emu: &mut Emu, api: &str, kind: Kind, create: bool, ex: bool) 
                 let count = args[1] as i32;
                 let limit = args[2] as i32;
                 if count < 0 || limit <= 0 || count > limit || ex && args[4] != 0 {
-                    return return_win(emu, slots, Err(ERROR_INVALID_PARAMETER), 0);
+                    return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
                 }
                 State::Semaphore { count, limit }
             }
             Kind::Timer | Kind::Timer2 => {
                 if ex && flags & !MANUAL_RESET != 0 {
-                    policy::unsupported(emu, "kernel32", api, emu.pc());
-                    return;
+                    return Ok(ApiExit::Unsupported);
                 }
                 let manual = if ex {
                     flags & MANUAL_RESET != 0
@@ -294,7 +296,7 @@ fn open_or_create(emu: &mut Emu, api: &str, kind: Kind, create: bool, ex: bool) 
     let access = if !create {
         args[0] as u32
     } else if ex {
-        args[slots - 1] as u32
+        args[layout.count - 1] as u32
     } else {
         u32::MAX
     };
@@ -309,7 +311,7 @@ fn open_or_create(emu: &mut Emu, api: &str, kind: Kind, create: bool, ex: bool) 
         }
         h
     });
-    return_win(emu, slots, result, 0);
+    return_win(emu, result, 0)
 }
 
 fn mutable_state(emu: &mut Emu, handle: u64) -> Result<&mut State, u64> {
@@ -374,13 +376,22 @@ fn modify_timer(emu: &mut Emu, handle: u64, setting: Option<TimerSetting>) -> Re
     Ok(previous)
 }
 
-fn set_timer_nt(emu: &mut Emu, api: &str, call: WindowsAbi, cancel: bool) {
-    let slots = if cancel { 2 } else { 7 };
-    let args = api_try!(emu, arguments(call, emu, slots));
+fn set_timer_nt(emu: &mut Emu, call: WindowsAbi, cancel: bool) {
+    let slots = if cancel {
+        NtApi::NtCancelTimer
+    } else {
+        NtApi::NtSetTimer
+    }
+    .words();
+    dispatch_api!(emu, Layout::native(call, slots) => set_native_timer(cancel, slots));
+}
+
+fn set_native_timer(emu: &mut Emu, call: WindowsAbi, cancel: bool, slots: usize) -> ApiResult {
+    let args = arguments(call, emu, slots)?;
     let handle = args[0];
     let previous = args[slots - 1];
     if !cancel && args[4] as u8 != 0 {
-        return policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
+        return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         if previous != 0 && !emu.maps.validate_write_range(previous, 1) {
@@ -414,29 +425,43 @@ fn set_timer_nt(emu: &mut Emu, api: &str, call: WindowsAbi, cancel: bool) {
         Ok(())
     })();
     let status = result.err().unwrap_or(STATUS_SUCCESS);
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!{api} timer={handle:#x} previous={previous:#x} => {status:#x}"
+        "timer={handle:#x} previous={previous:#x} => {status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(status))
 }
 
-fn change(emu: &mut Emu, api: &str, handle: u64, amount: i32, previous: u64) -> Result<(), u64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectChange {
+    SetEvent,
+    ResetEvent,
+    ReleaseSemaphore,
+    ReleaseMutex,
+    CancelTimer,
+}
+
+fn change(
+    emu: &mut Emu,
+    operation: ObjectChange,
+    handle: u64,
+    amount: i32,
+    previous: u64,
+) -> Result<(), u64> {
     if previous != 0 && !emu.maps.validate_write_range(previous, 4) {
         return Err(ERROR_NOACCESS);
     }
     let tid = emu.current_thread().id;
-    if api == "CancelWaitableTimer" {
+    if operation == ObjectChange::CancelTimer {
         return modify_timer(emu, handle, None).map(|_| ());
     }
-    let old = match (api, mutable_state(emu, handle)?) {
-        ("SetEvent" | "ResetEvent", State::Event { signaled, .. }) => {
+    let old = match (operation, mutable_state(emu, handle)?) {
+        (ObjectChange::SetEvent | ObjectChange::ResetEvent, State::Event { signaled, .. }) => {
             let old = i32::from(*signaled);
-            *signaled = api == "SetEvent";
+            *signaled = operation == ObjectChange::SetEvent;
             old
         }
-        ("ReleaseMutex", State::Mutex { owner, depth }) => {
+        (ObjectChange::ReleaseMutex, State::Mutex { owner, depth }) => {
             if *owner != Some(tid) {
                 return Err(ERROR_NOT_OWNER);
             }
@@ -447,7 +472,7 @@ fn change(emu: &mut Emu, api: &str, handle: u64, amount: i32, previous: u64) -> 
             }
             old as i32
         }
-        ("ReleaseSemaphore", State::Semaphore { count, limit }) => {
+        (ObjectChange::ReleaseSemaphore, State::Semaphore { count, limit }) => {
             if amount <= 0 {
                 return Err(ERROR_INVALID_PARAMETER);
             }
@@ -505,20 +530,17 @@ pub(super) fn take_signal(emu: &mut Emu, id: u64) -> Result<bool, u64> {
     Ok(signaled)
 }
 
-fn set_timer(emu: &mut Emu, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
-    let slots = if extended { 7 } else { 6 };
-    let args = api_try!(emu, arguments(call, emu, slots));
+fn set_waitable_timer(emu: &mut Emu, call: WindowsAbi, extended: bool, slots: usize) -> ApiResult {
+    let args = arguments(call, emu, slots)?;
     let Some(due) = emu.maps.read_qword(args[1]).map(|v| v as i64) else {
-        return return_win(emu, slots, Err(ERROR_NOACCESS), 0);
+        return return_win(emu, Err(ERROR_NOACCESS), 0);
     };
     let period = args[2] as i32;
     if period < 0 {
-        return return_win(emu, slots, Err(ERROR_INVALID_PARAMETER), 0);
+        return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
     }
     if args[5] != 0 || extended && args[6] != 0 {
-        policy::unsupported(emu, "kernel32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let setting = TimerSetting {
         due,
@@ -527,7 +549,7 @@ fn set_timer(emu: &mut Emu, api: &str, extended: bool) {
         context: args[4],
     };
     let result = modify_timer(emu, args[0], Some(setting)).map(|_| 1);
-    return_win(emu, slots, result, 0);
+    return_win(emu, result, 0)
 }
 
 pub(crate) enum WaitError {
@@ -554,23 +576,32 @@ fn handles(emu: &Emu, count: u32, pointer: u64) -> Result<Vec<u64>, u64> {
     Ok(items)
 }
 
-fn win_wait(emu: &mut Emu, library: &str, api: &str, multiple: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let base = if multiple { 4 } else { 2 };
-    let slots = base + usize::from(extended);
-    let args = api_try!(emu, arguments(call, emu, slots));
-    let alertable = extended && args[base] as u32 != 0;
-    let list = if multiple {
-        handles(emu, args[0] as u32, args[1])
+pub(crate) fn win_wait(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    multiple: bool,
+    extended: bool,
+) -> ApiResult {
+    let (list, wait_all, timeout, alertable) = if multiple {
+        let [count, pointer, all, timeout] = call.args(emu)?;
+        let alertable = extended && call.arg_u32(emu, 4)? != 0;
+        (
+            handles(emu, count as u32, pointer),
+            all as u32 != 0,
+            timeout,
+            alertable,
+        )
     } else {
-        Ok(vec![args[0]])
+        let [handle, timeout] = call.args(emu)?;
+        let alertable = extended && call.arg_u32(emu, 2)? != 0;
+        (Ok(vec![handle]), false, timeout, alertable)
     };
     let result = match list {
         Ok(values) => wait(
             emu,
             &values,
-            multiple && args[2] as u32 != 0,
-            match args[base - 1] as u32 {
+            wait_all,
+            match timeout as u32 {
                 INFINITE => None,
                 ms => Some(ms as u64),
             },
@@ -578,109 +609,59 @@ fn win_wait(emu: &mut Emu, library: &str, api: &str, multiple: bool, extended: b
         ),
         Err(e) => Err(WaitError::Win(e)),
     };
-    match result {
-        Ok(Some(value)) => return_win(emu, slots, Ok(value), WAIT_FAILED),
-        Ok(None) => call.cleanup_args(emu, slots),
-        Err(WaitError::Win(e)) => return_win(emu, slots, Err(e), WAIT_FAILED),
-        Err(WaitError::Interrupted) => {}
-        Err(WaitError::WouldBlock) => policy::unsupported(emu, library, api, emu.pc()),
-    }
+    Ok(match result {
+        Ok(Some(value)) => ApiExit::Return(value),
+        Ok(None) => ApiExit::Void,
+        Err(WaitError::Win(e)) => {
+            emu.set_last_error(e);
+            ApiExit::Return(WAIT_FAILED)
+        }
+        Err(WaitError::Interrupted) => ApiExit::Stopped,
+        Err(WaitError::WouldBlock) => ApiExit::Unsupported,
+    })
 }
 
-pub fn WSACreateEvent(emu: &mut Emu) {
+pub fn WSACreateEvent(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let state = State::Event {
         manual: true,
         signaled: false,
     };
     let value = object(emu, None, Kind::Event, Some(state), u32::MAX, 0).map(|(handle, _)| handle);
-    log_red!(emu, "ws2_32!WSACreateEvent");
-    return_win(emu, 0, value, 0);
+    log_api!(emu);
+    return_win(emu, value, 0)
 }
 
-fn winsock_event(emu: &mut Emu, api: &str, operation: &str) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "ws2_32!{api} event={handle:#x}");
+pub(crate) fn winsock_event(emu: &mut Emu, call: WindowsAbi, operation: ObjectChange) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    log_api!(emu, "event={handle:#x}");
     let value = change(emu, operation, handle, 0, 0).map(|()| 1);
-    return_win(emu, 1, value, 0);
+    return_win(emu, value, 0)
 }
 
-pub fn WSASetEvent(emu: &mut Emu) {
-    winsock_event(emu, "WSASetEvent", "SetEvent");
-}
-
-pub fn WSAResetEvent(emu: &mut Emu) {
-    winsock_event(emu, "WSAResetEvent", "ResetEvent");
-}
-
-pub fn WSACloseEvent(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "ws2_32!WSACloseEvent event={handle:#x}");
+pub fn WSACloseEvent(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    log_api!(emu, "event={handle:#x}");
     let is_event = matches!(mutable_state(emu, handle), Ok(State::Event { .. }));
     let closed = is_event && emu.handle_management.close_handle(handle);
-    return_win(emu, 1, closed.then_some(1).ok_or(ERROR_INVALID_HANDLE), 0);
+    return_win(emu, closed.then_some(1).ok_or(ERROR_INVALID_HANDLE), 0)
 }
 
-pub fn WSAWaitForMultipleEvents(emu: &mut Emu) {
-    log_red!(emu, "ws2_32!WSAWaitForMultipleEvents");
-    win_wait(emu, "ws2_32", "WSAWaitForMultipleEvents", true, true);
-}
-
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    let stem = api.strip_suffix(['A', 'W']).unwrap_or("");
-    let root = stem.strip_suffix("Ex").unwrap_or(stem);
-    let creation = match root {
-        "CreateEvent" | "OpenEvent" => Some(Kind::Event),
-        "CreateMutex" | "OpenMutex" => Some(Kind::Mutex),
-        "CreateSemaphore" | "OpenSemaphore" => Some(Kind::Semaphore),
-        "CreateWaitableTimer" | "OpenWaitableTimer" => Some(Kind::Timer),
-        _ => None,
-    };
-    if let Some(kind) = creation
-        && (root.starts_with("Create") || stem == root)
-    {
-        log_red!(emu, "{}!{}", library, api);
-        open_or_create(emu, api, kind, root.starts_with("Create"), stem != root);
-        return true;
-    }
-    let call = WinApi(Stdcall);
-    match api {
-        "QueueUserAPC" => apc::queue(emu, library),
-        "WaitForSingleObject"
-        | "WaitForSingleObjectEx"
-        | "WaitForMultipleObjects"
-        | "WaitForMultipleObjectsEx" => win_wait(
-            emu,
-            library,
-            api,
-            api.starts_with("WaitForMultiple"),
-            api.ends_with("Ex"),
-        ),
-        "SetEvent" | "ResetEvent" | "ReleaseMutex" | "ReleaseSemaphore" | "CancelWaitableTimer" => {
-            let slots = if api == "ReleaseSemaphore" { 3 } else { 1 };
-            let args = match arguments(call, emu, slots) {
-                Ok(args) => args,
-                Err(e) => {
-                    policy::argument_fault(emu, e);
-                    return true;
-                }
-            };
-            let result = change(
-                emu,
-                api,
-                args[0],
-                args.get(1).copied().unwrap_or_default() as i32,
-                args.get(2).copied().unwrap_or_default(),
-            )
-            .map(|()| 1);
-            return_win(emu, slots, result, 0);
-        }
-        "SetWaitableTimer" | "SetWaitableTimerEx" => set_timer(emu, api, api.ends_with("Ex")),
-        _ => return false,
-    }
-    log_red!(emu, "{}!{}", library, api);
-    true
+fn change_object(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    operation: ObjectChange,
+    slots: usize,
+) -> ApiResult {
+    let args = arguments(call, emu, slots)?;
+    let result = change(
+        emu,
+        operation,
+        args[0],
+        args.get(1).copied().unwrap_or_default() as i32,
+        args.get(2).copied().unwrap_or_default(),
+    )
+    .map(|()| 1);
+    return_win(emu, result, 0)
 }
 
 fn timer2_manual_reset(timer_id: u64, flags: u32) -> Result<bool, u64> {
@@ -700,16 +681,20 @@ fn timer2_manual_reset(timer_id: u64, flags: u32) -> Result<bool, u64> {
     Ok(flags & TIMER2_ATTRIBUTE_NOTIFICATION != 0)
 }
 
-fn nt_object(emu: &mut Emu, api: &str, kind: Kind, create: bool, call: WindowsAbi) {
+fn nt_object(emu: &mut Emu, kind: Kind, create: bool, call: WindowsAbi, slots: usize) {
     let timer2 = kind == Kind::Timer2;
-    let slots = if !create {
-        3
-    } else if timer2 || matches!(kind, Kind::Event | Kind::Semaphore) {
-        5
-    } else {
-        4
-    };
-    let args = api_try!(emu, arguments(call, emu, slots));
+    dispatch_api!(emu, Layout::native(call, slots) => native_object(kind, create, timer2, slots));
+}
+
+fn native_object(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    kind: Kind,
+    create: bool,
+    timer2: bool,
+    slots: usize,
+) -> ApiResult {
+    let args = arguments(call, emu, slots)?;
     let output = args[0];
     let attrs = args[2];
     let result = (|| {
@@ -841,15 +826,13 @@ fn nt_object(emu: &mut Emu, api: &str, kind: Kind, create: bool, call: WindowsAb
     })();
     let status = result.unwrap_or_else(|error| error);
     if status == STATUS_NOT_IMPLEMENTED {
-        policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    call.set_return(emu, status);
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(status))
 }
 
-fn set_timer2(emu: &mut Emu, api: &str, call: WindowsAbi) {
-    let [handle, due_time, period, parameters] = api_try!(emu, call.args(emu));
+fn set_timer2(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, due_time, period, parameters] = call.args(emu)?;
     let result = (|| {
         if due_time == 0 {
             return Err(STATUS_INVALID_PARAMETER_2);
@@ -911,29 +894,23 @@ fn set_timer2(emu: &mut Emu, api: &str, call: WindowsAbi) {
         Ok(())
     })();
     let status = result.err().unwrap_or(STATUS_SUCCESS);
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!{api} timer={handle:#x} due_time={due_time:#x} period={period:#x} parameters={parameters:#x} => {status:#x}"
+        "timer={handle:#x} due_time={due_time:#x} period={period:#x} parameters={parameters:#x} => {status:#x}"
     );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status))
 }
 
-fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
-    let slots = match op {
-        "Close" | "Clear" => 1,
-        "Wait" | "ReleaseSemaphore" => 3,
-        "WaitMultiple" => 5,
-        _ => 2,
-    };
-    let args = api_try!(emu, arguments(call, emu, slots));
-    let result = match op {
-        "Close" => {
-            emu.handle_management.close_handle(args[0]);
-            Ok(Some(STATUS_SUCCESS))
-        }
-        "Wait" | "WaitMultiple" => {
-            let multiple = op == "WaitMultiple";
+fn native_wait_operation(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    service: NtApi,
+    slots: usize,
+) -> ApiResult {
+    let args = arguments(call, emu, slots)?;
+    let result = match service {
+        NtApi::NtWaitForSingleObject | NtApi::NtWaitForMultipleObjects => {
+            let multiple = service == NtApi::NtWaitForMultipleObjects;
             let (alertable, time) = if multiple {
                 (args[3], args[4])
             } else {
@@ -967,10 +944,15 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
             }
         }
         _ => {
-            let (operation, amount, previous) = match op {
-                "Clear" => ("ResetEvent", 0, 0),
-                "ReleaseSemaphore" => (op, args[1] as i32, args[2]),
-                _ => (op, 0, args[1]),
+            let (operation, amount, previous) = match service {
+                NtApi::NtClearEvent => (ObjectChange::ResetEvent, 0, 0),
+                NtApi::NtReleaseSemaphore => {
+                    (ObjectChange::ReleaseSemaphore, args[1] as i32, args[2])
+                }
+                NtApi::NtReleaseMutant => (ObjectChange::ReleaseMutex, 0, args[1]),
+                NtApi::NtSetEvent => (ObjectChange::SetEvent, 0, args[1]),
+                NtApi::NtResetEvent => (ObjectChange::ResetEvent, 0, args[1]),
+                _ => return Ok(ApiExit::Unsupported),
             };
             change(emu, operation, args[0], amount, previous)
                 .map(|()| Some(STATUS_SUCCESS))
@@ -979,11 +961,10 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
     };
     let status = match result {
         Ok(Some(value)) => value,
-        Ok(None) => return call.cleanup_args(emu, slots),
-        Err(WaitError::Interrupted) => return,
+        Ok(None) => return Ok(ApiExit::Void),
+        Err(WaitError::Interrupted) => return Ok(ApiExit::Stopped),
         Err(WaitError::WouldBlock) => {
-            policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(WaitError::Win(error)) => match error {
             ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED,
@@ -994,110 +975,120 @@ fn nt_operation(emu: &mut Emu, api: &str, op: &str, call: WindowsAbi) {
             _ => STATUS_INVALID_HANDLE,
         },
     };
-    call.set_return(emu, status);
-    call.cleanup_args(emu, slots);
+    Ok(ApiExit::Return(status))
 }
 
 pub(crate) fn is_notification_event(emu: &mut Emu, handle: u64) -> bool {
     matches!(mutable_state(emu, handle), Ok(State::Event { .. }))
 }
 
-fn register_wnf_event_stub(emu: &mut Emu, call: WindowsAbi, api: &str) {
-    let event = api_try!(emu, call.arg(emu, 0));
+fn register_wnf_event_stub(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let event = call.arg(emu, 0)?;
     let status = match mutable_state(emu, event) {
         Ok(State::Event { .. }) => STATUS_SUCCESS,
         Ok(_) => STATUS_OBJECT_TYPE_MISMATCH,
         Err(_) => STATUS_INVALID_HANDLE,
     };
-    log_red!(emu, "ntdll!{api} (stub) event={event:#x} => {status:#x}");
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "(stub) event={event:#x} => {status:#x}");
+    Ok(ApiExit::Return(status))
 }
 
-pub(crate) fn dispatch_nt(api: &str, emu: &mut Emu, call: WindowsAbi) -> bool {
-    let normalized = nt_api::normalize(api);
-    let name = normalized.as_ref();
-    match name {
-        "NtDelayExecution" => native_delay(emu, call),
-        "NtQueueApcThread" => apc::queue_nt(emu, api, call),
-        "NtCreateIoCompletion"
-        | "NtCreateWaitCompletionPacket"
-        | "NtAssociateWaitCompletionPacket"
-        | "NtRemoveIoCompletion"
-        | "NtSetIoCompletion"
-        | "NtCancelWaitCompletionPacket"
-        | "NtRemoveIoCompletionEx"
-        | "NtSetIoCompletionEx" => return completion::dispatch(emu, name, call),
-        "NtSetTimer" | "NtCancelTimer" => set_timer_nt(emu, api, call, name == "NtCancelTimer"),
-        "NtSetTimer2" => set_timer2(emu, api, call),
-        "NtSetWnfProcessNotificationEvent" => register_wnf_event_stub(emu, call, api),
-        _ => return dispatch_wait(emu, call, api, name),
+pub(crate) fn dispatch_nt(service: NtApi, emu: &mut Emu, call: WindowsAbi) -> bool {
+    match service {
+        NtApi::NtDelayExecution => {
+            dispatch_api!(emu, NtApi::NtDelayExecution.layout(call) => native_delay())
+        }
+        NtApi::NtQueueApcThread => {
+            dispatch_api!(emu, NtApi::NtQueueApcThread.layout(call) => apc::queue_nt())
+        }
+        NtApi::NtCreateIoCompletion
+        | NtApi::NtCreateWaitCompletionPacket
+        | NtApi::NtAssociateWaitCompletionPacket
+        | NtApi::NtRemoveIoCompletion
+        | NtApi::NtSetIoCompletion
+        | NtApi::NtCancelWaitCompletionPacket
+        | NtApi::NtRemoveIoCompletionEx
+        | NtApi::NtSetIoCompletionEx => return completion::dispatch(emu, service, call),
+        NtApi::NtSetTimer | NtApi::NtCancelTimer => {
+            set_timer_nt(emu, call, service == NtApi::NtCancelTimer)
+        }
+        NtApi::NtSetTimer2 => {
+            dispatch_api!(emu, NtApi::NtSetTimer2.layout(call) => set_timer2())
+        }
+        NtApi::NtSetWnfProcessNotificationEvent => {
+            dispatch_api!(emu, NtApi::NtSetWnfProcessNotificationEvent.layout(call) => register_wnf_event_stub())
+        }
+        _ => return dispatch_wait(emu, call, service),
     }
     true
 }
 
-fn dispatch_wait(emu: &mut Emu, call: WindowsAbi, api: &str, name: &str) -> bool {
-    let native = match name {
-        "NtCreateEvent" | "NtOpenEvent" => Some(Kind::Event),
-        "NtCreateMutant" | "NtOpenMutant" => Some(Kind::Mutex),
-        "NtCreateSemaphore" | "NtOpenSemaphore" => Some(Kind::Semaphore),
-        "NtCreateTimer" | "NtOpenTimer" => Some(Kind::Timer),
-        "NtCreateTimer2" => Some(Kind::Timer2),
+fn dispatch_wait(emu: &mut Emu, call: WindowsAbi, service: NtApi) -> bool {
+    let slots = service.words();
+    let native = match service {
+        NtApi::NtCreateEvent | NtApi::NtOpenEvent => Some(Kind::Event),
+        NtApi::NtCreateMutant | NtApi::NtOpenMutant => Some(Kind::Mutex),
+        NtApi::NtCreateSemaphore | NtApi::NtOpenSemaphore => Some(Kind::Semaphore),
+        NtApi::NtCreateTimer | NtApi::NtOpenTimer => Some(Kind::Timer),
+        NtApi::NtCreateTimer2 => Some(Kind::Timer2),
         _ => None,
     };
     if let Some(kind) = native {
-        nt_object(emu, api, kind, name.starts_with("NtCreate"), call);
+        nt_object(
+            emu,
+            kind,
+            !matches!(
+                service,
+                NtApi::NtOpenEvent
+                    | NtApi::NtOpenMutant
+                    | NtApi::NtOpenSemaphore
+                    | NtApi::NtOpenTimer
+            ),
+            call,
+            slots,
+        );
         return true;
     }
-    let op = match name {
-        "NtSetEvent" => "SetEvent",
-        "NtResetEvent" => "ResetEvent",
-        "NtClearEvent" => "Clear",
-        "NtWaitForMultipleObjects" => "WaitMultiple",
-        "NtReleaseSemaphore" => "ReleaseSemaphore",
-        "NtReleaseMutant" => "ReleaseMutex",
-        "NtWaitForSingleObject" => "Wait",
-        "NtClose"
-            if call.arg(emu, 0).is_ok_and(|h| {
-                emu.handle_management.waitable_id(h).is_some()
-                    || emu.handle_management.process_token_rights(h).is_some()
-            }) =>
-        {
-            "Close"
-        }
-        _ => return false,
-    };
-    nt_operation(emu, api, op, call);
+    if !matches!(
+        service,
+        NtApi::NtSetEvent
+            | NtApi::NtResetEvent
+            | NtApi::NtClearEvent
+            | NtApi::NtWaitForMultipleObjects
+            | NtApi::NtReleaseSemaphore
+            | NtApi::NtReleaseMutant
+            | NtApi::NtWaitForSingleObject
+    ) {
+        return false;
+    }
+    dispatch_api!(emu, service.layout(call) => native_wait_operation(service, slots));
     true
 }
 
-macro_rules! public_wait_handlers {
-    () => { $crate::winapi::common::wait::public_wait_handlers!(CancelWaitableTimer, CreateEventA, CreateEventExA, CreateEventExW, CreateEventW, CreateMutexA, CreateMutexExA, CreateMutexExW, CreateMutexW, CreateSemaphoreA, CreateSemaphoreExA, CreateSemaphoreExW, CreateSemaphoreW, CreateWaitableTimerA, CreateWaitableTimerExA, CreateWaitableTimerExW, CreateWaitableTimerW, OpenEventA, OpenEventW, OpenMutexA, OpenMutexW, OpenSemaphoreA, OpenSemaphoreW, OpenWaitableTimerA, OpenWaitableTimerW, QueueUserAPC, ReleaseMutex, ReleaseSemaphore, ResetEvent, SetEvent, SetWaitableTimer, SetWaitableTimerEx, WaitForMultipleObjects, WaitForMultipleObjectsEx, WaitForSingleObject, WaitForSingleObjectEx); };
-    ($($name:ident),+ $(,)?) => {$(
-        pub fn $name(emu: &mut $crate::emu::Emu) {
-            $crate::winapi::common::wait::dispatch(stringify!($name), "kernel32", emu);
-        }
-    )+};
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressAction {
+    Wait,
+    WakeAll,
+    WakeOne,
 }
-pub(crate) use public_wait_handlers;
 
-pub(crate) fn address_wait(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
-    if api != "WaitOnAddress" {
-        log_red!(emu, "{library}!{api} address={address:#x}");
-        pending::wake_address(emu, address, api == "WakeByAddressAll");
-        return call.cleanup_args(emu, 1);
+pub(crate) fn address_wait(emu: &mut Emu, call: WindowsAbi, operation: AddressAction) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    if operation != AddressAction::Wait {
+        log_api!(emu, "address={address:#x}");
+        pending::wake_address(emu, address, operation == AddressAction::WakeAll);
+        return Ok(ApiExit::Void);
     }
-    let compare = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, call.arg(emu, 2));
-    let timeout = api_try!(emu, call.arg_u32(emu, 3));
-    log_red!(
+    let compare = call.arg(emu, 1)?;
+    let size = call.arg(emu, 2)?;
+    let timeout = call.arg_u32(emu, 3)?;
+    log_api!(
         emu,
-        "{library}!{api} address={address:#x} compare={compare:#x} size={size} timeout={timeout}"
+        "address={address:#x} compare={compare:#x} size={size} timeout={timeout}"
     );
     if !matches!(size, 1 | 2 | 4 | 8) {
-        return return_win(emu, 4, Err(ERROR_INVALID_PARAMETER), 0);
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
     }
     let bytes = |ptr: u64| {
         if ptr == 0 {
@@ -1107,15 +1098,60 @@ pub(crate) fn address_wait(emu: &mut Emu, library: &str, api: &str) {
         }
     };
     let (Some(expected), Some(actual)) = (bytes(compare), bytes(address)) else {
-        return return_win(emu, 4, Err(ERROR_NOACCESS), 0);
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
     };
     if actual != expected {
-        return return_win(emu, 4, Ok(1), 0);
+        return Ok(ApiExit::Return(1));
     }
     let timeout = (timeout != INFINITE).then_some(timeout as u64);
     match pending::wait_on_address(emu, address, timeout) {
-        Ok(Some(_)) => return_win(emu, 4, Err(ERROR_TIMEOUT), 0),
-        Ok(None) => call.cleanup_args(emu, 4),
-        Err(_) => policy::unsupported(emu, library, api, emu.pc()),
+        Ok(Some(_)) => {
+            emu.set_last_error(ERROR_TIMEOUT);
+            Ok(ApiExit::Return(0))
+        }
+        Ok(None) => Ok(ApiExit::Void),
+        Err(_) => Ok(ApiExit::Unsupported),
+    }
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, |_library, _api, slots| {
+        QueueUserAPC => apc::queue(),
+        OpenEventA => create_or_open_object(Encoding::Ansi, Kind::Event, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        OpenEventW => create_or_open_object(Encoding::Wide, Kind::Event, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateEventA => create_or_open_object(Encoding::Ansi, Kind::Event, true, false, ObjectArguments { name_index: 3, count: slots }) trace(),
+        CreateEventW => create_or_open_object(Encoding::Wide, Kind::Event, true, false, ObjectArguments { name_index: 3, count: slots }) trace(),
+        CreateEventExA => create_or_open_object(Encoding::Ansi, Kind::Event, true, true, ObjectArguments { name_index: 1, count: slots }) trace(),
+        CreateEventExW => create_or_open_object(Encoding::Wide, Kind::Event, true, true, ObjectArguments { name_index: 1, count: slots }) trace(),
+        OpenMutexA => create_or_open_object(Encoding::Ansi, Kind::Mutex, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        OpenMutexW => create_or_open_object(Encoding::Wide, Kind::Mutex, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateMutexA => create_or_open_object(Encoding::Ansi, Kind::Mutex, true, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateMutexW => create_or_open_object(Encoding::Wide, Kind::Mutex, true, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateMutexExA => create_or_open_object(Encoding::Ansi, Kind::Mutex, true, true, ObjectArguments { name_index: 1, count: slots }) trace(),
+        CreateMutexExW => create_or_open_object(Encoding::Wide, Kind::Mutex, true, true, ObjectArguments { name_index: 1, count: slots }) trace(),
+        OpenWaitableTimerA => create_or_open_object(Encoding::Ansi, Kind::Timer, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        OpenWaitableTimerW => create_or_open_object(Encoding::Wide, Kind::Timer, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateWaitableTimerA => create_or_open_object(Encoding::Ansi, Kind::Timer, true, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateWaitableTimerW => create_or_open_object(Encoding::Wide, Kind::Timer, true, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateWaitableTimerExA => create_or_open_object(Encoding::Ansi, Kind::Timer, true, true, ObjectArguments { name_index: 1, count: slots }) trace(),
+        CreateWaitableTimerExW => create_or_open_object(Encoding::Wide, Kind::Timer, true, true, ObjectArguments { name_index: 1, count: slots }) trace(),
+        OpenSemaphoreA => create_or_open_object(Encoding::Ansi, Kind::Semaphore, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        OpenSemaphoreW => create_or_open_object(Encoding::Wide, Kind::Semaphore, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
+        CreateSemaphoreA => create_or_open_object(Encoding::Ansi, Kind::Semaphore, true, false, ObjectArguments { name_index: 3, count: slots }) trace(),
+        CreateSemaphoreW => create_or_open_object(Encoding::Wide, Kind::Semaphore, true, false, ObjectArguments { name_index: 3, count: slots }) trace(),
+        CreateSemaphoreExA => create_or_open_object(Encoding::Ansi, Kind::Semaphore, true, true, ObjectArguments { name_index: 3, count: slots }) trace(),
+        CreateSemaphoreExW => create_or_open_object(Encoding::Wide, Kind::Semaphore, true, true, ObjectArguments { name_index: 3, count: slots }) trace(),
+        WaitForMultipleObjectsEx => win_wait(true, true) trace(),
+        WaitForMultipleObjects => win_wait(true, false) trace(),
+        WaitForSingleObjectEx => win_wait(false, true) trace(),
+        WaitForSingleObject => win_wait(false, false) trace(),
+        SetEvent => change_object(ObjectChange::SetEvent, slots) trace(),
+        ResetEvent => change_object(ObjectChange::ResetEvent, slots) trace(),
+        ReleaseMutex => change_object(ObjectChange::ReleaseMutex, slots) trace(),
+        ReleaseSemaphore => change_object(ObjectChange::ReleaseSemaphore, slots) trace(),
+        CancelWaitableTimer => change_object(ObjectChange::CancelTimer, slots) trace(),
+        SetWaitableTimer => set_waitable_timer(false, slots) trace(),
+        SetWaitableTimerEx => set_waitable_timer(true, slots) trace(),
     }
 }

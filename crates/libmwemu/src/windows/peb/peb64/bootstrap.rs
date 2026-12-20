@@ -11,7 +11,7 @@ use crate::winapi::common::modules::main_module_path;
 use crate::winapi::environment_store;
 use crate::windows::constants::memory::PROCESS_HEAP_BASE64;
 use crate::windows::peb::peb64::ldr::create_ldr_entry;
-use crate::windows::peb::{command_line, unicode_capacity};
+use crate::windows::peb::{command_line, init_ldr_hash_table, unicode_capacity};
 use crate::windows::structures::{
     LdrDataTableEntry64, Peb64, PebLdrData64, RtlUserProcessParameters64, Structure, TEB64,
     UnicodeString64, heap64,
@@ -335,6 +335,7 @@ pub fn init_ldr(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     ldr.entry_in_progress.flink = module_entry;
     ldr.entry_in_progress.blink = module_entry;
     ldr.save(ldr_addr, &mut emu.maps)?;
+    init_ldr_hash_table(emu, module_entry, &image_path)?;
 
     Ok(ldr_addr)
 }

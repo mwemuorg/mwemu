@@ -1,10 +1,9 @@
 use sha2::{Digest, Sha256};
 
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::{crypto_state, heap, memory, strings};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crypto::CRYPTPROTECT_UI_FORBIDDEN;
 use crate::windows::constants::errors::*;
 
@@ -69,13 +68,11 @@ fn unprotect<'a>(data: &'a [u8], entropy: &[u8]) -> Option<(Vec<u8>, &'a [u8])> 
     ))
 }
 
-fn protect_data(emu: &mut Emu, api: &str, decrypt: bool) {
-    let call = WinApi(Stdcall);
-    let [input, description, entropy, reserved, prompt, flags, output] =
-        api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn protect_data(emu: &mut Emu, call: WindowsAbi, decrypt: bool) -> ApiResult {
+    let [input, description, entropy, reserved, prompt, flags, output] = call.args(emu)?;
+    log_api!(
         emu,
-        "crypt32!{api} input={input:#x} description={description:#x} entropy={entropy:#x} flags={flags:#x} output={output:#x}"
+        "input={input:#x} description={description:#x} entropy={entropy:#x} flags={flags:#x} output={output:#x}"
     );
     let result = (|| {
         let pointer_size = memory::pointer_size(emu);
@@ -134,14 +131,5 @@ fn protect_data(emu: &mut Emu, api: &str, decrypt: bool) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 7);
-}
-
-pub fn CryptProtectData(emu: &mut Emu) {
-    protect_data(emu, "CryptProtectData", false);
-}
-
-pub fn CryptUnprotectData(emu: &mut Emu) {
-    protect_data(emu, "CryptUnprotectData", true);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }

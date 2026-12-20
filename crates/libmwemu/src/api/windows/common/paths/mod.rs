@@ -1,6 +1,6 @@
-mod cch;
+pub(crate) mod cch;
 mod layout;
-mod legacy;
+pub(crate) mod legacy;
 
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
@@ -48,11 +48,4 @@ fn write(
         return Err(E_POINTER);
     }
     Ok(())
-}
-
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    if library == "kernelbase" && cch::dispatch(api, emu) {
-        return true;
-    }
-    legacy::dispatch(api, library, emu)
 }

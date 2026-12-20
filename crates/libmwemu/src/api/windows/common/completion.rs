@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::api::dispatch_api;
 use crate::emu::Emu;
 use crate::emu::object_handle::NativeObject;
-use crate::winapi::common::{memory, nt_api, wait};
-use crate::winapi::policy::{self, api_try};
+use crate::winapi::common::nt_api::NtApi;
+use crate::winapi::common::{memory, wait};
 use crate::windows::constants::errors::*;
 
 pub(crate) mod win32;
@@ -146,11 +148,11 @@ fn enqueue(emu: &mut Emu, port: u64, record: Record) -> u64 {
     STATUS_SUCCESS
 }
 
-fn create(emu: &mut Emu, api: &str, call: WindowsAbi, port: bool) {
-    let output = api_try!(emu, call.arg(emu, 0));
-    let attributes = api_try!(emu, call.arg(emu, 2));
+fn create(emu: &mut Emu, call: WindowsAbi, port: bool) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let attributes = call.arg(emu, 2)?;
     if attributes != 0 {
-        return policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
+        return Ok(ApiExit::Unsupported);
     }
     let status = if memory::writable_pointer(emu, output) {
         let handle = if port {
@@ -164,12 +166,11 @@ fn create(emu: &mut Emu, api: &str, call: WindowsAbi, port: bool) {
     } else {
         STATUS_ACCESS_VIOLATION
     };
-    log_red!(emu, "ntdll!{api} output={output:#x} => {status:#x}");
-    call.set_return(emu, status);
-    call.cleanup_args(emu, if port { 4 } else { 3 });
+    log_api!(emu, "output={output:#x} => {status:#x}");
+    Ok(ApiExit::Return(status))
 }
 
-fn associate(emu: &mut Emu, api: &str, call: WindowsAbi) {
+fn associate(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [
         packet,
         port,
@@ -179,7 +180,7 @@ fn associate(emu: &mut Emu, api: &str, call: WindowsAbi) {
         status,
         information,
         signaled,
-    ] = api_try!(emu, call.args(emu));
+    ] = call.args(emu)?;
     let result = (|| {
         verify(emu, packet, NativeObject::WaitCompletionPacket)?;
         verify(emu, port, NativeObject::IoCompletion)?;
@@ -225,17 +226,16 @@ fn associate(emu: &mut Emu, api: &str, call: WindowsAbi) {
         Ok(STATUS_SUCCESS)
     })()
     .unwrap_or_else(|status| status);
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!{api} packet={packet:#x} port={port:#x} target={target:#x} => {result:#x}"
+        "packet={packet:#x} port={port:#x} target={target:#x} => {result:#x}"
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 8);
+    Ok(ApiExit::Return(result))
 }
 
-fn cancel(emu: &mut Emu, api: &str, call: WindowsAbi) {
-    let packet = api_try!(emu, call.arg(emu, 0));
-    let remove = api_try!(emu, call.arg_u8(emu, 1)) != 0;
+fn cancel(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let packet = call.arg(emu, 0)?;
+    let remove = call.arg_u8(emu, 1)? != 0;
     let status = if let Err(status) = verify(emu, packet, NativeObject::WaitCompletionPacket) {
         status
     } else if let Some(entry) = emu.handle_management.completions.pending.remove(&packet) {
@@ -255,16 +255,12 @@ fn cancel(emu: &mut Emu, api: &str, call: WindowsAbi) {
             STATUS_PENDING
         }
     };
-    log_red!(
-        emu,
-        "ntdll!{api} packet={packet:#x} remove={remove} => {status:#x}"
-    );
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "packet={packet:#x} remove={remove} => {status:#x}");
+    Ok(ApiExit::Return(status))
 }
 
-fn post(emu: &mut Emu, api: &str, call: WindowsAbi) {
-    let [port, key, context, status, information] = api_try!(emu, call.args(emu));
+fn post(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [port, key, context, status, information] = call.args(emu)?;
     let result = enqueue(
         emu,
         port,
@@ -276,12 +272,11 @@ fn post(emu: &mut Emu, api: &str, call: WindowsAbi) {
             packet: None,
         },
     );
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!{api} port={port:#x} key={key:#x} context={context:#x} => {result:#x}"
+        "port={port:#x} key={key:#x} context={context:#x} => {result:#x}"
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -450,9 +445,9 @@ pub(super) fn finish_remove(emu: &mut Emu, request: &RemoveRequest) -> u64 {
     status
 }
 
-fn remove(emu: &mut Emu, api: &str, call: WindowsAbi, extended: bool) {
+fn remove(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
     let (port, output, timeout, alertable) = if extended {
-        let [port, entries, capacity, count, timeout, alertable] = api_try!(emu, call.args(emu));
+        let [port, entries, capacity, count, timeout, alertable] = call.args(emu)?;
         (
             port,
             Output::Batch {
@@ -465,12 +460,12 @@ fn remove(emu: &mut Emu, api: &str, call: WindowsAbi, extended: bool) {
             alertable as u8 != 0,
         )
     } else {
-        let [port, key, context, iosb, timeout] = api_try!(emu, call.args(emu));
+        let [port, key, context, iosb, timeout] = call.args(emu)?;
         (port, Output::Nt { key, context, iosb }, timeout, false)
     };
-    log_red!(
+    log_api!(
         emu,
-        "ntdll!{api} port={port:#x} timeout={timeout:#x} alertable={alertable}"
+        "port={port:#x} timeout={timeout:#x} alertable={alertable}"
     );
     let result = if matches!(output, Output::Batch { capacity: 0, .. }) {
         Some(STATUS_INVALID_PARAMETER)
@@ -496,23 +491,37 @@ fn remove(emu: &mut Emu, api: &str, call: WindowsAbi, extended: bool) {
         }
     };
     if result == Some(STATUS_NOT_IMPLEMENTED) {
-        return policy::unsupported_with_abi(emu, "ntdll", api, emu.pc(), call);
+        return Ok(ApiExit::Unsupported);
     }
     if let Some(status) = result {
-        call.set_return(emu, status);
+        return Ok(ApiExit::Return(status));
     }
-    call.cleanup_args(emu, if extended { 6 } else { 5 });
+    Ok(ApiExit::Void)
 }
 
-pub(super) fn dispatch(emu: &mut Emu, api: &str, call: WindowsAbi) -> bool {
-    match nt_api::normalize(api).as_ref() {
-        "NtCreateIoCompletion" => create(emu, api, call, true),
-        "NtCreateWaitCompletionPacket" => create(emu, api, call, false),
-        "NtAssociateWaitCompletionPacket" => associate(emu, api, call),
-        "NtCancelWaitCompletionPacket" => cancel(emu, api, call),
-        "NtSetIoCompletion" => post(emu, api, call),
-        "NtRemoveIoCompletion" => remove(emu, api, call, false),
-        "NtRemoveIoCompletionEx" => remove(emu, api, call, true),
+pub(super) fn dispatch(emu: &mut Emu, service: NtApi, call: WindowsAbi) -> bool {
+    match service {
+        NtApi::NtCreateIoCompletion => {
+            dispatch_api!(emu, NtApi::NtCreateIoCompletion.layout(call) => create(true))
+        }
+        NtApi::NtCreateWaitCompletionPacket => {
+            dispatch_api!(emu, NtApi::NtCreateWaitCompletionPacket.layout(call) => create(false))
+        }
+        NtApi::NtAssociateWaitCompletionPacket => {
+            dispatch_api!(emu, NtApi::NtAssociateWaitCompletionPacket.layout(call) => associate())
+        }
+        NtApi::NtCancelWaitCompletionPacket => {
+            dispatch_api!(emu, NtApi::NtCancelWaitCompletionPacket.layout(call) => cancel())
+        }
+        NtApi::NtSetIoCompletion => {
+            dispatch_api!(emu, NtApi::NtSetIoCompletion.layout(call) => post())
+        }
+        NtApi::NtRemoveIoCompletion => {
+            dispatch_api!(emu, NtApi::NtRemoveIoCompletion.layout(call) => remove(false))
+        }
+        NtApi::NtRemoveIoCompletionEx => {
+            dispatch_api!(emu, NtApi::NtRemoveIoCompletionEx.layout(call) => remove(true))
+        }
         _ => return false,
     }
     true

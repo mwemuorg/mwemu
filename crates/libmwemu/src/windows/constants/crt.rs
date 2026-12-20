@@ -11,6 +11,7 @@ pub const EINVAL: i32 = 22;
 pub const EMFILE: i32 = 24;
 pub const ERANGE: i32 = 34;
 pub const ENOSYS: i32 = 40;
+pub const EILSEQ: i32 = 42;
 
 pub const STRUNCATE: i32 = 80;
 pub const _TRUNCATE: u64 = u64::MAX;

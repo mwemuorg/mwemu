@@ -32,7 +32,6 @@ impl LdrDataTableEntry64 {
     pub(crate) const BASE_DLL_NAME_OFFSET: u64 = 0x58;
     pub(crate) const HASH_LINKS_OFFSET: u64 = 0x70;
     pub(crate) const DDAG_NODE_OFFSET: u64 = 0x98;
-    pub(crate) const BASE_ADDRESS_INDEX_NODE_OFFSET: u64 = 0xc8;
 
     const ENTRY_POINT_OFFSET: u64 = 0x38;
     const SIZE_OF_IMAGE_OFFSET: u64 = 0x40;

@@ -1,12 +1,10 @@
 use std::cmp;
 use std::iter::repeat_n;
 
-use crate::api::abi::windows::{
-    CallingConvention::{Cdecl, Stdcall},
-    WindowsAbi::WinApi,
-};
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::policy::api_try;
+use crate::winapi::catalog::windows_exports;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 
@@ -39,14 +37,13 @@ fn next_ansi(emu: &Emu, current: u64, code_page: u32) -> u64 {
     current.saturating_add(step)
 }
 
-pub(crate) fn char_next(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
+fn char_next(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
     let code_page = if extended {
-        api_try!(emu, call.arg_u16(emu, 0)) as u32
+        call.arg_u16(emu, 0)? as u32
     } else {
         CP_WINDOWS_1252
     };
-    let current = api_try!(emu, call.arg(emu, usize::from(extended)));
+    let current = call.arg(emu, usize::from(extended))?;
     let next = if wide {
         current.saturating_add(if emu.maps.read_word(current).is_some_and(|c| c != 0) {
             size_of::<u16>() as u64
@@ -56,20 +53,18 @@ pub(crate) fn char_next(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
     } else {
         next_ansi(emu, current, code_page)
     };
-    log_red!(emu, "{} current=0x{:x} => 0x{:x}", api, current, next);
-    call.set_return(emu, next);
-    call.cleanup_args(emu, if extended { 3 } else { 1 });
+    log_api!(emu, "current=0x{:x} => 0x{:x}", current, next);
+    Ok(ApiExit::Return(next))
 }
 
-pub(crate) fn char_prev(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
+fn char_prev(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
     let code_page = if extended {
-        api_try!(emu, call.arg_u16(emu, 0)) as u32
+        call.arg_u16(emu, 0)? as u32
     } else {
         CP_WINDOWS_1252
     };
-    let start = api_try!(emu, call.arg(emu, usize::from(extended)));
-    let current = api_try!(emu, call.arg(emu, usize::from(extended) + 1));
+    let start = call.arg(emu, usize::from(extended))?;
+    let current = call.arg(emu, usize::from(extended) + 1)?;
     let previous = if current <= start {
         current
     } else if wide {
@@ -85,37 +80,26 @@ pub(crate) fn char_prev(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
             previous = next;
         }
     };
-    log_red!(
+    log_api!(
         emu,
-        "{} start=0x{:x} current=0x{:x} => 0x{:x}",
-        api,
+        "start=0x{:x} current=0x{:x} => 0x{:x}",
         start,
         current,
         previous
     );
-    call.set_return(emu, previous);
-    call.cleanup_args(emu, if extended { 4 } else { 2 });
+    Ok(ApiExit::Return(previous))
 }
 
-pub(crate) fn dbcs_lead_byte(emu: &mut Emu, api: &str, extended: bool) {
-    let call = WinApi(Stdcall);
+fn dbcs_lead_byte(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
     let code_page = if extended {
-        api_try!(emu, call.arg_u32(emu, 0))
+        call.arg_u32(emu, 0)?
     } else {
         CP_WINDOWS_1252
     };
-    let byte = api_try!(emu, call.arg_u8(emu, usize::from(extended)));
+    let byte = call.arg_u8(emu, usize::from(extended))?;
     let result = is_lead_byte(code_page, byte);
-    log_red!(
-        emu,
-        "{} cp={} byte=0x{:02x} => {}",
-        api,
-        code_page,
-        byte,
-        result
-    );
-    call.set_return(emu, result as u64);
-    call.cleanup_args(emu, if extended { 2 } else { 1 });
+    log_api!(emu, "cp={} byte=0x{:02x} => {}", code_page, byte, result);
+    Ok(ApiExit::Return(result as u64))
 }
 
 /// The en-US answer for a `GetLocaleInfo*` LCTYPE, shared by the 32- and
@@ -237,9 +221,13 @@ fn ansi_character(byte: u8) -> char {
     }
 }
 
-pub(crate) fn classify_character(emu: &mut Emu, api: &str, wide: bool, class: CharacterClass) {
-    let call = WinApi(Stdcall);
-    let value = api_try!(emu, call.arg(emu, 0));
+fn classify_character(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    class: CharacterClass,
+) -> ApiResult {
+    let value = call.arg(emu, 0)?;
     let character = if wide {
         char::from_u32(value as u16 as u32)
     } else {
@@ -253,9 +241,8 @@ pub(crate) fn classify_character(emu: &mut Emu, api: &str, wide: bool, class: Ch
         CharacterClass::Lowercase => ch.is_lowercase(),
         CharacterClass::Uppercase => ch.is_uppercase(),
     });
-    log_red!(emu, "{} character=0x{:x} => {}", api, value, result);
-    call.set_return(emu, result as u64);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "character=0x{:x} => {}", value, result);
+    Ok(ApiExit::Return(result as u64))
 }
 
 fn write_computer_name(emu: &mut Emu, buffer: u64, size: u64, wide: bool) -> Result<(), u64> {
@@ -291,15 +278,13 @@ fn write_computer_name(emu: &mut Emu, buffer: u64, size: u64, wide: bool) -> Res
     Ok(())
 }
 
-pub(crate) fn computer_name(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let buffer = api_try!(emu, call.arg(emu, 0));
-    let size = api_try!(emu, call.arg(emu, 1));
+fn computer_name(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let buffer = call.arg(emu, 0)?;
+    let size = call.arg(emu, 1)?;
     let result = write_computer_name(emu, buffer, size, wide);
-    log_red!(
+    log_api!(
         emu,
-        "{} buffer=0x{:x} size=0x{:x} => {:?}",
-        api,
+        "buffer=0x{:x} size=0x{:x} => {:?}",
         buffer,
         size,
         result
@@ -307,57 +292,7 @@ pub(crate) fn computer_name(emu: &mut Emu, api: &str, wide: bool) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, result.is_ok() as u64);
-    call.cleanup_args(emu, 2);
-}
-
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    let kernel_export = matches!(
-        api,
-        "GetComputerNameA" | "GetComputerNameW" | "IsDBCSLeadByte" | "IsDBCSLeadByteEx"
-    );
-    if (library == "user32" && kernel_export) || (library == "kernel32" && !kernel_export) {
-        return false;
-    }
-    let handler: fn(&mut Emu, &str) = match api {
-        "GetComputerNameA" => |emu, name| computer_name(emu, name, false),
-        "GetComputerNameW" => |emu, name| computer_name(emu, name, true),
-        "CharNextA" => |emu, name| char_next(emu, name, false, false),
-        "CharNextW" => |emu, name| char_next(emu, name, true, false),
-        "CharNextExA" => |emu, name| char_next(emu, name, false, true),
-        "CharPrevA" => |emu, name| char_prev(emu, name, false, false),
-        "CharPrevW" => |emu, name| char_prev(emu, name, true, false),
-        "CharPrevExA" => |emu, name| char_prev(emu, name, false, true),
-        "IsDBCSLeadByte" => |emu, name| dbcs_lead_byte(emu, name, false),
-        "IsDBCSLeadByteEx" => |emu, name| dbcs_lead_byte(emu, name, true),
-        "IsCharAlphaA" => {
-            |emu, name| classify_character(emu, name, false, CharacterClass::Alphabetic)
-        }
-        "IsCharAlphaW" => {
-            |emu, name| classify_character(emu, name, true, CharacterClass::Alphabetic)
-        }
-        "IsCharAlphaNumericA" => {
-            |emu, name| classify_character(emu, name, false, CharacterClass::Alphanumeric)
-        }
-        "IsCharAlphaNumericW" => {
-            |emu, name| classify_character(emu, name, true, CharacterClass::Alphanumeric)
-        }
-        "IsCharLowerA" => {
-            |emu, name| classify_character(emu, name, false, CharacterClass::Lowercase)
-        }
-        "IsCharLowerW" => {
-            |emu, name| classify_character(emu, name, true, CharacterClass::Lowercase)
-        }
-        "IsCharUpperA" => {
-            |emu, name| classify_character(emu, name, false, CharacterClass::Uppercase)
-        }
-        "IsCharUpperW" => {
-            |emu, name| classify_character(emu, name, true, CharacterClass::Uppercase)
-        }
-        _ => return false,
-    };
-    handler(emu, &format!("{library}!{api}"));
-    true
+    Ok(ApiExit::Return(result.is_ok() as u64))
 }
 
 /// Read an API string using the emulator's existing ANSI or UTF-16 decoder.
@@ -447,16 +382,15 @@ fn calendar_text(kind: u64) -> Option<&'static str> {
     locale_info_value(locale_kind)
 }
 
-pub(crate) fn calendar_info(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
+pub(crate) fn calendar_info(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     // Like the existing locale handlers, model a fixed en-US profile.
     const TWO_DIGIT_YEAR_MAX: u32 = 2029;
-    let locale = api_try!(emu, call.arg_u32(emu, 0));
-    let calendar = api_try!(emu, call.arg_u32(emu, 1));
-    let kind = api_try!(emu, call.arg_u32(emu, 2)) as u64;
-    let data = api_try!(emu, call.arg(emu, 3));
-    let capacity = api_try!(emu, call.arg_i32(emu, 4));
-    let value = api_try!(emu, call.arg(emu, 5));
+    let locale = call.arg_u32(emu, 0)?;
+    let calendar = call.arg_u32(emu, 1)?;
+    let kind = call.arg_u32(emu, 2)? as u64;
+    let data = call.arg(emu, 3)?;
+    let capacity = call.arg_i32(emu, 4)?;
+    let value = call.arg(emu, 5)?;
     let selector = kind
         & !(CAL_NOUSEROVERRIDE | CAL_RETURN_NUMBER | CAL_RETURN_GENITIVE_NAMES | CAL_USE_CP_ACP);
     let numeric = match selector {
@@ -502,18 +436,16 @@ pub(crate) fn calendar_info(emu: &mut Emu, api: &str, wide: bool) {
         emu.set_last_error(ERROR_INVALID_FLAGS);
         0
     };
-    log_red!(
+    log_api!(
         emu,
-        "{} locale=0x{:x} calendar={} kind=0x{:x} capacity={} => {}",
-        api,
+        "locale=0x{:x} calendar={} kind=0x{:x} capacity={} => {}",
         locale,
         calendar,
         kind,
         capacity,
         result
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 6);
+    Ok(ApiExit::Return(result))
 }
 
 fn code_unit_size(wide: bool) -> usize {
@@ -572,10 +504,9 @@ fn write_string_bytes(emu: &mut Emu, destination: u64, mut bytes: Vec<u8>, wide:
     }
 }
 
-pub(crate) fn concatenate(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn concatenate(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
     let result = match (
         string_bytes(emu, destination, wide, None),
         string_bytes(emu, source, wide, None),
@@ -586,24 +517,21 @@ pub(crate) fn concatenate(emu: &mut Emu, api: &str, wide: bool) {
         }
         _ => 0,
     };
-    log_red!(
+    log_api!(
         emu,
-        "{} destination=0x{:x} source=0x{:x} => 0x{:x}",
-        api,
+        "destination=0x{:x} source=0x{:x} => 0x{:x}",
         destination,
         source,
         result
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn copy_string(emu: &mut Emu, api: &str, wide: bool, bounded: bool) {
-    let call = WinApi(Stdcall);
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let source = api_try!(emu, call.arg(emu, 1));
+pub(crate) fn copy_string(emu: &mut Emu, call: WindowsAbi, wide: bool, bounded: bool) -> ApiResult {
+    let destination = call.arg(emu, 0)?;
+    let source = call.arg(emu, 1)?;
     let capacity = if bounded {
-        Some(api_try!(emu, call.arg_u32(emu, 2)) as usize)
+        Some(call.arg_u32(emu, 2)? as usize)
     } else {
         None
     };
@@ -614,34 +542,29 @@ pub(crate) fn copy_string(emu: &mut Emu, api: &str, wide: bool, bounded: bool) {
             .map(|bytes| write_string_bytes(emu, destination, bytes, wide))
             .unwrap_or(0)
     };
-    log_red!(
+    log_api!(
         emu,
-        "{} destination=0x{:x} source=0x{:x} capacity={:?} => 0x{:x}",
-        api,
+        "destination=0x{:x} source=0x{:x} capacity={:?} => 0x{:x}",
         destination,
         source,
         capacity,
         result
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, if bounded { 3 } else { 2 });
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn string_length(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn string_length(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
     let length = string_bytes(emu, source, wide, None)
         .map(|bytes| bytes.len() / code_unit_size(wide))
         .unwrap_or(0);
-    log_red!(emu, "{} source=0x{:x} => {}", api, source, length);
-    call.set_return(emu, length as u64);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "source=0x{:x} => {}", source, length);
+    Ok(ApiExit::Return(length as u64))
 }
 
-pub(crate) fn compare(emu: &mut Emu, api: &str, wide: bool, ignore_case: bool) {
-    let call = WinApi(Stdcall);
-    let mut left = read_text(emu, api_try!(emu, call.arg(emu, 0)), wide);
-    let mut right = read_text(emu, api_try!(emu, call.arg(emu, 1)), wide);
+pub(crate) fn compare(emu: &mut Emu, call: WindowsAbi, wide: bool, ignore_case: bool) -> ApiResult {
+    let mut left = read_text(emu, call.arg(emu, 0)?, wide);
+    let mut right = read_text(emu, call.arg(emu, 1)?, wide);
     if ignore_case {
         left = left.to_lowercase();
         right = right.to_lowercase();
@@ -651,9 +574,8 @@ pub(crate) fn compare(emu: &mut Emu, api: &str, wide: bool, ignore_case: bool) {
         cmp::Ordering::Equal => 0,
         cmp::Ordering::Greater => 1,
     };
-    log_red!(emu, "{} '{}' '{}' => {}", api, left, right, result);
-    call.set_return(emu, result as u32 as u64);
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "'{}' '{}' => {}", left, right, result);
+    Ok(ApiExit::Return(result as u32 as u64))
 }
 
 /// Unbounded API string output. Callers with a capacity must check it first or
@@ -668,11 +590,10 @@ pub(crate) fn write_string(emu: &mut Emu, address: u64, text: &str, wide: bool) 
 
 /// The integer/string subset of wsprintf. Unlike wvsprintf, its trailing
 /// arguments are passed directly by the caller, not through a va_list pointer.
-pub(crate) fn wsprintf(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Cdecl);
+pub(crate) fn wsprintf(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     const BUFFER_CHARACTERS: i32 = 1024;
-    let destination = api_try!(emu, call.arg(emu, 0));
-    let format = read_text(emu, api_try!(emu, call.arg(emu, 1)), wide);
+    let destination = call.arg(emu, 0)?;
+    let format = read_text(emu, call.arg(emu, 1)?, wide);
     let mut position = 2;
     let mut characters = format.chars().peekable();
     let mut result = String::new();
@@ -706,7 +627,7 @@ pub(crate) fn wsprintf(emu: &mut Emu, api: &str, wide: bool) {
         let Some(specifier) = characters.next() else {
             break;
         };
-        let argument = api_try!(emu, call.arg(emu, position));
+        let argument = call.arg(emu, position)?;
         position += 1;
         let text_wide = match modifier {
             Some('h') => false,
@@ -765,20 +686,12 @@ pub(crate) fn wsprintf(emu: &mut Emu, api: &str, wide: bool) {
         }
     }
     let written = write_text(emu, destination, BUFFER_CHARACTERS, &result, wide);
-    log_red!(
-        emu,
-        "user32!{} format='{}' result='{}'",
-        api,
-        format,
-        result
-    );
-    call.set_return(emu, written.saturating_sub(1));
+    log_api!(emu, "format='{}' result='{}'", format, result);
+    Ok(ApiExit::Return(written.saturating_sub(1)))
 }
 
-pub(crate) fn bad_string_pointer(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [ptr, max] = api_try!(emu, call.args(emu));
-    let wide = api.ends_with('W');
+pub(crate) fn bad_string_pointer(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [ptr, max] = call.args(emu)?;
     let unit = if wide { 2 } else { 1 };
     let mut at = ptr;
     let mut bad = false;
@@ -802,17 +715,14 @@ pub(crate) fn bad_string_pointer(emu: &mut Emu, api: &str) {
         };
         at = next;
     }
-    log_red!(emu, "{api} ptr={ptr:#x} max={max}");
-    call.set_return(emu, u64::from(bad));
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "ptr={ptr:#x} max={max}");
+    Ok(ApiExit::Return(u64::from(bad)))
 }
 
-pub(crate) fn computer_name_ex(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let kind = api_try!(emu, call.arg_u32(emu, 0));
-    let out = api_try!(emu, call.arg(emu, 1));
-    let size = api_try!(emu, call.arg(emu, 2));
-    let wide = api.ends_with('W');
+pub(crate) fn computer_name_ex(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let kind = call.arg_u32(emu, 0)?;
+    let out = call.arg(emu, 1)?;
+    let size = call.arg(emu, 2)?;
     let result = if kind > 7 {
         Err(ERROR_INVALID_PARAMETER)
     } else if kind % 4 == 2 {
@@ -841,10 +751,37 @@ pub(crate) fn computer_name_ex(emu: &mut Emu, api: &str) {
             }
         })
     };
-    log_red!(emu, "{api} format={kind}");
+    log_api!(emu, "format={kind}");
     if let Err(e) = result {
         emu.set_last_error(e);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
+}
+
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetComputerNameA => computer_name(false),
+        GetComputerNameW => computer_name(true),
+        IsDBCSLeadByte => dbcs_lead_byte(false),
+        IsDBCSLeadByteEx => dbcs_lead_byte(true),
+    }
+}
+
+windows_exports! {
+    User32, CHARACTERS, {
+        CharNextA => char_next(false, false),
+        CharNextW => char_next(true, false),
+        CharNextExA => char_next(false, true),
+        CharPrevA => char_prev(false, false),
+        CharPrevW => char_prev(true, false),
+        CharPrevExA => char_prev(false, true),
+        IsCharAlphaA => classify_character(false, CharacterClass::Alphabetic),
+        IsCharAlphaW => classify_character(true, CharacterClass::Alphabetic),
+        IsCharAlphaNumericA => classify_character(false, CharacterClass::Alphanumeric),
+        IsCharAlphaNumericW => classify_character(true, CharacterClass::Alphanumeric),
+        IsCharLowerA => classify_character(false, CharacterClass::Lowercase),
+        IsCharLowerW => classify_character(true, CharacterClass::Lowercase),
+        IsCharUpperA => classify_character(false, CharacterClass::Uppercase),
+        IsCharUpperW => classify_character(true, CharacterClass::Uppercase),
+    }
 }

@@ -1,28 +1,36 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use std::iter;
+
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::virtual_memory::MemoryKind;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::guest_files::{self, GuestFileRead};
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
 use crate::winapi::common::ntdll::read_unicode_string;
 use crate::winapi::common::{file_names, strings};
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use crate::windows::constants::process::*;
-
 use crate::windows::peb::{peb32, peb64};
 
+fn starts_with_ignore_ascii_case(name: &str, prefix: &str) -> bool {
+    name.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 pub(crate) fn is_api_set_contract(module: &str) -> bool {
-    let module = module.trim().to_ascii_lowercase();
-    module.starts_with("api-ms-win-") || module.starts_with("ext-ms-")
+    let name = module.trim();
+    starts_with_ignore_ascii_case(name, "api-ms-win-")
+        || starts_with_ignore_ascii_case(name, "ext-ms-")
 }
 
 /// DLLs implementing an API set contract, the host first. ntdll's ApiSet
 /// schema (a per-build binary blob) is the authoritative mapping, but the
 /// prefixes are stable across builds.
 pub(crate) fn api_set_hosts(contract: &str) -> &'static [&'static str] {
-    let contract = contract.trim().to_ascii_lowercase();
-    let prefix = |p: &str| contract.starts_with(p);
+    let contract = contract.trim();
+    let prefix = |p: &str| starts_with_ignore_ascii_case(contract, p);
     if prefix("api-ms-win-crt-") {
         &["ucrtbase.dll", "msvcp_win.dll", "kernelbase.dll"]
     } else if prefix("api-ms-win-core-rtlsupport-") || prefix("api-ms-win-core-apiquery-") {
@@ -65,24 +73,50 @@ pub(crate) fn normalize_library_name(libname: &str, allow_exe_suffix: bool) -> O
     Some(dll)
 }
 
-pub(crate) fn module_name_matches(flink_mod: &str, want: &str) -> bool {
-    normalize_module_name(flink_mod) == normalize_module_name(want)
+pub(crate) fn module_stem(module: &str) -> &str {
+    let module = module.trim();
+    let leaf = module
+        .rsplit_once(['\\', '/'])
+        .map_or(module, |(_, leaf)| leaf);
+    match leaf.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("dll") => stem,
+        _ => leaf,
+    }
 }
 
-fn normalize_module_name(module_name: &str) -> String {
-    let module_name = module_name.trim().to_ascii_lowercase();
-    let module_name = module_name
-        .rsplit_once('\\')
-        .map(|(_, name)| name)
-        .unwrap_or(&module_name);
-    let module_name = module_name
-        .rsplit_once('/')
-        .map(|(_, name)| name)
-        .unwrap_or(module_name);
-    module_name
-        .strip_suffix(".dll")
-        .unwrap_or(module_name)
-        .to_string()
+pub(crate) fn module_name_matches(flink_mod: &str, want: &str) -> bool {
+    module_stem(flink_mod).eq_ignore_ascii_case(module_stem(want))
+}
+
+/// Prefer the requested DLL, then try API-set hosts in loader order.
+/// Only images without an export index need the architecture-specific PEB walk.
+pub(crate) fn resolve_import(
+    emu: &mut Emu,
+    module: &str,
+    name: &str,
+    scan_peb: fn(&mut Emu, &str, &str) -> u64,
+) -> u64 {
+    let indexed = !emu.export_indexes.is_empty();
+    if !indexed && emu.maps.get_map_by_name("peb").is_none() {
+        return 0;
+    }
+    let module = module.trim();
+    let hosts = if is_api_set_contract(module) {
+        api_set_hosts(module)
+    } else {
+        &[]
+    };
+    for provider in iter::once(module).chain(hosts.iter().copied()) {
+        let address = if indexed {
+            emu.export_indexes.resolve_name_in_module(provider, name)
+        } else {
+            scan_peb(emu, provider, name)
+        };
+        if address != 0 {
+            return address;
+        }
+    }
+    0
 }
 
 fn module_base(emu: &mut Emu, name_ptr: u64, wide: bool, from_address: bool) -> Option<u64> {
@@ -122,19 +156,10 @@ fn find_loaded_module(emu: &mut Emu, name: &str) -> Option<u64> {
     }
 }
 
-pub(crate) fn get_module_handle(emu: &mut Emu, api: &str, wide: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let flags = if extended {
-        api_try!(emu, call.arg_u32(emu, 0))
-    } else {
-        0
-    };
-    let name = api_try!(emu, call.arg(emu, usize::from(extended)));
-    let output = if extended {
-        api_try!(emu, call.arg(emu, 2))
-    } else {
-        0
-    };
+fn get_module_handle(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
+    let flags = if extended { call.arg_u32(emu, 0)? } else { 0 };
+    let name = call.arg(emu, usize::from(extended))?;
+    let output = if extended { call.arg(emu, 2)? } else { 0 };
     let allowed = GET_MODULE_HANDLE_EX_FLAG_PIN
         | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
         | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
@@ -165,16 +190,18 @@ pub(crate) fn get_module_handle(emu: &mut Emu, api: &str, wide: bool, extended: 
     if extended && valid_output {
         write_pointer(emu, output, base);
     }
-    log_red!(
+    log_api!(
         emu,
-        "{} name/address=0x{:x} flags=0x{:x} => 0x{:x}",
-        api,
+        "name/address=0x{:x} flags=0x{:x} => 0x{:x}",
         name,
         flags,
         base
     );
-    call.set_return(emu, if extended { (base != 0) as u64 } else { base });
-    call.cleanup_args(emu, if extended { 3 } else { 1 });
+    Ok(ApiExit::Return(if extended {
+        (base != 0) as u64
+    } else {
+        base
+    }))
 }
 
 /// Guest path of a loaded module; NULL identifies the main image.
@@ -191,16 +218,14 @@ pub fn main_module_path(emu: &Emu) -> String {
     format!("C:\\{}", emu.cfg.exe_name)
 }
 
-pub(crate) fn get_module_file_name(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2)) as usize;
+fn get_module_file_name(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)? as usize;
     let path = module_path(emu, handle);
-    log_red!(
+    log_api!(
         emu,
-        "{} module=0x{:x} output=0x{:x} capacity={} => {:?}",
-        api,
+        "module=0x{:x} output=0x{:x} capacity={} => {:?}",
         handle,
         output,
         capacity,
@@ -234,42 +259,34 @@ pub(crate) fn get_module_file_name(emu: &mut Emu, api: &str, wide: bool) {
             0
         }
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn dispatch(api: &str, library: &str, emu: &mut Emu) -> bool {
-    let handler: fn(&mut Emu, &str) = match api {
-        "GetModuleHandleA" => |emu, name| get_module_handle(emu, name, false, false),
-        "GetModuleHandleW" => |emu, name| get_module_handle(emu, name, true, false),
-        "GetModuleHandleExA" => |emu, name| get_module_handle(emu, name, false, true),
-        "GetModuleHandleExW" => |emu, name| get_module_handle(emu, name, true, true),
-        "GetModuleFileNameA" => |emu, name| get_module_file_name(emu, name, false),
-        "GetModuleFileNameW" => |emu, name| get_module_file_name(emu, name, true),
-        _ => return false,
-    };
-    handler(emu, &format!("{library}!{api}"));
-    true
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetModuleHandleA => get_module_handle(false, false),
+        GetModuleHandleW => get_module_handle(true, false),
+        GetModuleHandleExA => get_module_handle(false, true),
+        GetModuleHandleExW => get_module_handle(true, true),
+        GetModuleFileNameA => get_module_file_name(false),
+        GetModuleFileNameW => get_module_file_name(true),
+        LoadLibraryA => load_library(false, false),
+        LoadLibraryW => load_library(true, false),
+        LoadLibraryExA => load_library(false, true),
+        LoadLibraryExW => load_library(true, true),
+    }
 }
 
-pub(crate) fn native_module(emu: &mut Emu, lookup: bool) {
-    const LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT: u32 = 1;
-    let call = WinApi(Stdcall);
-    let flags = if lookup {
-        api_try!(emu, call.arg_u32(emu, 0))
-    } else {
-        0
-    };
+pub(crate) fn native_module(emu: &mut Emu, call: WindowsAbi, lookup: bool) -> ApiResult {
     let first = usize::from(lookup);
-    let path = api_try!(emu, call.arg(emu, first));
-    let attributes = api_try!(emu, call.arg(emu, first + 1));
-    let descriptor = api_try!(emu, call.arg(emu, first + 2));
-    let out = api_try!(emu, call.arg(emu, first + 3));
-    let api = if lookup {
-        "LdrGetDllHandleEx"
-    } else {
-        "LdrLoadDll"
-    };
+    const LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT: u32 = 1;
+
+    let flags = if lookup { call.arg_u32(emu, 0)? } else { 0 };
+
+    let path = call.arg(emu, first)?;
+    let attributes = call.arg(emu, first + 1)?;
+    let descriptor = call.arg(emu, first + 2)?;
+    let out = call.arg(emu, first + 3)?;
     let result = (|| {
         if out == 0 || !writable_pointer(emu, out) {
             return Err(STATUS_ACCESS_VIOLATION);
@@ -297,11 +314,10 @@ pub(crate) fn native_module(emu: &mut Emu, lookup: bool) {
             .ok_or(STATUS_ACCESS_VIOLATION)
     })();
     if emu.api_stopped() || emu.process_terminated {
-        return;
+        return Ok(ApiExit::Stopped);
     }
-    log_red!(emu, "ntdll!{api} name={descriptor:#x} result={result:?}");
-    call.set_return(emu, result.err().unwrap_or(STATUS_SUCCESS));
-    call.cleanup_args(emu, first + 4);
+    log_api!(emu, "name={descriptor:#x} result={result:?}");
+    Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
 /// None means the nested guest operation stopped emulation.
@@ -360,35 +376,22 @@ fn load_named(emu: &mut Emu, name: &str) -> Option<Result<u64, u64>> {
     Some(result)
 }
 
-pub(crate) fn load(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let name_ptr = api_try!(emu, call.arg(emu, 0));
-    let extended = api.starts_with("LoadLibraryEx");
-    let file = if extended {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        0
-    };
-    let flags = if extended {
-        api_try!(emu, call.arg_u32(emu, 2))
-    } else {
-        0
-    };
-    let name = strings::read_text_checked(emu, name_ptr, api.ends_with('W'));
-    log_red!(
-        emu,
-        "{library}!{api} filename={name:?} file={file:#x} flags={flags:#x}"
-    );
+fn load_library(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> ApiResult {
+    let name_ptr = call.arg(emu, 0)?;
+
+    let file = if extended { call.arg(emu, 1)? } else { 0 };
+    let flags = if extended { call.arg_u32(emu, 2)? } else { 0 };
+    let name = strings::read_text_checked(emu, name_ptr, wide);
+    log_api!(emu, "filename={name:?} file={file:#x} flags={flags:#x}");
     if flags != 0 {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let base = if name_ptr == 0 || file != 0 {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     } else if let Some(name) = name {
         let Some(result) = load_named(emu, &name) else {
-            return;
+            return Ok(ApiExit::Stopped);
         };
         result.unwrap_or_else(|status| {
             emu.set_last_error(match status {
@@ -403,24 +406,20 @@ pub(crate) fn load(emu: &mut Emu, library: &str, api: &str) {
         emu.set_last_error(ERROR_NOACCESS);
         0
     };
-    call.set_return(emu, base);
-    call.cleanup_args(emu, if extended { 3 } else { 1 });
+    Ok(ApiExit::Return(base))
 }
 
-pub(crate) fn free(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let module = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "{library}!FreeLibrary module={module:#x}");
+pub(crate) fn free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let module = call.arg(emu, 0)?;
+    log_api!(emu, "module={module:#x}");
     if let Some(released) = emu.release_guest_dll(module) {
         if emu.api_stopped() || emu.process_terminated {
-            return;
+            return Ok(ApiExit::Stopped);
         }
         if !released {
             emu.set_last_error(ERROR_INVALID_HANDLE);
         }
-        call.set_return(emu, u64::from(released));
-        call.cleanup_args(emu, 1);
-        return;
+        return Ok(ApiExit::Return(u64::from(released)));
     }
     let indexed = emu.export_indexes.get_by_base(module);
     if indexed.is_some_and(|index| {
@@ -430,7 +429,7 @@ pub(crate) fn free(emu: &mut Emu, library: &str) {
         )
     }) {
         // Windows pins its base system DLLs for the lifetime of the process.
-        call.set_return(emu, 1);
+        Ok(ApiExit::Return(1))
     } else if module != 0
         && (module == emu.base
             || indexed.is_some()
@@ -439,11 +438,9 @@ pub(crate) fn free(emu: &mut Emu, library: &str) {
                 .allocation_at(module)
                 .is_some_and(|a| a.base == module && a.kind == MemoryKind::Image))
     {
-        policy::unsupported(emu, library, "FreeLibrary", emu.pc());
-        return;
+        Ok(ApiExit::Unsupported)
     } else {
         emu.set_last_error(ERROR_MOD_NOT_FOUND);
-        call.set_return(emu, 0);
+        Ok(ApiExit::Return(0))
     }
-    call.cleanup_args(emu, 1);
 }

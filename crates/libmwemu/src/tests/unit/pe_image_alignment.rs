@@ -11,9 +11,7 @@ use rs_header::pe::shared::{
     IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, ImageDosHeader,
 };
 
-use crate::api::abi::windows::{
-    CallingConvention::Stdcall, WindowsAbi::WinApi, X64_SHADOW_SPACE, X64_STACK_ALIGNMENT,
-};
+use crate::api::abi::windows::{X64_SHADOW_SPACE, X64_STACK_ALIGNMENT};
 use crate::api::windows::common::{memory, sections};
 use crate::api::windows::{winapi32, winapi64};
 use crate::emu::{Emu, PeLoadOptions};
@@ -24,9 +22,10 @@ use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, MemoryKind, PAGE_SIZE};
 use crate::serialization::Serialization;
 use crate::tests::helpers::{
-    LOADER32, LOADER64, call_winapi_export, call_winapi32, call_winapi64, prepare_winapi,
-    roundtrip_snapshot,
+    LOADER32, LOADER64, call_winapi, call_winapi_export, prepare_winapi, roundtrip_snapshot,
 };
+use crate::winapi::catalog::Kernel32;
+use crate::winapi::common::nt_api::NtApi;
 use crate::windows::constants::errors::{STATUS_PARTIAL_COPY, STATUS_SUCCESS};
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::{DLL_PROCESS_ATTACH, NT_CURRENT_PROCESS};
@@ -440,14 +439,8 @@ fn pe_image_query_and_allocation_apis_respect_reserved_holes() {
         emu.maps
             .create_map("query_output", output, 0x1000, Permission::READ_WRITE)
             .unwrap();
-        let query: fn(&mut Emu) = |emu| memory::virtual_query(emu, false);
-        let nt_query: fn(&mut Emu) = |emu| memory::nt_query(emu, WinApi(Stdcall));
         let (length, state_offset) = if loader.is_64() { (48, 32) } else { (28, 16) };
-        let result = if loader.is_64() {
-            call_winapi64(&mut emu, query, &[gap, output, length])
-        } else {
-            call_winapi32(&mut emu, query, &[gap as u32, output as u32, length as u32]) as u64
-        };
+        let result = call_winapi(&mut emu, Kernel32::VirtualQuery, &[gap, output, length]);
         assert_eq!(result, length);
         assert_eq!(
             memory::read_pointer(&emu, output + memory::pointer_size(&emu)),
@@ -463,33 +456,18 @@ fn pe_image_query_and_allocation_apis_respect_reserved_holes() {
         );
         let expected = emu.maps.read_bytes(output, length as usize).into_owned();
         emu.maps.fill_range(output, 0xcc, length as usize);
-        let result = if loader.is_64() {
-            call_winapi64(
-                &mut emu,
-                nt_query,
-                &[
-                    NT_CURRENT_PROCESS,
-                    gap,
-                    MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION,
-                    output,
-                    length,
-                    0,
-                ],
-            )
-        } else {
-            call_winapi32(
-                &mut emu,
-                nt_query,
-                &[
-                    NT_CURRENT_PROCESS as u32,
-                    gap as u32,
-                    MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION as u32,
-                    output as u32,
-                    length as u32,
-                    0,
-                ],
-            ) as u64
-        };
+        let result = call_winapi(
+            &mut emu,
+            NtApi::NtQueryVirtualMemory.export(),
+            &[
+                NT_CURRENT_PROCESS,
+                gap,
+                MEMORY_INFORMATION_CLASS_MEMORY_BASIC_INFORMATION,
+                output,
+                length,
+                0,
+            ],
+        );
         assert_eq!(result, STATUS_SUCCESS);
         assert_eq!(
             emu.maps.read_bytes(output, length as usize).as_ref(),
@@ -540,16 +518,11 @@ fn pe_image_unmap_removes_stub_exports_and_reuses_the_range() {
             emu.create_stub_pe32("unload.dll", &["Example"]) as u64
         };
         assert!(emu.export_indexes.get_by_base(base).is_some());
-        let unmap: fn(&mut Emu) = |emu| sections::nt_unmap(emu, WinApi(Stdcall));
-        let result = if is64 {
-            call_winapi64(&mut emu, unmap, &[NT_CURRENT_PROCESS, base + 0x1001])
-        } else {
-            call_winapi32(
-                &mut emu,
-                unmap,
-                &[NT_CURRENT_PROCESS as u32, (base + 0x1001) as u32],
-            ) as u64
-        };
+        let result = call_winapi(
+            &mut emu,
+            NtApi::NtUnmapViewOfSection.export(),
+            &[NT_CURRENT_PROCESS, base + 0x1001],
+        );
         assert_eq!(result, STATUS_SUCCESS);
         assert!(emu.export_indexes.get_by_base(base).is_none());
         assert!(emu.maps.is_range_free(base, 0x3000));

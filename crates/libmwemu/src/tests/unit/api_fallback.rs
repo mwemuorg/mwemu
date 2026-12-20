@@ -6,7 +6,7 @@ use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 use crate::api::abi::ArgumentFault;
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::api::dispatch_api;
-use crate::api::windows::common::{memory as memory_api, nt_api, trace};
+use crate::api::windows::common::{nt_api, trace};
 use crate::api::windows::policy::{
     self, ApiDisposition, ApiMode, ApiPolicy, ApiRoute, ApiStopReason,
 };
@@ -19,11 +19,13 @@ use crate::syscall::linux::constants::errors::ENOSYS;
 use crate::syscall::linux::constants::syscalls::*;
 use crate::syscall::windows::{index_syscall_names, syscall64};
 use crate::tests::helpers::{
-    call_winapi_export as call, call_winapi32, call_winapi64, invoke_winapi_export, prepare_winapi,
-    register_export_module, roundtrip_snapshot, setup, win32_maps_folder,
+    call_winapi, call_winapi_export as call, invoke_winapi_export, invoke_winapi_import_at,
+    prepare_winapi, register_export_module, roundtrip_snapshot, setup, win32_maps_folder,
+    with_winapi_args,
 };
+use crate::winapi::catalog::{Gdi32, Kernel32, KernelBase, Library, Shlwapi};
+use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::libraries::gdi32;
 use crate::winapi::libraries::mscoree::clr_header;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::errors::*;
@@ -72,7 +74,7 @@ fn emulator(is64: bool, module: &str, api: &str) -> Emu {
             ordinal_index: 0,
         }],
     };
-    register_export_module(&mut emu, &format!("{module}.dll"), base, &exports);
+    register_export_module(&mut emu, &format!("{module}.dll"), base, exports);
     emu
 }
 
@@ -125,6 +127,15 @@ fn one_argument_handlers_can_use_the_last_stack_slot() {
         assert!(!emu.api_policy.stopped(), "{name}");
         assert_eq!(emu.sp(), end, "{name}");
     }
+}
+
+fn nt_arguments(signature: nt_api::NtSignature, is64: bool) -> Vec<u64> {
+    let count = if is64 {
+        signature.arguments
+    } else {
+        signature.x86_words
+    };
+    vec![DATA; count as usize]
 }
 
 #[test]
@@ -388,8 +399,8 @@ fn nt_catalog_accounts_for_banzai_entries() {
             continue;
         }
         native_entries += 1;
-        let name = nt_api::normalize(&api);
-        match name.as_ref() {
+        let name = api.replacen("Zw", "Nt", 1);
+        match name.as_str() {
             // Existing real handler, with a non-NTSTATUS result.
             "NtGetTickCount" => assert_eq!(words, 0),
             // Non-NTSTATUS or Win32k: explicit stop, never the NTSTATUS fallback.
@@ -476,7 +487,7 @@ fn unresolved_imports_use_the_same_policy() {
             emu.set_api_mode(mode);
             emu.regs_mut().rax = MARKER as u64;
             let sp = emu.sp();
-            winapi64::gateway_by_import(&mut emu, dll, "UnknownCall", DATA);
+            invoke_winapi_import_at(&mut emu, dll, "UnknownCall", DATA);
             let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
             assert_eq!(outcome.call.library, dll);
             assert_eq!(outcome.call.name, "UnknownCall");
@@ -617,11 +628,7 @@ fn import_resolution_stays_in_the_requested_library() {
         ] {
             let mut emu = emulator(is64, "kernel32", "GetTickCount");
             emu.tick = MARKER as usize;
-            if is64 {
-                winapi64::gateway_by_import(&mut emu, dll, "GetTickCount", DATA);
-            } else {
-                winapi32::gateway_by_import(&mut emu, dll, "GetTickCount", DATA as u32);
-            }
+            invoke_winapi_import_at(&mut emu, dll, "GetTickCount", DATA);
             if dll == "missing.dll" {
                 assert!(emu.api_policy.stopped());
                 assert_eq!(
@@ -841,19 +848,11 @@ fn named_system_imports_work_without_module_exports() {
         let (mut emu, data) = prepare_winapi(is64);
         emu.set_api_mode(ApiMode::Strict);
         let invoke = |emu: &mut Emu, dll: &str, name: &str, args: &[u64]| {
-            if is64 {
-                call_winapi64(
-                    emu,
-                    |emu| winapi64::gateway_by_import(emu, dll, name, DATA),
-                    args,
-                )
-            } else {
-                u64::from(call_winapi32(
-                    emu,
-                    |emu| winapi32::gateway_by_import(emu, dll, name, DATA as u32),
-                    &args.iter().map(|arg| *arg as u32).collect::<Vec<_>>(),
-                ))
-            }
+            with_winapi_args(
+                emu,
+                |emu| invoke_winapi_import_at(emu, dll, name, DATA),
+                args,
+            )
         };
         for library in ["kernel32.dll", "kernelbase.dll"] {
             emu.set_last_error(ERROR_ACCESS_DENIED);
@@ -940,15 +939,8 @@ fn declared_nt_failure_covers_the_entire_catalog() {
                 emu.set_last_error(MARKER as u64);
                 emu.maps.write_qword(DATA, MARKER as u64);
                 let invoke = |emu: &mut Emu| policy::unsupported(emu, "ntdll", &api, MODULE);
-                let result = if is64 {
-                    call_winapi64(&mut emu, invoke, &vec![DATA; signature.arguments as usize])
-                } else {
-                    call_winapi32(
-                        &mut emu,
-                        invoke,
-                        &vec![DATA as u32; signature.x86_words as usize],
-                    ) as u64
-                };
+                let args = nt_arguments(signature, is64);
+                let result = with_winapi_args(&mut emu, invoke, &args);
                 assert_eq!(result, STATUS_NOT_IMPLEMENTED, "{api}, x64={is64}");
                 assert_eq!(emu.sp(), sp, "{api}");
                 assert_eq!(emu.maps.read_qword(DATA), Some(MARKER as u64), "{api}");
@@ -1006,19 +998,8 @@ fn success_nt_fallback_uses_catalog_and_preserves_outputs() {
             emu.maps.write_qword(DATA, MARKER as u64);
             let sp = emu.sp();
             let signature = nt_api::signature(api).unwrap();
-            let result = if is64 {
-                call_winapi64(
-                    &mut emu,
-                    |emu| gateway(emu, "ntdll"),
-                    &vec![DATA; signature.arguments as usize],
-                )
-            } else {
-                call_winapi32(
-                    &mut emu,
-                    |emu| gateway(emu, "ntdll"),
-                    &vec![DATA as u32; signature.x86_words as usize],
-                ) as u64
-            };
+            let args = nt_arguments(signature, is64);
+            let result = with_winapi_args(&mut emu, |emu| gateway(emu, "ntdll"), &args);
             let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
             assert_eq!(outcome.disposition, ApiDisposition::SimulatedSuccess);
             assert_eq!(outcome.result, Some(STATUS_SUCCESS));
@@ -1068,7 +1049,7 @@ fn all_simulation_outcomes_survive_snapshots() {
             let mut emu = emulator(true, library, api);
             emu.set_api_mode(mode);
             emu.maps.write_qword(DATA, MARKER as u64);
-            call_winapi64(
+            with_winapi_args(
                 &mut emu,
                 |emu| gateway(emu, library),
                 &[DATA, DATA + 0x100, DATA],
@@ -1167,7 +1148,7 @@ fn simulation_loads_banzai_defaults_without_replacing_overrides() {
         emu.cfg.skip_unimplemented = true;
         emu.banzai_add("MessageBoxW", 2);
         let sp = emu.sp();
-        let result = call_winapi32(&mut emu, |emu| gateway(emu, "unsupported_fixture"), &[0; 5]);
+        let result = with_winapi_args(&mut emu, |emu| gateway(emu, "unsupported_fixture"), &[0; 5]);
         assert_eq!(result, 0);
         assert_eq!(emu.api_policy.simulation_count, 1);
         assert_eq!(emu.sp(), sp);
@@ -1286,14 +1267,18 @@ fn variadic_trace_exports_leave_x86_arguments_to_the_caller() {
         let (mut emu, _) = prepare_winapi(false);
         emu.set_api_mode(ApiMode::SimulateFail);
         let top = emu.sp();
-        let result = call_winapi32(
+        let result = with_winapi_args(
             &mut emu,
             |emu| invoke_winapi_export(emu, library, "TraceMessage"),
             &words,
         );
         assert!(!emu.api_policy.stopped(), "{library}");
-        assert_eq!(result, ERROR_CALL_NOT_IMPLEMENTED as u32, "{library}");
-        assert_eq!(emu.sp(), top - size_of_val(&words) as u64, "{library}");
+        assert_eq!(result, ERROR_CALL_NOT_IMPLEMENTED, "{library}");
+        assert_eq!(
+            emu.sp(),
+            top - (words.len() * size_of::<u32>()) as u64,
+            "{library}"
+        );
     }
 }
 
@@ -1381,11 +1366,7 @@ fn checked_syscall_arguments_record_the_syscall_frame() {
     assert!(emu.maps.write_qword(DATA, 0));
     assert!(emu.maps.write_qword(DATA + 16, PAGE_SIZE));
     emu.set_last_error(MARKER as u64);
-    assert!(memory_api::dispatch_nt(
-        "NtAllocateVirtualMemory",
-        &mut emu,
-        WinSyscall
-    ));
+    assert!(NtApi::NtAllocateVirtualMemory.invoke(&mut emu, WinSyscall));
     let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
     assert_eq!(outcome.call.route, ApiRoute::Syscall);
     assert_eq!(outcome.call.pc, CODE);
@@ -1676,13 +1657,13 @@ fn win32u_service_numbers_use_the_loaded_gui_table() {
         .unwrap();
     assert_ne!(table, 0);
     assert!(!emu.maps.validate_write_range(table, 1));
-    let brush = call_winapi64(&mut emu, gdi32::GetStockObject, &[DC_BRUSH]);
+    let brush = call_winapi(&mut emu, Gdi32::GetStockObject, &[DC_BRUSH]);
     assert_ne!(brush, 0);
     assert_eq!(
         emu.maps.read_qword(table + STOCK_TABLE_X64 + DC_BRUSH * 8),
         Some(brush)
     );
-    assert_eq!(call_winapi64(&mut emu, gdi32::GetObjectType, &[brush]), 2);
+    assert_eq!(call_winapi(&mut emu, Gdi32::GetObjectType, &[brush]), 2);
 
     emu.regs_mut().rax = GUI_SERVICE as u64 + 1;
     syscall64::gateway(&mut emu);
@@ -2026,6 +2007,7 @@ fn dispatch_preserves_guard_order_and_evaluates_the_selector_once() {
 
 #[derive(Clone, Copy)]
 enum UnsupportedResult {
+    WinExec,
     Win32Status,
     NtStatus,
     Hresult,
@@ -2033,6 +2015,7 @@ enum UnsupportedResult {
 }
 
 const UNSUPPORTED_OPERATIONS: &[(&str, &str, usize, UnsupportedResult)] = &[
+    ("kernel32", "WinExec", 2, UnsupportedResult::WinExec),
     (
         "advapi32",
         "BaseRegCreateKey",
@@ -2139,6 +2122,18 @@ const UNSUPPORTED_OPERATIONS: &[(&str, &str, usize, UnsupportedResult)] = &[
     ),
     (
         "wininet",
+        "InternetSetOptionA",
+        4,
+        UnsupportedResult::Win32Bool,
+    ),
+    (
+        "wininet",
+        "InternetSetOptionW",
+        4,
+        UnsupportedResult::Win32Bool,
+    ),
+    (
+        "wininet",
         "HttpWebSocketReceive",
         5,
         UnsupportedResult::Win32Bool,
@@ -2147,6 +2142,98 @@ const UNSUPPORTED_OPERATIONS: &[(&str, &str, usize, UnsupportedResult)] = &[
     ("kernel32", "LockFileEx", 6, UnsupportedResult::Win32Bool),
     ("kernelbase", "LockFileEx", 6, UnsupportedResult::Win32Bool),
 ];
+
+#[test]
+fn unsupported_arguments_keep_the_registered_frame_and_export() {
+    // A negative limit is outside the bounded string model.
+    let args = [DATA, DATA, u32::MAX as u64];
+    for is64 in [false, true] {
+        for direct in [false, true] {
+            for mode in [
+                ApiMode::Strict,
+                ApiMode::SimulateFail,
+                ApiMode::SimulateSuccess,
+            ] {
+                let export = Shlwapi::StrCmpNA;
+                let mut emu = emulator(is64, "shlwapi", export.name);
+                emu.set_api_mode(mode);
+                emu.cfg.skip_unimplemented = false;
+                emu.regs_mut().rax = MARKER as u64;
+                let caller_sp = emu.sp();
+                let result = with_winapi_args(
+                    &mut emu,
+                    |emu| {
+                        if direct {
+                            export.invoke(emu);
+                        } else {
+                            gateway(emu, "shlwapi");
+                        }
+                    },
+                    &args,
+                );
+                let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
+                assert_eq!(outcome.call.library, "shlwapi");
+                assert_eq!(outcome.call.name, export.name);
+                if mode == ApiMode::Strict {
+                    assert_eq!(
+                        outcome.disposition,
+                        ApiDisposition::Stopped(ApiStopReason::StrictPolicy)
+                    );
+                    assert_eq!(result, MARKER as u64);
+                    assert_eq!(emu.sp(), outcome.call.stack_pointer);
+                    assert_eq!(emu.api_policy.simulation_count, 0);
+                } else {
+                    assert_eq!(outcome.disposition, ApiDisposition::SimulatedGeneric);
+                    assert_eq!(emu.api_policy.simulation_count, 1);
+                    assert_eq!(result, 0);
+                    assert_eq!(emu.sp(), caller_sp);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_native_timer_preserves_the_syscall_or_zw_alias() {
+    // Resume from suspend is not modeled.
+    let args = [0, DATA, 0, 0, TRUE, 0, 0];
+    for syscall in [false, true] {
+        let mut emu = emulator(syscall, "ntdll", "ZwSetTimer");
+        emu.set_api_mode(ApiMode::SimulateFail);
+        let sp = emu.sp();
+        let result = with_winapi_args(
+            &mut emu,
+            |emu| {
+                if syscall {
+                    // Unlike a DLL hook, SYSCALL still has the return address on the stack.
+                    assert!(emu.stack_push64(CODE));
+                    assert!(NtApi::NtSetTimer.invoke(emu, WinSyscall));
+                    assert_eq!(emu.maps.read_qword(emu.sp()), Some(CODE));
+                } else {
+                    gateway(emu, "ntdll");
+                }
+            },
+            &args,
+        );
+        let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
+        assert_eq!(outcome.call.library, "ntdll");
+        if syscall {
+            assert_eq!(outcome.call.route, ApiRoute::Syscall);
+            assert_eq!(outcome.call.name, "NtSetTimer");
+        } else {
+            assert_eq!(outcome.call.name, "ZwSetTimer");
+        }
+        assert_eq!(result, STATUS_NOT_IMPLEMENTED);
+        assert_eq!(
+            emu.sp(),
+            if syscall {
+                sp - size_of::<u64>() as u64
+            } else {
+                sp
+            }
+        );
+    }
+}
 
 #[test]
 fn unsupported_operations_use_policy_instead_of_success_handlers() {
@@ -2167,19 +2254,11 @@ fn unsupported_operations_use_policy_instead_of_success_handlers() {
                 emu.regs_mut().rax = MARKER as u64;
                 emu.maps.write_qword(DATA, MARKER as u64);
                 let count = emu.api_policy.simulation_count;
-                if is64 {
-                    call_winapi64(
-                        &mut emu,
-                        |emu| gateway(emu, library),
-                        &vec![DATA; arguments],
-                    );
-                } else {
-                    call_winapi32(
-                        &mut emu,
-                        |emu| gateway(emu, library),
-                        &vec![DATA as u32; arguments],
-                    );
-                }
+                with_winapi_args(
+                    &mut emu,
+                    |emu| gateway(emu, library),
+                    &vec![DATA; arguments],
+                );
                 let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
                 assert_eq!(outcome.call.library, library);
                 assert_eq!(outcome.call.name, name);
@@ -2214,6 +2293,13 @@ fn unsupported_operations_use_policy_instead_of_success_handlers() {
                     }
                     (ApiMode::SimulateSuccess, UnsupportedResult::Hresult) => {
                         (S_OK, MARKER as u64, ApiDisposition::SimulatedSuccess)
+                    }
+                    (ApiMode::SimulateFail, UnsupportedResult::WinExec) => {
+                        (0, MARKER as u64, ApiDisposition::SimulatedFailure)
+                    }
+                    (ApiMode::SimulateSuccess, UnsupportedResult::WinExec) => {
+                        const MIN_SUCCESS: u64 = 32;
+                        (MIN_SUCCESS, MARKER as u64, ApiDisposition::SimulatedSuccess)
                     }
                     (ApiMode::SimulateFail, UnsupportedResult::Win32Bool) => (
                         FALSE,
@@ -2428,5 +2514,94 @@ fn unsupported_exports_obey_policy_without_writing_unused_arguments() {
                 assert_eq!(emu.maps.read_dword(data), Some(0x12345678));
             }
         }
+    }
+}
+
+#[test]
+fn direct_and_dynamic_calls_use_the_same_frame_and_guest_state() {
+    for is64 in [false, true] {
+        let mut emu = emulator(is64, "kernel32", "SetLastError");
+        let sp = emu.sp();
+        let direct = Kernel32::SetLastError;
+        let imported = Library::Kernel32
+            .resolve(direct.name, emu.cfg.arch)
+            .unwrap();
+        assert_eq!(direct.layout(), imported.layout());
+        assert_eq!(direct.layout().unwrap().words, 1);
+
+        for (index, value) in [MARKER as u64, ERROR_INVALID_HANDLE, ERROR_NOACCESS]
+            .into_iter()
+            .enumerate()
+        {
+            with_winapi_args(
+                &mut emu,
+                |emu| match index {
+                    0 => direct.invoke(emu),
+                    1 => gateway(emu, "kernel32"),
+                    _ => invoke_winapi_import_at(emu, "kernel32.dll", direct.name, DATA),
+                },
+                &[value],
+            );
+            assert_eq!(emu.sp(), sp);
+            assert_eq!(emu.get_last_error(), value);
+        }
+    }
+}
+
+#[test]
+fn kernelbase_crt_exit_preserves_caller_owned_arguments() {
+    for export in [KernelBase::exit, KernelBase::_exit] {
+        let mut emu = emulator(false, "kernelbase", export.name);
+        let sp = emu.sp();
+        with_winapi_args(&mut emu, |emu| gateway(emu, "kernelbase"), &[MARKER as u64]);
+        assert_eq!(emu.sp(), sp - size_of::<u32>() as u64);
+        assert_eq!(emu.current_thread().exit_value, Some(MARKER as u64));
+    }
+}
+
+#[test]
+fn unreadable_nt_information_class_stops_before_fallback() {
+    for mode in [
+        ApiMode::Strict,
+        ApiMode::SimulateFail,
+        ApiMode::SimulateSuccess,
+    ] {
+        let mut emu = emulator(false, "ntdll", "ZwSetInformationProcess");
+        emu.set_api_mode(mode);
+        let sp = DATA + PAGE_SIZE - size_of::<u32>() as u64;
+        emu.set_sp(sp);
+        gateway(&mut emu, "ntdll");
+        assert_eq!(emu.sp(), sp);
+        let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
+        assert_eq!(outcome.call.name, "ZwSetInformationProcess");
+        let ApiDisposition::Stopped(ApiStopReason::InvalidArgument(error)) = outcome.disposition
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(error.index, 1);
+        assert_eq!(error.fault, ArgumentFault::Unreadable);
+    }
+}
+
+#[test]
+fn catalog_respects_machine_specific_bindings() {
+    for arch in [Arch::X86, Arch::X86_64, Arch::Aarch64] {
+        let modeled = |library: Library, name: &str| {
+            library
+                .resolve(name, arch)
+                .and_then(|export| export.layout())
+                .is_some()
+        };
+        assert_eq!(
+            modeled(Library::Libgcc, "__register_frame_info"),
+            arch == Arch::X86
+        );
+        assert_eq!(modeled(Library::Ucrt, "_ftol"), arch == Arch::X86);
+        assert_eq!(modeled(Library::Msvcrt, "_ftol"), arch != Arch::Aarch64);
+        assert_eq!(modeled(Library::Ntdll, "RtlUnwind"), arch != Arch::Aarch64);
+        let lookup = Library::Ntdll
+            .resolve("RtlLookupFunctionEntry", arch)
+            .unwrap();
+        assert_eq!(lookup.layout().is_some(), arch == Arch::X86_64);
     }
 }

@@ -1,12 +1,11 @@
 use super::delete_key::delete_subkey;
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::{pointer_size, read_pointer, writable_pointer, write_pointer};
 use crate::winapi::common::ntdll::read_unicode_string;
 use crate::winapi::common::trace;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::winapi::registry_store::{
     HKEY_LOCAL_MACHINE, HKEY_PERFORMANCE_DATA, HKEY_USERS, join, predefined_path,
 };
@@ -65,17 +64,16 @@ fn check_view(access: u32) -> Result<(), u64> {
     }
 }
 
-pub fn BaseRegOpenKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hkey = api_try!(emu, call.arg(emu, 0));
-    let subkey = api_try!(emu, call.arg(emu, 1));
-    let options = api_try!(emu, call.arg_u32(emu, 2));
-    let desired_access = api_try!(emu, call.arg_u32(emu, 3));
-    let result_ptr = api_try!(emu, call.arg(emu, 4));
+pub fn BaseRegOpenKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hkey = call.arg(emu, 0)?;
+    let subkey = call.arg(emu, 1)?;
+    let options = call.arg_u32(emu, 2)?;
+    let desired_access = call.arg_u32(emu, 3)?;
+    let result_ptr = call.arg(emu, 4)?;
     let name = read_rrp_name(emu, subkey);
-    log_red!(
+    log_api!(
         emu,
-        "advapi32!BaseRegOpenKey hkey={hkey:#x} subkey={:?} options={options:#x} desired_access={desired_access:#x} result_ptr={result_ptr:#x}",
+        "hkey={hkey:#x} subkey={:?} options={options:#x} desired_access={desired_access:#x} result_ptr={result_ptr:#x}",
         name.as_deref().unwrap_or("<invalid>")
     );
     let result = (|| {
@@ -98,20 +96,18 @@ pub fn BaseRegOpenKey(emu: &mut Emu) {
     if result_ptr != 0 && writable_pointer(emu, result_ptr) {
         write_pointer(emu, result_ptr, result.unwrap_or(0).into());
     }
-    call.set_return(emu, result.err().unwrap_or(ERROR_SUCCESS));
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result.err().unwrap_or(ERROR_SUCCESS)))
 }
 
-pub fn BaseRegDeleteKeyEx(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hkey = api_try!(emu, call.arg(emu, 0));
-    let subkey = api_try!(emu, call.arg(emu, 1));
-    let access_mask = api_try!(emu, call.arg_u32(emu, 2));
-    let reserved = api_try!(emu, call.arg_u32(emu, 3));
+pub fn BaseRegDeleteKeyEx(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hkey = call.arg(emu, 0)?;
+    let subkey = call.arg(emu, 1)?;
+    let access_mask = call.arg_u32(emu, 2)?;
+    let reserved = call.arg_u32(emu, 3)?;
     let name = read_rrp_name(emu, subkey);
-    log_red!(
+    log_api!(
         emu,
-        "advapi32!BaseRegDeleteKeyEx hkey={hkey:#x} subkey={:?} subkey_ptr={subkey:#x} access_mask={access_mask:#x} reserved={reserved:#x}",
+        "hkey={hkey:#x} subkey={:?} subkey_ptr={subkey:#x} access_mask={access_mask:#x} reserved={reserved:#x}",
         name.as_deref().unwrap_or("<invalid>")
     );
     let status = open_path(emu, hkey).map(str::to_owned).and_then(|base| {
@@ -122,17 +118,15 @@ pub fn BaseRegDeleteKeyEx(emu: &mut Emu) {
         }
         delete_subkey(emu, &path, false)
     });
-    call.set_return(emu, status.err().unwrap_or(ERROR_SUCCESS));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(status.err().unwrap_or(ERROR_SUCCESS)))
 }
 
-pub fn BaseRegDeleteValue(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [hkey, value_name] = api_try!(emu, call.args(emu));
+pub fn BaseRegDeleteValue(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [hkey, value_name] = call.args(emu)?;
     let name = read_rrp_name(emu, value_name);
-    log_red!(
+    log_api!(
         emu,
-        "advapi32!BaseRegDeleteValue hkey={hkey:#x} value_name={:?} value_name_ptr={value_name:#x}",
+        "hkey={hkey:#x} value_name={:?} value_name_ptr={value_name:#x}",
         name.as_deref().unwrap_or("<invalid>")
     );
     let status = open_path(emu, hkey).map(str::to_owned).and_then(|path| {
@@ -141,23 +135,19 @@ pub fn BaseRegDeleteValue(emu: &mut Emu) {
             .then_some(())
             .ok_or(ERROR_FILE_NOT_FOUND)
     });
-    call.set_return(emu, status.err().unwrap_or(ERROR_SUCCESS));
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(status.err().unwrap_or(ERROR_SUCCESS)))
 }
 
-pub fn BaseRegFlushKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let hkey = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "advapi32!BaseRegFlushKey hkey={hkey:#x}");
+pub fn BaseRegFlushKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hkey = call.arg(emu, 0)?;
+    log_api!(emu, "hkey={hkey:#x}");
     let status = open_path(emu, hkey).err().unwrap_or(ERROR_SUCCESS);
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(status))
 }
 
-pub fn BaseRegCloseKey(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let key_ptr = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "advapi32!BaseRegCloseKey key_ptr={key_ptr:#x}");
+pub fn BaseRegCloseKey(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let key_ptr = call.arg(emu, 0)?;
+    log_api!(emu, "key_ptr={key_ptr:#x}");
     let result = if key_ptr == 0 || !writable_pointer(emu, key_ptr) {
         ERROR_NOACCESS
     } else if let Some(hkey) = read_pointer(emu, key_ptr) {
@@ -170,20 +160,17 @@ pub fn BaseRegCloseKey(emu: &mut Emu) {
     } else {
         ERROR_NOACCESS
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(result))
 }
 
-fn connect_registry(emu: &mut Emu, api: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
-    let [server, hkey, output] = api_try!(emu, call.args(emu));
-    trace::export(emu, call, "advapi32", api);
+pub(crate) fn connect_registry(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    let [server, hkey, output] = call.args(emu)?;
+    trace::export(emu, call);
     let local = encoding.local_computer(emu, server);
     if matches!(local, Ok(false))
         || (local == Ok(true) && u64::from(hkey as u32) == HKEY_PERFORMANCE_DATA)
     {
-        policy::unsupported(emu, "advapi32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let result = local.and_then(|_| {
         if output == 0 || !writable_pointer(emu, output) {
@@ -198,14 +185,5 @@ fn connect_registry(emu: &mut Emu, api: &str, encoding: Encoding) {
         write_pointer(emu, output, u64::from(handle));
         Ok(())
     });
-    call.set_return(emu, result.err().unwrap_or(ERROR_SUCCESS));
-    call.cleanup_args(emu, 3);
-}
-
-pub fn RegConnectRegistryA(emu: &mut Emu) {
-    connect_registry(emu, "RegConnectRegistryA", Encoding::Ansi);
-}
-
-pub fn RegConnectRegistryW(emu: &mut Emu) {
-    connect_registry(emu, "RegConnectRegistryW", Encoding::Wide);
+    Ok(ApiExit::Return(result.err().unwrap_or(ERROR_SUCCESS)))
 }

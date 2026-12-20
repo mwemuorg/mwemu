@@ -1,15 +1,14 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::api::dispatch_api;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::buffers;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::environment_store::{self, Encoding, Environment, MAX_ENVIRONMENT_STRING};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 
-fn set_result(emu: &mut Emu, result: Result<u64, u64>) {
-    let call = WinApi(Stdcall);
+fn environment_result(emu: &mut Emu, result: Result<u64, u64>) -> ApiExit {
     let value = match result {
         Ok(value) => value,
         Err(error) => {
@@ -17,22 +16,21 @@ fn set_result(emu: &mut Emu, result: Result<u64, u64>) {
             0
         }
     };
-    call.set_return(emu, value);
+    ApiExit::Return(value)
 }
 
-fn get_variable(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let name = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    log_red!(
+fn get_variable(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let name = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)? as usize;
+    log_api!(
         emu,
-        "kernel32!{api} name={} output={output:#x} capacity={capacity}",
+        "name={} output={output:#x} capacity={capacity}",
         input_string(emu, name, Encoding::from_wide(wide))
     );
     let result = get_value(emu, name, output, capacity, Encoding::from_wide(wide));
-    call.cleanup_args(emu, 3);
-    set_result(emu, result);
+
+    Ok(environment_result(emu, result))
 }
 
 fn get_value(
@@ -63,19 +61,18 @@ fn get_value(
     Ok((required - 1) as u64)
 }
 
-fn set_variable(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let name = api_try!(emu, call.arg(emu, 0));
-    let value = api_try!(emu, call.arg(emu, 1));
-    log_red!(
+fn set_variable(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let name = call.arg(emu, 0)?;
+    let value = call.arg(emu, 1)?;
+    log_api!(
         emu,
-        "kernel32!{api} name={} value={}",
+        "name={} value={}",
         input_string(emu, name, Encoding::from_wide(wide)),
         input_string(emu, value, Encoding::from_wide(wide))
     );
     let result = set_value(emu, name, value, Encoding::from_wide(wide));
-    call.cleanup_args(emu, 2);
-    set_result(emu, result);
+
+    Ok(environment_result(emu, result))
 }
 
 fn set_value(emu: &mut Emu, name: u64, value: u64, encoding: Encoding) -> Result<u64, u64> {
@@ -97,19 +94,18 @@ fn set_value(emu: &mut Emu, name: u64, value: u64, encoding: Encoding) -> Result
     Ok(1)
 }
 
-fn expand(emu: &mut Emu, api: &str, wide: bool) {
-    let call = WinApi(Stdcall);
-    let source = api_try!(emu, call.arg(emu, 0));
-    let output = api_try!(emu, call.arg(emu, 1));
-    let capacity = api_try!(emu, call.arg_u32(emu, 2)) as usize;
-    log_red!(
+fn expand(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    let capacity = call.arg_u32(emu, 2)? as usize;
+    log_api!(
         emu,
-        "kernel32!{api} source={} output={output:#x} capacity={capacity}",
+        "source={} output={output:#x} capacity={capacity}",
         input_string(emu, source, Encoding::from_wide(wide))
     );
     let result = expand_value(emu, source, output, capacity, Encoding::from_wide(wide));
-    call.cleanup_args(emu, 3);
-    set_result(emu, result);
+
+    Ok(environment_result(emu, result))
 }
 
 fn expand_value(
@@ -136,11 +132,11 @@ fn expand_value(
     Ok(required as u64)
 }
 
-fn get_strings(emu: &mut Emu, api: &str, encoding: Encoding) {
-    log_red!(emu, "kernel32!{api}");
+fn get_strings(emu: &mut Emu, _call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    log_api!(emu);
     let bytes = environment_store::process(emu).block(encoding);
     let result = allocate_block(emu, &bytes);
-    set_result(emu, result);
+    Ok(environment_result(emu, result))
 }
 
 fn allocate_block(emu: &mut Emu, bytes: &[u8]) -> Result<u64, u64> {
@@ -159,31 +155,29 @@ fn allocate_block(emu: &mut Emu, bytes: &[u8]) -> Result<u64, u64> {
     Ok(block)
 }
 
-fn free_strings(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let block = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "kernel32!{api} block={block:#x}");
+fn free_strings(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let block = call.arg(emu, 0)?;
+    log_api!(emu, "block={block:#x}");
     let freed = block != 0 && buffers::free(emu, block, BufferKind::Environment);
-    call.cleanup_args(emu, 1);
-    set_result(
+
+    Ok(environment_result(
         emu,
         if freed {
             Ok(1)
         } else {
             Err(ERROR_INVALID_PARAMETER)
         },
-    );
+    ))
 }
 
-fn set_strings(emu: &mut Emu, api: &str, encoding: Encoding) {
-    let call = WinApi(Stdcall);
-    let block = api_try!(emu, call.arg(emu, 0));
-    log_red!(emu, "kernel32!{api} block={block:#x}");
+fn set_strings(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    let block = call.arg(emu, 0)?;
+    log_api!(emu, "block={block:#x}");
     let result = read_block(emu, block, encoding)
         .and_then(|environment| environment_store::replace(emu, environment))
         .map(|()| 1);
-    call.cleanup_args(emu, 1);
-    set_result(emu, result);
+
+    Ok(environment_result(emu, result))
 }
 
 fn read_block(emu: &Emu, mut address: u64, encoding: Encoding) -> Result<Environment, u64> {
@@ -213,67 +207,19 @@ fn read_block(emu: &Emu, mut address: u64, encoding: Encoding) -> Result<Environ
     }
 }
 
-pub fn GetEnvironmentVariableA(emu: &mut Emu) {
-    get_variable(emu, "GetEnvironmentVariableA", false);
-}
-
-pub fn GetEnvironmentVariableW(emu: &mut Emu) {
-    get_variable(emu, "GetEnvironmentVariableW", true);
-}
-
-pub fn SetEnvironmentVariableA(emu: &mut Emu) {
-    set_variable(emu, "SetEnvironmentVariableA", false);
-}
-
-pub fn SetEnvironmentVariableW(emu: &mut Emu) {
-    set_variable(emu, "SetEnvironmentVariableW", true);
-}
-
-pub fn ExpandEnvironmentStringsA(emu: &mut Emu) {
-    expand(emu, "ExpandEnvironmentStringsA", false);
-}
-
-pub fn ExpandEnvironmentStringsW(emu: &mut Emu) {
-    expand(emu, "ExpandEnvironmentStringsW", true);
-}
-
-pub fn GetEnvironmentStrings(emu: &mut Emu) {
-    get_strings(emu, "GetEnvironmentStrings", Encoding::Ansi);
-}
-
-pub fn GetEnvironmentStringsA(emu: &mut Emu) {
-    get_strings(emu, "GetEnvironmentStringsA", Encoding::Ansi);
-}
-
-pub fn GetEnvironmentStringsW(emu: &mut Emu) {
-    get_strings(emu, "GetEnvironmentStringsW", Encoding::Wide);
-}
-
-pub fn FreeEnvironmentStringsA(emu: &mut Emu) {
-    free_strings(emu, "FreeEnvironmentStringsA");
-}
-
-pub fn FreeEnvironmentStringsW(emu: &mut Emu) {
-    free_strings(emu, "FreeEnvironmentStringsW");
-}
-
-pub fn SetEnvironmentStringsW(emu: &mut Emu) {
-    set_strings(emu, "SetEnvironmentStringsW", Encoding::Wide);
-}
-
-pub(crate) fn dispatch(api: &str, emu: &mut Emu) -> bool {
-    dispatch_api!(api, {
-        "GetEnvironmentVariableA" => GetEnvironmentVariableA(emu),
-        "GetEnvironmentVariableW" => GetEnvironmentVariableW(emu),
-        "SetEnvironmentVariableA" => SetEnvironmentVariableA(emu),
-        "SetEnvironmentVariableW" => SetEnvironmentVariableW(emu),
-        "ExpandEnvironmentStringsA" => ExpandEnvironmentStringsA(emu),
-        "ExpandEnvironmentStringsW" => ExpandEnvironmentStringsW(emu),
-        "GetEnvironmentStrings" => GetEnvironmentStrings(emu),
-        "GetEnvironmentStringsA" => GetEnvironmentStringsA(emu),
-        "GetEnvironmentStringsW" => GetEnvironmentStringsW(emu),
-        "FreeEnvironmentStringsA" => FreeEnvironmentStringsA(emu),
-        "FreeEnvironmentStringsW" => FreeEnvironmentStringsW(emu),
-        "SetEnvironmentStringsW" => SetEnvironmentStringsW(emu),
-    }, handled(()) => true, fallback => false)
+windows_exports! {
+    Kernel32, EXPORTS, {
+        GetEnvironmentVariableA => get_variable(false),
+        GetEnvironmentVariableW => get_variable(true),
+        SetEnvironmentVariableA => set_variable(false),
+        SetEnvironmentVariableW => set_variable(true),
+        ExpandEnvironmentStringsA => expand(false),
+        ExpandEnvironmentStringsW => expand(true),
+        GetEnvironmentStrings => get_strings(Encoding::Ansi),
+        GetEnvironmentStringsA => get_strings(Encoding::Ansi),
+        GetEnvironmentStringsW => get_strings(Encoding::Wide),
+        FreeEnvironmentStringsA => free_strings(),
+        FreeEnvironmentStringsW => free_strings(),
+        SetEnvironmentStringsW => set_strings(Encoding::Wide),
+    }
 }

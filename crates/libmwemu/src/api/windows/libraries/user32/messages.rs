@@ -1,10 +1,9 @@
 use super::window_text::{copy_text, window_text};
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::pointer_size;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::winapi::window_table::{PostedMessage, WindowTable};
 use crate::windows::constants::controls::{
     PM_REMOVE, QS_ALLPOSTMESSAGE, QS_POSTMESSAGE, QS_TIMER, USER_TIMER_MINIMUM, WM_KEYFIRST,
@@ -27,9 +26,8 @@ pub(crate) fn registered_message(emu: &mut Emu, name: &[u16]) -> u64 {
     }
 }
 
-fn register_message(emu: &mut Emu, wide: bool) {
-    let call = WinApi(Stdcall);
-    let address = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn register_message(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
     let text = if address == 0 {
         Err(ERROR_INVALID_PARAMETER)
     } else {
@@ -38,12 +36,7 @@ fn register_message(emu: &mut Emu, wide: bool) {
     let result = match text {
         Ok(name) => {
             let id = registered_message(emu, &name);
-            log_red!(
-                emu,
-                "user32!RegisterWindowMessage{} name={:?} id={id:#x}",
-                if wide { "W" } else { "A" },
-                String::from_utf16_lossy(&name)
-            );
+            log_api!(emu, "name={:?} id={id:#x}", String::from_utf16_lossy(&name));
             id
         }
         Err(error) => {
@@ -51,16 +44,7 @@ fn register_message(emu: &mut Emu, wide: bool) {
             0
         }
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 1);
-}
-
-pub fn RegisterWindowMessageA(emu: &mut Emu) {
-    register_message(emu, false);
-}
-
-pub fn RegisterWindowMessageW(emu: &mut Emu) {
-    register_message(emu, true);
+    Ok(ApiExit::Return(result))
 }
 
 fn enqueue(emu: &mut Emu, thread: u64, hwnd: u64, id: u32, wparam: u64, lparam: u64) -> bool {
@@ -80,12 +64,11 @@ fn enqueue(emu: &mut Emu, thread: u64, hwnd: u64, id: u32, wparam: u64, lparam: 
     true
 }
 
-fn post(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let [hwnd, id, wparam, lparam] = api_try!(emu, call.args(emu));
-    log_red!(
+pub(crate) fn post(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [hwnd, id, wparam, lparam] = call.args(emu)?;
+    log_api!(
         emu,
-        "user32!{api} hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
+        "hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
     );
     let thread = if hwnd == 0 {
         Some(emu.current_thread().id)
@@ -103,8 +86,7 @@ fn post(emu: &mut Emu, api: &str) {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         false
     };
-    call.set_return(emu, u64::from(ok));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(u64::from(ok)))
 }
 
 fn write_message(emu: &mut Emu, at: u64, m: &PostedMessage) -> bool {
@@ -218,11 +200,10 @@ fn materialize_timer(
     Some((index, m))
 }
 
-fn receive(emu: &mut Emu, api: &str, peek: bool) {
-    let call = WinApi(Stdcall);
-    let [output, window, minimum, maximum] = api_try!(emu, call.args(emu));
+pub(crate) fn receive(emu: &mut Emu, call: WindowsAbi, peek: bool) -> ApiResult {
+    let [output, window, minimum, maximum] = call.args(emu)?;
     let flags = if peek {
-        api_try!(emu, call.arg_u32(emu, 4))
+        call.arg_u32(emu, 4)?
     } else {
         PM_REMOVE
     };
@@ -233,9 +214,9 @@ fn receive(emu: &mut Emu, api: &str, peek: bool) {
         } else {
             u32::MAX.into()
         };
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} output={output:#x} hwnd={window:#x} minimum={minimum:#x} maximum={maximum:#x} flags={flags:#x}"
+        "output={output:#x} hwnd={window:#x} minimum={minimum:#x} maximum={maximum:#x} flags={flags:#x}"
     );
     let failure = if peek { 0 } else { u32::MAX as u64 };
     let msg_size = if emu.cfg.arch.is_64bits() { 48 } else { 32 };
@@ -273,40 +254,13 @@ fn receive(emu: &mut Emu, api: &str, peek: bool) {
         } else if peek {
             0
         } else {
-            policy::unsupported(emu, "user32", api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 4 + usize::from(peek));
+    Ok(ApiExit::Return(result))
 }
 
-pub fn PostMessageA(emu: &mut Emu) {
-    post(emu, "PostMessageA");
-}
-
-pub fn PostMessageW(emu: &mut Emu) {
-    post(emu, "PostMessageW");
-}
-
-pub fn GetMessageA(emu: &mut Emu) {
-    receive(emu, "GetMessageA", false);
-}
-
-pub fn GetMessageW(emu: &mut Emu) {
-    receive(emu, "GetMessageW", false);
-}
-
-pub fn PeekMessageA(emu: &mut Emu) {
-    receive(emu, "PeekMessageA", true);
-}
-
-pub fn PeekMessageW(emu: &mut Emu) {
-    receive(emu, "PeekMessageW", true);
-}
-
-pub fn GetMessageTime(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn GetMessageTime(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let thread = emu.current_thread().id;
     let time = emu
         .guest_windows
@@ -315,32 +269,28 @@ pub fn GetMessageTime(emu: &mut Emu) {
         .get(&thread)
         .copied()
         .unwrap_or(0);
-    log_red!(emu, "user32!GetMessageTime time={time}");
-    call.set_return(emu, time.into());
+    log_api!(emu, "time={time}");
+    Ok(ApiExit::Return(time.into()))
 }
 
-pub fn TranslateMessage(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let message = api_try!(emu, call.arg(emu, 0));
+pub fn TranslateMessage(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let message = call.arg(emu, 0)?;
     let id = message
         .checked_add(pointer_size(emu))
         .and_then(|p| emu.maps.read_dword(p));
     if id.is_some_and(|id| (WM_KEYFIRST..=WM_KEYLAST).contains(&id)) {
-        policy::unsupported(emu, "user32", "TranslateMessage", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    log_red!(emu, "user32!TranslateMessage message={message:#x}");
-    call.set_return(emu, 0);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "message={message:#x}");
+    Ok(ApiExit::Return(0))
 }
 
-pub fn PostQuitMessage(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let exit_code = api_try!(emu, call.arg_i32(emu, 0));
+pub fn PostQuitMessage(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let exit_code = call.arg_i32(emu, 0)?;
     let thread = emu.current_thread().id;
-    log_red!(emu, "user32!PostQuitMessage exit_code={exit_code}");
+    log_api!(emu, "exit_code={exit_code}");
     enqueue(emu, thread, 0, WM_QUIT, u64::from(exit_code as u32), 0);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Void)
 }
 
 const WM_NULL: u32 = 0;
@@ -348,13 +298,17 @@ const WM_SETTEXT: u32 = 0x000c;
 const WM_GETTEXT: u32 = 0x000d;
 const WM_GETTEXTLENGTH: u32 = 0x000e;
 
-fn default_message(emu: &mut Emu, api: &str, wide: bool, default_proc: bool) {
-    let call = WinApi(Stdcall);
-    let [hwnd, id, wparam, lparam] = api_try!(emu, call.args(emu));
+pub(crate) fn default_message(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    wide: bool,
+    default_proc: bool,
+) -> ApiResult {
+    let [hwnd, id, wparam, lparam] = call.args(emu)?;
     let id = id as u32;
-    log_red!(
+    log_api!(
         emu,
-        "user32!{api} hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
+        "hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
     );
     let encoding = Encoding::from_wide(wide);
     let result = if !emu.guest_windows.contains(hwnd) {
@@ -365,8 +319,7 @@ fn default_message(emu: &mut Emu, api: &str, wide: bool, default_proc: bool) {
             .get(hwnd)
             .is_some_and(|w| emu.guest_windows.class_wide(&w.class).is_some())
     {
-        policy::unsupported(emu, "user32", api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     } else {
         match id {
             WM_NULL => Ok(0),
@@ -391,8 +344,7 @@ fn default_message(emu: &mut Emu, api: &str, wide: bool, default_proc: bool) {
                 })
             }
             _ => {
-                policy::unsupported(emu, "user32", api, emu.pc());
-                return;
+                return Ok(ApiExit::Unsupported);
             }
         }
     };
@@ -400,28 +352,10 @@ fn default_message(emu: &mut Emu, api: &str, wide: bool, default_proc: bool) {
         emu.set_last_error(e);
         0
     });
-    call.set_return(emu, value as u64);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(value as u64))
 }
 
-pub fn SendMessageA(emu: &mut Emu) {
-    default_message(emu, "SendMessageA", false, false);
-}
-
-pub fn SendMessageW(emu: &mut Emu) {
-    default_message(emu, "SendMessageW", true, false);
-}
-
-pub fn DefWindowProcA(emu: &mut Emu) {
-    default_message(emu, "DefWindowProcA", false, true);
-}
-
-pub fn DefWindowProcW(emu: &mut Emu) {
-    default_message(emu, "DefWindowProcW", true, true);
-}
-
-pub fn WaitMessage(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
+pub fn WaitMessage(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let thread = emu.current_thread().id;
     if emu
         .guest_windows
@@ -431,11 +365,10 @@ pub fn WaitMessage(emu: &mut Emu) {
         .is_none_or(Vec::is_empty)
         && materialize_timer(emu, thread, &MessageFilter::ALL, None).is_none()
     {
-        policy::unsupported(emu, "user32", "WaitMessage", emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    log_red!(emu, "user32!WaitMessage thread={thread}");
-    call.set_return(emu, 1);
+    log_api!(emu, "thread={thread}");
+    Ok(ApiExit::Return(1))
 }
 
 fn wait_for_input(emu: &mut Emu, count: u32, timeout: u32, mask: u32) -> u64 {
@@ -468,26 +401,22 @@ fn wait_for_input(emu: &mut Emu, count: u32, timeout: u32, mask: u32) -> u64 {
     WAIT_TIMEOUT
 }
 
-pub fn MsgWaitForMultipleObjects(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [count, handles, wait_all, timeout, mask] = api_try!(emu, call.args(emu));
-    log_red!(
+pub fn MsgWaitForMultipleObjects(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [count, handles, wait_all, timeout, mask] = call.args(emu)?;
+    log_api!(
         emu,
-        "user32!MsgWaitForMultipleObjects count={count} handles={handles:#x} wait_all={wait_all} timeout={timeout} mask={mask:#x}"
+        "count={count} handles={handles:#x} wait_all={wait_all} timeout={timeout} mask={mask:#x}"
     );
     let result = wait_for_input(emu, count as u32, timeout as u32, mask as u32);
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result))
 }
 
-pub fn MsgWaitForMultipleObjectsEx(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [count, handles, timeout, mask, flags] = api_try!(emu, call.args(emu));
-    log_red!(
+pub fn MsgWaitForMultipleObjectsEx(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [count, handles, timeout, mask, flags] = call.args(emu)?;
+    log_api!(
         emu,
-        "user32!MsgWaitForMultipleObjectsEx count={count} handles={handles:#x} timeout={timeout} mask={mask:#x} flags={flags:#x}"
+        "count={count} handles={handles:#x} timeout={timeout} mask={mask:#x} flags={flags:#x}"
     );
     let result = wait_for_input(emu, count as u32, timeout as u32, mask as u32);
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 5);
+    Ok(ApiExit::Return(result))
 }

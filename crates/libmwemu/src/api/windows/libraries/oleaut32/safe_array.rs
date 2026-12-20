@@ -1,9 +1,8 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::buffers::BufferKind;
 use crate::winapi::common::{buffers, memory};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::{
     DISP_E_ARRAYISLOCKED, DISP_E_BADINDEX, HRESULT_E_INVALID_ARG, S_OK,
 };
@@ -74,16 +73,15 @@ fn allocate(emu: &mut Emu, vartype: u16, lower: i32, count: u32) -> Option<u64> 
     }
 }
 
-fn create(emu: &mut Emu, api: &str, vector: bool, extended: bool) {
-    let call = WinApi(Stdcall);
-    let vartype = api_try!(emu, call.arg_u16(emu, 0));
+pub(crate) fn create(emu: &mut Emu, call: WindowsAbi, vector: bool, extended: bool) -> ApiResult {
+    let vartype = call.arg_u16(emu, 0)?;
     let bounds = if vector {
-        let lower = api_try!(emu, call.arg_i32(emu, 1));
-        let count = api_try!(emu, call.arg_u32(emu, 2));
+        let lower = call.arg_i32(emu, 1)?;
+        let count = call.arg_u32(emu, 2)?;
         Some((lower, count))
     } else {
-        let dimensions = api_try!(emu, call.arg_u32(emu, 1));
-        let address = api_try!(emu, call.arg(emu, 2));
+        let dimensions = call.arg_u32(emu, 1)?;
+        let address = call.arg(emu, 2)?;
         (dimensions == 1)
             .then(|| memory::read_array::<8>(emu, address))
             .flatten()
@@ -96,33 +94,13 @@ fn create(emu: &mut Emu, api: &str, vector: bool, extended: bool) {
             })
     };
     if extended {
-        api_try!(emu, call.arg(emu, 3));
+        call.arg(emu, 3)?;
     }
     let array = bounds
         .and_then(|(lower, count)| allocate(emu, vartype, lower, count))
         .unwrap_or(0);
-    log_red!(
-        emu,
-        "oleaut32!{api} vartype={vartype} bounds={bounds:?} array={array:#x}"
-    );
-    call.set_return(emu, array);
-    call.cleanup_args(emu, 3 + usize::from(extended));
-}
-
-pub fn SafeArrayCreate(emu: &mut Emu) {
-    create(emu, "SafeArrayCreate", false, false);
-}
-
-pub fn SafeArrayCreateEx(emu: &mut Emu) {
-    create(emu, "SafeArrayCreateEx", false, true);
-}
-
-pub fn SafeArrayCreateVector(emu: &mut Emu) {
-    create(emu, "SafeArrayCreateVector", true, false);
-}
-
-pub fn SafeArrayCreateVectorEx(emu: &mut Emu) {
-    create(emu, "SafeArrayCreateVectorEx", true, true);
+    log_api!(emu, "vartype={vartype} bounds={bounds:?} array={array:#x}");
+    Ok(ApiExit::Return(array))
 }
 
 struct ScalarArray {
@@ -171,36 +149,25 @@ impl ScalarArray {
     }
 }
 
-pub fn SafeArrayGetDim(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let array = api_try!(emu, call.arg(emu, 0));
+pub fn SafeArrayGetDim(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let array = call.arg(emu, 0)?;
     let dimensions = emu.maps.read_word(array).unwrap_or(0);
-    log_red!(
-        emu,
-        "oleaut32!SafeArrayGetDim array={array:#x} dimensions={dimensions}"
-    );
-    call.set_return(emu, u64::from(dimensions));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "array={array:#x} dimensions={dimensions}");
+    Ok(ApiExit::Return(u64::from(dimensions)))
 }
 
-pub fn SafeArrayGetElemsize(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let array = api_try!(emu, call.arg(emu, 0));
+pub fn SafeArrayGetElemsize(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let array = call.arg(emu, 0)?;
     let width = array
         .checked_add(ELEMENT_BYTES)
         .and_then(|p| emu.maps.read_dword(p))
         .unwrap_or(0);
-    log_red!(
-        emu,
-        "oleaut32!SafeArrayGetElemsize array={array:#x} size={width}"
-    );
-    call.set_return(emu, u64::from(width));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "array={array:#x} size={width}");
+    Ok(ApiExit::Return(u64::from(width)))
 }
 
-fn bound(emu: &mut Emu, api: &str, upper: bool) {
-    let call = WinApi(Stdcall);
-    let [array, dimension, output] = api_try!(emu, call.args(emu));
+pub(crate) fn bound(emu: &mut Emu, call: WindowsAbi, upper: bool) -> ApiResult {
+    let [array, dimension, output] = call.args(emu)?;
     let result = if let Some(model) = ScalarArray::read(emu, array) {
         if dimension as u32 != 1 {
             DISP_E_BADINDEX
@@ -221,31 +188,21 @@ fn bound(emu: &mut Emu, api: &str, upper: bool) {
     } else {
         HRESULT_E_INVALID_ARG
     };
-    log_red!(
+    log_api!(
         emu,
-        "oleaut32!{api} array={array:#x} dimension={dimension} output={output:#x}"
+        "array={array:#x} dimension={dimension} output={output:#x}"
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(result))
 }
 
-pub fn SafeArrayGetLBound(emu: &mut Emu) {
-    bound(emu, "SafeArrayGetLBound", false);
-}
-
-pub fn SafeArrayGetUBound(emu: &mut Emu) {
-    bound(emu, "SafeArrayGetUBound", true);
-}
-
-enum ElementAccess {
+pub(crate) enum ElementAccess {
     Read,
     Write,
     Pointer,
 }
 
-fn element(emu: &mut Emu, api: &str, access: ElementAccess) {
-    let call = WinApi(Stdcall);
-    let [array, indices, value] = api_try!(emu, call.args(emu));
+pub(crate) fn element(emu: &mut Emu, call: WindowsAbi, access: ElementAccess) -> ApiResult {
+    let [array, indices, value] = call.args(emu)?;
     let result = match (ScalarArray::read(emu, array), emu.maps.read_dword(indices)) {
         (Some(model), Some(index)) if value != 0 => {
             let offset = i64::from(index as i32) - i64::from(model.lower);
@@ -263,45 +220,30 @@ fn element(emu: &mut Emu, api: &str, access: ElementAccess) {
         }
         _ => HRESULT_E_INVALID_ARG,
     };
-    log_red!(
+    log_api!(
         emu,
-        "oleaut32!{api} array={array:#x} indices={indices:#x} value={value:#x}"
+        "array={array:#x} indices={indices:#x} value={value:#x}"
     );
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 3);
+    Ok(ApiExit::Return(result))
 }
 
-pub fn SafeArrayGetElement(emu: &mut Emu) {
-    element(emu, "SafeArrayGetElement", ElementAccess::Read);
-}
-
-pub fn SafeArrayPutElement(emu: &mut Emu) {
-    element(emu, "SafeArrayPutElement", ElementAccess::Write);
-}
-
-pub fn SafeArrayPtrOfIndex(emu: &mut Emu) {
-    element(emu, "SafeArrayPtrOfIndex", ElementAccess::Pointer);
-}
-
-pub fn SafeArrayGetVartype(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [array, output] = api_try!(emu, call.args(emu));
+pub fn SafeArrayGetVartype(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [array, output] = call.args(emu)?;
     let ok = output != 0
         && ScalarArray::read(emu, array)
             .is_some_and(|model| emu.maps.write_word(output, model.vartype));
-    log_red!(
-        emu,
-        "oleaut32!SafeArrayGetVartype array={array:#x} output={output:#x}"
-    );
-    call.set_return(emu, if ok { S_OK } else { HRESULT_E_INVALID_ARG });
-    call.cleanup_args(emu, 2);
+    log_api!(emu, "array={array:#x} output={output:#x}");
+    Ok(ApiExit::Return(if ok {
+        S_OK
+    } else {
+        HRESULT_E_INVALID_ARG
+    }))
 }
 
-fn lock(emu: &mut Emu, api: &str, acquire: bool, return_data: bool) {
-    let call = WinApi(Stdcall);
-    let array = api_try!(emu, call.arg(emu, 0));
+pub(crate) fn lock(emu: &mut Emu, call: WindowsAbi, acquire: bool, return_data: bool) -> ApiResult {
+    let array = call.arg(emu, 0)?;
     let output = if return_data {
-        Some(api_try!(emu, call.arg(emu, 1)))
+        Some(call.arg(emu, 1)?)
     } else {
         None
     };
@@ -320,30 +262,16 @@ fn lock(emu: &mut Emu, api: &str, acquire: bool, return_data: bool) {
         }
         emu.maps.write_dword(array + LOCK_COUNT, count)
     });
-    log_red!(emu, "oleaut32!{api} array={array:#x}");
-    call.set_return(emu, if ok { S_OK } else { HRESULT_E_INVALID_ARG });
-    call.cleanup_args(emu, 1 + usize::from(return_data));
+    log_api!(emu, "array={array:#x}");
+    Ok(ApiExit::Return(if ok {
+        S_OK
+    } else {
+        HRESULT_E_INVALID_ARG
+    }))
 }
 
-pub fn SafeArrayAccessData(emu: &mut Emu) {
-    lock(emu, "SafeArrayAccessData", true, true);
-}
-
-pub fn SafeArrayUnaccessData(emu: &mut Emu) {
-    lock(emu, "SafeArrayUnaccessData", false, false);
-}
-
-pub fn SafeArrayLock(emu: &mut Emu) {
-    lock(emu, "SafeArrayLock", true, false);
-}
-
-pub fn SafeArrayUnlock(emu: &mut Emu) {
-    lock(emu, "SafeArrayUnlock", false, false);
-}
-
-pub fn SafeArrayDestroy(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let array = api_try!(emu, call.arg(emu, 0));
+pub fn SafeArrayDestroy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let array = call.arg(emu, 0)?;
     let status = if array == 0 {
         S_OK
     } else if let Some(model) = ScalarArray::read(emu, array) {
@@ -357,7 +285,6 @@ pub fn SafeArrayDestroy(emu: &mut Emu) {
     } else {
         HRESULT_E_INVALID_ARG
     };
-    log_red!(emu, "oleaut32!SafeArrayDestroy array={array:#x}");
-    call.set_return(emu, status);
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "array={array:#x}");
+    Ok(ApiExit::Return(status))
 }

@@ -1,10 +1,13 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
-use crate::emu::Emu;
-use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
-use crate::windows::constants::errors::*;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
+use crate::winapi::environment_store::Encoding;
+use crate::windows::constants::errors::*;
 
 const FIRST_STRING_ATOM: u16 = 0xc000;
 const MAX_ATOM_NAME: usize = 255;
@@ -186,41 +189,70 @@ fn get_name(
     Ok(units as u16)
 }
 
-pub(crate) fn atom(api: &str, library: &str, emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let global = api.starts_with("Global");
-    let codec = Encoding::from_wide(api.ends_with('W'));
-    let (result, slots, failure) = match api.trim_start_matches("Global") {
-        "AddAtomA" | "AddAtomW" | "FindAtomA" | "FindAtomW" | "AddAtomExA" | "AddAtomExW" => {
-            let extended = api.contains("AtomEx");
-            let ptr = api_try!(emu, call.arg(emu, 0));
-            if extended && api_try!(emu, call.arg_u32(emu, 1)) != 0 {
-                policy::unsupported(emu, library, api, emu.pc());
-                return;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomAction {
+    Add,
+    AddExtended,
+    Find,
+    Delete,
+    Name,
+}
+
+fn atom_operation(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    action: AtomAction,
+    global: bool,
+    codec: Encoding,
+) -> ApiResult {
+    let (result, failure) = match action {
+        AtomAction::Add | AtomAction::AddExtended | AtomAction::Find => {
+            let extended = action == AtomAction::AddExtended;
+            let ptr = call.arg(emu, 0)?;
+            if extended && call.arg_u32(emu, 1)? != 0 {
+                return Ok(ApiExit::Unsupported);
             }
             (
-                lookup(emu, global, api.contains("Add"), ptr, codec),
-                1 + usize::from(extended),
+                lookup(emu, global, action != AtomAction::Find, ptr, codec),
                 0,
             )
         }
-        "DeleteAtom" => {
-            let id = api_try!(emu, call.arg_u16(emu, 0));
-            (delete(emu, global, id), 1, if global { 0 } else { id })
+        AtomAction::Delete => {
+            let id = call.arg_u16(emu, 0)?;
+            (delete(emu, global, id), if global { 0 } else { id })
         }
-        "GetAtomNameA" | "GetAtomNameW" => {
-            let id = api_try!(emu, call.arg_u16(emu, 0));
-            let dest = api_try!(emu, call.arg(emu, 1));
-            let capacity = api_try!(emu, call.arg_i32(emu, 2));
-            (get_name(emu, global, id, dest, capacity, codec), 3, 0)
+        AtomAction::Name => {
+            let id = call.arg_u16(emu, 0)?;
+            let dest = call.arg(emu, 1)?;
+            let capacity = call.arg_i32(emu, 2)?;
+            (get_name(emu, global, id, dest, capacity, codec), 0)
         }
-        _ => return,
     };
     let value = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         failure
     });
-    log_red!(emu, "{library}!{api} => {value:#x}");
-    call.set_return(emu, u64::from(value));
-    call.cleanup_args(emu, slots);
+    log_api!(emu, "=> {value:#x}");
+    Ok(ApiExit::Return(u64::from(value)))
+}
+
+windows_exports! {
+    Kernel32, SYSTEM, {
+        AddAtomA => atom_operation(AtomAction::Add, false, Encoding::Ansi),
+        AddAtomW => atom_operation(AtomAction::Add, false, Encoding::Wide),
+        FindAtomA => atom_operation(AtomAction::Find, false, Encoding::Ansi),
+        FindAtomW => atom_operation(AtomAction::Find, false, Encoding::Wide),
+        GetAtomNameA => atom_operation(AtomAction::Name, false, Encoding::Ansi),
+        GetAtomNameW => atom_operation(AtomAction::Name, false, Encoding::Wide),
+        GlobalAddAtomA => atom_operation(AtomAction::Add, true, Encoding::Ansi),
+        GlobalAddAtomW => atom_operation(AtomAction::Add, true, Encoding::Wide),
+        GlobalFindAtomA => atom_operation(AtomAction::Find, true, Encoding::Ansi),
+        GlobalFindAtomW => atom_operation(AtomAction::Find, true, Encoding::Wide),
+        GlobalGetAtomNameA => atom_operation(AtomAction::Name, true, Encoding::Ansi),
+        GlobalGetAtomNameW => atom_operation(AtomAction::Name, true, Encoding::Wide),
+        DeleteAtom => atom_operation(AtomAction::Delete, false, Encoding::Ansi),
+        GlobalDeleteAtom => atom_operation(AtomAction::Delete, true, Encoding::Ansi),
+        GlobalAddAtomExA => atom_operation(AtomAction::AddExtended, true, Encoding::Ansi),
+        GlobalAddAtomExW => atom_operation(AtomAction::AddExtended, true, Encoding::Wide),
+    }
 }

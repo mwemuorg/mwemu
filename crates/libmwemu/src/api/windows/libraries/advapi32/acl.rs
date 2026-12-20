@@ -1,10 +1,9 @@
-use crate::api::abi::windows::CallingConvention::Stdcall;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::winapi::common::memory::{pointer_size, read_array, write_pointer};
 use crate::winapi::common::security::read_sid;
-use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::security::*;
 
@@ -137,13 +136,12 @@ fn get_ace(emu: &mut Emu, base: u64, index: u32, output: u64) -> AclResult<()> {
 }
 
 #[derive(Clone, Copy)]
-enum ReturnType {
+pub(crate) enum ReturnType {
     Win32,
     NtStatus,
 }
 
-fn return_result(emu: &mut Emu, words: usize, result: AclResult<()>, kind: ReturnType) {
-    let call = WinApi(Stdcall);
+fn return_result(emu: &mut Emu, result: AclResult<()>, kind: ReturnType) -> ApiResult {
     let status = match result {
         Ok(()) => STATUS_SUCCESS,
         Err(Error::Status(code)) => code,
@@ -154,7 +152,7 @@ fn return_result(emu: &mut Emu, words: usize, result: AclResult<()>, kind: Retur
                 size,
                 access,
             );
-            return;
+            return Ok(ApiExit::after_exception(emu));
         }
     };
     let value = match kind {
@@ -169,63 +167,39 @@ fn return_result(emu: &mut Emu, words: usize, result: AclResult<()>, kind: Retur
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, words);
+    Ok(ApiExit::Return(value))
 }
 
-fn create_api(emu: &mut Emu, api: &str, kind: ReturnType) {
-    let call = WinApi(Stdcall);
-    let base = api_try!(emu, call.arg(emu, 0));
-    let length = api_try!(emu, call.arg_u32(emu, 1));
-    let revision = api_try!(emu, call.arg_u32(emu, 2));
-    log_red!(
-        emu,
-        "{api} acl={base:#x} length={length} revision={revision}"
-    );
+pub(crate) fn create_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
+    let base = call.arg(emu, 0)?;
+    let length = call.arg_u32(emu, 1)?;
+    let revision = call.arg_u32(emu, 2)?;
+    log_api!(emu, "acl={base:#x} length={length} revision={revision}");
     let result = create(emu, base, length, revision);
-    return_result(emu, 3, result, kind);
+    return_result(emu, result, kind)
 }
 
-fn query_api(emu: &mut Emu, api: &str, kind: ReturnType) {
-    let call = WinApi(Stdcall);
-    let base = api_try!(emu, call.arg(emu, 0));
-    let out = api_try!(emu, call.arg(emu, 1));
-    let length = api_try!(emu, call.arg_u32(emu, 2));
-    let class = api_try!(emu, call.arg_u32(emu, 3));
-    log_red!(emu, "{api} acl={base:#x} length={length} class={class}");
+pub(crate) fn query_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
+    let base = call.arg(emu, 0)?;
+    let out = call.arg(emu, 1)?;
+    let length = call.arg_u32(emu, 2)?;
+    let class = call.arg_u32(emu, 3)?;
+    log_api!(emu, "acl={base:#x} length={length} class={class}");
     let result = query(emu, base, out, length, class);
-    return_result(emu, 4, result, kind);
+    return_result(emu, result, kind)
 }
 
-fn ace_api(emu: &mut Emu, api: &str, kind: ReturnType) {
-    let call = WinApi(Stdcall);
-    let base = api_try!(emu, call.arg(emu, 0));
-    let index = api_try!(emu, call.arg_u32(emu, 1));
-    let out = api_try!(emu, call.arg(emu, 2));
-    log_red!(emu, "{api} acl={base:#x} index={index}");
+pub(crate) fn ace_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
+    let base = call.arg(emu, 0)?;
+    let index = call.arg_u32(emu, 1)?;
+    let out = call.arg(emu, 2)?;
+    log_api!(emu, "acl={base:#x} index={index}");
     let result = get_ace(emu, base, index, out);
-    return_result(emu, 3, result, kind);
+    return_result(emu, result, kind)
 }
 
-pub fn InitializeAcl(emu: &mut Emu) {
-    create_api(emu, "InitializeAcl", ReturnType::Win32);
-}
-
-pub fn RtlCreateAcl(emu: &mut Emu) {
-    create_api(emu, "RtlCreateAcl", ReturnType::NtStatus);
-}
-
-pub fn GetAclInformation(emu: &mut Emu) {
-    query_api(emu, "GetAclInformation", ReturnType::Win32);
-}
-
-pub fn RtlQueryInformationAcl(emu: &mut Emu) {
-    query_api(emu, "RtlQueryInformationAcl", ReturnType::NtStatus);
-}
-
-pub fn FindFirstFreeAce(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let [acl_ptr, ace_ptr] = api_try!(emu, call.args(emu));
+pub fn FindFirstFreeAce(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [acl_ptr, ace_ptr] = call.args(emu)?;
     let position = Acl::read(emu, acl_ptr).ok().and_then(|acl| {
         let used = acl.offset_after(emu, acl.count).ok()?;
         if used > acl.size {
@@ -234,39 +208,27 @@ pub fn FindFirstFreeAce(emu: &mut Emu) {
         acl_ptr.checked_add(used.into())
     });
     let written = write_pointer(emu, ace_ptr, position.unwrap_or(0));
-    log_red!(
-        emu,
-        "advapi32!FindFirstFreeAce acl={acl_ptr:#x} ace_ptr={ace_ptr:#x}"
-    );
+    log_api!(emu, "acl={acl_ptr:#x} ace_ptr={ace_ptr:#x}");
     if !written {
         emu.set_last_error(ERROR_NOACCESS);
     } else if position.is_none() {
         emu.set_last_error(ERROR_INVALID_ACL);
     }
-    call.set_return(emu, u64::from(written && position.is_some()));
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(u64::from(written && position.is_some())))
 }
 
-pub fn GetAce(emu: &mut Emu) {
-    ace_api(emu, "GetAce", ReturnType::Win32);
-}
+pub(crate) fn append_access_ace(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    deny: bool,
+    extended: bool,
+) -> ApiResult {
+    let ptr = call.arg(emu, 0)?;
+    let revision = call.arg_u32(emu, 1)?;
 
-pub fn RtlGetAce(emu: &mut Emu) {
-    ace_api(emu, "RtlGetAce", ReturnType::NtStatus);
-}
-
-pub(crate) fn add_access_ace(emu: &mut Emu, api: &str) {
-    let call = WinApi(Stdcall);
-    let ptr = api_try!(emu, call.arg(emu, 0));
-    let revision = api_try!(emu, call.arg_u32(emu, 1));
-    let extended = api.ends_with("Ex");
-    let flags = if extended {
-        api_try!(emu, call.arg_u32(emu, 2))
-    } else {
-        0
-    };
-    let mask = api_try!(emu, call.arg_u32(emu, 2 + usize::from(extended)));
-    let sid_ptr = api_try!(emu, call.arg(emu, 3 + usize::from(extended)));
+    let flags = if extended { call.arg_u32(emu, 2)? } else { 0 };
+    let mask = call.arg_u32(emu, 2 + usize::from(extended))?;
+    let sid_ptr = call.arg(emu, 3 + usize::from(extended))?;
     let result = (|| {
         let sid = read_sid(emu, sid_ptr).ok_or(ERROR_INVALID_SID)?;
         let acl = Acl::read(emu, ptr).map_err(|_| ERROR_INVALID_ACL)?;
@@ -282,7 +244,7 @@ pub(crate) fn add_access_ace(emu: &mut Emu, api: &str) {
         }
         let start = ptr.checked_add(u64::from(offset)).ok_or(ERROR_NOACCESS)?;
         let count = acl.count.checked_add(1).ok_or(ERROR_INVALID_ACL)?;
-        let ty = if api.starts_with("AddAccessDeniedAce") {
+        let ty = if deny {
             ACCESS_DENIED_ACE_TYPE
         } else {
             ACCESS_ALLOWED_ACE_TYPE
@@ -304,36 +266,24 @@ pub(crate) fn add_access_ace(emu: &mut Emu, api: &str) {
         emu.maps.write_byte(ptr, acl.revision.max(revision as u8));
         Ok(())
     })();
-    log_red!(emu, "{api} acl={ptr:#x} mask={mask:#x}");
+    log_api!(emu, "acl={ptr:#x} mask={mask:#x}");
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 4 + usize::from(extended));
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub fn AddAccessAllowedAceEx(emu: &mut Emu) {
-    add_access_ace(emu, "AddAccessAllowedAceEx");
-}
-
-pub fn AddAccessDeniedAceEx(emu: &mut Emu) {
-    add_access_ace(emu, "AddAccessDeniedAceEx");
-}
-
-pub fn IsValidAcl(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let base = api_try!(emu, call.arg(emu, 0));
+pub fn IsValidAcl(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let base = call.arg(emu, 0)?;
     let valid = Acl::read(emu, base).is_ok_and(|acl| acl.offset_after(emu, acl.count).is_ok());
-    log_red!(emu, "advapi32!IsValidAcl acl={base:#x}");
-    call.set_return(emu, u64::from(valid));
-    call.cleanup_args(emu, 1);
+    log_api!(emu, "acl={base:#x}");
+    Ok(ApiExit::Return(u64::from(valid)))
 }
 
-pub fn DeleteAce(emu: &mut Emu) {
-    let call = WinApi(Stdcall);
-    let base = api_try!(emu, call.arg(emu, 0));
-    let index = api_try!(emu, call.arg_u32(emu, 1));
-    log_red!(emu, "advapi32!DeleteAce acl={base:#x} index={index}");
+pub fn DeleteAce(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let base = call.arg(emu, 0)?;
+    let index = call.arg_u32(emu, 1)?;
+    log_api!(emu, "acl={base:#x} index={index}");
     let result = (|| {
         let acl = Acl::read(emu, base).map_err(|_| ERROR_INVALID_ACL)?;
         if index >= u32::from(acl.count) {
@@ -364,6 +314,5 @@ pub fn DeleteAce(emu: &mut Emu) {
     if let Err(error) = result {
         emu.set_last_error(error);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 2);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }

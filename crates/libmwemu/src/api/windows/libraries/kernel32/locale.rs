@@ -1,32 +1,37 @@
-use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
+use std::{cmp::Ordering, str::from_utf8};
+
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::common::{
     shell_strings::{compare_units, source_units},
     strings,
 };
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 use crate::windows::structures::{CpInfo, Structure};
-use std::{cmp::Ordering, str::from_utf8};
 
-pub(crate) fn locale(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocaleQuery {
+    DefaultId,
+    DefaultName,
+    FromId,
+    FromName,
+    Validate,
+}
+
+fn query_locale(emu: &mut Emu, call: WindowsAbi, query: LocaleQuery) -> ApiResult {
     let name = "en-US";
-    let (result, slots) = match api {
-        "GetUserDefaultLCID"
-        | "GetSystemDefaultLCID"
-        | "GetSystemDefaultUILanguage"
-        | "GetUserDefaultLangID"
-        | "GetUserDefaultUILanguage"
-        | "GetSystemDefaultLangID" => (Ok(u64::from(EN_US_LOCALE)), 0),
-        "GetUserDefaultLocaleName" | "GetSystemDefaultLocaleName" | "LCIDToLocaleName" => {
-            let convert = api == "LCIDToLocaleName";
+    let result = match query {
+        LocaleQuery::DefaultId => Ok(u64::from(EN_US_LOCALE)),
+        LocaleQuery::DefaultName | LocaleQuery::FromId => {
+            let convert = query == LocaleQuery::FromId;
             if convert {
-                let id = api_try!(emu, call.arg_u32(emu, 0));
-                let flags = api_try!(emu, call.arg_u32(emu, 3));
+                let id = call.arg_u32(emu, 0)?;
+                let flags = call.arg_u32(emu, 3)?;
                 if ![
                     u64::from(EN_US_LOCALE),
                     LOCALE_USER_DEFAULT,
@@ -35,16 +40,16 @@ pub(crate) fn locale(emu: &mut Emu, library: &str, api: &str) {
                 .contains(&u64::from(id))
                     || flags != 0
                 {
-                    policy::unsupported(emu, library, api, emu.pc());
-                    return;
+                    return Ok(ApiExit::Unsupported);
                 }
             }
             let index = usize::from(convert);
-            let dest = api_try!(emu, call.arg(emu, index));
-            let capacity = api_try!(emu, call.arg_i32(emu, index + 1));
+            let dest = call.arg(emu, index)?;
+            let capacity = call.arg_i32(emu, index + 1)?;
             let bytes = Encoding::Wide.terminated(&name.encode_utf16().collect::<Vec<_>>());
             let required = (bytes.len() / 2) as i32;
-            let result = if convert && capacity == 0 {
+
+            if convert && capacity == 0 {
                 Ok(required as u64)
             } else if capacity < 0 || dest == 0 {
                 Err(ERROR_INVALID_PARAMETER)
@@ -56,54 +61,41 @@ pub(crate) fn locale(emu: &mut Emu, library: &str, api: &str) {
                 Err(ERROR_NOACCESS)
             } else {
                 Ok(required as u64)
-            };
-            (result, if convert { 4 } else { 2 })
+            }
         }
-        "LocaleNameToLCID" | "IsValidLocaleName" => {
-            let address = api_try!(emu, call.arg(emu, 0));
-            let convert = api == "LocaleNameToLCID";
-            let flags = if convert {
-                api_try!(emu, call.arg_u32(emu, 1))
-            } else {
-                0
-            };
+        LocaleQuery::FromName | LocaleQuery::Validate => {
+            let address = call.arg(emu, 0)?;
+            let convert = query == LocaleQuery::FromName;
+            let flags = if convert { call.arg_u32(emu, 1)? } else { 0 };
             let supported = address == 0 && convert
                 || Encoding::Wide
                     .read(emu, address)
                     .ok()
                     .is_some_and(|v| String::from_utf16_lossy(&v).eq_ignore_ascii_case(name));
             if flags != 0 || !supported {
-                policy::unsupported(emu, library, api, emu.pc());
-                return;
+                return Ok(ApiExit::Unsupported);
             }
-            (
-                Ok(if convert { u64::from(EN_US_LOCALE) } else { 1 }),
-                1 + usize::from(convert),
-            )
+            Ok(if convert { u64::from(EN_US_LOCALE) } else { 1 })
         }
-        _ => return,
     };
     let value = result.unwrap_or_else(|error| {
         emu.set_last_error(error);
         0
     });
-    log_red!(emu, "{api} => {value:#x}");
-    call.set_return(emu, value);
-    call.cleanup_args(emu, slots);
+    log_api!(emu, "=> {value:#x}");
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn preferred_languages(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let flags = api_try!(emu, call.arg_u32(emu, 0));
-    let count = api_try!(emu, call.arg(emu, 1));
-    let out = api_try!(emu, call.arg(emu, 2));
-    let size = api_try!(emu, call.arg(emu, 3));
+pub(crate) fn preferred_languages(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
+    let count = call.arg(emu, 1)?;
+    let out = call.arg(emu, 2)?;
+    let size = call.arg(emu, 3)?;
     let text = match flags {
         0 | MUI_LANGUAGE_NAME => "en-US",
         MUI_LANGUAGE_ID => "0409",
         _ => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
     };
     let mut bytes = Encoding::Wide.terminated(&text.encode_utf16().collect::<Vec<_>>());
@@ -137,12 +129,11 @@ pub(crate) fn preferred_languages(emu: &mut Emu, library: &str, api: &str) {
         }
         Ok(())
     })();
-    log_red!(emu, "{api} flags={flags:#x}");
+    log_api!(emu, "flags={flags:#x}");
     if let Err(e) = result {
         emu.set_last_error(e);
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
 fn ascii_ctype1(byte: u8) -> u16 {
@@ -215,22 +206,15 @@ fn ascii_ctype3(byte: u8) -> u16 {
     }
 }
 
-pub(crate) fn character_types(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let wide = api.ends_with('W');
-    let first = usize::from(api != "GetStringTypeW");
-    let locale = if first != 0 {
-        api_try!(emu, call.arg_u32(emu, 0))
-    } else {
-        0
-    };
-    let info_type = api_try!(emu, call.arg_u32(emu, first));
-    let source = api_try!(emu, call.arg(emu, first + 1));
-    let count = api_try!(emu, call.arg_i32(emu, first + 2));
-    let types = api_try!(emu, call.arg(emu, first + 3));
-    log_red!(
+fn get_character_types(emu: &mut Emu, call: WindowsAbi, wide: bool, first: usize) -> ApiResult {
+    let locale = if first != 0 { call.arg_u32(emu, 0)? } else { 0 };
+    let info_type = call.arg_u32(emu, first)?;
+    let source = call.arg(emu, first + 1)?;
+    let count = call.arg_i32(emu, first + 2)?;
+    let types = call.arg(emu, first + 3)?;
+    log_api!(
         emu,
-        "{library}!{api} locale={locale:#x} info_type={info_type} source={source:#x} count={count} character_types={types:#x}"
+        "locale={locale:#x} info_type={info_type} source={source:#x} count={count} character_types={types:#x}"
     );
     let result = (|| {
         if count == 0 || types == 0 || types == source {
@@ -266,14 +250,12 @@ pub(crate) fn character_types(emu: &mut Emu, library: &str, api: &str) {
     })();
     match result {
         Ok(false) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => emu.set_last_error(error),
         Ok(true) => {}
     }
-    call.set_return(emu, u64::from(result.is_ok()));
-    call.cleanup_args(emu, first + 4);
+    Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
 fn collation_result(order: Ordering) -> u64 {
@@ -284,24 +266,17 @@ fn collation_result(order: Ordering) -> u64 {
     }
 }
 
-pub(crate) fn compare_text(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let ordinal = api == "CompareStringOrdinal";
+fn compare_strings(emu: &mut Emu, call: WindowsAbi, wide: bool, ordinal: bool) -> ApiResult {
     let first = if ordinal { 0 } else { 2 };
-    let locale = if ordinal {
-        0
-    } else {
-        api_try!(emu, call.arg_u32(emu, 0))
-    };
-    let flags = api_try!(emu, call.arg_u32(emu, if ordinal { 4 } else { 1 }));
-    let left = api_try!(emu, call.arg(emu, first));
-    let left_count = api_try!(emu, call.arg_i32(emu, first + 1));
-    let right = api_try!(emu, call.arg(emu, first + 2));
-    let right_count = api_try!(emu, call.arg_i32(emu, first + 3));
-    let wide = ordinal || api.ends_with('W');
-    log_red!(
+    let locale = if ordinal { 0 } else { call.arg_u32(emu, 0)? };
+    let flags = call.arg_u32(emu, if ordinal { 4 } else { 1 })?;
+    let left = call.arg(emu, first)?;
+    let left_count = call.arg_i32(emu, first + 1)?;
+    let right = call.arg(emu, first + 2)?;
+    let right_count = call.arg_i32(emu, first + 3)?;
+    log_api!(
         emu,
-        "{library}!{api} locale={locale:#x} flags={flags:#x} left={left:#x} left_count={left_count} right={right:#x} right_count={right_count}"
+        "locale={locale:#x} flags={flags:#x} left={left:#x} left_count={left_count} right={right:#x} right_count={right_count}"
     );
     let result = (|| {
         if ordinal && flags > 1 {
@@ -331,26 +306,21 @@ pub(crate) fn compare_text(emu: &mut Emu, library: &str, api: &str) {
     let value = match result {
         Ok(Some(value)) => value,
         Ok(None) => {
-            policy::unsupported(emu, library, api, emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => {
             emu.set_last_error(error);
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, if ordinal { 5 } else { 6 });
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn locale_info(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let locale = api_try!(emu, call.arg(emu, 0));
-    let kind = u64::from(api_try!(emu, call.arg_u32(emu, 1)));
-    let output = api_try!(emu, call.arg(emu, 2));
-    let capacity = api_try!(emu, call.arg_i32(emu, 3));
-    let ex = api.ends_with("Ex");
-    let wide = ex || api.ends_with('W');
+pub(crate) fn locale_info(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> ApiResult {
+    let locale = call.arg(emu, 0)?;
+    let kind = u64::from(call.arg_u32(emu, 1)?);
+    let output = call.arg(emu, 2)?;
+    let capacity = call.arg_i32(emu, 3)?;
     let supported = if ex {
         locale == 0
             || Encoding::Wide
@@ -365,13 +335,12 @@ pub(crate) fn locale_info(emu: &mut Emu, library: &str, api: &str) {
         ]
         .contains(&locale)
     };
-    log_red!(
+    log_api!(
         emu,
-        "{library}!{api} locale={locale:#x} type={kind:#x} output={output:#x} capacity={capacity}"
+        "locale={locale:#x} type={kind:#x} output={output:#x} capacity={capacity}"
     );
     if !supported {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
     let value = if kind == LOCALE_SNAME {
         Some("en-US")
@@ -381,27 +350,24 @@ pub(crate) fn locale_info(emu: &mut Emu, library: &str, api: &str) {
     let result = if let Some(text) = value {
         strings::write_text(emu, output, capacity, text, wide)
     } else if kind & LOCALE_RETURN_NUMBER != 0 && kind as u16 != 0 {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     } else {
         emu.set_last_error(ERROR_INVALID_FLAGS);
         0
     };
-    call.set_return(emu, result);
-    call.cleanup_args(emu, 4);
+    Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn multi_byte_to_wide(emu: &mut Emu, library: &str) {
-    let call = WinApi(Stdcall);
-    let code_page = api_try!(emu, call.arg_u32(emu, 0));
-    let flags = api_try!(emu, call.arg_u32(emu, 1));
-    let source = api_try!(emu, call.arg(emu, 2));
-    let length = api_try!(emu, call.arg_i32(emu, 3));
-    let output = api_try!(emu, call.arg(emu, 4));
-    let capacity = api_try!(emu, call.arg_i32(emu, 5));
-    log_red!(
+pub(crate) fn multi_byte_to_wide(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let code_page = call.arg_u32(emu, 0)?;
+    let flags = call.arg_u32(emu, 1)?;
+    let source = call.arg(emu, 2)?;
+    let length = call.arg_i32(emu, 3)?;
+    let output = call.arg(emu, 4)?;
+    let capacity = call.arg_i32(emu, 5)?;
+    log_api!(
         emu,
-        "{library}!MultiByteToWideChar code_page={code_page} flags={flags:#x} source={source:#x} length={length} output={output:#x} capacity={capacity}"
+        "code_page={code_page} flags={flags:#x} source={source:#x} length={length} output={output:#x} capacity={capacity}"
     );
     let result = (|| {
         if source == 0
@@ -472,27 +438,20 @@ pub(crate) fn multi_byte_to_wide(emu: &mut Emu, library: &str) {
     let value = match result {
         Ok(Some(n)) => n,
         Ok(None) => {
-            policy::unsupported(emu, library, "MultiByteToWideChar", emu.pc());
-            return;
+            return Ok(ApiExit::Unsupported);
         }
         Err(error) => {
             emu.set_last_error(error);
             0
         }
     };
-    call.set_return(emu, value);
-    call.cleanup_args(emu, 6);
+    Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn code_page_info(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    let page = api_try!(emu, call.arg_u32(emu, 0));
-    let query = api == "GetCPInfo";
-    let output = if query {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        0
-    };
+fn code_page_information(emu: &mut Emu, call: WindowsAbi, query: bool) -> ApiResult {
+    let page = call.arg_u32(emu, 0)?;
+
+    let output = if query { call.arg(emu, 1)? } else { 0 };
     let mut info = CpInfo::default();
     let supported = match page {
         CP_ACP | CP_THREAD_ACP | CP_MACCP | CP_OEMCP => query,
@@ -527,30 +486,47 @@ pub(crate) fn code_page_info(emu: &mut Emu, library: &str, api: &str) {
             success = false;
         }
     }
-    log_red!(
-        emu,
-        "{library}!{api} code_page={page} supported={supported}"
-    );
-    call.set_return(emu, u64::from(success));
-    call.cleanup_args(emu, 1 + usize::from(query));
+    log_api!(emu, "code_page={page} supported={supported}");
+    Ok(ApiExit::Return(u64::from(success)))
 }
 
-pub(crate) fn thread_locale(emu: &mut Emu, library: &str, api: &str) {
-    let call = WinApi(Stdcall);
-    if api == "GetThreadLocale" {
-        log_red!(emu, "{library}!GetThreadLocale locale={EN_US_LOCALE:#x}");
-        call.set_return(emu, u64::from(EN_US_LOCALE));
-        return;
+pub(crate) fn thread_locale(emu: &mut Emu, call: WindowsAbi, get: bool) -> ApiResult {
+    if get {
+        log_api!(emu, "locale={EN_US_LOCALE:#x}");
+        return Ok(ApiExit::Return(u64::from(EN_US_LOCALE)));
     }
-    let locale = api_try!(emu, call.arg_u32(emu, 0));
-    log_red!(emu, "{library}!SetThreadLocale locale={locale:#x}");
+    let locale = call.arg_u32(emu, 0)?;
+    log_api!(emu, "locale={locale:#x}");
     if locale != EN_US_LOCALE
         && u64::from(locale) != LOCALE_USER_DEFAULT
         && u64::from(locale) != LOCALE_SYSTEM_DEFAULT
     {
-        policy::unsupported(emu, library, api, emu.pc());
-        return;
+        return Ok(ApiExit::Unsupported);
     }
-    call.set_return(emu, 1);
-    call.cleanup_args(emu, 1);
+    Ok(ApiExit::Return(1))
+}
+
+windows_exports! {
+    Kernel32, SYSTEM, {
+        GetCPInfo => code_page_information(true),
+        IsValidCodePage => code_page_information(false),
+        GetStringTypeA => get_character_types(false, 1),
+        GetStringTypeW => get_character_types(true, 0),
+        GetStringTypeExA => get_character_types(false, 1),
+        GetStringTypeExW => get_character_types(true, 1),
+        CompareStringA => compare_strings(false, false),
+        CompareStringW => compare_strings(true, false),
+        CompareStringOrdinal => compare_strings(true, true),
+        GetSystemDefaultLCID => query_locale(LocaleQuery::DefaultId),
+        GetUserDefaultLCID => query_locale(LocaleQuery::DefaultId),
+        GetSystemDefaultUILanguage => query_locale(LocaleQuery::DefaultId),
+        GetUserDefaultLangID => query_locale(LocaleQuery::DefaultId),
+        GetUserDefaultUILanguage => query_locale(LocaleQuery::DefaultId),
+        GetSystemDefaultLangID => query_locale(LocaleQuery::DefaultId),
+        GetUserDefaultLocaleName => query_locale(LocaleQuery::DefaultName),
+        GetSystemDefaultLocaleName => query_locale(LocaleQuery::DefaultName),
+        LCIDToLocaleName => query_locale(LocaleQuery::FromId),
+        LocaleNameToLCID => query_locale(LocaleQuery::FromName),
+        IsValidLocaleName => query_locale(LocaleQuery::Validate),
+    }
 }

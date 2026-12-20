@@ -4,17 +4,16 @@ use std::mem::take;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::CallingConvention::Cdecl;
-use crate::api::abi::windows::WindowsAbi::WinApi;
+use crate::api::abi::windows::WindowsAbi;
+use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
+use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::memory::{pointer_size, write_pointer};
 use crate::winapi::common::trace::input_string;
 use crate::winapi::common::{buffers, crt};
 use crate::winapi::environment_store::{self, Encoding, Environment};
-use crate::winapi::policy::api_try;
 use crate::windows::constants::crt::*;
 use crate::windows::constants::errors::ERROR_NOACCESS;
 
@@ -39,7 +38,7 @@ pub(crate) struct CrtEnvironment {
 }
 
 #[derive(Clone, Copy)]
-enum EnvironmentError {
+pub(super) enum EnvironmentError {
     Invalid,
     NoMemory,
     Access,
@@ -157,11 +156,14 @@ fn ensure_encoding(emu: &mut Emu, state: &mut CrtEnvironment, wide: bool) -> Env
     Ok(())
 }
 
-fn report_error(emu: &mut Emu, runtime: Runtime, error: EnvironmentError, failure: u64) {
-    let call = WinApi(Cdecl);
+pub(super) fn report_error(
+    emu: &mut Emu,
+    runtime: Runtime,
+    error: EnvironmentError,
+    failure: u64,
+) -> ApiResult {
     if matches!(error, EnvironmentError::Access) {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
     let errno = match error {
         EnvironmentError::NoMemory => ENOMEM,
@@ -170,24 +172,27 @@ fn report_error(emu: &mut Emu, runtime: Runtime, error: EnvironmentError, failur
     if let Some(address) = crt::errno_address(emu, runtime)
         && !emu.maps.write_bytes(address, &errno.to_le_bytes())
     {
-        emu.exception(ExceptionType::BadAddressDereferencing);
-        return;
+        return Ok(ApiExit::bad_address(emu));
     }
-    call.set_return(emu, failure);
+    Ok(ApiExit::Return(failure))
 }
 
-fn initialize(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
-    let call = WinApi(Cdecl);
-    log_red!(emu, "{}!{api}", runtime.library());
+fn initialize(emu: &mut Emu, _call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    log_api!(emu);
     match with_environment(emu, runtime, |emu, state| ensure_encoding(emu, state, wide)) {
-        Ok(()) => call.set_return(emu, 0),
+        Ok(()) => Ok(ApiExit::Return(0)),
         Err(error) => report_error(emu, runtime, error, u32::MAX as u64),
     }
 }
 
-fn environment_pointer(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool, initial: bool) {
-    let call = WinApi(Cdecl);
-    log_red!(emu, "{}!{api}", runtime.library());
+fn environment_pointer(
+    emu: &mut Emu,
+    _call: WindowsAbi,
+    runtime: Runtime,
+    wide: bool,
+    initial: bool,
+) -> ApiResult {
+    log_api!(emu);
     match with_environment(emu, runtime, |emu, state| {
         ensure_encoding(emu, state, wide)?;
         let encoded = &state.encodings[usize::from(wide)];
@@ -197,32 +202,28 @@ fn environment_pointer(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool, i
             encoded.cell
         })
     }) {
-        Ok(pointer) => call.set_return(emu, pointer),
+        Ok(pointer) => Ok(ApiExit::Return(pointer)),
         Err(error) => report_error(emu, runtime, error, 0),
     }
 }
 
-pub(crate) fn initial_array(emu: &mut Emu, runtime: Runtime, wide: bool) -> Option<u64> {
-    match with_environment(emu, runtime, |emu, state| {
+pub(super) fn initial_array(
+    emu: &mut Emu,
+    runtime: Runtime,
+    wide: bool,
+) -> Result<u64, EnvironmentError> {
+    with_environment(emu, runtime, |emu, state| {
         ensure_encoding(emu, state, wide)?;
         Ok(state.encodings[usize::from(wide)].initial.address)
-    }) {
-        Ok(address) => Some(address),
-        Err(error) => {
-            report_error(emu, runtime, error, u32::MAX as u64);
-            None
-        }
-    }
+    })
 }
 
-fn getenv(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
-    let call = WinApi(Cdecl);
-    let name = api_try!(emu, call.arg(emu, 0));
+fn getenv(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    let name = call.arg(emu, 0)?;
     let name = read(emu, name, wide);
-    log_red!(
+    log_api!(
         emu,
-        "{}!{api} name={:?}",
-        runtime.library(),
+        "name={:?}",
         name.as_ref()
             .ok()
             .map(|units| String::from_utf16_lossy(units))
@@ -239,7 +240,7 @@ fn getenv(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool) {
         })
     });
     match result {
-        Ok(pointer) => call.set_return(emu, pointer),
+        Ok(pointer) => Ok(ApiExit::Return(pointer)),
         Err(error) => report_error(emu, runtime, error, 0),
     }
 }
@@ -297,23 +298,23 @@ fn replace_variables(
     Ok(())
 }
 
-fn putenv(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool, secure: bool) {
-    let call = WinApi(Cdecl);
-    let name = api_try!(emu, call.arg(emu, 0));
-    let value = if secure {
-        api_try!(emu, call.arg(emu, 1))
-    } else {
-        0
-    };
-    log_red!(
+fn putenv(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    runtime: Runtime,
+    wide: bool,
+    secure: bool,
+) -> ApiResult {
+    let name = call.arg(emu, 0)?;
+    let value = if secure { call.arg(emu, 1)? } else { 0 };
+    log_api!(
         emu,
-        "{}!{api} input={}",
-        runtime.library(),
+        "input={}",
         input_string(emu, name, Encoding::from_wide(wide))
     );
     let result = put_value(emu, runtime, name, value, wide, secure);
     match result {
-        Ok(()) => call.set_return(emu, 0),
+        Ok(()) => Ok(ApiExit::Return(0)),
         Err(error) => {
             let failure = if secure {
                 (match error {
@@ -323,7 +324,7 @@ fn putenv(emu: &mut Emu, runtime: Runtime, api: &str, wide: bool, secure: bool) 
             } else {
                 u32::MAX as u64
             };
-            report_error(emu, runtime, error, failure);
+            report_error(emu, runtime, error, failure)
         }
     }
 }
@@ -359,21 +360,19 @@ fn put_value(
     })
 }
 
-pub(crate) fn dispatch(api: &str, emu: &mut Emu, runtime: Runtime) -> bool {
-    match api {
-        "_initialize_narrow_environment" => initialize(emu, runtime, api, false),
-        "_initialize_wide_environment" => initialize(emu, runtime, api, true),
-        "_get_initial_narrow_environment" => environment_pointer(emu, runtime, api, false, true),
-        "_get_initial_wide_environment" => environment_pointer(emu, runtime, api, true, true),
-        "__p__environ" => environment_pointer(emu, runtime, api, false, false),
-        "__p__wenviron" => environment_pointer(emu, runtime, api, true, false),
-        "getenv" => getenv(emu, runtime, api, false),
-        "_wgetenv" => getenv(emu, runtime, api, true),
-        "_putenv" => putenv(emu, runtime, api, false, false),
-        "_wputenv" => putenv(emu, runtime, api, true, false),
-        "_putenv_s" => putenv(emu, runtime, api, false, true),
-        "_wputenv_s" => putenv(emu, runtime, api, true, true),
-        _ => return false,
+windows_exports! {
+    Msvcrt, EXPORTS, |library| {
+        _initialize_narrow_environment => initialize(Runtime::from(library), false),
+        _initialize_wide_environment => initialize(Runtime::from(library), true),
+        _get_initial_narrow_environment => environment_pointer(Runtime::from(library), false, true),
+        _get_initial_wide_environment => environment_pointer(Runtime::from(library), true, true),
+        __p__environ => environment_pointer(Runtime::from(library), false, false),
+        __p__wenviron => environment_pointer(Runtime::from(library), true, false),
+        getenv => getenv(Runtime::from(library), false),
+        _wgetenv => getenv(Runtime::from(library), true),
+        _putenv => putenv(Runtime::from(library), false, false),
+        _wputenv => putenv(Runtime::from(library), true, false),
+        _putenv_s => putenv(Runtime::from(library), false, true),
+        _wputenv_s => putenv(Runtime::from(library), true, true),
     }
-    true
 }
