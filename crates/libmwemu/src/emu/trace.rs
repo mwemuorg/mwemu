@@ -160,7 +160,8 @@ impl Emu {
         let pre_op_regs = self.pre_op_regs();
         let post_op_regs = self.post_op_regs();
         let mut registers = String::new();
-        if index == 1 {
+        // The first row of a trace holds every register. Later rows hold only the changes.
+        if index == self.cfg.trace_start || index == 1 {
             registers = format!(
                 "{} rax: {:x}-> {:x}",
                 registers, pre_op_regs.rax, post_op_regs.rax
@@ -232,7 +233,7 @@ impl Emu {
         let mut flags = String::new();
         let pre_op_flags = self.pre_op_flags();
         let post_op_flags = self.post_op_flags();
-        if index == 1 {
+        if index == self.cfg.trace_start || index == 1 {
             flags = format!(
                 "rflags: {:x}-> {:x}",
                 pre_op_flags.dump(),
@@ -508,6 +509,8 @@ mod tests {
             assert_eq!(rows[0].get(0), Some("2"));
             assert_eq!(rows[0].get(1), Some("0000000000001002"));
             assert_eq!(rows[0].get(2), Some("0f 05"));
+            // A trace that starts late still opens with the full register state.
+            assert!(rows[0][4].contains("rbx:") && rows[0][4].contains("r15:"));
         }
         Ok(())
     }
