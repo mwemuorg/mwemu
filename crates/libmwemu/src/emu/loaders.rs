@@ -181,6 +181,21 @@ impl Emu {
         result
     }
 
+    /// A guest path must never be reopened on the host or retried as shellcode.
+    pub(crate) fn load_child_pe(&mut self, name: &str, bytes: &[u8]) -> Result<(), MwemuError> {
+        let format = BinaryFormat::detect(bytes, name, false);
+        if !matches!(format, BinaryFormat::Pe32 | BinaryFormat::Pe64X64) {
+            return Err(MwemuError::new("unsupported Windows child image"));
+        }
+        let input = LoadInput {
+            path: name,
+            bytes,
+            pe_options: PeLoadOptions::default(),
+        };
+        dispatch(format, self, &input)?;
+        self.check_guest_memory_limit()
+    }
+
     /// Load a shellcode from a variable.
     /// This assumes that there is no headers like PE/ELF and it's direclty code.
     /// Any OS simulation is triggered, but init() could be called by the user

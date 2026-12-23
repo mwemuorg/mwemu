@@ -3,11 +3,14 @@ use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::trace::input_string;
 
+pub(crate) mod cleanup;
 pub(crate) mod information;
 pub(crate) mod legacy;
 pub(crate) mod mutation;
 pub(crate) use mutation::rename;
 pub(crate) mod names;
+mod native;
+pub(crate) use native::open_native_file;
 pub(crate) mod search;
 pub(crate) mod volume;
 pub(crate) use information::native_query_file;
@@ -24,7 +27,7 @@ use crate::winapi::common::guest_files::GuestFileRead;
 use crate::winapi::common::memory::{
     pointer_size, read_array, read_guest_bytes, read_pointer, write_pointer,
 };
-use crate::winapi::common::{file_names, guest_files, heap, ipc, ntdll};
+use crate::winapi::common::{file_names, guest_files, heap, ipc, wait};
 use crate::winapi::environment_store;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
@@ -149,16 +152,51 @@ fn file_times(emu: &mut Emu, call: WindowsAbi, set: bool) -> ApiResult {
     Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-fn query_metadata(emu: &Emu, pointer: u64, wide: bool) -> Result<Metadata, u64> {
+pub(crate) fn query_metadata(emu: &Emu, pointer: u64, wide: bool) -> Result<Metadata, u64> {
+    query_attributes_and_metadata(emu, pointer, wide).map(|(_, metadata)| metadata)
+}
+
+fn guest_attributes(emu: &Emu, path: &str, metadata: &Metadata) -> u32 {
+    let host = attribute_bits(metadata);
+    let Some(attributes) = emu
+        .windows_file_system
+        .as_ref()
+        .and_then(|fs| fs.file_attributes(path))
+    else {
+        return host;
+    };
+    let mutable = if metadata.is_dir() {
+        DOS_ATTRIBUTES | FILE_ATTRIBUTE_READONLY
+    } else {
+        DOS_ATTRIBUTES
+    };
+    let attributes = (host & !(mutable as u32)) | attributes.flags;
+    if attributes == 0 {
+        FILE_ATTRIBUTE_NORMAL as u32
+    } else {
+        attributes
+    }
+}
+
+const DOS_ATTRIBUTES: usize =
+    FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+
+fn query_attributes_and_metadata(
+    emu: &Emu,
+    pointer: u64,
+    wide: bool,
+) -> Result<(u32, Metadata), u64> {
     if pointer == 0 {
         return Err(ERROR_PATH_NOT_FOUND);
     }
     let path = absolute_guest_path(emu, pointer, wide)?;
-    emu.guest_file_metadata(&path)
-        .map_err(|error| io_error(&error, ERROR_ACCESS_DENIED))
+    let meta = emu
+        .guest_file_metadata(&path)
+        .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
+    Ok((guest_attributes(emu, &path, &meta), meta))
 }
 
-fn absolute_guest_path(emu: &Emu, pointer: u64, wide: bool) -> Result<String, u64> {
+pub(crate) fn absolute_guest_path(emu: &Emu, pointer: u64, wide: bool) -> Result<String, u64> {
     let path = file_names::encoding(emu, wide).read(emu, pointer)?;
     if path.is_empty() {
         return Err(ERROR_PATH_NOT_FOUND);
@@ -214,20 +252,22 @@ pub(crate) fn query_attributes(
     );
     let result = match detail {
         Some((level, _)) if level != GET_FILEEX_INFO_STANDARD => Err(ERROR_INVALID_PARAMETER),
-        Some((_, output)) => query_metadata(emu, path, wide).and_then(|metadata| {
-            let bytes = attribute_data(&metadata);
-            if output != 0
-                && emu.maps.validate_write_range(output, bytes.len() as u64)
-                && emu.maps.write_bytes(output, &bytes)
-            {
-                Ok(1)
-            } else {
-                Err(ERROR_NOACCESS)
-            }
-        }),
-        None => query_metadata(emu, path, wide).map(|metadata| match query {
+        Some((_, output)) => {
+            query_attributes_and_metadata(emu, path, wide).and_then(|(flags, metadata)| {
+                let bytes = attribute_data(&metadata, flags);
+                if output != 0
+                    && emu.maps.validate_write_range(output, bytes.len() as u64)
+                    && emu.maps.write_bytes(output, &bytes)
+                {
+                    Ok(1)
+                } else {
+                    Err(ERROR_NOACCESS)
+                }
+            })
+        }
+        None => query_attributes_and_metadata(emu, path, wide).map(|(flags, _)| match query {
             FileQuery::Exists => 1,
-            _ => u64::from(attribute_bits(&metadata)),
+            _ => flags as u64,
         }),
     };
     log_api!(emu, "result={result:?}");
@@ -247,10 +287,15 @@ pub(crate) fn query_attributes(
     Ok(ApiExit::Return(value))
 }
 
-fn attribute_data(metadata: &Metadata) -> Vec<u8> {
-    let mut bytes = attribute_bits(metadata).to_le_bytes().to_vec();
-    for time in [metadata.created(), metadata.accessed(), metadata.modified()] {
-        bytes.extend_from_slice(&time.map(to_filetime).unwrap_or(0).to_le_bytes());
+fn metadata_times(metadata: &Metadata) -> [u64; 3] {
+    [metadata.created(), metadata.accessed(), metadata.modified()]
+        .map(|time| time.map(to_filetime).unwrap_or(0))
+}
+
+fn attribute_data(metadata: &Metadata, attributes: u32) -> Vec<u8> {
+    let mut bytes = attributes.to_le_bytes().to_vec();
+    for time in metadata_times(metadata) {
+        bytes.extend_from_slice(&time.to_le_bytes());
     }
     let size = metadata.len();
     bytes.extend_from_slice(&((size >> u32::BITS) as u32).to_le_bytes());
@@ -342,6 +387,7 @@ fn open_file(
     Some(
         FileHandle::open(emu, name, access, disposition, flags, share)
             .map(|(file, existed)| {
+                information::remember_created_file(emu, &file, disposition, existed);
                 (
                     u64::from(emu.handle_management.insert_file_handle(file)),
                     existed,
@@ -511,6 +557,74 @@ fn set_file_pointer(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResul
     Ok(ApiExit::Return(value))
 }
 
+fn change_file_lock(emu: &mut Emu, call: WindowsAbi, unlock: bool) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let flags = if unlock { 0 } else { call.arg_u32(emu, 1)? };
+    let reserved_index = if unlock { 1 } else { 2 };
+    let reserved = call.arg_u32(emu, reserved_index)?;
+    let low = call.arg_u32(emu, reserved_index + 1)?;
+    let high = call.arg_u32(emu, reserved_index + 2)?;
+    let length = (high as u64) << u32::BITS | low as u64;
+    let overlapped = call.arg(emu, reserved_index + 3)?;
+    log_api!(
+        emu,
+        "handle={handle:#x} flags={flags:#x} length={length} overlapped={overlapped:#x}"
+    );
+    let result = (|| {
+        if reserved != 0
+            || flags & !(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY) != 0
+            || overlapped == 0
+        {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let width = pointer_size(emu);
+        let offset_field = 2 * width;
+        let event_field = offset_field + size_of::<u64>() as u64;
+        if !emu
+            .maps
+            .validate_write_range(overlapped, event_field + width)
+        {
+            return Err(ERROR_NOACCESS);
+        }
+        let offset = emu
+            .maps
+            .read_qword(overlapped + offset_field)
+            .ok_or(ERROR_NOACCESS)?;
+        let end = offset.checked_add(length).ok_or(ERROR_INVALID_PARAMETER)?;
+        let event = read_pointer(emu, overlapped + event_field).ok_or(ERROR_NOACCESS)?;
+        let event_id = if event == 0 {
+            None
+        } else {
+            if !wait::is_notification_event(emu, event) {
+                return Err(ERROR_INVALID_HANDLE);
+            }
+            emu.handle_management.waitable_id(event)
+        };
+        emu.handle_management.change_file_lock(
+            handle,
+            offset..end,
+            flags & LOCKFILE_EXCLUSIVE_LOCK != 0,
+            unlock,
+        )?;
+        write_pointer(emu, overlapped, STATUS_SUCCESS);
+        write_pointer(emu, overlapped + width, 0);
+        if let Some(event) = event_id.and_then(|id| emu.handle_management.waitable(id)) {
+            event.set_event(true);
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(ApiExit::Return(1)),
+        Err(ERROR_LOCK_VIOLATION) if flags & LOCKFILE_FAIL_IMMEDIATELY == 0 => {
+            Ok(ApiExit::Unsupported)
+        }
+        Err(error) => {
+            emu.set_last_error(error);
+            Ok(ApiExit::Return(0))
+        }
+    }
+}
+
 fn transfer(
     emu: &mut Emu,
     handle: u64,
@@ -530,6 +644,8 @@ fn transfer(
     if size != 0 && !accessible {
         return Err(ERROR_NOACCESS);
     }
+    emu.handle_management
+        .check_file_locks(handle, offset, size, write)?;
     if offset.is_none()
         && let Some(result) = ipc::transfer(emu, handle, buffer, size, write)
     {
@@ -538,12 +654,15 @@ fn transfer(
     if write {
         let bytes = read_guest_bytes(emu, buffer, size).ok_or(ERROR_NOACCESS)?;
         let standard = handle == (handle as u32 as u64) || handle == (handle as i32 as i64 as u64);
-        if emu
+        let selector = emu
             .handle_management
             .console(handle)
-            .is_some_and(|(selector, _)| selector != STD_INPUT_HANDLE)
-            || standard && matches!(handle as u32, STD_OUTPUT_HANDLE | STD_ERROR_HANDLE)
-        {
+            .map(|(selector, _)| selector)
+            .or_else(|| standard.then_some(handle as u32));
+        if matches!(selector, Some(STD_OUTPUT_HANDLE | STD_ERROR_HANDLE)) {
+            if selector == Some(STD_OUTPUT_HANDLE) {
+                emu.emulated_stdout.extend_from_slice(&bytes);
+            }
             log_api!(
                 emu,
                 "standard handle=0x{:x}> {}",
@@ -812,6 +931,26 @@ fn directory_path(emu: &mut Emu, call: WindowsAbi, wide: bool, directory: Direct
     Ok(ApiExit::Return(result as u64))
 }
 
+fn reparse_query(file: &FileHandle) -> Option<u64> {
+    if file.is_null_device() {
+        return Some(ERROR_INVALID_FUNCTION);
+    }
+
+    // FILE_FLAG_OPEN_REPARSE_POINT controls opening, not whether the file has a tag.
+    let backing = match file.open_file() {
+        Ok(backing) => backing,
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return Some(ERROR_NOT_A_REPARSE_POINT);
+        }
+        Err(_) => return Some(ERROR_INVALID_HANDLE),
+    };
+    match backing.metadata() {
+        Ok(info) if attribute_bits(&info) & FILE_ATTRIBUTE_REPARSE_POINT != 0 => None,
+        Ok(_) => Some(ERROR_NOT_A_REPARSE_POINT),
+        Err(error) => Some(io_error(&error, ERROR_INVALID_FUNCTION)),
+    }
+}
+
 pub(crate) fn device_io_control(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [
         device,
@@ -830,22 +969,36 @@ pub(crate) fn device_io_control(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         input_size as u32,
         output_size as u32
     );
-    let valid = emu.handle_management.console(device).is_some()
-        || emu.handle_management.is_console_device(device)
-        || emu.file_handles.contains_key(&device)
-        || u32::try_from(device)
-            .ok()
-            .is_some_and(|handle| emu.handle_management.get_mut_file_handle(handle).is_some());
-    let error = if !valid {
-        ERROR_INVALID_HANDLE
-    } else if returned != 0
-        && !emu
+    let console = emu.handle_management.console(device).is_some()
+        || emu.handle_management.is_console_device(device);
+    let native_file = emu.file_handles.contains_key(&device);
+    let writable = returned == 0
+        || emu
             .maps
-            .validate_write_range(returned, size_of::<u32>() as u64)
-    {
+            .validate_write_range(returned, size_of::<u32>() as u64);
+    let handle = file(emu, device);
+    let error = if !console && !native_file && handle.is_err() {
+        ERROR_INVALID_HANDLE
+    } else if !writable {
         ERROR_NOACCESS
-    } else {
+    } else if code as u32 != FSCTL_GET_REPARSE_POINT || overlapped != 0 {
         return Ok(ApiExit::Unsupported);
+    } else if returned == 0 {
+        ERROR_INVALID_PARAMETER
+    } else {
+        let status = match handle {
+            Ok(file) => reparse_query(file),
+            Err(_) if console => Some(ERROR_INVALID_FUNCTION),
+            Err(_) => Some(ERROR_NOT_A_REPARSE_POINT),
+        };
+        let Some(error) = status else {
+            return Ok(ApiExit::Unsupported);
+        };
+        if emu.maps.write_dword(returned, 0) {
+            error
+        } else {
+            ERROR_NOACCESS
+        }
     };
     emu.set_last_error(error);
     Ok(ApiExit::Return(0))
@@ -886,6 +1039,7 @@ pub(crate) fn nt_transfer_file(emu: &mut Emu, call: WindowsAbi, write: bool) -> 
             }
             Ok(transferred) => (STATUS_SUCCESS, transferred as u64),
             Err(ERROR_INVALID_HANDLE) => (STATUS_INVALID_HANDLE, 0),
+            Err(ERROR_LOCK_VIOLATION) => (STATUS_FILE_LOCK_CONFLICT, 0),
             Err(ERROR_NOACCESS) => (STATUS_ACCESS_VIOLATION, 0),
             Err(ERROR_NOT_ENOUGH_MEMORY) => (STATUS_NO_MEMORY, 0),
             Err(ERROR_ACCESS_DENIED) => (STATUS_ACCESS_DENIED, 0),
@@ -969,149 +1123,6 @@ pub(crate) fn native_path(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(u64::from(result.is_some())))
 }
 
-pub(crate) fn open_native_file(emu: &mut Emu, call: WindowsAbi, open: bool) -> ApiResult {
-    let [
-        out,
-        access,
-        object,
-        io,
-        allocation,
-        attributes,
-        share,
-        disposition,
-        options,
-        ea,
-        ea_len,
-    ] = if open {
-        let [out, access, object, io, share, options] = call.args(emu)?;
-        [
-            out,
-            access,
-            object,
-            io,
-            0,
-            0,
-            share,
-            u64::from(FILE_OPEN),
-            options,
-            0,
-            0,
-        ]
-    } else {
-        call.args(emu)?
-    };
-    let width = pointer_size(emu);
-    let result = (|| {
-        if out == 0
-            || io == 0
-            || !emu.maps.validate_write_range(out, width)
-            || !emu.maps.validate_write_range(io, 2 * width)
-        {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        if object == 0
-            || !emu
-                .maps
-                .can_access_range(object, (6 * width) as usize, Permission::READ)
-        {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        if emu.maps.read_dword(object) != Some((6 * width) as u32) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let field = |i| read_pointer(emu, object + i * width).ok_or(STATUS_ACCESS_VIOLATION);
-        if field(1)? != 0
-            || field(4)? != 0
-            || field(5)? != 0
-            || emu
-                .maps
-                .read_dword(object + 3 * width)
-                .ok_or(STATUS_ACCESS_VIOLATION)?
-                & !(OBJ_CASE_INSENSITIVE | OBJ_OPENIF)
-                != 0
-            || ea != 0
-            || ea_len as u32 != 0
-            || allocation != 0
-            || options as u32
-                & !(FILE_SYNCHRONOUS_IO_ALERT
-                    | FILE_SYNCHRONOUS_IO_NONALERT
-                    | FILE_NON_DIRECTORY_FILE)
-                != 0
-        {
-            return Err(STATUS_NOT_SUPPORTED);
-        }
-        let native = ntdll::read_unicode_string(emu, field(2)?)?;
-        if native.eq_ignore_ascii_case(r"\??\NUL") || native.eq_ignore_ascii_case(r"\Device\Null") {
-            if disposition as u32 != FILE_OPEN {
-                return Err(STATUS_NOT_SUPPORTED);
-            }
-            let file =
-                FileHandle::null_device(native, access as u32, attributes as u32, share as u32);
-            let handle = emu.handle_management.insert_file_handle(file);
-            write_pointer(emu, out, u64::from(handle));
-            // The null device completes the create request with zero Information.
-            return Ok(0);
-        }
-        if open && access as u32 & !(GENERIC_READ | FILE_GENERIC_READ) != 0 {
-            return Err(STATUS_NOT_SUPPORTED);
-        }
-        let path = native.strip_prefix(r"\??\").ok_or(STATUS_NOT_SUPPORTED)?;
-        let bytes = path.as_bytes();
-        if !matches!(bytes,[drive,b':',b'\\',..] if drive.is_ascii_alphabetic()) {
-            return Err(STATUS_NOT_SUPPORTED);
-        }
-        let disp = match disposition as u32 {
-            FILE_OPEN => OPEN_EXISTING,
-            FILE_CREATE => CREATE_NEW,
-            FILE_OPEN_IF => OPEN_ALWAYS,
-            FILE_OVERWRITE => TRUNCATE_EXISTING,
-            FILE_OVERWRITE_IF => CREATE_ALWAYS,
-            0 => return Err(STATUS_NOT_SUPPORTED),
-            _ => return Err(STATUS_INVALID_PARAMETER),
-        };
-        let (file, existed) = FileHandle::open(
-            emu,
-            path.to_owned(),
-            access as u32,
-            disp as u32,
-            attributes as u32,
-            share as u32,
-        )
-        .map_err(
-            |e| match e.downcast_ref::<io::Error>().map(io::Error::kind) {
-                Some(io::ErrorKind::NotFound) => STATUS_OBJECT_NAME_NOT_FOUND,
-                Some(io::ErrorKind::NotADirectory) => STATUS_OBJECT_PATH_NOT_FOUND,
-                Some(io::ErrorKind::AlreadyExists) => STATUS_OBJECT_NAME_COLLISION,
-                Some(io::ErrorKind::PermissionDenied) => STATUS_ACCESS_DENIED,
-                _ => STATUS_INVALID_PARAMETER,
-            },
-        )?;
-        let info = match disp {
-            OPEN_EXISTING => FILE_OPENED,
-            TRUNCATE_EXISTING => FILE_OVERWRITTEN,
-            CREATE_ALWAYS if existed => FILE_OVERWRITTEN,
-            OPEN_ALWAYS if existed => FILE_OPENED,
-            _ => FILE_CREATED,
-        };
-        let handle = emu.handle_management.insert_file_handle(file);
-        write_pointer(emu, out, u64::from(handle));
-        Ok(info)
-    })();
-    if result == Err(STATUS_NOT_SUPPORTED) {
-        return Ok(ApiExit::Unsupported);
-    }
-    let status = result.err().unwrap_or(STATUS_SUCCESS);
-    if let Ok(information) = result {
-        write_pointer(emu, io, STATUS_SUCCESS);
-        write_pointer(emu, io + width, information);
-    }
-    log_api!(
-        emu,
-        "object={object:#x} access={access:#x} status={status:#x}"
-    );
-    Ok(ApiExit::Return(status))
-}
-
 windows_exports! {
     Kernel32, EXPORTS, {
         SetFileApisToANSI => file_names::set_file_encoding(false),
@@ -1121,6 +1132,8 @@ windows_exports! {
         GetFullPathNameA => file_names::get_full_path(false),
         GetFullPathNameW => file_names::get_full_path(true),
         GetFileType => get_file_type(),
+        LockFileEx => change_file_lock(false),
+        UnlockFileEx => change_file_lock(true),
         ReadFile => read_write_file(false),
         WriteFile => read_write_file(true),
         GetFileSize => get_file_size(false),

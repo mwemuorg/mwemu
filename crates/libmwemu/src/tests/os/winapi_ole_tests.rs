@@ -1,14 +1,40 @@
-use crate::api::windows::common::memory::{read_pointer, write_pointer};
+use png::{ColorType, Encoder};
+
+use crate::emu::Emu;
 use crate::emu64;
 use crate::maps::buffers::BufferKind;
 use crate::maps::mem64::Permission;
-use crate::winapi::catalog::{Ole32, OleAut32};
-
-use crate::tests::helpers::{self, roundtrip_snapshot};
-use crate::winapi::common::{buffers, memory};
+use crate::tests::helpers::{self, call_winapi_export as call, roundtrip_snapshot};
+use crate::winapi::catalog::{Ole32, OleAut32, Shell32};
+use crate::winapi::common::buffers;
+use crate::winapi::common::memory::{self, read_pointer, write_pointer};
+use crate::winapi::policy::ApiMode;
 use crate::winapi::registry_store as registry;
 use crate::windows::constants::errors::*;
+use crate::windows::constants::memory::GMEM_MOVEABLE;
 use crate::windows::constants::system::*;
+
+#[test]
+fn core_com_imports_and_ole32_share_the_guest_apartment() {
+    const CONTRACT: &str = "api-ms-win-core-com-l1-1-0.dll";
+    for is64 in [false, true] {
+        let (mut emu, guid) = helpers::prepare_winapi(is64);
+        let import = helpers::call_winapi_import;
+        assert_eq!(import(&mut emu, CONTRACT, "CoInitializeEx", &[0, 0]), S_OK);
+        assert_eq!(
+            import(&mut emu, "ole32.dll", "CoInitializeEx", &[0, 0]),
+            S_FALSE
+        );
+        import(&mut emu, "combase.dll", "CoUninitialize", &[]);
+        import(&mut emu, CONTRACT, "CoUninitialize", &[]);
+        assert_eq!(import(&mut emu, CONTRACT, "CoCreateGuid", &[guid]), S_OK);
+        assert_eq!(emu.maps.read_byte(guid + 7).unwrap() >> 4, 4);
+        assert_eq!(
+            import(&mut emu, "ole32.dll", "CoInitializeEx", &[0, 0]),
+            S_OK
+        );
+    }
+}
 
 // ─── ole32 64-bit ───
 
@@ -52,7 +78,6 @@ fn co_task_mem_free_null_64() {
 
 #[test]
 fn com_apartments_count_matching_initializations_per_thread_across_restore() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, _) = helpers::prepare_winapi(is64);
         let dll = "ole32.dll";
@@ -685,7 +710,6 @@ fn automation_integer_conversions_use_exact_ranges_and_abi_slots() {
 
 #[test]
 fn automation_fixed_point_uses_even_rounding_and_preserves_variant_tags() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, output) = helpers::prepare_winapi(is64);
         let dll = "oleaut32.dll";
@@ -742,7 +766,6 @@ fn automation_fixed_point_uses_even_rounding_and_preserves_variant_tags() {
 
 #[test]
 fn com_identifiers_round_trip_with_native_layout_and_task_ownership() {
-    use helpers::call_winapi_export as call;
     const TEXT: &str = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
     const GUID: [u8; 16] = [
         0x67, 0x45, 0x23, 0x01, 0xab, 0x89, 0xef, 0xcd, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
@@ -918,9 +941,6 @@ fn automation_strings_use_the_locale_slot_and_return_owned_bstrs() {
 
 #[test]
 fn empty_com_error_info_clears_a_guest_pointer_on_both_export_paths() {
-    use crate::winapi::policy::ApiMode;
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, output) = helpers::prepare_winapi(is64);
         let expected = if is64 { 0 } else { (u32::MAX as u64) << 32 };
@@ -941,5 +961,363 @@ fn empty_com_error_info_clears_a_guest_pointer_on_both_export_paths() {
                 assert_eq!(emu.maps.read_qword(output), Some(expected));
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum MallocMethod {
+    QueryInterface,
+    AddRef,
+    Release,
+    Alloc,
+    Realloc,
+    Free,
+    GetSize,
+    DidAlloc,
+    HeapMinimize,
+}
+
+fn malloc_call(emu: &mut Emu, object: u64, method: MallocMethod, params: &[u64]) -> u64 {
+    com_call(emu, object, method as u64, params)
+}
+
+fn com_call(emu: &mut Emu, object: u64, slot: u64, params: &[u64]) -> u64 {
+    let vtable = read_pointer(emu, object).unwrap();
+    let target = read_pointer(emu, vtable + slot * memory::pointer_size(emu)).unwrap();
+    let mut args = vec![object];
+    args.extend_from_slice(params);
+    let sp = emu.sp();
+    let return_pc = 0x401000;
+    let result = helpers::with_winapi_args(
+        emu,
+        |emu| {
+            if emu.cfg.arch.is_64bits() {
+                assert!(emu.stack_push64(return_pc));
+                assert!(emu.set_rip_with_check(target, false));
+            } else {
+                assert!(emu.stack_push32(return_pc as u32));
+                assert!(emu.set_eip(target, false));
+            }
+        },
+        &args,
+    );
+    assert!(!emu.api_stopped(), "{:?}", emu.api_policy.last_outcome);
+    assert_eq!(emu.pc(), return_pc);
+    assert_eq!(emu.sp(), sp);
+    result
+}
+
+#[test]
+fn shell_allocator_exposes_the_guest_com_task_allocator() {
+    for is64 in [false, true] {
+        let (mut emu, out) = helpers::prepare_winapi(is64);
+        use MallocMethod::*;
+        let call = helpers::call_winapi;
+        let width = memory::pointer_size(&emu);
+        assert_eq!(call(&mut emu, Shell32::SHGetMalloc, &[0]), E_POINTER);
+        assert!(emu.maps.write_dword(out + width, 42));
+        assert_eq!(call(&mut emu, Shell32::SHGetMalloc, &[out]), S_OK);
+        assert_eq!(emu.maps.read_dword(out + width), Some(42));
+        let object = read_pointer(&emu, out).unwrap();
+        assert_ne!(object, 0);
+        assert_eq!(call(&mut emu, Ole32::CoGetMalloc, &[1, out]), S_OK);
+        assert_eq!(read_pointer(&emu, out), Some(object));
+        assert_eq!(malloc_call(&mut emu, object, Release, &[]), 1);
+        assert_eq!(malloc_call(&mut emu, object, AddRef, &[]), 2);
+        let iid = out + 128;
+        assert_eq!(
+            malloc_call(&mut emu, object, QueryInterface, &[iid, out]),
+            E_NOINTERFACE
+        );
+        assert_eq!(read_pointer(&emu, out), Some(0));
+        let unknown = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+        assert!(emu.maps.write_bytes(iid, &unknown));
+        assert_eq!(
+            malloc_call(&mut emu, object, QueryInterface, &[iid, out]),
+            S_OK
+        );
+        assert_eq!(read_pointer(&emu, out), Some(object));
+        let ptr = malloc_call(&mut emu, object, Alloc, &[17]);
+        assert_ne!(ptr, 0);
+        assert!(emu.maps.write_byte(ptr + 16, 42));
+        assert_eq!(malloc_call(&mut emu, object, GetSize, &[ptr]), 17);
+        let mut emu = roundtrip_snapshot(&emu);
+        let ptr = malloc_call(&mut emu, object, Realloc, &[ptr, 30]);
+        assert_eq!(emu.maps.read_byte(ptr + 16), Some(42));
+        assert_eq!(malloc_call(&mut emu, object, DidAlloc, &[ptr]), 1);
+        call(&mut emu, Ole32::CoTaskMemFree, &[ptr]);
+        assert_eq!(malloc_call(&mut emu, object, DidAlloc, &[ptr]), 0);
+        assert_eq!(
+            malloc_call(&mut emu, object, DidAlloc, &[0]),
+            u32::MAX as u64
+        );
+        let ptr = call(&mut emu, Ole32::CoTaskMemAlloc, &[12]);
+        malloc_call(&mut emu, object, Free, &[ptr]);
+        assert!(buffers::size(&emu, ptr, BufferKind::Task).is_none());
+        malloc_call(&mut emu, object, HeapMinimize, &[]);
+        for remaining in [2, 1, 0] {
+            assert_eq!(malloc_call(&mut emu, object, Release, &[]), remaining);
+        }
+    }
+}
+
+#[test]
+fn hglobal_stream_shares_bytes_position_and_ownership_across_com_aliases() {
+    const QUERY_INTERFACE: u64 = 0;
+    const RELEASE: u64 = 2;
+    const READ: u64 = 3;
+    const WRITE: u64 = 4;
+    const SEEK: u64 = 5;
+    const SET_SIZE: u64 = 6;
+    const STAT: u64 = 12;
+    const IID_ISTREAM: [u8; 16] = [12, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    for is64 in [false, true] {
+        let (mut emu, out) = helpers::prepare_winapi(is64);
+        let count = out + 16;
+        let buf = out + 32;
+        let call = helpers::call_winapi_import;
+        let global = |emu: &mut Emu, name, args: &[u64]| call(emu, "kernel32.dll", name, args);
+        let create =
+            |emu: &mut Emu, args: &[u64]| call(emu, "ole32.dll", "CreateStreamOnHGlobal", args);
+        let get_handle = |emu: &mut Emu, stream| {
+            assert_eq!(
+                call(
+                    emu,
+                    "api-ms-win-core-com-l1-1-0.dll",
+                    "GetHGlobalFromStream",
+                    &[stream, out]
+                ),
+                S_OK
+            );
+            read_pointer(emu, out).unwrap()
+        };
+        let original = global(&mut emu, "GlobalAlloc", &[GMEM_MOVEABLE as u64, 3]);
+        assert_ne!(original, 0);
+        assert!(emu.maps.write_bytes(original, b"abc"));
+        assert_eq!(create(&mut emu, &[original, 0, out]), S_OK);
+        let stream = read_pointer(&emu, out).unwrap();
+        assert_eq!(get_handle(&mut emu, stream), original);
+        assert!(emu.maps.write_bytes(buf, &IID_ISTREAM));
+        assert_eq!(
+            com_call(&mut emu, stream, QUERY_INTERFACE, &[buf, out]),
+            S_OK
+        );
+        assert_eq!(read_pointer(&emu, out), Some(stream));
+        assert_eq!(com_call(&mut emu, stream, RELEASE, &[]), 1);
+        assert_eq!(com_call(&mut emu, stream, READ, &[buf, 2, count]), S_OK);
+        assert_eq!(emu.maps.read_dword(count), Some(2));
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(com_call(&mut emu, stream, READ, &[buf + 2, 2, count]), S_OK);
+        assert_eq!(emu.maps.read_dword(count), Some(1));
+        assert_eq!(emu.maps.read_bytes(buf, 3).as_ref(), b"abc");
+        let seek = |emu: &mut Emu, delta: i64, origin| {
+            let args = if is64 {
+                vec![delta as u64, origin, out]
+            } else {
+                vec![delta as u32 as u64, (delta as u64) >> 32, origin, out]
+            };
+            com_call(emu, stream, SEEK, &args)
+        };
+        assert_eq!(seek(&mut emu, -4, 1), STG_E_SEEKERROR);
+        assert_eq!(emu.maps.read_qword(out), Some(0));
+        assert_eq!(seek(&mut emu, -1, 0), STG_E_SEEKERROR);
+        assert_eq!(seek(&mut emu, 1 << 32, 0), S_OK);
+        assert_eq!(emu.maps.read_qword(out), Some(0));
+        assert_eq!(seek(&mut emu, -1, 2), S_OK);
+        assert_eq!(emu.maps.read_qword(out), Some(2));
+        assert_eq!(com_call(&mut emu, stream, WRITE, &[buf, 3, count]), S_OK);
+        assert_eq!(emu.maps.read_dword(count), Some(3));
+        let current = get_handle(&mut emu, stream);
+        assert_eq!(emu.maps.read_bytes(current, 5).as_ref(), b"ababc");
+        let size: &[u64] = if is64 { &[4] } else { &[4, 0] };
+        assert_eq!(com_call(&mut emu, stream, SET_SIZE, size), S_OK);
+        assert_eq!(com_call(&mut emu, stream, STAT, &[buf, 1]), S_OK);
+        let size_offset = if is64 { 16 } else { 8 };
+        assert_eq!(emu.maps.read_qword(buf + size_offset), Some(4));
+        let owned = get_handle(&mut emu, stream);
+        assert_eq!(com_call(&mut emu, stream, RELEASE, &[]), 0);
+        assert_eq!(global(&mut emu, "GlobalSize", &[owned]), 4);
+        assert_eq!(global(&mut emu, "GlobalFree", &[owned]), 0);
+        assert_eq!(
+            call(
+                &mut emu,
+                "combase.dll",
+                "CreateStreamOnHGlobal",
+                &[0, 1, out]
+            ),
+            S_OK
+        );
+        let stream = read_pointer(&emu, out).unwrap();
+        let owned = get_handle(&mut emu, stream);
+        assert_ne!(owned, 0);
+        assert_eq!(com_call(&mut emu, stream, READ, &[buf, 1, count]), S_OK);
+        assert_eq!(emu.maps.read_dword(count), Some(0));
+        assert_eq!(com_call(&mut emu, stream, RELEASE, &[]), 0);
+        assert_eq!(global(&mut emu, "GlobalSize", &[owned]), 0);
+        assert_ne!(create(&mut emu, &[buf, 0, out]), S_OK);
+        assert_eq!(read_pointer(&emu, out), Some(0));
+    }
+}
+
+fn png_stream(emu: &mut Emu, out: u64, contents: &[u8]) -> u64 {
+    let call = helpers::call_winapi_import;
+    let handle = call(
+        emu,
+        "kernel32.dll",
+        "GlobalAlloc",
+        &[0, contents.len() as u64],
+    );
+    assert_ne!(handle, 0);
+    assert!(emu.maps.write_bytes(handle, contents));
+    assert_eq!(
+        call(emu, "ole32.dll", "CreateStreamOnHGlobal", &[handle, 1, out]),
+        S_OK
+    );
+    read_pointer(emu, out).unwrap()
+}
+
+fn two_pixel_png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, 2, 1);
+    encoder.set_color(ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&[0x12, 0x34, 0x56, 0xff, 0x98, 0x76, 0x54, 0x80])
+        .unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+#[test]
+fn gdiplus_stream_images_keep_pixels_and_ownership_across_snapshots() {
+    const RELEASE: u64 = 2;
+    const READ: u64 = 3;
+    const INVALID_PARAMETER: u64 = 2;
+    const NOT_INITIALIZED: u64 = 18;
+    const ARGB32: u32 = 0x0026_200a;
+    const DLL: &str = "gdiplus.dll";
+    let png = two_pixel_png();
+    for is64 in [false, true] {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let token = data + 32;
+        let output = data + 48;
+        let value = data + 64;
+        let import = helpers::call_winapi_import;
+        let invoke =
+            |emu: &mut Emu, name, args: &[u64]| helpers::call_winapi_export(emu, DLL, name, args);
+        let stream = png_stream(&mut emu, output, &png);
+        let args = [stream, output];
+        let create = "GdipCreateBitmapFromStream";
+        assert_eq!(import(&mut emu, DLL, create, &args), NOT_INITIALIZED);
+        assert_eq!(read_pointer(&emu, output), Some(stream));
+        emu.maps.write_dword(data, 1);
+        assert_eq!(invoke(&mut emu, "GdiplusStartup", &[token, data, 0]), 0);
+        let startup = read_pointer(&emu, token).unwrap();
+        // Windows rewinds the stream even if a caller already consumed its signature.
+        assert_eq!(com_call(&mut emu, stream, READ, &[value, 8, 0]), S_OK);
+        assert_eq!(import(&mut emu, DLL, create, &args), 0);
+        let image = read_pointer(&emu, output).unwrap();
+        assert_ne!(image, 0);
+        assert_ne!(image, stream);
+        assert_ne!(com_call(&mut emu, stream, RELEASE, &[]), 0);
+        let mut emu = roundtrip_snapshot(&emu);
+        for (name, expected) in [
+            ("GdipGetImageWidth", 2),
+            ("GdipGetImageHeight", 1),
+            ("GdipGetImagePixelFormat", ARGB32),
+        ] {
+            emu.maps.write_qword(value, u64::MAX);
+            assert_eq!(invoke(&mut emu, name, &[image, value]), 0);
+            assert_eq!(emu.maps.read_dword(value), Some(expected));
+            assert_eq!(emu.maps.read_dword(value + 4), Some(u32::MAX));
+        }
+        let pixel = "GdipBitmapGetPixel";
+        for (x, argb) in [(0, 0xff12_3456), (1, 0x8098_7654)] {
+            assert_eq!(invoke(&mut emu, pixel, &[image, x, 0, value]), 0);
+            assert_eq!(emu.maps.read_dword(value), Some(argb));
+        }
+        assert_eq!(
+            invoke(&mut emu, pixel, &[image, 2, 0, value]),
+            INVALID_PARAMETER
+        );
+        let white = u32::MAX as u64;
+        assert_eq!(
+            invoke(
+                &mut emu,
+                "GdipCreateHBITMAPFromBitmap",
+                &[image, output, white]
+            ),
+            0
+        );
+        let bitmap = read_pointer(&emu, output).unwrap();
+        assert_eq!(invoke(&mut emu, "GdipDisposeImage", &[image]), 0);
+        assert!(!emu.com_streams.contains_key(&stream));
+        // The DIB owns its blended copy after the source image and stream are gone.
+        let bitmap_size = if is64 { 32 } else { 24 };
+        assert_eq!(
+            import(
+                &mut emu,
+                "gdi32.dll",
+                "GetObjectW",
+                &[bitmap, bitmap_size, value]
+            ),
+            bitmap_size
+        );
+        let bits = read_pointer(&emu, value + bitmap_size - memory::pointer_size(&emu)).unwrap();
+        assert_eq!(emu.maps.read_dword(bits), Some(0xff12_3456));
+        assert_eq!(emu.maps.read_dword(bits + 4), Some(0x80cb_baa9));
+        let dc = import(&mut emu, "gdi32.dll", "CreateCompatibleDC", &[0]);
+        let old = import(&mut emu, "gdi32.dll", "SelectObject", &[dc, bitmap]);
+        assert_eq!(
+            import(&mut emu, "gdi32.dll", "GetPixel", &[dc, 1, 0]),
+            0x00a9_bacb
+        );
+        assert_eq!(
+            import(&mut emu, "gdi32.dll", "SelectObject", &[dc, old]),
+            bitmap
+        );
+        assert_eq!(import(&mut emu, "gdi32.dll", "DeleteObject", &[bitmap]), 1);
+        assert_eq!(
+            invoke(&mut emu, "GdipGetImageWidth", &[image, value]),
+            INVALID_PARAMETER
+        );
+        invoke(&mut emu, "GdiplusShutdown", &[startup]);
+    }
+}
+
+#[test]
+fn gdiplus_rejects_truncated_and_over_budget_images_without_retaining_streams() {
+    const INVALID_PARAMETER: u64 = 2;
+    const RELEASE: u64 = 2;
+    let png = two_pixel_png();
+    for is64 in [false, true] {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let output = data + 48;
+        let call = |emu: &mut Emu, name, args: &[u64]| {
+            helpers::call_winapi_import(emu, "gdiplus.dll", name, args)
+        };
+        emu.maps.write_dword(data, 1);
+        assert_eq!(call(&mut emu, "GdiplusStartup", &[data + 32, data, 0]), 0);
+        let stream = png_stream(&mut emu, output, &png[..png.len() / 2]);
+        for name in ["GdipLoadImageFromStream", "GdipCreateBitmapFromStream"] {
+            write_pointer(&mut emu, output, stream);
+            assert_eq!(call(&mut emu, name, &[stream, output]), INVALID_PARAMETER);
+            assert_eq!(read_pointer(&emu, output), Some(0));
+            assert_eq!(call(&mut emu, name, &[stream, 0]), INVALID_PARAMETER);
+        }
+        assert_eq!(com_call(&mut emu, stream, RELEASE, &[]), 0);
+
+        let stream = png_stream(&mut emu, output, &png);
+        let previous_limit = emu.maps.max_alloc_size;
+        emu.maps.max_alloc_size = size_of::<[u32; 2]>() as u64 - 1;
+        const OUT_OF_MEMORY: u64 = 3;
+        assert_eq!(
+            call(&mut emu, "GdipCreateBitmapFromStream", &[stream, output]),
+            OUT_OF_MEMORY
+        );
+        emu.maps.max_alloc_size = previous_limit;
+        assert_eq!(read_pointer(&emu, output), Some(0));
+        assert_eq!(com_call(&mut emu, stream, RELEASE, &[]), 0);
     }
 }

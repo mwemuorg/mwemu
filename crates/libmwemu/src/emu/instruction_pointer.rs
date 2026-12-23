@@ -166,24 +166,12 @@ impl Emu {
                     // This happens most often with api-set CRT imports (their stub
                     // DLLs are virtual name-forwarders we don't map).
                     //
-                    // Legacy `msvcrt.dll` imports are special-cased before the
-                    // gateway dispatcher: when the resolved target lands in the
-                    // mapped `msvcrt.text`/`msvcrtfothk` section, execute the real
-                    // bytes natively instead of running the now-removed stub.
-                    // Other imports still flow through `gateway_by_import`, which
-                    // sets `rax` for emulated APIs (api-ms-win-crt → wincrt, etc.).
                     if dll.trim().eq_ignore_ascii_case("msvcrt.dll") {
                         let resolved =
                             winapi64::kernel32::resolve_api_name_in_module(self, dll, api);
-                        let native_target = if resolved != 0 {
-                            self.maps
-                                .get_addr_name(resolved)
-                                .map(winapi64::msvcrt::is_native_section)
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        };
-                        if native_target {
+                        if self.maps.get_addr_name(resolved).is_some_and(|section| {
+                            winapi64::msvcrt::use_native(self, section, resolved)
+                        }) {
                             // this `set_rip_with_check`; leave the stack intact and let
                             // the msvcrt gadget `ret` itself. ret.rs will pop the matching
                             // call-stack frame.
@@ -382,7 +370,7 @@ impl Emu {
                         return false;
                     }
                 };
-                if winapi64::msvcrt::is_native_section(section_name) {
+                if winapi64::msvcrt::use_native(self, section_name, addr) {
                     // Native execution: the legacy msvcrt gadget owns its own
                     // `ret`. The gateway model above popped the caller's
                     // architectural return address; restore it so native `ret`

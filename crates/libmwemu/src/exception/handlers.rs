@@ -16,6 +16,7 @@ const FRAME_SIZE: u64 = 0x1000;
 const AMD64_FRAME_SIZE: u64 = 0x2000;
 const SEARCH_MAGIC: u32 = u32::from_le_bytes(*b"SE64");
 const VISITED_OFFSET: u64 = 24;
+const CONTINUE_ID: u64 = 28;
 const WORKING_OFFSET: u64 = 0x900;
 const CURSOR_OFFSET: u64 = 0x1000;
 const ORIGIN_OFFSET: u64 = 0x1500;
@@ -40,11 +41,18 @@ const RETURN_COOKIE_OFFSET: u64 = 0xf00;
 const SHADOW_SPACE: u64 = 32;
 const STACK_ALIGNMENT: u64 = 16;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Vectored {
+    Exception,
+    Continue,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum HandlerKind {
     Seh,
     Veh,
     Uef,
+    Vch,
 }
 
 impl HandlerKind {
@@ -53,6 +61,7 @@ impl HandlerKind {
             Self::Seh => 1,
             Self::Veh => 2,
             Self::Uef => 3,
+            Self::Vch => 4,
         }
     }
 }
@@ -278,17 +287,74 @@ impl Frame {
     fn continue_exception(self, emu: &mut Emu, flags: u32) {
         if flags & EXCEPTION_NONCONTINUABLE != 0 {
             self.raise_dispatch_status(emu, STATUS_NONCONTINUABLE_EXCEPTION);
-        } else if self.has_caller_context(emu) {
-            self.return_to_api_caller(emu, true);
         } else {
-            let resumed = unwind64::restore_context(emu, self.context()).is_ok();
+            self.next_continue(emu, 0);
+        }
+    }
+
+    fn next_continue(self, emu: &mut Emu, index: usize) {
+        let Some(&(id, handler)) = emu.continue_handlers.get(index) else {
+            self.resume(emu);
+            return;
+        };
+
+        // Keep the accepted CONTEXT live for every callback. The x64 API caller
+        // has its own stack, which need not match the faulting thread's RSP.
+        let stack_context = if emu.cfg.is_x64() {
+            self.origin()
+        } else {
+            self.context()
+        };
+        if !emu.maps.can_access_range(handler, 1, Permission::EXECUTE)
+            || !restore_context(emu, stack_context)
+            || !self.prepare_call(emu, HandlerKind::Vch)
+        {
+            log::error!("cannot enter vectored continue handler at {handler:#x}");
             self.release(emu);
-            if resumed {
-                emu.force_reload = true;
-            } else {
-                log::error!("invalid x64 exception continuation context");
-                emu.stop();
-            }
+            emu.stop();
+            return;
+        }
+        emu.maps
+            .write_dword(self.base + HANDLER_KIND, HandlerKind::Vch.as_u32());
+        emu.maps.write_dword(self.base + VEH_INDEX, index as u32);
+        emu.maps.write_dword(self.base + CONTINUE_ID, id);
+        emu.flags_mut().f_tf = false;
+        emu.set_pc(handler);
+        emu.force_reload = true;
+    }
+
+    fn finish_continue(self, emu: &mut Emu, disposition: u32) {
+        if disposition == EXCEPTION_CONTINUE_EXECUTION32 {
+            self.resume(emu);
+            return;
+        }
+        let (Some(id), Some(index)) = (
+            emu.maps.read_dword(self.base + CONTINUE_ID),
+            emu.maps.read_dword(self.base + VEH_INDEX),
+        ) else {
+            self.release(emu);
+            emu.stop();
+            return;
+        };
+        // If a handler removed itself, the next entry now occupies its slot.
+        let next = emu
+            .continue_handlers
+            .iter()
+            .position(|&(key, _)| key == id)
+            .map_or(index as usize, |current| current + 1);
+        self.next_continue(emu, next);
+    }
+
+    fn resume(self, emu: &mut Emu) {
+        if self.is_search(emu) && self.has_caller_context(emu) {
+            self.return_to_api_caller(emu, true);
+            return;
+        }
+        let resumed = restore_context(emu, self.context());
+        self.release(emu);
+        if !resumed {
+            log::error!("invalid exception continuation context");
+            emu.stop();
         }
     }
 
@@ -412,11 +478,19 @@ impl Frame {
 
     fn finish(self, emu: &mut Emu) {
         let disposition = emu.regs().get_eax() as u32;
+        let kind = emu.maps.read_dword(self.base + HANDLER_KIND).unwrap_or(0);
+        if kind == HandlerKind::Vch.as_u32() {
+            self.finish_continue(emu, disposition);
+            return;
+        }
         if self.is_search(emu) {
             self.finish_search(emu, disposition);
             return;
         }
-        let kind = emu.maps.read_dword(self.base + HANDLER_KIND).unwrap_or(0);
+        if kind == HandlerKind::Veh.as_u32() && disposition == EXCEPTION_CONTINUE_EXECUTION32 {
+            self.next_continue(emu, 0);
+            return;
+        }
         let next_veh = emu.maps.read_dword(self.base + VEH_INDEX).unwrap_or(0) as usize + 1;
         let record = ExceptionRecord::load(&emu.maps, self.record(), emu.cfg.is_x64());
         if !restore_context(emu, self.context()) {
@@ -580,6 +654,14 @@ pub(crate) fn release_stopped_x64_callbacks(emu: &mut Emu) {
         }
     }
     emu.current_thread_id = active;
+}
+
+pub(super) fn continue_seh32(emu: &mut Emu, record: &ExceptionRecord) {
+    let Some(frame) = Frame::allocate(emu, record, HandlerKind::Vch, 0) else {
+        emu.stop();
+        return;
+    };
+    frame.next_continue(emu, 0);
 }
 
 pub(crate) fn search_x64(emu: &mut Emu, record: &ExceptionRecord) {

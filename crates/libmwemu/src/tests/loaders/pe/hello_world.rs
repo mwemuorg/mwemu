@@ -1,12 +1,18 @@
 use std::cell::RefCell;
+use std::fs;
 use std::rc::Rc;
+
+use tempfile::tempdir;
 
 use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::tests::helpers;
 use crate::tests::loaders::{
-    HELLO_INSTRUCTION_LIMIT, check_hello, with_hello, write_hello_fixture,
+    HELLO_INSTRUCTION_LIMIT, HELLO_OUTPUT, check_hello, with_hello, write_hello_fixture,
 };
+use crate::winapi::catalog::Kernel32;
+use crate::winapi::common::memory::{pointer_size, read_pointer};
+use crate::windows::constants::process::{INFINITE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use crate::windows::structures::{Structure, TEB64};
 use crate::{ApiMode, emu64};
 
@@ -79,4 +85,69 @@ fn hello_win_x64_runs_tls_callbacks() {
         assert_eq!(emu.pc(), emu.base + image.opt.address_of_entry_point as u64);
     })
     .expect("hello_win_x64_runs_tls_callbacks exceeded wall-clock budget");
+}
+
+#[test]
+fn wait_runs_the_created_image_once_across_windows_abis() {
+    helpers::setup();
+    helpers::fixture_maps32();
+    helpers::fixture_maps64();
+    helpers::run_with_timeout(helpers::TEST_BUDGET, || {
+        for (parent64, image) in [(false, HELLO_WIN_X64), (true, HELLO_WIN_X86)] {
+            let root = tempdir().unwrap();
+            let path = root.path().join("c").join("hello.exe");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, image).unwrap();
+            let (mut emu, name) = helpers::prepare_file_api(parent64, root.path());
+            emu.set_api_mode(ApiMode::Strict);
+            emu.cfg.maps_folder = if parent64 {
+                helpers::win64_maps_folder()
+            } else {
+                helpers::win32_maps_folder()
+            };
+            emu.cfg.max_instructions = Some(HELLO_INSTRUCTION_LIMIT);
+            let startup = name + 0x100;
+            let info = name + 0x200;
+            let status = name + 0x300;
+            emu.maps.write_wide_string(name, r"C:\hello.exe");
+            helpers::call_winapi(&mut emu, Kernel32::GetStartupInfoW, &[startup]);
+            assert_eq!(
+                helpers::call_winapi(
+                    &mut emu,
+                    Kernel32::CreateProcessW,
+                    &[name, 0, 0, 0, 0, 0, 0, 0, startup, info]
+                ),
+                1
+            );
+            let process = read_pointer(&emu, info).unwrap();
+            let thread = read_pointer(&emu, info + pointer_size(&emu)).unwrap();
+            fs::write(&path, b"replaced after CreateProcess").unwrap();
+            let wait = |emu: &mut Emu, handle, timeout| {
+                helpers::call_winapi(emu, Kernel32::WaitForSingleObject, &[handle, timeout])
+            };
+            let parent_memory = emu.maps.backing_bytes_used();
+            let parent_clock = emu.guest_elapsed();
+            assert_eq!(wait(&mut emu, process, 0), WAIT_TIMEOUT);
+            assert!(emu.emulated_stdout.is_empty());
+            assert_eq!(wait(&mut emu, thread, INFINITE as u64), WAIT_OBJECT_0);
+            let instructions = emu.instruction_count;
+            assert!(instructions > 0 && instructions < HELLO_INSTRUCTION_LIMIT);
+            assert_eq!(wait(&mut emu, process, INFINITE as u64), WAIT_OBJECT_0);
+            assert_eq!(emu.instruction_count, instructions);
+            assert_eq!(emu.emulated_stdout, HELLO_OUTPUT);
+            assert_eq!(emu.maps.backing_bytes_used(), parent_memory);
+            assert!(emu.guest_elapsed() > parent_clock);
+            assert!(emu.guest_file_metadata(r"C:\hello.exe").is_ok());
+            assert!(!emu.process_terminated);
+            for (handle, query) in [
+                (process, Kernel32::GetExitCodeProcess),
+                (thread, Kernel32::GetExitCodeThread),
+            ] {
+                emu.maps.write_dword(status, u32::MAX);
+                assert_eq!(helpers::call_winapi(&mut emu, query, &[handle, status]), 1);
+                assert_eq!(emu.maps.read_dword(status), Some(0));
+            }
+        }
+    })
+    .unwrap();
 }

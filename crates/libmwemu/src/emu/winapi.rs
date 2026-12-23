@@ -34,7 +34,7 @@ impl Emu {
                     return;
                 }
             };
-            if unlikely(winapi64::msvcrt::is_native_section(name)) {
+            if unlikely(winapi64::msvcrt::use_native(self, name, addr)) {
                 // Match the engine-side path: native msvcrt bytes own their
                 // own `ret`. The caller has already pushed the return address;
                 // do not consume it here.

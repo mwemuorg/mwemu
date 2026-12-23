@@ -6,28 +6,36 @@ use crate::api::windows::Continuation;
 use crate::context::context32::Context32;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
+use crate::exception::handlers::Vectored;
 use crate::exception::types::{ExceptionType, MemoryAccess};
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE, align_up};
 use crate::threading::context::{ArchThreadState, ThreadContext};
 use crate::winapi::catalog::windows_exports;
-use crate::winapi::common::{fls, handles, memory, process};
+use crate::winapi::common::{fls, handles, heap, memory, process, strings};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED};
+use crate::windows::constants::system::{
+    INIT_ONCE_ASYNC, INIT_ONCE_CHECK_ONLY, INIT_ONCE_CTX_RESERVED_BITS, INIT_ONCE_INIT_FAILED,
+};
 use crate::windows::structures::{Structure, TEB, TEB64};
 
 const FIRST_THREAD_ID: u64 = 0x1000;
 
-pub(super) fn thread_index(emu: &Emu, handle: u64) -> Option<usize> {
+pub(super) fn resolve_thread_handle(emu: &Emu, handle: u64) -> Option<(u64, u32)> {
     if handle == NT_CURRENT_THREAD
         || (!emu.cfg.arch.is_64bits() && handle == NT_CURRENT_THREAD as u32 as u64)
     {
-        return Some(emu.current_thread_id);
+        return Some((emu.current_thread().id, THREAD_ALL_ACCESS));
     }
-    let id = emu.handle_management.thread_handle_id(handle)?;
+    emu.handle_management.thread_handle(handle)
+}
+
+pub(super) fn thread_index(emu: &Emu, handle: u64) -> Option<usize> {
+    let (id, _) = resolve_thread_handle(emu, handle)?;
     emu.threads.iter().position(|thread| thread.id == id)
 }
 
@@ -62,7 +70,226 @@ fn stack_size(emu: &Emu, requested: u64, flags: u64) -> Option<u64> {
     align_up(size.max(PAGE_SIZE), ALLOCATION_GRANULARITY)
 }
 
-fn allocate_teb(emu: &mut Emu, source: Option<u64>, size: u64) -> Result<u64, u64> {
+// The guest stores an INIT_ONCE in a pointer-sized word. Its low bits encode the state.
+const ONCE_MASK: u64 = (1 << INIT_ONCE_CTX_RESERVED_BITS) - 1;
+const ONCE_UNINITIALIZED: u64 = 0;
+const ONCE_SYNCHRONOUS: u64 = 1;
+const ONCE_COMPLETE: u64 = 2;
+const ONCE_ASYNCHRONOUS: u64 = 3;
+
+fn init_once_begin(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [address, flags, pending, context] = call.args(emu)?;
+    let flags = flags as u32;
+    log_api!(
+        emu,
+        "once={address:#x} flags={flags:#x} pending={pending:#x} context={context:#x}"
+    );
+    if !matches!(flags, 0 | INIT_ONCE_ASYNC | INIT_ONCE_CHECK_ONLY) {
+        return finish(emu, Err(ERROR_INVALID_PARAMETER), 0);
+    }
+    let Some(word) = memory::read_pointer(emu, address) else {
+        return finish(emu, Err(ERROR_NOACCESS), 0);
+    };
+    let state = word & ONCE_MASK;
+    if flags == INIT_ONCE_CHECK_ONLY && state != ONCE_COMPLETE {
+        return finish(emu, Err(ERROR_GEN_FAILURE), 0);
+    }
+    if !emu
+        .maps
+        .validate_write_range(pending, size_of::<u32>() as u64)
+    {
+        return finish(emu, Err(ERROR_NOACCESS), 0);
+    }
+    match state {
+        ONCE_COMPLETE => {
+            if context != 0 && !memory::write_pointer(emu, context, word & !ONCE_MASK) {
+                return finish(emu, Err(ERROR_NOACCESS), 0);
+            }
+        }
+        ONCE_UNINITIALIZED => {
+            let mode = if flags == INIT_ONCE_ASYNC {
+                ONCE_ASYNCHRONOUS
+            } else {
+                ONCE_SYNCHRONOUS
+            };
+            if !memory::write_pointer(emu, address, mode) {
+                return finish(emu, Err(ERROR_NOACCESS), 0);
+            }
+        }
+        ONCE_ASYNCHRONOUS if flags == INIT_ONCE_ASYNC => {}
+        // A contending synchronous caller must wait for another thread to complete.
+        ONCE_SYNCHRONOUS if flags == 0 => return Ok(ApiExit::Unsupported),
+        _ => return finish(emu, Err(ERROR_INVALID_PARAMETER), 0),
+    }
+    emu.maps
+        .write_dword(pending, u32::from(state != ONCE_COMPLETE));
+    Ok(ApiExit::Return(1))
+}
+
+fn init_once_complete(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [address, flags, context] = call.args(emu)?;
+    let flags = flags as u32;
+    log_api!(
+        emu,
+        "once={address:#x} flags={flags:#x} context={context:#x}"
+    );
+    if !matches!(flags, 0 | INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED)
+        || context & ONCE_MASK != 0
+        || (flags == INIT_ONCE_INIT_FAILED && context != 0)
+    {
+        return finish(emu, Err(ERROR_INVALID_PARAMETER), 0);
+    }
+    let Some(word) = memory::read_pointer(emu, address) else {
+        return finish(emu, Err(ERROR_NOACCESS), 0);
+    };
+    let expected = if flags == INIT_ONCE_ASYNC {
+        ONCE_ASYNCHRONOUS
+    } else {
+        ONCE_SYNCHRONOUS
+    };
+    if word & ONCE_MASK != expected {
+        return finish(emu, Err(ERROR_GEN_FAILURE), 0);
+    }
+    let next = if flags == INIT_ONCE_INIT_FAILED {
+        ONCE_UNINITIALIZED
+    } else {
+        context | ONCE_COMPLETE
+    };
+    if !memory::write_pointer(emu, address, next) {
+        return finish(emu, Err(ERROR_NOACCESS), 0);
+    }
+    Ok(ApiExit::Return(1))
+}
+
+fn thread_description_status(status: u64) -> ApiResult {
+    Ok(ApiExit::Return(FACILITY_NT_BIT | status))
+}
+
+fn set_thread_description(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let address = call.arg(emu, 1)?;
+    let Some(index) = thread_index(emu, handle) else {
+        return thread_description_status(STATUS_INVALID_HANDLE);
+    };
+    // Preserve UTF-16 code units verbatim, including unmatched surrogates.
+    let max_units = u16::MAX as usize / size_of::<u16>();
+    let Some(description) = strings::string_bytes(emu, address, true, Some(max_units)) else {
+        return thread_description_status(STATUS_ACCESS_VIOLATION);
+    };
+    if description.len() == max_units * size_of::<u16>() {
+        return thread_description_status(STATUS_NAME_TOO_LONG);
+    }
+    log_api!(
+        emu,
+        "thread={handle:#x} description={:?}",
+        strings::decode_wide(&description)
+    );
+    emu.threads[index].windows.description = description;
+    thread_description_status(STATUS_SUCCESS)
+}
+
+fn get_thread_description(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+    log_api!(emu, "thread={handle:#x} description_out={output:#x}");
+    let Some(index) = thread_index(emu, handle) else {
+        return thread_description_status(STATUS_INVALID_HANDLE);
+    };
+    if !memory::writable_pointer(emu, output) {
+        return thread_description_status(STATUS_ACCESS_VIOLATION);
+    }
+    let mut bytes = emu.threads[index].windows.description.clone();
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    let Some(copy) = heap::heap_allocate(emu, 0, bytes.len() as u64) else {
+        return thread_description_status(STATUS_NO_MEMORY);
+    };
+    if !emu.maps.write_bytes(copy, &bytes) || !memory::write_pointer(emu, output, copy) {
+        heap::heap_free(emu, 0, copy);
+        return thread_description_status(STATUS_ACCESS_VIOLATION);
+    }
+    thread_description_status(STATUS_SUCCESS)
+}
+
+fn set_stack_guarantee(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let Some(requested) = emu.maps.read_dword(output) else {
+        return finish(emu, Err(ERROR_NOACCESS), 0);
+    };
+    let previous = emu.current_thread().windows.stack_guarantee;
+    log_api!(emu, "requested={requested} previous={previous}");
+    if !emu.maps.write_dword(output, previous) {
+        return finish(emu, Err(ERROR_NOACCESS), 0);
+    }
+    if requested <= previous {
+        return Ok(ApiExit::Return(1));
+    }
+
+    // CreateThread maps its entire reservation. The main stack can be only partly committed.
+    let reserve = if emu.current_thread().windows_start_address.is_some() {
+        emu.maps
+            .get_mem_by_addr(emu.sp())
+            .map(|map| map.size() as u64)
+    } else {
+        stack_size(emu, 0, 0)
+    };
+    let minimum = if emu.cfg.arch.is_64bits() {
+        2 * PAGE_SIZE
+    } else {
+        PAGE_SIZE
+    };
+    let Some(bytes) = align_up(requested as u64, PAGE_SIZE)
+        .map(|size| size.max(minimum))
+        .filter(|&size| reserve.is_some_and(|total| size < total))
+        .and_then(|size| u32::try_from(size).ok())
+    else {
+        return finish(emu, Err(ERROR_INVALID_PARAMETER), 0);
+    };
+    emu.current_thread_mut().windows.stack_guarantee = bytes;
+    Ok(ApiExit::Return(1))
+}
+
+struct ImageTls {
+    source: u64,
+    initialized: u64,
+    zero_fill: u64,
+}
+
+impl ImageTls {
+    fn from_image(emu: &Emu) -> Option<Self> {
+        if emu.cfg.arch.is_64bits() {
+            let image = emu.pe64.as_ref()?;
+            let dir = image.get_tls_directory(emu.pe64_raw.as_deref()?)?;
+            let offset = dir.tls_data_start.checked_sub(image.opt.image_base)?;
+            Some(Self {
+                source: emu.base.checked_add(offset)?,
+                initialized: dir.tls_data_end.checked_sub(dir.tls_data_start)?,
+                zero_fill: dir.zero_fill_size as u64,
+            })
+        } else {
+            let image = emu.pe32.as_ref()?;
+            let dir = image.get_tls_directory(emu.pe32_raw.as_deref()?)?;
+            let offset = dir.tls_data_start.checked_sub(image.opt.image_base)?;
+            Some(Self {
+                source: emu.base.checked_add(offset as u64)?,
+                initialized: dir.tls_data_end.checked_sub(dir.tls_data_start)? as u64,
+                zero_fill: dir.zero_fill_size as u64,
+            })
+        }
+    }
+
+    fn initialize(&self, emu: &mut Emu, vector: u64) -> bool {
+        // The PE loader assigns the executable index zero. Newly committed
+        // memory already contains the zero-fill tail of its TLS block.
+        let data = vector + PAGE_SIZE;
+        memory::write_pointer(emu, vector, data)
+            && (self.initialized == 0
+                || emu
+                    .maps
+                    .memcpy(data, self.source, self.initialized as usize))
+    }
+}
+
+fn allocate_teb(emu: &mut Emu, source: Option<u64>, size: u64) -> Result<(u64, Option<u64>), u64> {
     let template = if let Some(address) = source {
         let map = emu.maps.get_mem_by_addr(address).ok_or(ERROR_NOACCESS)?;
         let length = (map.get_bottom() - address).min(size);
@@ -75,10 +302,23 @@ fn allocate_teb(emu: &mut Emu, source: Option<u64>, size: u64) -> Result<u64, u6
     } else {
         None
     };
-    let (base, _) = memory::allocate(emu, 0, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+    // Keep the vector, template and TEB in one allocation with one lifetime.
+    let tls = ImageTls::from_image(emu).filter(|tls| tls.initialized != 0 || tls.zero_fill != 0);
+    let allocation = if let Some(image) = &tls {
+        size.checked_add(PAGE_SIZE)
+            .and_then(|n| n.checked_add(image.initialized))
+            .and_then(|n| n.checked_add(image.zero_fill))
+            .ok_or(ERROR_NOT_ENOUGH_MEMORY)?
+    } else {
+        size
+    };
+    let (base, _) = memory::allocate(emu, 0, allocation, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
-    if let Some(bytes) = template
-        && !emu.maps.write_bytes(base, &bytes)
+    let vector = base + size;
+    if template.is_some_and(|bytes| !emu.maps.write_bytes(base, &bytes))
+        || tls
+            .as_ref()
+            .is_some_and(|image| !image.initialize(emu, vector))
     {
         let _ = emu.maps.release_memory(base);
         return Err(ERROR_NOACCESS);
@@ -88,7 +328,7 @@ fn allocate_teb(emu: &mut Emu, source: Option<u64>, size: u64) -> Result<u64, u6
     emu.maps
         .memset(base + slots, 0, TLS_MINIMUM_AVAILABLE * width as usize);
     memory::write_pointer(emu, base + expansion, 0);
-    Ok(base)
+    Ok((base, tls.map(|_| vector)))
 }
 
 fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Result<u64, u64> {
@@ -104,7 +344,10 @@ fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Resul
             Some(address) => TEB64::load(address, &emu.maps).map_err(|_| ERROR_NOACCESS)?,
             None => TEB64::new(peb),
         };
-        let base = allocate_teb(emu, source, TEB64::map_size() as u64)?;
+        let (base, vector) = allocate_teb(emu, source, TEB64::map_size() as u64)?;
+        if let Some(address) = vector {
+            teb.thread_local_storage_pointer = address;
+        }
         teb.process_id = pid;
         teb.thread_id = id;
         teb.last_error_value = 0;
@@ -118,7 +361,10 @@ fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Resul
             Some(address) => TEB::load(address, &emu.maps).map_err(|_| ERROR_NOACCESS)?,
             None => TEB::new(peb as u32),
         };
-        let base = allocate_teb(emu, source, TEB::map_size() as u64)?;
+        let (base, vector) = allocate_teb(emu, source, TEB::map_size() as u64)?;
+        if let Some(address) = vector {
+            teb.thread_local_storage_pointer = address as u32;
+        }
         teb.process_id = pid as u32;
         teb.thread_id = id as u32;
         teb.last_error_value = 0;
@@ -191,7 +437,7 @@ pub(crate) fn create(
     }
     let handle = emu
         .handle_management
-        .insert_thread_handle(id, THREAD_ALL_ACCESS) as u64;
+        .insert_thread_handle(id, THREAD_ALL_ACCESS, 0) as u64;
     thread.handle = handle;
     emu.threads.push(thread);
     Ok(handle)
@@ -242,8 +488,11 @@ pub(crate) fn GetCurrentThreadId(emu: &mut Emu, _call: WindowsAbi) -> ApiResult 
 
 pub(crate) fn GetThreadId(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let handle = call.arg(emu, 0)?;
-    let result = thread_index(emu, handle)
-        .map(|index| emu.threads[index].id)
+    let result = emu
+        .handle_management
+        .child_for_handle(handle, true)
+        .map(|child| child.tid as u64)
+        .or_else(|| thread_index(emu, handle).map(|index| emu.threads[index].id))
         .ok_or(ERROR_INVALID_HANDLE);
     log_api!(emu, "handle=0x{:x} => {:?}", handle, result);
     finish(emu, result, 0)
@@ -258,7 +507,10 @@ pub(crate) fn OpenThread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         .iter()
         .any(|thread| thread.id == id && thread.exit_value.is_none())
     {
-        Ok(emu.handle_management.insert_thread_handle(id, access) as u64)
+        let attributes = if inherit != 0 { OBJ_INHERIT } else { 0 };
+        Ok(emu
+            .handle_management
+            .insert_thread_handle(id, access, attributes) as u64)
     } else {
         Err(ERROR_INVALID_PARAMETER)
     };
@@ -578,16 +830,26 @@ fn zero_thread_tls_cell(emu: &mut Emu, handle: u64, buffer: u64, length: u32) ->
 
 fn available_tls_slot(emu: &Emu) -> Option<usize> {
     let slots = &emu.windows_tls_slots;
-    let index = slots.iter().position(|used| !used).unwrap_or(slots.len());
-    (index < TLS_MAXIMUM_AVAILABLE).then_some(index)
+    // Prefer nonzero keys as in a process with loader-owned TLS. Slot zero is
+    // still valid and remains available if all other slots are occupied.
+    let index = slots
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(index, &used)| (!used).then_some(index))
+        .unwrap_or(slots.len().max(1));
+    if index < TLS_MAXIMUM_AVAILABLE {
+        Some(index)
+    } else {
+        (!slots[0]).then_some(0)
+    }
 }
 
 fn claim_tls_slot(emu: &mut Emu, index: usize) {
-    if index == emu.windows_tls_slots.len() {
-        emu.windows_tls_slots.push(true);
-    } else {
-        emu.windows_tls_slots[index] = true;
+    if index >= emu.windows_tls_slots.len() {
+        emu.windows_tls_slots.resize(index + 1, false);
     }
+    emu.windows_tls_slots[index] = true;
 }
 
 fn allocate_tls(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
@@ -687,16 +949,39 @@ pub(crate) fn tls_operation(
     Ok(ApiExit::Return(result))
 }
 
-pub(crate) fn vectored(emu: &mut Emu, call: WindowsAbi, add: bool) -> ApiResult {
-    let first = call.arg(emu, 0)?;
-    let result = if add {
-        let callback = call.arg(emu, 1)?;
-        emu.register_veh(first != 0, callback)
+pub(crate) fn current_peb(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    let offset = if emu.cfg.arch.is_64bits() {
+        TEB64::PROCESS_ENVIRONMENT_BLOCK_OFFSET
     } else {
-        u64::from(emu.unregister_veh(first))
+        TEB::PROCESS_ENVIRONMENT_BLOCK_OFFSET
     };
-    log_api!(emu, "result={result:#x}");
-    Ok(ApiExit::Return(result))
+    let Some(peb) = emu
+        .windows_teb()
+        .and_then(|teb| teb.checked_add(offset))
+        .and_then(|field| memory::read_pointer(emu, field))
+    else {
+        return Ok(ApiExit::bad_address(emu));
+    };
+    log_api!(emu, "=> {peb:#x}");
+    Ok(ApiExit::Return(peb))
+}
+
+pub(crate) fn add_vectored(emu: &mut Emu, call: WindowsAbi, kind: Vectored) -> ApiResult {
+    let first = call.arg_u32(emu, 0)? != 0;
+    let handler = call.arg(emu, 1)?;
+    let handle = emu.register_vectored(first, handler, kind);
+    log_api!(emu, "first={first} handler={handler:#x} handle={handle:#x}");
+    Ok(ApiExit::Return(handle))
+}
+
+pub(crate) fn remove_vectored(emu: &mut Emu, call: WindowsAbi, kind: Vectored) -> ApiResult {
+    let handle = call.arg(emu, 0)?;
+    let removed = match kind {
+        Vectored::Exception => emu.unregister_veh(handle),
+        Vectored::Continue => emu.unregister_continue_handler(handle),
+    };
+    log_api!(emu, "handle={handle:#x} removed={removed}");
+    Ok(ApiExit::Return(removed as u64))
 }
 
 pub(crate) fn OpenThreadToken(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -747,6 +1032,24 @@ pub(crate) fn create_remote(emu: &mut Emu, call: WindowsAbi, extended: bool) -> 
     finish(emu, result, 0)
 }
 
+fn set_execution_state(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    const REQUIREMENTS: u32 = ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED;
+    let flags = call.arg_u32(emu, 0)?;
+    log_api!(emu, "flags={flags:#x}");
+    if flags & !(ES_CONTINUOUS | REQUIREMENTS) != 0
+        || flags & (ES_CONTINUOUS | ES_AWAYMODE_REQUIRED) == ES_AWAYMODE_REQUIRED
+    {
+        return finish(emu, Err(ERROR_INVALID_PARAMETER), 0);
+    }
+    let thread = &mut emu.current_thread_mut().windows;
+    let previous = ES_CONTINUOUS | thread.execution_requirements;
+    // One-shot idle timer resets leave the thread's persistent requests intact.
+    if flags & ES_CONTINUOUS != 0 {
+        thread.execution_requirements = flags & REQUIREMENTS;
+    }
+    Ok(ApiExit::Return(previous as u64))
+}
+
 windows_exports! {
     Kernel32, EXPORTS, {
         TlsAlloc => allocate_tls(),
@@ -754,14 +1057,22 @@ windows_exports! {
         TlsGetValue => tls_operation(TlsAction::Get, false),
         TlsGetValue2 => tls_operation(TlsAction::GetWithoutLastError, false),
         TlsSetValue => tls_operation(TlsAction::Set, false),
-        AddVectoredExceptionHandler => vectored(true),
-        RemoveVectoredExceptionHandler => vectored(false),
+        AddVectoredExceptionHandler => add_vectored(Vectored::Exception),
+        AddVectoredContinueHandler => add_vectored(Vectored::Continue),
+        RemoveVectoredExceptionHandler => remove_vectored(Vectored::Exception),
+        RemoveVectoredContinueHandler => remove_vectored(Vectored::Continue),
         CreateThread => create_thread() trace("attributes stack_size start parameter flags thread_id", true),
         ResumeThread => change_suspend_count(false) trace("thread", true),
         SuspendThread => change_suspend_count(true) trace("thread", true),
         OpenThread => OpenThread() trace("access inherit thread_id", true),
         GetThreadId => GetThreadId() trace("thread", true),
         GetCurrentThreadId => GetCurrentThreadId() trace("", true),
+        InitOnceBeginInitialize => init_once_begin(),
+        InitOnceComplete => init_once_complete(),
+        SetThreadDescription => set_thread_description(),
+        GetThreadDescription => get_thread_description(),
+        SetThreadExecutionState => set_execution_state(),
+        SetThreadStackGuarantee => set_stack_guarantee(),
         SetThreadContext => set_thread_context() trace("thread context", true),
         GetThreadContext => get_thread_context() trace("thread context", true),
         ExitProcess => terminate_process(),
@@ -775,4 +1086,10 @@ windows_exports! {
         exit => terminate_process(),
         _exit => terminate_process(),
     }
+}
+
+pub(crate) fn is_thread_a_fiber(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    // All scheduled threads are ordinary threads until fiber conversion is modeled.
+    log_api!(emu, "is_fiber=false");
+    Ok(ApiExit::Return(0))
 }

@@ -2,7 +2,6 @@ use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::windows::constants::memory::{PAGE_GUARD, PAGE_READWRITE};
-use crate::windows::constants::nls::*;
 use crate::windows::structures::{MemoryOperation, TEB};
 
 impl Emu {
@@ -59,11 +58,17 @@ impl Emu {
                 return teb.get_base();
             }
 
-            if value == 0x2c {
-                if self.cfg.verbose >= 1 {
-                    log::trace!("ACCESS TO CURRENT LOCALE");
+            if matches!(
+                value,
+                TEB::THREAD_LOCAL_STORAGE_POINTER_OFFSET | TEB::CURRENT_LOCALE_OFFSET
+            ) {
+                if let Some(teb) = self.windows_teb()
+                    && let Some(data) = self.maps.read_dword(teb + value)
+                {
+                    return data as u64;
                 }
-                return EN_US_LOCALE as u64;
+                log::warn!("unreadable TEB field at offset {value:#x}");
+                return 0;
             }
 
             if value == 0xc0 {
@@ -438,19 +443,8 @@ impl Emu {
         0
     }
 
-    /// Attempt to auto-extend the thread stack to cover `fault_addr`.
-    ///
-    /// On real Windows the stack starts as a small committed region with a
-    /// PAGE_GUARD page at the bottom; touching the guard page raises
-    /// STATUS_GUARD_PAGE_VIOLATION, which the kernel transparently handles by
-    /// committing a new page and moving the guard. We don't model guard pages,
-    /// so we approximate the same effect here: if a memory fault lands inside
-    /// (or just under) the current "stack" map and within a sensible distance
-    /// of RSP, we map a new RW region covering the faulting page so the
-    /// instruction can be retried.
-    ///
-    /// Returns `true` if a new region was mapped (caller should retry the
-    /// access); `false` if the fault is unrelated to stack growth.
+    /// Advance the x86 PE stack guard or map a missing page near the x64 stack pointer.
+    /// The caller retries the access after successful growth.
     pub fn try_grow_stack(&mut self, fault_addr: u64) -> bool {
         // Tunables. Real Windows reserves 1 MiB by default and lets it grow up
         // to the reserve limit; we keep the same upper bound on the growth we

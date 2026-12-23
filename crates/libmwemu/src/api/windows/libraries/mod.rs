@@ -6,8 +6,11 @@ use crate::api::abi::windows::CallingConvention::{Cdecl, Stdcall};
 use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::arch::Arch;
 use crate::emu::Emu;
-use crate::winapi::catalog::{Advapi32, Bcrypt, Catalog, Library, Msvcrt, Ntdll, WindowsApi};
+use crate::winapi::catalog::{
+    Advapi32, Bcrypt, Catalog, Library, Msvcrt, Ntdll, Ole32, WindowsApi,
+};
 use crate::winapi::common::{self, crt, seh4};
+use crate::winapi::libraries::ole32::runtime::{stream, task_allocator};
 use crate::winapi::policy::{self, ApiRoute};
 use crate::winapi::{registry, signatures, winapi32, winapi64};
 
@@ -20,6 +23,7 @@ pub mod gdi32;
 pub mod gdiplus;
 pub mod http;
 pub mod kernel32;
+mod mfc42u;
 pub(crate) mod mscoree;
 pub mod msvcrt;
 pub(crate) mod ntdll;
@@ -184,6 +188,24 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
     ] {
         catalog.share(Library::KernelBase, group);
     }
+    // Current ole32 forwards these exports through the core COM API set.
+    catalog.share(
+        Library::Combase,
+        &[
+            Ole32::CoCreateGuid,
+            Ole32::CoCreateInstance,
+            Ole32::CoCreateInstanceEx,
+            Ole32::CoCreateInstanceFromApp,
+            Ole32::CoInitializeEx,
+            Ole32::CoGetMalloc,
+            Ole32::CoTaskMemAlloc,
+            Ole32::CoTaskMemFree,
+            Ole32::CoTaskMemRealloc,
+            Ole32::CoUninitialize,
+            Ole32::CreateStreamOnHGlobal,
+            Ole32::GetHGlobalFromStream,
+        ],
+    );
     catalog.share(Library::Ucrt, common::crt_signals::EXPORTS);
 
     catalog.add(common::threads::CRT_TERMINATION);
@@ -214,6 +236,7 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
     ]);
     if arch == Arch::X86 {
         catalog.add(winapi32::libgcc::EXPORTS);
+        catalog.add(mfc42u::EXPORTS);
         catalog.add(ntdll::X86);
         for library in [
             Library::Ntdll,
@@ -331,6 +354,8 @@ fn dispatch_map(address: u64, name: &str, emu: &mut Emu) {
     }
     let library = policy::library_from_map(name);
     match name {
+        stream::HOOK_MAP => stream::invoke(emu, address),
+        task_allocator::HOOK_MAP => task_allocator::invoke(emu, address),
         "not_loaded" => {
             let api = if emu.cfg.arch.is_64bits() {
                 emu.pe64.as_ref().map(|pe| pe.import_addr_to_name(address))

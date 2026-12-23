@@ -8,6 +8,8 @@ use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi::WinApi};
 use crate::emu::Emu;
 use crate::emu::object_handle::NativeObject;
 use crate::winapi::common::{completion, process, threads};
+use crate::winapi::libraries::kernel32::sync::reacquire_srw;
+use crate::winapi::libraries::user32::dialogs::ModalDialog;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{
@@ -19,6 +21,7 @@ enum Target {
     Object(u64),
     Thread(usize),
     Process,
+    Child { pid: u32, thread: bool },
     Completion(u64),
 }
 
@@ -32,6 +35,24 @@ impl Target {
         }
         if emu.handle_management.native_object(handle) == Some(NativeObject::IoCompletion) {
             return Ok(Self::Completion(handle));
+        }
+        let thread = emu.handle_management.thread_handle(handle);
+        if let Some(child) = emu
+            .handle_management
+            .child_for_handle(handle, thread.is_some())
+        {
+            let access = thread
+                .map(|(_, access)| access)
+                .or_else(|| emu.handle_management.process_access(handle));
+            if !access.is_some_and(|access| {
+                access & (SYNCHRONIZE | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
+            }) {
+                return Err(WaitError::Win(ERROR_ACCESS_DENIED));
+            }
+            return Ok(Self::Child {
+                pid: child.pid,
+                thread: thread.is_some(),
+            });
         }
         if let Some(index) = threads::thread_index(emu, handle) {
             if emu
@@ -54,6 +75,11 @@ impl Target {
     fn ready(self, emu: &mut Emu, tid: u64) -> Result<bool, WaitError> {
         match self {
             Self::Process => Ok(false),
+            Self::Child { pid, .. } => emu
+                .handle_management
+                .child(pid)
+                .map(|child| child.exit_code.is_some())
+                .ok_or(WaitError::Win(ERROR_INVALID_HANDLE)),
             Self::Thread(index) => emu
                 .threads
                 .get(index)
@@ -110,8 +136,22 @@ impl Target {
 enum Action {
     Objects,
     Sleep,
-    Address { address: u64, order: u64 },
+    Address {
+        address: u64,
+        order: u64,
+    },
     Remove(completion::RemoveRequest),
+    Dialog {
+        dialog: ModalDialog,
+        ready: bool,
+    },
+    Condition {
+        address: u64,
+        lock: u64,
+        shared: bool,
+        order: u64,
+        notified: bool,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -134,7 +174,14 @@ impl PendingWait {
         }
     }
 
+    pub(crate) fn ready_to_resume(&self) -> bool {
+        matches!(self.action, Action::Dialog { ready: true, .. })
+    }
+
     fn next_deadline(&self, emu: &Emu, owner: u64) -> Option<u64> {
+        if matches!(self.action, Action::Dialog { .. }) {
+            return emu.user_timers.deadline(owner);
+        }
         let mut next = self.end;
         for target in &self.targets {
             let at = match *target {
@@ -218,11 +265,24 @@ impl PendingWait {
                 }
                 return Ok(Some(value));
             }
-            let other_thread = emu
-                .threads
-                .iter()
-                .any(|t| t.id != emu.current_thread().id && t.exit_value.is_none());
-            if other_thread && emu.cfg.enable_threading && emu.call_depth == 0 {
+            // Polls and waits already satisfied by another target must not run a child.
+            if let Some(pid) = self.targets.iter().find_map(|target| match target {
+                Target::Child { pid, .. }
+                    if emu.handle_management.child(*pid)?.exit_code.is_none() =>
+                {
+                    Some(*pid)
+                }
+                _ => None,
+            }) {
+                if !process::run_child(emu, pid) {
+                    return Err(WaitError::WouldBlock);
+                }
+                if self.end.is_some_and(|end| end < emu.tick as u64) {
+                    return Ok(Some(WAIT_TIMEOUT));
+                }
+                continue;
+            }
+            if can_suspend(emu) {
                 emu.current_thread_mut().windows.pending_wait = Some(Box::new(self));
                 return Ok(None);
             }
@@ -269,18 +329,70 @@ pub(super) fn wait_on_address(
     address: u64,
     timeout: Option<u64>,
 ) -> Result<Option<u64>, WaitError> {
-    let order = emu
-        .threads
+    let order = next_order(emu);
+    PendingWait::new(emu, timeout, false, Action::Address { address, order }).begin(emu)
+}
+
+fn next_order(emu: &Emu) -> u64 {
+    emu.threads
         .iter()
         .filter_map(
             |thread| match thread.windows.pending_wait.as_ref()?.action {
-                Action::Address { order, .. } => Some(order),
+                Action::Address { order, .. } | Action::Condition { order, .. } => Some(order),
                 _ => None,
             },
         )
         .max()
-        .map_or(0, |last| last.saturating_add(1));
-    PendingWait::new(emu, timeout, false, Action::Address { address, order }).begin(emu)
+        .map_or(0, |last| last.saturating_add(1))
+}
+
+pub(crate) fn sleep_condition(
+    emu: &mut Emu,
+    address: u64,
+    lock: u64,
+    shared: bool,
+    timeout: Option<u64>,
+) -> Result<Option<u64>, WaitError> {
+    let action = Action::Condition {
+        address,
+        lock,
+        shared,
+        order: next_order(emu),
+        notified: false,
+    };
+    PendingWait::new(emu, timeout, false, action).begin(emu)
+}
+
+pub(crate) fn wake_condition(emu: &mut Emu, address: u64, all: bool) {
+    let now = emu.tick as u64;
+    let matching = emu.threads.iter_mut().filter_map(|thread| {
+        let wait = thread.windows.pending_wait.as_deref_mut()?;
+        if thread.exit_value.is_some() || wait.end.is_some_and(|end| end <= now) {
+            return None;
+        }
+        match wait.action {
+            Action::Condition {
+                address: key,
+                order,
+                notified: false,
+                ..
+            } if key == address => Some((order, wait)),
+            _ => None,
+        }
+    });
+    let notify = |wait: &mut PendingWait| {
+        if let Action::Condition { notified, .. } = &mut wait.action {
+            *notified = true;
+            wait.end = None;
+        }
+    };
+    if all {
+        for (_, wait) in matching {
+            notify(wait);
+        }
+    } else if let Some((_, wait)) = matching.min_by_key(|(order, _)| *order) {
+        notify(wait);
+    }
 }
 
 pub(super) fn wake_address(emu: &mut Emu, address: u64, all: bool) {
@@ -335,6 +447,39 @@ pub(crate) fn remove_completion(
     }
 }
 
+pub(crate) fn can_suspend(emu: &Emu) -> bool {
+    emu.cfg.enable_threading
+        && emu.call_depth == 0
+        && emu
+            .threads
+            .iter()
+            .any(|t| t.id != emu.current_thread().id && t.exit_value.is_none())
+}
+
+pub(crate) fn suspend_dialog(emu: &mut Emu, dialog: ModalDialog) {
+    let wait = PendingWait::new(
+        emu,
+        None,
+        false,
+        Action::Dialog {
+            dialog,
+            ready: false,
+        },
+    );
+    emu.current_thread_mut().windows.pending_wait = Some(Box::new(wait));
+}
+
+// Guest callbacks may run only after the scheduler selected the owning thread.
+pub(crate) fn resume_dialog(emu: &mut Emu) {
+    let slot = &mut emu.current_thread_mut().windows.pending_wait;
+    if let Some(wait) = slot.take_if(|wait| wait.ready_to_resume())
+        && let Action::Dialog { dialog, .. } = wait.action
+        && let Some(result) = dialog.resume(emu)
+    {
+        WinApi(Stdcall).set_return(emu, result);
+    }
+}
+
 pub(crate) fn next_deadline(emu: &Emu) -> Option<usize> {
     emu.threads
         .iter()
@@ -357,13 +502,50 @@ pub(crate) fn poll(emu: &mut Emu) {
     completion::poll(emu);
     let active = emu.current_thread_id;
     for i in 0..emu.threads.len() {
-        let Some(wait) = emu.threads[i].windows.pending_wait.take() else {
+        let Some(mut wait) = emu.threads[i].windows.pending_wait.take() else {
             continue;
         };
         if emu.threads[i].exit_value.is_some() {
             continue;
         }
+        if let Action::Dialog { dialog, ready } = &mut wait.action {
+            *ready = dialog.ready(emu, emu.threads[i].id);
+            emu.threads[i].windows.pending_wait = Some(wait);
+            continue;
+        }
         emu.current_thread_id = i;
+        // A notification or expiry ends the condition wait, but the caller
+        // cannot resume until it owns the SRW lock again.
+        if let Action::Condition {
+            lock,
+            shared,
+            notified,
+            ..
+        } = wait.action
+        {
+            let expired = wait.end.is_some_and(|end| end <= emu.tick as u64);
+            if !notified && !expired {
+                emu.threads[i].windows.pending_wait = Some(wait);
+                continue;
+            }
+            let result = match reacquire_srw(emu, lock, shared) {
+                Ok(false) => {
+                    emu.threads[i].windows.pending_wait = Some(wait);
+                    continue;
+                }
+                Ok(true) if notified => 1,
+                Ok(true) => {
+                    emu.set_last_error(ERROR_TIMEOUT);
+                    0
+                }
+                Err(error) => {
+                    emu.set_last_error(error);
+                    0
+                }
+            };
+            WinApi(Stdcall).set_return(emu, result);
+            continue;
+        }
         let result = match wait.check(emu) {
             Ok(Some(value)) => value,
             Ok(None) => {

@@ -1,6 +1,8 @@
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+use flate2::read::ZlibDecoder;
 
 use crate::emu;
 use crate::err::MwemuError;
@@ -9,7 +11,6 @@ use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::winapi::common::modules::main_module_path;
 use crate::winapi::environment_store;
-use crate::windows::constants::memory::PROCESS_HEAP_BASE64;
 use crate::windows::peb::peb64::ldr::create_ldr_entry;
 use crate::windows::peb::{command_line, init_ldr_hash_table, unicode_capacity};
 use crate::windows::structures::{
@@ -120,7 +121,6 @@ fn ensure_peb_system_dependent_06(emu: &mut emu::Emu) {
         m.get_base()
     } else {
         // Decompress the zlib-compressed schema from the embedded blob.
-        use flate2::read::ZlibDecoder;
         let mut decoder = ZlibDecoder::new(APISET_W11_ZLIB);
         let mut decompressed = Vec::with_capacity(0x20000);
         if decoder.read_to_end(&mut decompressed).is_err() {
@@ -360,7 +360,7 @@ pub fn pe_is_dll(filename: &str) -> Option<bool> {
     if char_off + 2 > hdr.len() {
         // Header straddles past the slurped chunk — fetch the bytes directly.
         let mut f = fs::File::open(filename).ok()?;
-        f.seek(std::io::SeekFrom::Start(char_off as u64)).ok()?;
+        f.seek(SeekFrom::Start(char_off as u64)).ok()?;
         let mut buf = [0u8; 2];
         f.read_exact(&mut buf).ok()?;
         let ch = u16::from_le_bytes(buf);
@@ -401,7 +401,7 @@ pub(crate) fn current_parameters(maps: &Maps) -> Option<u64> {
 
 pub fn init_arguments(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     let image_path = main_module_path(emu);
-    let command = command_line(&image_path, &emu.cfg.arguments);
+    let command = command_line(emu, &image_path);
     let mut params_struct = RtlUserProcessParameters64::new();
     let mut block_size = RtlUserProcessParameters64::size() as u64;
     // LdrInitializeThunk copies Length bytes and rebases these three string pointers.
@@ -463,7 +463,7 @@ fn init_process_blocks(emu: &mut emu::Emu, bootstrap_heap: bool) -> Result<(), M
     let process_heap = if bootstrap_heap {
         init_process_heap(emu)?
     } else {
-        PROCESS_HEAP_BASE64
+        emu.heap_addr
     };
     let peb = Peb64::new(0, ldr, params_addr, process_heap);
     peb.save(peb_addr, &mut emu.maps)?;
@@ -482,6 +482,9 @@ fn init_process_blocks(emu: &mut emu::Emu, bootstrap_heap: bool) -> Result<(), M
         .map_err(|error| MwemuError::new(&error))?;
     emu.maps.memset(teb_addr, 0, TEB64::map_size());
     let mut teb = TEB64::new(peb_addr);
+    if let Some(child) = &emu.windows_child {
+        teb.process_id = child.pid as u64;
+    }
     teb.thread_id = emu.current_thread().id;
     teb.save(teb_addr, &mut emu.maps)?;
 

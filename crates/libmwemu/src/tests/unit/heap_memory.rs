@@ -11,6 +11,7 @@ use crate::serialization::Serialization;
 use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::winapi::catalog::{Kernel32, Library};
 use crate::winapi::common::heap;
+use crate::windows::constants::errors::{ERROR_NOT_LOCKED, ERROR_SUCCESS};
 use crate::windows::constants::memory::*;
 use crate::windows::structures::{heap32, heap64};
 use crate::{emu32, emu64};
@@ -1299,5 +1300,36 @@ fn kernel_heap_rejects_unrepresentable_sizes_without_consuming_space() {
                 .addr,
             expected
         );
+    }
+}
+
+#[test]
+fn global_wire_aliases_share_moveable_lock_counts() {
+    for is64 in [false, true] {
+        let (mut emu, _) = helpers::prepare_winapi(is64);
+        let invoke = |emu: &mut Emu, name, args: &[u64]| {
+            helpers::call_winapi_export(emu, "kernel32.dll", name, args)
+        };
+        let block = invoke(&mut emu, "GlobalAlloc", &[GMEM_MOVEABLE as u64, 64]);
+        assert_ne!(block, 0);
+        let args = [block];
+        assert_eq!(invoke(&mut emu, "GlobalWire", &args), block);
+        assert_eq!(invoke(&mut emu, "GlobalLock", &args), block);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(invoke(&mut emu, "GlobalFlags", &args), 2);
+        emu.set_last_error(456);
+        assert_eq!(invoke(&mut emu, "GlobalUnWire", &args), 1);
+        assert_eq!(emu.get_last_error(), 456);
+        assert_eq!(invoke(&mut emu, "GlobalFlags", &args), 1);
+        assert_eq!(invoke(&mut emu, "GlobalUnlock", &args), 0);
+        assert_eq!(emu.get_last_error(), ERROR_SUCCESS);
+        assert_eq!(invoke(&mut emu, "GlobalUnWire", &args), 0);
+        assert_eq!(emu.get_last_error(), ERROR_NOT_LOCKED);
+        assert_eq!(invoke(&mut emu, "GlobalFree", &args), 0);
+
+        let fixed = invoke(&mut emu, "GlobalAlloc", &[GMEM_FIXED as u64, 64]);
+        assert_eq!(invoke(&mut emu, "GlobalWire", &[fixed]), fixed);
+        assert_eq!(invoke(&mut emu, "GlobalFlags", &[fixed]), 0);
+        assert_eq!(invoke(&mut emu, "GlobalUnWire", &[fixed]), 1);
     }
 }

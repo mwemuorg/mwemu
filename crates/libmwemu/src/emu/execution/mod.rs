@@ -202,7 +202,10 @@ impl Emu {
             return true;
         }
         ThreadScheduler::schedule_next_thread(self);
-        self.threads[self.current_thread_id].is_runnable(self.tick)
+        // Selecting a thread can run a pending Windows callback.
+        !self.execution_stopped()
+            && !self.process_terminated
+            && self.current_thread().is_runnable(self.tick)
     }
 
     fn traced_step(&mut self, step: impl FnOnce(&mut Self) -> bool) -> bool {

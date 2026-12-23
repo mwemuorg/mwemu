@@ -1,5 +1,5 @@
 // Dispatcher for instruction execution
-use iced_x86::{Instruction, Mnemonic};
+use iced_x86::{Instruction, Mnemonic, Register};
 
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
@@ -66,7 +66,7 @@ pub fn emulate_instruction(
         emu.flags_mut().f_rf = false;
     }
     let loads_ss = matches!(ins.mnemonic(), Mnemonic::Mov | Mnemonic::Pop)
-        && ins.op0_register() == iced_x86::Register::SS;
+        && ins.op0_register() == Register::SS;
     if trace && !loads_ss {
         let mut resume = if emu.force_reload {
             emu.pc()
@@ -1163,6 +1163,12 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         Mnemonic::Pmullw => instructions::pmullw::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Pmulhw => instructions::pmulhw::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Pmovmskb => instructions::pmovmskb::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Vmaskmovps
+        | Mnemonic::Vmaskmovpd
+        | Mnemonic::Vpmaskmovd
+        | Mnemonic::Vpmaskmovq => {
+            instructions::vmaskmov::execute(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::Vpmovmskb => instructions::vpmovmskb::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Vpminub => instructions::vpminub::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Pminub => instructions::pminub::execute(emu, ins, instruction_sz, rep_step),

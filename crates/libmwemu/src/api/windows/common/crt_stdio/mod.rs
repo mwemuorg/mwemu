@@ -1,71 +1,72 @@
 //! Unbuffered binary streams over the existing file-root jail. Text translation and interprocess sharing are not modeled.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
+
+use clearerr::clearerr;
+use fclose::fclose;
+use fflush::fflush;
+use fgetc::{fgetc, read_stdin};
+use fgets::fgets;
+use filelength::filelength;
+use fileno::fileno;
+use fopen::fopen;
+use fopen_s::fopen_s;
+use fread::fread;
+use fseek::fseek;
+use ftell::ftell;
+use fwrite::fwrite;
+use get_osfhandle::get_osfhandle;
+use rewind::rewind;
+use stream_flag::stream_flag;
 
 use crate::emu;
 use crate::emu::object_handle::FileHandle;
 use crate::exception::types::ExceptionType;
 use crate::maps::buffers::BufferKind;
 use crate::winapi::catalog::windows_exports;
-use crate::winapi::common::buffers;
 use crate::winapi::common::crt::{self, Runtime};
-use crate::winapi::common::{file_names, strings};
+use crate::winapi::common::{buffers, file_names, strings};
 use crate::windows::constants::crt::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::security::*;
 
 mod descriptors;
 mod formatted;
+pub(crate) mod scan;
 
 mod stream_objects;
 
 mod clearerr;
-use clearerr::clearerr;
 
 mod fclose;
-use fclose::fclose;
 
 mod fflush;
-use fflush::fflush;
 
 mod fgetc;
-use fgetc::{fgetc, read_stdin};
 
 mod fgets;
-use fgets::fgets;
 
 mod filelength;
-use filelength::filelength;
 
 mod fileno;
-use fileno::fileno;
 
 mod fopen;
-use fopen::fopen;
 
 mod fopen_s;
-use fopen_s::fopen_s;
 
 mod fread;
-use fread::fread;
 
 mod fseek;
-use fseek::fseek;
 
 mod ftell;
-use ftell::ftell;
 
 mod fwrite;
-use fwrite::fwrite;
 
 mod get_osfhandle;
-use get_osfhandle::get_osfhandle;
 
 mod rewind;
-use rewind::rewind;
 
 mod stream_flag;
-use stream_flag::stream_flag;
 
 // Guest stream layouts: MSVCRT FILE and UCRT __crt_stdio_stream_data.
 const MSVCRT_STREAM_SIZE_32: u64 = 32;
@@ -235,10 +236,7 @@ fn open_descriptor(
     let path = file_names::absolute_text(emu, path).map_err(|_| EINVAL)?;
     let file =
         FileHandle::new(emu, path, access, disposition, 0, 0).map_err(|error| {
-            match error
-                .downcast_ref::<std::io::Error>()
-                .map(|error| error.kind())
-            {
+            match error.downcast_ref::<io::Error>().map(|error| error.kind()) {
                 Some(ErrorKind::NotFound) => ENOENT,
                 Some(ErrorKind::AlreadyExists) => EEXIST,
                 Some(ErrorKind::PermissionDenied) => EACCES,
@@ -278,9 +276,7 @@ fn close_descriptor(emu: &mut emu::Emu, runtime: Runtime, fd: i32) -> bool {
         }
     }
     if let Some(entry) = removed {
-        emu.handle_management
-            .remove_file_handle(entry.handle)
-            .is_some()
+        emu.handle_management.close_file_handle(entry.handle)
     } else if (0..FIRST_FD).contains(&fd) && !state.closed_standard[fd as usize] {
         state.closed_standard[fd as usize] = true;
         true

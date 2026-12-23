@@ -7,6 +7,29 @@ pub const CWD_PATH: &str = "C:\\cwd"; // randomize this
 pub const WINDOWS_DIRECTORY: &str = "C:\\Windows"; // randomize this
 pub const SYSTEM_DIRECTORY: &str = "C:\\Windows\\System32"; // randomize this
 
+pub const RELATION_PROCESSOR_CORE: u32 = 0;
+pub const RELATION_NUMA_NODE: u32 = 1;
+pub const RELATION_PROCESSOR_PACKAGE: u32 = 3;
+pub const RELATION_GROUP: u32 = 4;
+pub const RELATION_ALL: u32 = 0xffff;
+
+pub const VER_MINORVERSION: u32 = 0x01;
+pub const VER_MAJORVERSION: u32 = 0x02;
+pub const VER_BUILDNUMBER: u32 = 0x04;
+pub const VER_PLATFORMID: u32 = 0x08;
+pub const VER_SERVICEPACKMINOR: u32 = 0x10;
+pub const VER_SERVICEPACKMAJOR: u32 = 0x20;
+pub const VER_SUITENAME: u32 = 0x40;
+pub const VER_PRODUCT_TYPE: u32 = 0x80;
+
+pub const VER_EQUAL: u32 = 1;
+pub const VER_GREATER: u32 = 2;
+pub const VER_GREATER_EQUAL: u32 = 3;
+pub const VER_LESS: u32 = 4;
+pub const VER_LESS_EQUAL: u32 = 5;
+pub const VER_AND: u32 = 6;
+pub const VER_OR: u32 = 7;
+
 pub const TRUE: u64 = 1;
 pub const FALSE: u64 = 0;
 
@@ -109,6 +132,12 @@ pub const MANAGE_HOT_PATCH_QUERY_SINGLE_PATCH: u32 = 8;
 pub const MANAGE_HOT_PATCH_CHECK_ENABLED: u32 = 9;
 pub const MANAGE_HOT_PATCH_QUERY_VERSION: u32 = 1;
 
+pub const INIT_ONCE_CHECK_ONLY: u32 = 1;
+pub const INIT_ONCE_ASYNC: u32 = 2;
+pub const INIT_ONCE_INIT_FAILED: u32 = 4;
+pub const INIT_ONCE_CTX_RESERVED_BITS: u32 = 2;
+
+pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
 pub const TIMER_MODIFY_STATE: u32 = 2;
 pub const TIMER2_ATTRIBUTE_IR_TIMER: u32 = 0x2;
 pub const TIMER2_ATTRIBUTE_HIGH_RESOLUTION: u32 = 0x4;
@@ -127,3 +156,34 @@ pub const WNF_CMFC_FEATURE_CONFIGURATION_CHANGED: u64 = 0x0280_032e_a3bc_0875;
 pub const FEATURE_CONFIGURATION_CHANGE_STAMP: u64 = 1;
 pub const WIN11_ETW_WNF_STATE: u64 = 0x4191_1a28_a3bc_10b5;
 pub const WIN11_ETW_WNF_EVENT_MASK: u32 = 0x11;
+
+pub const COLOR_SCROLLBAR: u32 = 0;
+pub const COLOR_BACKGROUND: u32 = 1;
+pub const COLOR_ACTIVECAPTION: u32 = 2;
+pub const COLOR_INACTIVECAPTION: u32 = 3;
+pub const COLOR_MENU: u32 = 4;
+pub const COLOR_WINDOW: u32 = 5;
+pub const COLOR_WINDOWFRAME: u32 = 6;
+pub const COLOR_MENUTEXT: u32 = 7;
+pub const COLOR_WINDOWTEXT: u32 = 8;
+pub const COLOR_CAPTIONTEXT: u32 = 9;
+pub const COLOR_ACTIVEBORDER: u32 = 10;
+pub const COLOR_INACTIVEBORDER: u32 = 11;
+pub const COLOR_APPWORKSPACE: u32 = 12;
+pub const COLOR_HIGHLIGHT: u32 = 13;
+pub const COLOR_HIGHLIGHTTEXT: u32 = 14;
+pub const COLOR_BTNFACE: u32 = 15;
+pub const COLOR_BTNSHADOW: u32 = 16;
+pub const COLOR_GRAYTEXT: u32 = 17;
+pub const COLOR_BTNTEXT: u32 = 18;
+pub const COLOR_INACTIVECAPTIONTEXT: u32 = 19;
+pub const COLOR_BTNHIGHLIGHT: u32 = 20;
+pub const COLOR_3DDKSHADOW: u32 = 21;
+pub const COLOR_3DLIGHT: u32 = 22;
+pub const COLOR_INFOTEXT: u32 = 23;
+pub const COLOR_INFOBK: u32 = 24;
+pub const COLOR_HOTLIGHT: u32 = 26;
+pub const COLOR_GRADIENTACTIVECAPTION: u32 = 27;
+pub const COLOR_GRADIENTINACTIVECAPTION: u32 = 28;
+pub const COLOR_MENUHILIGHT: u32 = 29;
+pub const COLOR_MENUBAR: u32 = 30;

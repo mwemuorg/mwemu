@@ -49,6 +49,43 @@ const SEARCH_HANDLER: &[u8] = &[
 ];
 
 #[test]
+fn raise64_calls_continue_handlers_only_after_the_exception_is_accepted() {
+    const CONTINUE: u64 = HANDLER + 0x100;
+    for accepted in [false, true] {
+        let mut emu = emu_with_code();
+        let callback = if accepted {
+            CONTINUE_HANDLER
+        } else {
+            SEARCH_HANDLER
+        };
+        emu.maps.write_bytes(HANDLER, callback);
+        emu.maps.write_bytes(CONTINUE, SEARCH_HANDLER);
+        emu.add_veh(true, HANDLER);
+        assert_ne!(
+            helpers::call_winapi_export(
+                &mut emu,
+                "ntdll.dll",
+                "RtlAddVectoredContinueHandler",
+                &[0, CONTINUE]
+            ),
+            0
+        );
+        let before = emu.pos;
+        assert_eq!(
+            raise::raise64(&mut emu, DBG_PRINTEXCEPTION_C, 0, &[]),
+            accepted
+        );
+        let expected = if accepted {
+            HANDLER_INSTRUCTIONS + 2
+        } else {
+            2
+        };
+        assert_eq!(emu.pos - before, expected);
+        assert_eq!(emu.pc(), RETURN_RIP);
+    }
+}
+
+#[test]
 fn raise64_veh_continue_execution_resumes_context() {
     helpers::setup();
 

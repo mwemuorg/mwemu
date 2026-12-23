@@ -112,7 +112,7 @@ impl Emu {
         high_entropy: bool,
         limit: u64,
     ) -> Option<u64> {
-        if span == 0 || span > self.maps.max_alloc_size {
+        if span == 0 {
             return None;
         }
         let (first, last) = if high_entropy {

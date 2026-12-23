@@ -7,7 +7,8 @@ use crate::exception::types::ExceptionType;
 use crate::winapi::catalog::{Library, windows_exports};
 use crate::winapi::common::memory::{read_pointer, writable_pointer, write_pointer};
 use crate::winapi::common::wait;
-use crate::windows::constants::process::INFINITE;
+use crate::windows::constants::errors::{ERROR_INVALID_PARAMETER, ERROR_TIMEOUT};
+use crate::windows::constants::process::{CONDITION_VARIABLE_LOCKMODE_SHARED, INFINITE};
 
 // An SRW lock with no waiters stores the owned bit and the count of shared owners.
 const SRW_OWNED: u64 = 1;
@@ -17,6 +18,7 @@ const SRW_SHARED_OWNER: u64 = 1 << 4;
 pub(crate) enum LockAction {
     Initialize,
     Wake,
+    WakeAll,
     AcquireShared,
     AcquireExclusive,
     TryShared,
@@ -38,52 +40,126 @@ pub(crate) fn pointer_lock(emu: &mut Emu, call: WindowsAbi, action: LockAction) 
     let Some(state) = read_pointer(emu, address) else {
         return Ok(ApiExit::bad_address(emu));
     };
-    if action == LockAction::Wake && state == 0 {
-        // An initialized condition variable with no waiters needs no wakeup.
+    if matches!(action, LockAction::Wake | LockAction::WakeAll) {
+        if state != 0 {
+            return Ok(ApiExit::Unsupported);
+        }
+        wait::wake_condition(emu, address, action == LockAction::WakeAll);
         return Ok(ApiExit::Void);
     }
-    let exclusive = matches!(
-        action,
-        LockAction::AcquireExclusive | LockAction::TryExclusive
-    );
-    let shared = state & (SRW_SHARED_OWNER - 1) == SRW_OWNED && state >= SRW_SHARED_OWNER;
     let try_lock = matches!(action, LockAction::TryExclusive | LockAction::TryShared);
-    let acquire = try_lock
-        || matches!(
-            action,
-            LockAction::AcquireExclusive | LockAction::AcquireShared
-        );
-    let mut acquired = false;
-    let next = if acquire && (state == 0 || (!exclusive && shared)) {
-        acquired = true;
-        if exclusive {
-            Some(SRW_OWNED)
-        } else {
-            (state | SRW_OWNED).checked_add(SRW_SHARED_OWNER)
-        }
-    } else if try_lock {
-        Some(state)
-    } else if action == LockAction::ReleaseExclusive && state == SRW_OWNED {
-        Some(0)
-    } else if action == LockAction::ReleaseShared && shared {
-        Some(if state == SRW_SHARED_OWNER | SRW_OWNED {
-            0
-        } else {
-            state - SRW_SHARED_OWNER
-        })
+    let shared = matches!(
+        action,
+        LockAction::AcquireShared | LockAction::TryShared | LockAction::ReleaseShared
+    );
+    let release = matches!(
+        action,
+        LockAction::ReleaseExclusive | LockAction::ReleaseShared
+    );
+    let next = if release {
+        released(state, shared)
     } else {
-        None
+        acquired(state, shared, emu.cfg.is_x64())
     };
-    let Some(next) = next.filter(|next| emu.cfg.is_x64() || *next <= u32::MAX as u64) else {
+    let Some(next) = next else {
+        return Ok(if try_lock {
+            ApiExit::Return(0)
+        } else {
+            ApiExit::Unsupported
+        });
+    };
+    if !write_pointer(emu, address, next) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    Ok(if try_lock {
+        ApiExit::Return(1)
+    } else {
+        ApiExit::Void
+    })
+}
+
+fn shared_owners(state: u64) -> bool {
+    state & (SRW_SHARED_OWNER - 1) == SRW_OWNED && state >= SRW_SHARED_OWNER
+}
+
+fn released(state: u64, shared: bool) -> Option<u64> {
+    if !shared {
+        return (state == SRW_OWNED).then_some(0);
+    }
+    if !shared_owners(state) {
+        return None;
+    }
+    let remaining = state - SRW_SHARED_OWNER;
+    Some(if remaining == SRW_OWNED { 0 } else { remaining })
+}
+
+fn acquired(state: u64, shared: bool, is64: bool) -> Option<u64> {
+    if !shared {
+        return (state == 0).then_some(SRW_OWNED);
+    }
+    if state != 0 && !shared_owners(state) {
+        return None;
+    }
+    (state | SRW_OWNED)
+        .checked_add(SRW_SHARED_OWNER)
+        .filter(|next| is64 || *next <= u32::MAX as u64)
+}
+
+pub(crate) fn reacquire_srw(emu: &mut Emu, lock: u64, shared: bool) -> Result<bool, u64> {
+    let Some(state) = read_pointer(emu, lock) else {
+        return Err(ERROR_INVALID_PARAMETER);
+    };
+    let Some(next) = acquired(state, shared, emu.cfg.is_x64()) else {
+        return Ok(false);
+    };
+    if !write_pointer(emu, lock, next) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok(true)
+}
+
+pub(crate) fn sleep_condition_srw(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [condition, lock, millis, flags] = call.args(emu)?;
+    let millis = millis as u32;
+    let flags = flags as u32;
+    log_api!(
+        emu,
+        "condition={condition:#x} lock={lock:#x} timeout_ms={millis} flags={flags:#x}"
+    );
+    if flags & !CONDITION_VARIABLE_LOCKMODE_SHARED != 0 || condition == lock {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    if !writable_pointer(emu, condition) || !writable_pointer(emu, lock) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    let shared = flags == CONDITION_VARIABLE_LOCKMODE_SHARED;
+    let Some(state) = read_pointer(emu, lock) else {
+        return Ok(ApiExit::bad_address(emu));
+    };
+    let Some(next) = released(state, shared) else {
         return Ok(ApiExit::Unsupported);
     };
-    if next != state {
-        write_pointer(emu, address, next);
+    if read_pointer(emu, condition) != Some(0) {
+        return Ok(ApiExit::Unsupported);
     }
-    if try_lock {
-        return Ok(ApiExit::Return(u64::from(acquired)));
+    let timeout = (millis != INFINITE).then_some(millis as u64);
+    // Without a runnable peer no guest instruction can observe an unlocked SRW.
+    // Only release it when the scheduler actually accepts the pending wait.
+    match wait::sleep_condition(emu, condition, lock, shared, timeout) {
+        Ok(None) => {
+            if !write_pointer(emu, lock, next) {
+                emu.current_thread_mut().windows.pending_wait = None;
+                return Ok(ApiExit::bad_address(emu));
+            }
+            Ok(ApiExit::Void)
+        }
+        Ok(Some(_)) => {
+            emu.set_last_error(ERROR_TIMEOUT);
+            Ok(ApiExit::Return(0))
+        }
+        Err(_) => Ok(ApiExit::Unsupported),
     }
-    Ok(ApiExit::Void)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +240,21 @@ fn atomic_operation(emu: &mut Emu, call: WindowsAbi, operation: AtomicOperation)
     }
 }
 
+fn switch_to_thread(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    // The threaded loop selects the next runnable thread after the caller's ABI frame is complete.
+    let ready = if emu.cfg.enable_threading {
+        wait::poll(emu);
+        emu.threads
+            .iter()
+            .enumerate()
+            .any(|(index, thread)| index != emu.current_thread_id && thread.is_runnable(emu.tick))
+    } else {
+        false
+    };
+    log_api!(emu, "runnable_peer={ready}");
+    Ok(ApiExit::Return(ready.into()))
+}
+
 fn sleep_thread(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
     let millis = call.arg_u32(emu, 0)?;
 
@@ -225,6 +316,7 @@ windows_exports! {
         InterlockedCompareExchange64 => atomic_operation(AtomicOperation::CompareExchange64),
         InterlockedDecrement => atomic_operation(AtomicOperation::Decrement),
         InterlockedIncrement => atomic_operation(AtomicOperation::Increment),
+        SwitchToThread => switch_to_thread(),
         Sleep => sleep_thread(false),
         SleepEx => sleep_thread(true),
     }

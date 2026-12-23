@@ -1,4 +1,5 @@
 use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::ntdll;
 use crate::winapi::libraries::advapi32;
 use crate::winapi::libraries::advapi32::event_log;
 
@@ -9,6 +10,9 @@ windows_exports! {
         GetNumberOfEventLogRecords => advapi32::GetNumberOfEventLogRecords(),
         CloseEventLog => event_log::close_log(false),
         DeregisterEventSource => event_log::close_log(true),
+        EventRegister => ntdll::event_register(),
+        EventUnregister => ntdll::event_unregister(),
+        EventSetInformation => ntdll::event_set_information(),
         EventEnabled => advapi32::EventEnabled(),
         GetTraceLoggerHandle => advapi32::GetTraceLoggerHandle(),
         OpenEventLogA => event_log::open_log(false, false),
@@ -33,9 +37,6 @@ windows_exports! {
         "EventAccessQuery",
         "EventAccessRemove",
         "EventActivityIdControl",
-        "EventRegister",
-        "EventSetInformation",
-        "EventUnregister",
         "EventWrite",
         "EventWriteEndScenario",
         "EventWriteEx",

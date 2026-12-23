@@ -118,6 +118,14 @@ pub(crate) fn allocate(emu: &mut Emu, handle: u64, size: u64, flags: u64) -> Opt
 }
 
 pub(crate) fn heap_free(emu: &mut Emu, handle: u64, address: u64) -> bool {
+    if !free_block(emu, handle, address) {
+        return false;
+    }
+    emu.movable_locks.remove(&address);
+    true
+}
+
+fn free_block(emu: &mut Emu, handle: u64, address: u64) -> bool {
     let Some((arena, _)) = alloc_context(emu, handle) else {
         return false;
     };
@@ -156,6 +164,24 @@ pub(crate) fn heap_reallocate(emu: &mut Emu, handle: u64, address: u64, size: u6
 }
 
 pub(crate) fn reallocate(
+    emu: &mut Emu,
+    handle: u64,
+    address: u64,
+    size: u64,
+    flags: u64,
+) -> Option<u64> {
+    let locks = emu.movable_locks.get(&address).copied();
+    let result = resize_allocation(emu, handle, address, size, flags)?;
+    if result != address
+        && let Some(count) = locks
+    {
+        emu.movable_locks.remove(&address);
+        emu.movable_locks.insert(result, count);
+    }
+    Some(result)
+}
+
+fn resize_allocation(
     emu: &mut Emu,
     handle: u64,
     address: u64,
@@ -367,12 +393,16 @@ pub(crate) fn local_size(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 pub(crate) fn local_alloc(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let flags = call.arg(emu, 0)?;
     let size = call.arg(emu, 1)?;
+    let movable = flags & GMEM_MOVEABLE as u64 != 0;
     let flags = if flags & GMEM_ZEROINIT as u64 != 0 {
         HEAP_ZERO_MEMORY
     } else {
         0
     };
     let value = allocate(emu, 0, size, flags).unwrap_or(0);
+    if movable && value != 0 {
+        emu.movable_locks.insert(value, 0);
+    }
     Ok(ApiExit::Return(value))
 }
 
@@ -466,24 +496,65 @@ pub(crate) fn local_lock(emu: &mut Emu, call: WindowsAbi, operation: LockAction)
         } else {
             0
         }
-    } else if operation == LockAction::Lock {
-        address
-    } else if operation == LockAction::GlobalUnlock {
-        1
-    } else if operation == LockAction::Flags {
-        0
+    } else if let Some(count) = emu.movable_locks.get_mut(&address) {
+        match operation {
+            LockAction::Lock => {
+                *count = count.saturating_add(1);
+                address
+            }
+            LockAction::Flags => *count as u64,
+            LockAction::GlobalUnlock | LockAction::LocalUnlock => match *count {
+                0 => {
+                    emu.set_last_error(ERROR_NOT_LOCKED);
+                    0
+                }
+                1 => {
+                    *count = 0;
+                    emu.set_last_error(ERROR_SUCCESS);
+                    0
+                }
+                _ => {
+                    *count -= 1;
+                    1
+                }
+            },
+        }
     } else {
-        emu.set_last_error(ERROR_NOT_LOCKED);
-        0
+        match operation {
+            LockAction::Lock => address,
+            LockAction::Flags => 0,
+            LockAction::GlobalUnlock => 1,
+            LockAction::LocalUnlock => {
+                emu.set_last_error(ERROR_NOT_LOCKED);
+                0
+            }
+        }
     };
     log_api!(emu, "address={address:#x}");
     Ok(ApiExit::Return(result))
 }
 
+pub(crate) fn set_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [heap, class, info, size] = call.args(emu)?;
+    log_api!(
+        emu,
+        "heap={heap:#x} class={class:#x} info={info:#x} size={size}"
+    );
+    if class as u32 != HEAP_ENABLE_TERMINATION_ON_CORRUPTION {
+        return Ok(ApiExit::Unsupported);
+    }
+    if heap != 0 || info != 0 || size != 0 {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    // Process-wide and irreversible. Invalid API arguments are not heap corruption.
+    emu.heap_terminate_on_corruption = true;
+    Ok(ApiExit::Return(1))
+}
+
 pub(crate) fn query_compatibility(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [handle, class, info, size, returned] = call.args(emu)?;
-    // Only HeapCompatibilityInformation is meaningful for the guest's standard allocator.
-    if class as u32 != 0 {
+    if class as u32 != HEAP_COMPATIBILITY_INFORMATION {
         return Ok(ApiExit::Unsupported);
     }
     let result = (|| {

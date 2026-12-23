@@ -82,7 +82,7 @@ fn exercise_calls() {
                 emu.stack_push32(0x1122_3344);
                 emu.stack_push32(0x5566_7788);
             }
-            invoke_winapi_import(&mut emu, "advapi32.dll", "EventUnregister");
+            invoke_winapi_import(&mut emu, "advapi32.dll", "UnregisterTraceGuids");
             assert_eq!(emu.api_policy.stopped(), mode == ApiMode::Strict);
             if mode == ApiMode::Strict {
                 emu.api_policy = Default::default();
@@ -143,8 +143,10 @@ fn memory_api_trace_preserves_names_arguments_and_verbosity() {
         assert_eq!(logs.matches(expected).count(), 2, "{logs}");
     }
     assert_eq!(
-        logs.matches("unsupported advapi32.dll!EventUnregister(reg_handle=0x1122334455667788)")
-            .count(),
+        logs.matches(
+            "unsupported advapi32.dll!UnregisterTraceGuids(registration_handle=0x1122334455667788)"
+        )
+        .count(),
         4,
         "{logs}"
     );

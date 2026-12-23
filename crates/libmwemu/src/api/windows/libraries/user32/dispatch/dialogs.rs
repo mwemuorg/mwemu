@@ -1,14 +1,28 @@
 use crate::winapi::catalog::windows_exports;
-use crate::winapi::libraries::user32::dialogs;
-use crate::winapi::libraries::user32::window_text;
+use crate::winapi::libraries::user32::dialogs::{self, DialogMode, TemplateSource};
 use crate::winapi::libraries::user32::{GetDlgCtrlID, GetDlgItem};
+use crate::winapi::libraries::user32::{messages, window_text};
 
 windows_exports! {
     User32, EXPORTS, |_library, api| {
+        CreateDialogParamA => dialogs::create(api, false, TemplateSource::Resource, DialogMode::Modeless),
+        CreateDialogIndirectParamA => dialogs::create(api, false, TemplateSource::Indirect, DialogMode::Modeless),
+        CreateDialogParamW => dialogs::create(api, true, TemplateSource::Resource, DialogMode::Modeless),
+        CreateDialogIndirectParamW => dialogs::create(api, true, TemplateSource::Indirect, DialogMode::Modeless),
+        DialogBoxParamA => dialogs::create(api, false, TemplateSource::Resource, DialogMode::Modal),
+        DialogBoxIndirectParamA => dialogs::create(api, false, TemplateSource::Indirect, DialogMode::Modal),
+        DialogBoxParamW => dialogs::create(api, true, TemplateSource::Resource, DialogMode::Modal),
+        DialogBoxIndirectParamW => dialogs::create(api, true, TemplateSource::Indirect, DialogMode::Modal),
+        EndDialog => dialogs::end_dialog(),
         GetDlgCtrlID => GetDlgCtrlID(),
         GetDlgItem => GetDlgItem(),
+        SendDlgItemMessageA => messages::send_dialog_item(api, false),
+        SendDlgItemMessageW => messages::send_dialog_item(api, true),
+        GetNextDlgTabItem => dialogs::next_tab_item(),
         MessageBoxA => dialogs::message_box(api, false, false),
         MessageBoxW => dialogs::message_box(api, true, false),
+        SetDlgItemTextA => window_text::set_text(false, true),
+        SetDlgItemTextW => window_text::set_text(true, true),
         GetDlgItemTextA => window_text::get_text(false, false, true),
         GetDlgItemTextW => window_text::get_text(true, false, true),
         MessageBoxExA => dialogs::message_box(api, false, true),
@@ -16,18 +30,10 @@ windows_exports! {
     } unsupported {
         "CheckDlgButton",
         "CheckRadioButton",
-        "CreateDialogIndirectParamA",
         "CreateDialogIndirectParamAorW",
-        "CreateDialogIndirectParamW",
-        "CreateDialogParamA",
-        "CreateDialogParamW",
         "DefDlgProcA",
         "DefDlgProcW",
-        "DialogBoxIndirectParamA",
         "DialogBoxIndirectParamAorW",
-        "DialogBoxIndirectParamW",
-        "DialogBoxParamA",
-        "DialogBoxParamW",
         "DlgDirListA",
         "DlgDirListComboBoxA",
         "DlgDirListComboBoxW",
@@ -36,7 +42,6 @@ windows_exports! {
         "DlgDirSelectComboBoxExW",
         "DlgDirSelectExA",
         "DlgDirSelectExW",
-        "EndDialog",
         "GetComboBoxInfo",
         "GetDialogBaseUnits",
         "GetDialogControlDpiChangeBehavior",
@@ -44,7 +49,6 @@ windows_exports! {
         "GetDlgItemInt",
         "GetListBoxInfo",
         "GetNextDlgGroupItem",
-        "GetNextDlgTabItem",
         "IsDialogMessage",
         "IsDialogMessageA",
         "IsDialogMessageW",
@@ -55,13 +59,9 @@ windows_exports! {
         "MessageBoxTimeoutA",
         "MessageBoxTimeoutW",
         "RegisterErrorReportingDialog",
-        "SendDlgItemMessageA",
-        "SendDlgItemMessageW",
         "SetDialogControlDpiChangeBehavior",
         "SetDialogDpiChangeBehavior",
         "SetDlgItemInt",
-        "SetDlgItemTextA",
-        "SetDlgItemTextW",
         "SoftModalMessageBox",
         "SwapMouseButton",
     }

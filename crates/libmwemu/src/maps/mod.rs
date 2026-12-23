@@ -432,12 +432,7 @@ impl Maps {
         }
     }
 
-    fn write_scalar<T: LittleEndianScalar>(
-        &mut self,
-        addr: u64,
-        value: T,
-        kind: ScalarKind,
-    ) -> bool {
+    pub(crate) fn try_write_scalar<T: LittleEndianScalar>(&mut self, addr: u64, value: T) -> bool {
         let Some(end_addr) = addr.checked_add(T::SIZE as u64 - 1) else {
             return false;
         };
@@ -457,40 +452,42 @@ impl Maps {
                 value.write_le(&mut buf);
                 self.write_bytes(addr, &buf[..T::SIZE])
             }
-            Some(mem) => {
-                let name = mem.get_name();
-                let base = mem.get_base();
-                let size = mem.size() as u64;
-                let perm = if mem.can_write_range(addr, T::SIZE) {
-                    "RW"
-                } else {
-                    "RO"
-                };
-                log::warn!(
-                    "Writing {} to non-writable/oob region at 0x{:x} [{} 0x{:x}..0x{:x} {}]",
-                    kind.label(),
-                    addr,
-                    name,
-                    base,
-                    base + size,
-                    perm,
-                );
-                false
-            }
-            None => {
-                log::warn!(
-                    "Writing {} to unmapped region at 0x{:x} (no map covers this address)",
-                    kind.label(),
-                    addr
-                );
-                false
-            }
+            _ => false,
+        }
+    }
+
+    fn write_scalar<T: LittleEndianScalar>(&mut self, addr: u64, value: T) -> bool {
+        if self.try_write_scalar(addr, value) {
+            return true;
+        }
+        self.report_write_failure(addr, T::SIZE, T::KIND);
+        false
+    }
+
+    #[cold]
+    pub(crate) fn report_write_failure(&self, addr: u64, size: usize, kind: ScalarKind) {
+        let fault = self
+            .first_inaccessible_address(addr, size, Permission::WRITE)
+            .unwrap_or(addr);
+        if let Some(mem) = self.get_mem_by_addr(fault) {
+            log::warn!(
+                "Cannot write {} at {addr:#x}: {fault:#x} is not writable [{} {:#x}..{:#x}]",
+                kind.label(),
+                mem.get_name(),
+                mem.get_base(),
+                mem.get_bottom()
+            );
+        } else {
+            log::warn!(
+                "Cannot write {} at {addr:#x}: {fault:#x} is unmapped",
+                kind.label()
+            );
         }
     }
 
     /// Write a byte to the virtual address space. Returns false if unmapped or read-only.
     pub fn write_byte(&mut self, addr: u64, value: u8) -> bool {
-        self.write_scalar(addr, value, ScalarKind::Byte)
+        self.write_scalar(addr, value)
     }
 
     /// Read a byte from the virtual address space. Returns None if unmapped.
@@ -516,17 +513,17 @@ impl Maps {
 
     /// Write a 64-bit value to the virtual address space.
     pub fn write_qword(&mut self, addr: u64, value: u64) -> bool {
-        self.write_scalar(addr, value, ScalarKind::Qword)
+        self.write_scalar(addr, value)
     }
 
     /// Write a 32-bit value to the virtual address space.
     pub fn write_dword(&mut self, addr: u64, value: u32) -> bool {
-        self.write_scalar(addr, value, ScalarKind::Dword)
+        self.write_scalar(addr, value)
     }
 
     /// Write a 16-bit value to the virtual address space.
     pub fn write_word(&mut self, addr: u64, value: u16) -> bool {
-        self.write_scalar(addr, value, ScalarKind::Word)
+        self.write_scalar(addr, value)
     }
 
     pub fn write_bytes_slice(&mut self, addr: u64, data: &[u8]) -> bool {
@@ -586,7 +583,7 @@ impl Maps {
     }
 
     pub fn write_128bits_le(&mut self, addr: u64, value: u128) -> bool {
-        self.write_scalar(addr, value, ScalarKind::Oword)
+        self.write_scalar(addr, value)
     }
 
     pub fn write_128bits_be(&mut self, addr: u64, value: u128) -> bool {

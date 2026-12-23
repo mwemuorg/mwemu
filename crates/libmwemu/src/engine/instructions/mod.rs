@@ -664,6 +664,7 @@ pub mod vhsubps;
 pub mod vinsertf128;
 pub mod vinserti128;
 pub mod vinsertps;
+pub mod vmaskmov;
 pub mod vmaxpd;
 pub mod vmaxps;
 pub mod vmaxsd;

@@ -46,6 +46,7 @@ impl TEB {
     pub const FP_SOFTWARE_STATUS_REGISTER_OFFSET: u64 = 0xc8;
     pub const EXCEPTION_CODE_OFFSET: u64 = 0x1a4;
     pub const ACTIVATION_CONTEXT_STACK_POINTER_OFFSET: u64 = 0x1a8;
+    pub const LAST_STATUS_VALUE_OFFSET: u64 = 0xbf4;
     pub const DEALLOCATION_STACK_OFFSET: u64 = 0xe0c;
     pub const TLS_SLOTS_OFFSET: u64 = 0xe10;
     pub const TLS_EXPANSION_SLOTS_OFFSET: u64 = 0xf94;

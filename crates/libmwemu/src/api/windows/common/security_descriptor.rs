@@ -8,6 +8,24 @@ use crate::winapi::common::security::{SID_HEADER_SIZE, read_sid};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::security::*;
 
+pub(crate) const RELATIVE_DESCRIPTOR_SIZE: usize = 5 * size_of::<u32>();
+
+pub(crate) fn relative_dacl(acl: Option<&[u8]>, protected: bool) -> Vec<u8> {
+    let mut flags = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+    if protected {
+        flags |= SE_DACL_PROTECTED;
+    }
+    let mut bytes = vec![0; RELATIVE_DESCRIPTOR_SIZE];
+    bytes[0] = SECURITY_DESCRIPTOR_REVISION;
+    bytes[2..4].copy_from_slice(&flags.to_le_bytes());
+    if let Some(acl) = acl {
+        let slot = (Field::Dacl.index() as usize + 1) * size_of::<u32>();
+        bytes[slot..].copy_from_slice(&(RELATIVE_DESCRIPTOR_SIZE as u32).to_le_bytes());
+        bytes.extend_from_slice(acl);
+    }
+    bytes
+}
+
 fn address(base: u64, offset: u64) -> Result<u64, u64> {
     base.checked_add(offset).ok_or(ERROR_NOACCESS)
 }
@@ -205,7 +223,7 @@ pub(crate) fn security_descriptor_operation(
         DescriptorAction::Length => {
             let size = control(emu, sd).and_then(|flags| {
                 let mut length = if flags & SE_SELF_RELATIVE != 0 {
-                    20
+                    RELATIVE_DESCRIPTOR_SIZE as u64
                 } else {
                     5 * pointer_size(emu)
                 };

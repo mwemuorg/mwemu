@@ -1,3 +1,6 @@
+use goblin::pe::header::Header;
+use goblin::pe::subsystem::IMAGE_SUBSYSTEM_WINDOWS_CUI;
+
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
@@ -18,10 +21,19 @@ pub fn WaitForInputIdle(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     // Only the immediate failure paths are modeled. A GUI wait needs the
     // target process's startup event, independent of the caller's queue.
     let current = query_current_process(emu, process);
+    let pending_console = emu
+        .handle_management
+        .child_for_handle(process, false)
+        .and_then(|child| child.pending_image.as_deref())
+        .and_then(|bytes| Header::parse(bytes).ok())
+        .and_then(|header| header.optional_header)
+        .is_some_and(|optional| optional.windows_fields.subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI);
     let windows = &emu.guest_windows;
     let error = if !current && emu.handle_management.process_handle_id(process).is_none() {
         ERROR_INVALID_HANDLE
-    } else if current && windows.user.gui_threads.is_empty() && windows.enumerate(0).is_empty() {
+    } else if pending_console
+        || (current && windows.user.gui_threads.is_empty() && windows.enumerate(0).is_empty())
+    {
         ERROR_NOT_GUI_PROCESS
     } else {
         return Ok(ApiExit::Unsupported);

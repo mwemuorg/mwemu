@@ -3,11 +3,11 @@ use crate::winapi::common::crt;
 use crate::winapi::libraries::ole32::CoFileTimeToDosDateTime;
 use crate::winapi::libraries::ole32::runtime::activation;
 use crate::winapi::libraries::ole32::runtime::apartment;
-use crate::winapi::libraries::ole32::runtime::identifiers;
 use crate::winapi::libraries::ole32::runtime::{
     CoCreateGuid, CoCreateInstance, CoFileTimeNow, CoGetCurrentProcess, CoGetInstanceFromFile,
     CoTestCancel, IsEqualGUID, OleBuildVersion, ProgIDFromCLSID, StringFromGUID2,
 };
+use crate::winapi::libraries::ole32::runtime::{identifiers, task_allocator};
 use crate::winapi::libraries::oleaut32::error_info;
 
 windows_exports! {
@@ -34,6 +34,7 @@ windows_exports! {
         StringFromCLSID => identifiers::allocate_text(),
         StringFromIID => identifiers::allocate_text(),
         OleInitialize => apartment::initialize(false, true),
+        CoGetMalloc => task_allocator::get(false),
         CoTaskMemAlloc => crt::task_alloc() trace("size", true),
         CoTaskMemFree => crt::task_free() trace("address", false),
         CoUninitialize => apartment::uninitialize(false),
@@ -80,7 +81,6 @@ windows_exports! {
         "CoGetInterceptor",
         "CoGetInterceptorForOle32",
         "CoGetInterceptorFromTypeInfo",
-        "CoGetMalloc",
         "CoGetModuleType",
         "CoGetObject",
         "CoGetObjectContext",

@@ -198,7 +198,9 @@ pub(crate) fn win_performance(emu: &mut Emu, call: WindowsAbi, frequency: bool) 
         performance_count(emu)
     };
     log_api!(emu, "out={ptr:#x}");
-    let ok = ptr != 0 && emu.maps.write_qword(ptr, value);
+    let ok = ptr != 0
+        && emu.maps.validate_write_range(ptr, size_of::<u64>() as u64)
+        && emu.maps.write_qword(ptr, value);
     if !ok {
         emu.set_last_error(ERROR_NOACCESS);
     }

@@ -12,12 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::console::Console;
 use crate::debug::crashlog::GuestException;
 use crate::emu::Emu;
-use crate::exception::handlers::{self, HandlerKind};
+use crate::exception::handlers::{self, HandlerKind, Vectored};
 use crate::exception::seh32;
 use crate::exception::types::{ExceptionRecord, ExceptionType, MemoryAccess};
 use crate::maps::mem64::Permission;
 use crate::threading::context::ArchThreadState;
 use crate::windows::constants::exceptions::*;
+use crate::windows::structures::TEB;
 
 const RUNTIME_FUNCTION_SIZE: u64 = size_of::<RuntimeFunction>() as u64;
 const END_ADDRESS_OFFSET: u64 = offset_of!(RuntimeFunction, end_address) as u64;
@@ -82,16 +83,37 @@ impl Emu {
         }
     }
 
-    pub(crate) fn register_veh(&mut self, first: bool, handler: u64) -> u64 {
+    pub(crate) fn register_vectored(&mut self, first: bool, handler: u64, kind: Vectored) -> u64 {
         if handler == 0 {
             return 0;
         }
-        let Some(id) = self.last_veh_id.checked_add(1) else {
+        let Some(id) = self.last_vectored_id.checked_add(1) else {
             return 0;
         };
-        self.last_veh_id = id;
-        self.insert_veh(first, handler, id);
-        u64::from(id)
+        self.last_vectored_id = id;
+        if matches!(kind, Vectored::Continue) {
+            let index = if first {
+                0
+            } else {
+                self.continue_handlers.len()
+            };
+            self.continue_handlers.insert(index, (id, handler));
+        } else {
+            self.insert_veh(first, handler, id);
+        }
+        id as u64
+    }
+
+    pub(crate) fn unregister_continue_handler(&mut self, handle: u64) -> bool {
+        let Some(index) = self
+            .continue_handlers
+            .iter()
+            .position(|&(id, _)| id as u64 == handle)
+        else {
+            return false;
+        };
+        self.continue_handlers.remove(index);
+        true
     }
 
     pub(crate) fn unregister_veh(&mut self, handle: u64) -> bool {
@@ -441,7 +463,26 @@ impl Emu {
         }
     }
 
+    // On x86 FS:[0] and the first word of the thread's TEB are the same chain head.
+    fn exception_list_address(&self) -> Option<u64> {
+        if self.cfg.arch.is_64bits() {
+            return None;
+        }
+        self.windows_teb()?.checked_add(TEB::NT_TIB_OFFSET)
+    }
+
+    pub(crate) fn has_exception_handler(&self) -> bool {
+        let head = self.seh();
+        (head != 0 && head != EXCEPTION_CHAIN_END as u64) || self.veh() != 0 || self.uef() != 0
+    }
+
     pub fn seh(&self) -> u64 {
+        if let Some(head) = self
+            .exception_list_address()
+            .and_then(|addr| self.maps.read_dword(addr))
+        {
+            return head as u64;
+        }
         match &self.threads[self.current_thread_id].arch {
             ArchThreadState::X86 { seh, .. } => *seh,
             _ => unreachable!("seh() called on aarch64 emu"),
@@ -449,6 +490,9 @@ impl Emu {
     }
 
     pub fn set_seh(&mut self, value: u64) {
+        if let Some(address) = self.exception_list_address() {
+            self.maps.write_dword(address, value as u32);
+        }
         match &mut self.threads[self.current_thread_id].arch {
             ArchThreadState::X86 { seh, .. } => *seh = value,
             _ => unreachable!("set_seh() called on aarch64 emu"),

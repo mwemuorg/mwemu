@@ -1,18 +1,15 @@
 use std::collections::HashSet;
-#[cfg(feature = "asset-tests")]
-use std::path::Path;
+use std::fs;
 
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
 use goblin::pe::header::{Header, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
 use goblin::pe::section_table::SIZEOF_SECTION_TABLE;
 use itertools::iproduct;
+use tempfile::tempdir;
 
-use crate::ApiMode;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{Allocation, MemoryKind, PAGE_SIZE, PageState};
-use crate::windows::structures::Structure;
-
 use crate::tests::helpers::{
     self, WINAPI_MODULE_BASE, call_winapi_export as call, prepare_winapi as prepare,
     roundtrip_snapshot,
@@ -24,8 +21,11 @@ use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
 use crate::windows::peb::{peb32, peb64};
-use crate::windows::structures;
-use crate::{emu32, emu64};
+use crate::windows::structures::{self, Structure};
+use crate::{ApiMode, emu32, emu64};
+
+#[cfg(feature = "asset-tests")]
+use std::path::Path;
 
 const MAX_LDR_ENTRIES: usize = 4096;
 const LDR64_LOAD_ORDER_LIST_OFFSET: u64 = 0x10;
@@ -622,6 +622,33 @@ fn assert_ldr_bucket(emu: &Emu, bucket: u64, modules: &[u64]) {
 }
 
 #[test]
+fn load_library_finds_a_guest_file_without_nt_hooks() {
+    for is64 in [false, true] {
+        let (mut emu, name, base) = guest_dll_caller(is64);
+        let root = tempdir().unwrap();
+        let drive = root.path().join("c");
+        fs::create_dir_all(&drive).unwrap();
+        emu.init_file_system(Some(root.path())).unwrap();
+        emu.cfg.exe_name = "host.exe".into();
+        emu.cfg.cwd_path = r"C:\other".into();
+        let library = "plugin.probe.dll";
+        let path = drive.join(library);
+        let image = guest_dll_image(is64, base, true);
+        fs::write(&path, &image).unwrap();
+        emu.maps.write_string(name, library);
+        let load = |emu: &mut Emu| call(emu, "kernel32.dll", "LoadLibraryA", &[name]);
+        assert_eq!(load(&mut emu), base);
+        assert_eq!(emu.guest_dll_base(library), Some(base));
+        assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
+        assert!(emu.guest_dll_base(library).is_none());
+        fs::write(&path, b"incomplete image").unwrap();
+        assert_eq!(load(&mut emu), 0);
+        assert_eq!(emu.get_last_error(), ERROR_BAD_EXE_FORMAT);
+        assert!(emu.guest_dll_base(library).is_none());
+    }
+}
+
+#[test]
 fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
     // Both base names, PLUGIN.PROBE.DLL and SERVICE.DLL, hash to bucket 11.
     const SHARED_BUCKET: u64 = 11;
@@ -766,5 +793,134 @@ fn malformed_guest_dll_does_not_publish_a_partial_image() {
         assert!(emu.guest_dll_base("broken.dll").is_none());
         assert!(emu.export_indexes.get_by_base(base).is_none());
         assert_eq!(emu.pc(), GUEST_CALLER);
+    }
+}
+
+#[test]
+fn dll_search_defaults_are_persistent_and_load_library_ex_can_override_them() {
+    let user = LOAD_LIBRARY_SEARCH_USER_DIRS as u64;
+    let system = LOAD_LIBRARY_SEARCH_SYSTEM32 as u64;
+    for is64 in [false, true] {
+        let (mut emu, data, _) = guest_dll_caller(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let set = |emu: &mut Emu, flags| {
+            helpers::call_winapi_import(emu, "kernelbase.dll", "SetDefaultDllDirectories", &[flags])
+        };
+        assert_eq!(set(&mut emu, user | system), 1);
+        assert_eq!(set(&mut emu, user), 1);
+        for invalid in [0, u32::MAX as u64] {
+            assert_eq!(set(&mut emu, invalid), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(emu.dll_search_flags, LOAD_LIBRARY_SEARCH_USER_DIRS);
+        emu.maps.write_wide_string(data, "ws2_32.dll");
+        assert_eq!(call(&mut emu, "kernel32.dll", "LoadLibraryW", &[data]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_MOD_NOT_FOUND);
+        let base = call(
+            &mut emu,
+            "kernel32.dll",
+            "LoadLibraryExW",
+            &[data, 0, system],
+        );
+        assert_ne!(base, 0);
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "LoadLibraryW", &[data]),
+            base
+        );
+        emu.maps.write_string(data, "winhttp.dll");
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "LoadLibraryExA", &[data, 0, 0]),
+            0
+        );
+        assert_eq!(set(&mut emu, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS as u64), 1);
+        assert_ne!(
+            call(&mut emu, "kernelbase.dll", "LoadLibraryExA", &[data, 0, 0]),
+            0
+        );
+    }
+}
+
+#[test]
+fn altered_search_path_respects_explicit_guest_paths_and_rejects_mixed_flags() {
+    let altered = LOAD_WITH_ALTERED_SEARCH_PATH as u64;
+    let mixed = altered | LOAD_LIBRARY_SEARCH_SYSTEM32 as u64;
+    for is64 in [false, true] {
+        let (mut emu, data, _) = guest_dll_caller(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let load =
+            |emu: &mut Emu, flags| call(emu, "kernel32.dll", "LoadLibraryExW", &[data, 0, flags]);
+        emu.maps.write_wide_string(data, r"C:\missing\ws2_32.dll");
+        assert_eq!(load(&mut emu, altered), 0);
+        assert_eq!(emu.get_last_error(), ERROR_MOD_NOT_FOUND);
+        emu.maps
+            .write_wide_string(data, r"C:\Windows\System32\ws2_32.dll");
+        assert_eq!(load(&mut emu, mixed), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        let base = load(&mut emu, altered);
+        assert_ne!(base, 0);
+        emu.maps
+            .write_string(data, r"C:\Windows\System32\ws2_32.dll");
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernelbase.dll",
+                "LoadLibraryExA",
+                &[data, 0, altered]
+            ),
+            base
+        );
+    }
+}
+
+#[test]
+fn dll_directory_tracks_empty_reset_and_capacity_across_snapshots() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        let path = r"C:\plugins";
+        let length = path.len() as u64;
+        emu.maps.write_wide_string(data, path);
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "SetDllDirectoryW", &[data]),
+            1
+        );
+        let mut emu = roundtrip_snapshot(&emu);
+        let output = data + 256;
+        assert_eq!(
+            call(&mut emu, "kernelbase.dll", "GetDllDirectoryA", &[0, 0]),
+            length + 1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "GetDllDirectoryA",
+                &[length + 1, output]
+            ),
+            length
+        );
+        assert_eq!(emu.maps.read_string(output), path);
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "SetDllDirectoryA", &[output]),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "GetDllDirectoryW",
+                &[length + 1, output]
+            ),
+            length
+        );
+        assert_eq!(emu.maps.read_wide_string(output), path);
+        emu.maps.write_word(data, 0);
+        assert_eq!(
+            call(&mut emu, "kernelbase.dll", "SetDllDirectoryW", &[data]),
+            1
+        );
+        assert_eq!(emu.dll_directory.as_deref(), Some(""));
+        assert_eq!(call(&mut emu, "kernel32.dll", "SetDllDirectoryA", &[0]), 1);
+        assert_eq!(emu.dll_directory, None);
     }
 }

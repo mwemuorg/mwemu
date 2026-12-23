@@ -20,6 +20,7 @@ pub const DYLIBS_MACOS_MIN: u64 = 0x7FF000000000;
 pub const DYLIBS_MACOS_MAX: u64 = 0x7FFFFFFFFFFF;
 
 pub const GMEM_FIXED: u32 = 0x0000;
+pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const GMEM_ZEROINIT: u32 = 0x0040;
 pub const GPTR: u32 = GMEM_FIXED | GMEM_ZEROINIT;
 pub const GMEM_INVALID_HANDLE: u64 = 0x8000;
@@ -77,6 +78,9 @@ pub(crate) const MEMORY_REGION_PRIVATE: u32 = 1;
 pub(crate) const MEMORY_REGION_MAPPED_DATA_FILE: u32 = 1 << 1;
 pub(crate) const MEMORY_REGION_MAPPED_IMAGE: u32 = 1 << 2;
 
+pub const HEAP_COMPATIBILITY_INFORMATION: u32 = 0;
+pub const HEAP_ENABLE_TERMINATION_ON_CORRUPTION: u32 = 1;
+
 pub const HEAP_NO_SERIALIZE: u64 = 0x00000001;
 pub const HEAP_GROWABLE: u32 = 0x00000002;
 pub const HEAP_GENERATE_EXCEPTIONS: u64 = 0x00000004;
@@ -85,7 +89,6 @@ pub const HEAP_REALLOC_IN_PLACE_ONLY: u64 = 0x00000010;
 pub const HEAP_CREATE_ENABLE_EXECUTE: u32 = 0x00040000;
 
 // Defaults for the emulated NT heap header.
-pub(crate) const PROCESS_HEAP_BASE64: u64 = 0x52_0000;
 pub(crate) const HEAP_SEGMENT_SIGNATURE: u32 = 0xddee_ddee;
 pub(crate) const HEAP_SIGNATURE: u32 = 0xeeff_eeff;
 pub(crate) const HEAP_ENTRY_ENCODED: u32 = 0x0010_0000;

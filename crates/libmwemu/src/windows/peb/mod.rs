@@ -77,7 +77,7 @@ fn named_export(
     })
 }
 
-fn module_basename(path: &str) -> &str {
+pub(crate) fn module_basename(path: &str) -> &str {
     path.rsplit_once(['\\', '/']).map_or(path, |(_, name)| name)
 }
 
@@ -253,7 +253,11 @@ fn map_wide_string(
 }
 
 /// Build the guest command line from its image path and the configured raw arguments.
-pub(crate) fn command_line(image: &str, arguments: &str) -> String {
+pub(crate) fn command_line(emu: &Emu, image: &str) -> String {
+    if let Some(child) = &emu.windows_child {
+        return child.command_line.clone();
+    }
+    let arguments = &emu.cfg.arguments;
     let mut line = if image.contains([' ', '\t']) {
         format!("\"{image}\"")
     } else {

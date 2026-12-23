@@ -1,15 +1,22 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use std::{env, fs, io};
 
+use super::HandleManagement;
 use crate::emu::Emu;
 use crate::emu::object_handle::windows_path::WindowsPath;
+use crate::winapi::common::files::cleanup::CreatedEntries;
 use crate::winapi::common::modules::main_module_path;
+use crate::windows::constants::errors::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
+    ERROR_NOT_LOCKED,
+};
 use crate::windows::constants::files::*;
 
 pub use crate::windows::constants::files::{
@@ -264,6 +271,8 @@ enum FileBacking {
 
 // Represents the state and metadata associated with a Windows file handle
 pub struct FileHandle {
+    locks: Vec<RangeLock>,
+    pub(crate) posix_delete_pending: bool,
     // --- Core File/Directory Info ---
     name: String,  // Original name used to open the handle
     path: PathBuf, // Resolved path
@@ -276,6 +285,8 @@ pub struct FileHandle {
     flags_and_attributes: u32, // File attributes and flags (FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_SEQUENTIAL_SCAN, etc.)
     // --- File Position and State ---
     file_position: u64, // Current position in the file (for seeking/reading/writing)
+    // Duplicated handles share the enumeration cursor, including its exhausted state.
+    pub(crate) directory_entries: Option<VecDeque<(String, fs::Metadata)>>,
     // --- Sharing and Security (Simplified for Emulation) ---
     sharing_mode: u32, // Sharing flags (FILE_SHARE_READ, FILE_SHARE_WRITE, etc.)
     // --- Additional State ---
@@ -286,7 +297,112 @@ pub struct FileHandle {
     pub file_size: u64,
 }
 
+#[derive(Debug)]
+struct RangeLock {
+    range: Range<u64>,
+    exclusive: bool,
+}
+
+impl HandleManagement {
+    // Duplicates refer to one open file. Reopening its path creates a different lock owner.
+    fn has_conflicting_lock(
+        &self,
+        owner: usize,
+        file: &FileHandle,
+        range: Range<u64>,
+        conflicts: impl Fn(bool, bool) -> bool,
+    ) -> bool {
+        self.open_files.iter().any(|(key, open)| {
+            let other = &open.file;
+            if other.locks.is_empty() || (key != owner && !file.same_file(other)) {
+                return false;
+            }
+            other.locks.iter().any(|lock| {
+                lock.range.start < range.end
+                    && range.start < lock.range.end
+                    && conflicts(key == owner, lock.exclusive)
+            })
+        })
+    }
+
+    pub(crate) fn change_file_lock(
+        &mut self,
+        handle: u64,
+        range: Range<u64>,
+        exclusive: bool,
+        unlock: bool,
+    ) -> Result<(), u64> {
+        let owner = self.file_object(handle).ok_or(ERROR_INVALID_HANDLE)?;
+        let file = &self.open_files.get(owner).ok_or(ERROR_INVALID_HANDLE)?.file;
+        if file.is_dir
+            || file.is_null_device()
+            || file.access_mode
+                & (GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | FILE_READ_DATA | FILE_WRITE_DATA)
+                == 0
+        {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        if !unlock
+            && self.has_conflicting_lock(owner, file, range.clone(), |same, held_exclusive| {
+                exclusive || (!same && held_exclusive)
+            })
+        {
+            return Err(ERROR_LOCK_VIOLATION);
+        }
+        let locks = &mut self
+            .open_files
+            .get_mut(owner)
+            .ok_or(ERROR_INVALID_HANDLE)?
+            .file
+            .locks;
+        if unlock {
+            let index = locks
+                .iter()
+                .position(|lock| lock.range == range)
+                .ok_or(ERROR_NOT_LOCKED)?;
+            locks.remove(index);
+        } else {
+            locks.push(RangeLock { range, exclusive });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_file_locks(
+        &self,
+        handle: u64,
+        offset: Option<u64>,
+        size: usize,
+        write: bool,
+    ) -> Result<(), u64> {
+        if size == 0 {
+            return Ok(());
+        }
+        let Some(owner) = self.file_object(handle) else {
+            return Ok(());
+        };
+        let file = &self.open_files.get(owner).ok_or(ERROR_INVALID_HANDLE)?.file;
+        let start = offset.unwrap_or(file.get_position());
+        let end = start
+            .checked_add(size as u64)
+            .ok_or(ERROR_INVALID_PARAMETER)?;
+        if self.has_conflicting_lock(owner, file, start..end, |same, exclusive| {
+            if exclusive { !same } else { write }
+        }) {
+            return Err(ERROR_LOCK_VIOLATION);
+        }
+        Ok(())
+    }
+}
+
 impl FileHandle {
+    fn same_file(&self, other: &Self) -> bool {
+        if self.path.as_os_str().is_empty() {
+            other.path.as_os_str().is_empty() && self.name.eq_ignore_ascii_case(&other.name)
+        } else {
+            self.path == other.path
+        }
+    }
+
     // Creates a new FileHandle instance based on a Windows path and parameters
     // This would typically be called from an emulated CreateFile function
     pub fn new(
@@ -412,7 +528,10 @@ impl FileHandle {
                 access_mode,
                 creation_disposition,
                 flags_and_attributes,
+                locks: Vec::new(),
+                posix_delete_pending: false,
                 file_position: 0,
+                directory_entries: None,
                 sharing_mode,
                 is_valid: true, // Assume valid upon creation
                 is_eof: false,  // Assume not at EOF initially
@@ -465,7 +584,10 @@ impl FileHandle {
             access_mode,
             creation_disposition: OPEN_EXISTING as u32,
             flags_and_attributes,
+            locks: Vec::new(),
+            posix_delete_pending: false,
             file_position: 0,
+            directory_entries: None,
             sharing_mode,
             is_valid: true,
             is_eof: false,
@@ -589,7 +711,14 @@ impl FileHandle {
         }
     }
 
-    fn require_access(&self, access: u32) -> io::Result<()> {
+    pub(crate) fn require_directory_read(&self) -> io::Result<()> {
+        if !self.is_dir {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.require_access(GENERIC_READ | GENERIC_ALL | FILE_LIST_DIRECTORY)
+    }
+
+    pub(crate) fn require_access(&self, access: u32) -> io::Result<()> {
         if self.access_mode & access == 0 {
             Err(io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -705,10 +834,27 @@ impl FileHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GuestFileAttributes {
+    pub flags: u32,
+    pub changed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GuestDacl {
+    // A null DACL and a present ACL with zero entries have different semantics.
+    pub acl: Option<Vec<u8>>,
+    pub protected: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileSystem {
     root: PathBuf,
     mappings: AHashMap<WindowsPath, PathBuf>,
+    // DOS attributes belong to this guest drive, even on hosts without DOS flags.
+    attributes: AHashMap<WindowsPath, GuestFileAttributes>,
+    dacls: AHashMap<WindowsPath, GuestDacl>,
+    pub(crate) created_entries: CreatedEntries,
 }
 
 impl FileSystem {
@@ -721,7 +867,41 @@ impl FileSystem {
         Ok(Self {
             root,
             mappings: AHashMap::with_capacity(10),
+            attributes: AHashMap::new(),
+            dacls: AHashMap::new(),
+            created_entries: CreatedEntries::new(),
         })
+    }
+
+    pub(crate) fn file_dacl(&self, name: &str) -> Option<&GuestDacl> {
+        self.dacls.get(&WindowsPath::from_string(name))
+    }
+
+    pub(crate) fn set_file_dacl(&mut self, name: &str, dacl: GuestDacl) {
+        self.dacls.insert(WindowsPath::from_string(name), dacl);
+    }
+
+    pub(crate) fn remove_file_dacl(&mut self, name: &str) -> Option<GuestDacl> {
+        self.dacls.remove(&WindowsPath::from_string(name))
+    }
+
+    pub(crate) fn file_attributes(&self, name: &str) -> Option<GuestFileAttributes> {
+        self.attributes
+            .get(&WindowsPath::from_string(name))
+            .copied()
+    }
+
+    pub(crate) fn set_file_attributes(
+        &mut self,
+        name: &str,
+        attributes: Option<GuestFileAttributes>,
+    ) {
+        let path = WindowsPath::from_string(name);
+        if let Some(value) = attributes {
+            self.attributes.insert(path, value);
+        } else {
+            self.attributes.remove(&path);
+        }
     }
 
     /// Checks if a path is an escaping relative path (starts with ".." or is empty)
@@ -799,6 +979,38 @@ impl FileSystem {
             }
         }
         Ok(path)
+    }
+
+    /// Inspect each guest component before normal path resolution can follow a link.
+    pub(crate) fn has_reparse_component(&self, name: &str) -> io::Result<bool> {
+        let guest = WindowsPath::from_string(name);
+        if self.mappings.contains_key(&guest) {
+            // An explicit mapping is a guest file, not a redirect in the guest namespace.
+            return Ok(false);
+        }
+        let mut path = self.root.clone();
+        for part in guest.to_portable_path().components() {
+            let Component::Normal(name) = part else {
+                return Err(ErrorKind::InvalidInput.into());
+            };
+            path = host_entry(&path, name)?;
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if metadata.is_symlink() {
+                return Ok(true);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Accesses all mapped entries that are children of the given WindowsPath

@@ -16,7 +16,7 @@ impl ThreadScheduler {
             return false;
         }
 
-        loop {
+        'schedule: loop {
             if emu.os.is_windows() {
                 wait::poll(emu);
             }
@@ -28,6 +28,15 @@ impl ThreadScheduler {
                 if Self::is_thread_runnable(emu, index) {
                     Self::switch_to_thread(emu, index);
                     if emu.os.is_windows() {
+                        if emu.current_thread().windows.pending_wait.is_some() {
+                            wait::resume_dialog(emu);
+                            if emu.execution_stopped() || emu.process_terminated {
+                                return false;
+                            }
+                            if !emu.current_thread().is_runnable(emu.tick) {
+                                continue 'schedule;
+                            }
+                        }
                         wait::deliver_apcs(emu);
                     }
                     return index != current;

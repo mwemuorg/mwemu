@@ -5,10 +5,13 @@ use std::iter::repeat_n;
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::crt::Runtime;
-use crate::winapi::common::memory::{pointer_size, read_array, read_pointer, write_pointer};
+use crate::winapi::common::memory::{
+    pointer_size, read_array, read_pointer, writable_pointer, write_pointer,
+};
 use crate::winapi::common::{crt, crt_environment};
 use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::crt::*;
@@ -18,10 +21,10 @@ use crate::windows::structures::{RtlUserProcessParameters64, UnicodeString64};
 const TAB: u16 = b'\t' as u16;
 const SPACE: u16 = b' ' as u16;
 const ARGUMENT_CELL_COUNT: usize = 3;
-const MAX_COMMAND_LINE_UNITS: usize = 32767;
+pub(crate) const MAX_COMMAND_LINE_UNITS: usize = 32767;
 
 // The executable is configured separately; only the remaining arguments use these quote rules.
-fn parse_arguments(text: &str) -> Vec<Vec<u16>> {
+pub(crate) fn parse_arguments(text: &str) -> Vec<Vec<u16>> {
     let input: Vec<_> = text.encode_utf16().take_while(|&unit| unit != 0).collect();
     let mut result = Vec::new();
     let mut index = 0;
@@ -244,9 +247,7 @@ pub(crate) fn command_string(emu: &mut Emu, wide: bool) -> Option<u64> {
         } else {
             &emu.cfg.filename
         };
-        command_line(image, &emu.cfg.arguments)
-            .encode_utf16()
-            .collect()
+        command_line(emu, image).encode_utf16().collect()
     };
     if units.len() >= MAX_COMMAND_LINE_UNITS {
         return None;
@@ -265,7 +266,76 @@ pub(crate) fn get_command_line(emu: &mut Emu, _call: WindowsAbi, wide: bool) -> 
     Ok(ApiExit::Return(value))
 }
 
+fn exported_command_cell(emu: &Emu, runtime: Runtime, wide: bool) -> Option<u64> {
+    let name = if wide { "_wcmdln" } else { "_acmdln" };
+    let cell = emu
+        .export_indexes
+        .resolve_name_in_module(runtime.library(), name);
+    // Stub images can export a code thunk in place of a data cell.
+    (cell != 0 && writable_pointer(emu, cell)).then_some(cell)
+}
+
+/// System DLL startup normally publishes these pointers before user TLS callbacks.
+pub(crate) fn init_command_cells(emu: &mut Emu) -> Result<(), MwemuError> {
+    for runtime in [Runtime::Msvcrt, Runtime::Ucrt] {
+        for wide in [false, true] {
+            let Some(cell) = exported_command_cell(emu, runtime, wide) else {
+                continue;
+            };
+            if read_pointer(emu, cell).is_some_and(|value| value != 0) {
+                continue;
+            }
+            let value = command_string(emu, wide)
+                .ok_or_else(|| MwemuError::new("cannot allocate CRT command line"))?;
+            if !write_pointer(emu, cell, value) {
+                return Err(MwemuError::new(
+                    "cannot initialize CRT command line pointer",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn winmain_command_line(
+    emu: &mut Emu,
+    _call: WindowsAbi,
+    runtime: Runtime,
+    wide: bool,
+) -> ApiResult {
+    let exported = exported_command_cell(emu, runtime, wide)
+        .and_then(|cell| read_pointer(emu, cell))
+        .filter(|&ptr| ptr != 0);
+    let Some(base) = exported.or_else(|| command_string(emu, wide)) else {
+        return report_error(emu, runtime, ENOMEM, 0);
+    };
+    let encoding = Encoding::from_wide(wide);
+    let Ok(units) = encoding.read(emu, base) else {
+        return Ok(ApiExit::bad_address(emu));
+    };
+    // WinMain takes a pointer into the original buffer, with quoting intact.
+    let mut quoted = false;
+    let mut tail = units
+        .iter()
+        .position(|&unit| {
+            if unit == b'"' as u16 {
+                quoted = !quoted;
+            }
+            !quoted && unit <= SPACE
+        })
+        .unwrap_or(units.len());
+    while units.get(tail).is_some_and(|&unit| unit <= SPACE) {
+        tail += 1;
+    }
+    let pointer = base + (tail * encoding.width()) as u64;
+    log_api!(emu, "command_line={pointer:#x}");
+    Ok(ApiExit::Return(pointer))
+}
+
 fn command_cell(emu: &mut Emu, _call: WindowsAbi, runtime: Runtime, wide: bool) -> ApiResult {
+    if let Some(cell) = exported_command_cell(emu, runtime, wide) {
+        return Ok(ApiExit::Return(cell));
+    }
     let cell = if wide { "__p__wcmdln" } else { "__p__acmdln" };
     let key = format!("{}_{}", runtime.library(), cell);
     if let Some(map) = emu.maps.get_map_by_name(&key) {
@@ -291,6 +361,8 @@ fn command_cell(emu: &mut Emu, _call: WindowsAbi, runtime: Runtime, wide: bool) 
 
 windows_exports! {
     Msvcrt, EXPORTS, |library| {
+        _get_narrow_winmain_command_line => winmain_command_line(Runtime::from(library), false),
+        _get_wide_winmain_command_line => winmain_command_line(Runtime::from(library), true),
         __p__acmdln => command_cell(Runtime::from(library), false) trace(),
         __p__wcmdln => command_cell(Runtime::from(library), true) trace(),
         __p___argc => pointer(Runtime::from(library), ArgumentCell::Count) trace(),

@@ -1,7 +1,6 @@
 use goblin::pe::exception::RuntimeFunction;
 use goblin::pe::header::PE_POINTER_OFFSET;
 
-use crate::api::windows::policy::ApiMode;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
@@ -11,6 +10,7 @@ use crate::tests::helpers::{
 };
 use crate::winapi::catalog::{Crypt32, Gdi32, Ntdll, Ole32, OleAut32, WinHttp, Ws2_32};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::{
@@ -1366,8 +1366,6 @@ fn unwind_ex_ignores_the_continuation_address_during_exit_unwind() {
 
 #[test]
 fn virtual_unwind_rejects_an_unwritable_output_before_updating_context() {
-    use crate::winapi::policy::{ApiDisposition, ApiStopReason};
-
     let (mut emu, base) = prepare_winapi(true);
     let (entry, info, code, context, sp) = (
         base + 0x20,
@@ -1647,5 +1645,112 @@ fn empty_certificate_stores_follow_provider_and_handle_contracts() {
             assert_eq!(emu.get_last_error(), ERROR_INVALID_HANDLE);
         }
         assert_eq!(call(&mut emu, dll, "CertFreeCertificateContext", &[0]), 1);
+    }
+}
+
+#[test]
+fn crack_url_returns_slices_in_guest_characters_and_honors_the_input_length() {
+    const URL: &str = "https://example.test:8080/a?q#x";
+    for is64 in [false, true] {
+        let (size, scheme, scheme_id, host, port, path, extra) = if is64 {
+            (104, 8, 20, 24, 36, 72, 88)
+        } else {
+            (60, 4, 12, 16, 24, 44, 52)
+        };
+        for (api, width) in [("InternetCrackUrlA", 1), ("InternetCrackUrlW", 2)] {
+            let (mut emu, out) = prepare_winapi(is64);
+            let word = pointer_size(&emu);
+            let address = out + 256;
+            let text = format!("{URL}ignored");
+            if width == 1 {
+                emu.maps.write_string(address, &text);
+            } else {
+                emu.maps.write_wide_string(address, &text);
+            }
+            let args = [address, URL.len() as u64, 0, out];
+            emu.maps.write_dword(out, size - 1);
+            assert_eq!(call(&mut emu, "wininet.dll", api, &args), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+            emu.maps.write_dword(out, size);
+            for offset in [scheme, host, path, extra] {
+                emu.maps.write_dword(out + offset + word, 1);
+            }
+            assert_eq!(call(&mut emu, "wininet.dll", api, &args), 1);
+            assert_eq!(
+                emu.maps.read_dword(out + scheme_id),
+                Some(INTERNET_SCHEME_HTTPS)
+            );
+            assert_eq!(emu.maps.read_word(out + port), Some(8080));
+            for (offset, start, count) in
+                [(scheme, 0, 5), (host, 8, 12), (path, 25, 2), (extra, 27, 4)]
+            {
+                assert_eq!(
+                    read_pointer(&emu, out + offset),
+                    Some(address + start * width)
+                );
+                assert_eq!(emu.maps.read_dword(out + offset + word), Some(count));
+            }
+        }
+    }
+}
+
+#[test]
+fn crack_url_copies_only_the_component_and_reports_space_for_the_terminator() {
+    const DLL: &str = "wininet.dll";
+    for is64 in [false, true] {
+        let (size, host, port, path) = if is64 {
+            (104, 24, 36, 72)
+        } else {
+            (60, 16, 24, 44)
+        };
+        let (mut emu, out) = prepare_winapi(is64);
+        let word = pointer_size(&emu);
+        let address = out + 256;
+        let name = out + 512;
+        let resource = out + 640;
+        let args = [address, 0, 0, out];
+        emu.maps.write_string(address, "http://example.test/a?b");
+        emu.maps.write_dword(out, size);
+        assert!(write_pointer(&mut emu, out + host, name));
+        assert!(write_pointer(&mut emu, out + path, resource));
+        emu.maps.write_dword(out + host + word, 12);
+        emu.maps.write_dword(out + path + word, u32::MAX);
+        emu.maps.write_byte(name + 13, 0xff);
+        assert_eq!(call(&mut emu, DLL, "InternetCrackUrlA", &args), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(emu.maps.read_dword(out + host + word), Some(13));
+        emu.maps.write_dword(out + path + word, u32::MAX);
+        assert_eq!(call(&mut emu, DLL, "InternetCrackUrlA", &args), 1);
+        assert_eq!(
+            emu.maps.read_word(out + port),
+            Some(INTERNET_DEFAULT_HTTP_PORT)
+        );
+        assert_eq!(emu.maps.read_dword(out + host + word), Some(12));
+        assert_eq!(emu.maps.read_string(name), "example.test");
+        assert_eq!(emu.maps.read_byte(name + 13), Some(0xff));
+        assert_eq!(emu.maps.read_string(resource), "/a?b");
+        emu.maps.write_string(address, "http://example.test:99999");
+        assert_eq!(call(&mut emu, DLL, "InternetCrackUrlA", &args), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INTERNET_INVALID_URL);
+    }
+}
+
+#[test]
+fn rtl_compute_crc32_accepts_the_previous_checksum() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.maps.write_bytes(data, b"123456789");
+        let mut crc = |seed, address, length| {
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlComputeCrc32",
+                &[seed, address, length],
+            )
+        };
+        let prefix = crc(0, data, 4);
+        assert_eq!(crc(prefix, 0, 0), prefix);
+        assert_eq!(crc(prefix, data + 4, 5), 0xcbf4_3926);
+        assert_eq!(crc(0, data, 9), 0xcbf4_3926);
     }
 }

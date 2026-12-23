@@ -33,7 +33,7 @@ windows_exports! {
         system => runtime::system(),
         _amsg_exit => runtime::_amsg_exit(),
         _putch => io::putch(),
-        StrCmpCA => strings::StrCmpCA(),
+        StrCmpCA => strings::compare_canonical(1),
         str => strings::str(),
     }
 }

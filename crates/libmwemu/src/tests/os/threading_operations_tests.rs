@@ -3,21 +3,31 @@ use std::time::Duration;
 
 use iced_x86::{Code, Encoder, Instruction, MemoryOperand, Register};
 use itertools::iproduct;
+use rs_header::pe::pe32::PE32;
+use rs_header::pe::pe64::{IMAGE_DIRECTORY_ENTRY_TLS, PE64};
 
-use crate::api::windows::common::memory::{read_pointer, write_pointer};
 use crate::context::context32::Context32;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
+use crate::exception::handlers;
+use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::serialization::Serialization;
 use crate::serialization::native::NativeSnapshotV5;
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
+use crate::threading::context::ThreadContext;
 use crate::threading::scheduler::ThreadScheduler;
+use crate::winapi::catalog::Kernel32;
+use crate::winapi::common::memory::{read_pointer, write_pointer};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::*;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::SYNCHRONIZE;
-use crate::windows::constants::system::{TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_NO_WAKE};
+use crate::windows::constants::system::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INIT_ONCE_ASYNC, INIT_ONCE_CHECK_ONLY,
+    INIT_ONCE_INIT_FAILED, TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_NO_WAKE,
+};
 use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
 use crate::windows::structures::{TEB, TEB64};
 use crate::{emu_aarch64, emu32, emu64};
@@ -151,8 +161,6 @@ fn threading_idempotent_disable() {
 
 #[test]
 fn sleeping_threads_wake_in_deadline_order_on_guest_time() {
-    use helpers::call_winapi_export as call;
-
     fn replay(is64: bool, host_pause: Duration, restore: bool) -> (u64, u64, u64) {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         emu.enable_threading(true);
@@ -213,8 +221,6 @@ fn sleeping_threads_wake_in_deadline_order_on_guest_time() {
 
 #[test]
 fn busy_worker_advances_time_until_its_parent_is_runnable() {
-    use helpers::call_winapi_export as call;
-
     let (mut emu, data) = helpers::prepare_winapi(true);
     let dll = "kernel32.dll";
     let event = call(&mut emu, dll, "CreateEventW", &[0, 0, 0, 0]);
@@ -284,6 +290,9 @@ fn windows_thread_creation_prepares_stack_and_preserves_parent() {
         } else {
             assert_eq!(emu.maps.read_dword(regs.rsp), Some(RETURN_THREAD));
             assert_eq!(emu.maps.read_dword(regs.rsp + 4), Some(0x9876));
+            emu.current_thread_id = 1;
+            assert_eq!(emu.seh(), EXCEPTION_CHAIN_END as u64);
+            emu.current_thread_id = 0;
         }
         assert_eq!(
             helpers::call_winapi_export(&mut emu, library, "ResumeThread", &[handle]),
@@ -316,6 +325,89 @@ fn windows_thread_creation_failure_does_not_publish_a_thread() {
             assert_eq!(result, 0);
             assert_eq!(emu.get_last_error(), error);
             assert_eq!(emu.threads.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn secondary_threads_start_with_the_image_tls_template() {
+    const INITIAL: u32 = 123;
+    const PARENT: u32 = 456;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let source = data + 256;
+        let parent_data = data + 512;
+        let parent_vector = data + 768;
+        let parent_teb = data + PAGE_SIZE;
+        emu.maps
+            .create_map(
+                "parent_teb",
+                parent_teb,
+                4 * PAGE_SIZE,
+                Permission::READ_WRITE,
+            )
+            .unwrap();
+        emu.base = data;
+        let (pointer_offset, width, offset, preferred) = if is64 {
+            let mut image = PE64::parse("test", helpers::LOADER64).unwrap();
+            let section = &image.sect_hdr[0];
+            image.opt.data_directory[IMAGE_DIRECTORY_ENTRY_TLS].virtual_address =
+                section.virtual_address;
+            let file = section.pointer_to_raw_data as usize;
+            let base = image.opt.image_base;
+            emu.pe64 = Some(image);
+            (TEB64::THREAD_LOCAL_STORAGE_POINTER_OFFSET, 8, file, base)
+        } else {
+            let mut image = PE32::parse("test", helpers::LOADER32).unwrap();
+            let section = &image.sect_hdr[0];
+            image.opt.data_directory[IMAGE_DIRECTORY_ENTRY_TLS].virtual_address =
+                section.virtual_address;
+            let file = section.pointer_to_raw_data as usize;
+            let base = image.opt.image_base as u64;
+            emu.pe32 = Some(image);
+            (TEB::THREAD_LOCAL_STORAGE_POINTER_OFFSET, 4, file, base)
+        };
+        let mut raw = if is64 {
+            helpers::LOADER64
+        } else {
+            helpers::LOADER32
+        }
+        .to_vec();
+        let start = preferred + source - data;
+        let directory = &mut raw[offset..offset + 4 * width + 8];
+        directory.fill(0);
+        directory[..width].copy_from_slice(&start.to_le_bytes()[..width]);
+        directory[width..2 * width].copy_from_slice(&(start + 4).to_le_bytes()[..width]);
+        directory[4 * width..4 * width + 4].copy_from_slice(&4u32.to_le_bytes());
+        if is64 {
+            emu.pe64_raw = Some(raw);
+        } else {
+            emu.pe32_raw = Some(raw);
+        }
+        assert!(emu.maps.write_dword(source, INITIAL));
+        assert!(emu.maps.write_dword(parent_data, PARENT));
+        assert!(write_pointer(&mut emu, parent_vector, parent_data));
+        assert!(write_pointer(
+            &mut emu,
+            parent_teb + pointer_offset,
+            parent_vector
+        ));
+        emu.current_thread_mut().windows.teb = parent_teb;
+        for index in 1..=2 {
+            let handle = call(
+                &mut emu,
+                "kernel32.dll",
+                "CreateThread",
+                &[0, 0, 0x600000, 0, CREATE_SUSPENDED, 0],
+            );
+            assert_ne!(handle, 0);
+            let vector =
+                read_pointer(&emu, emu.threads[index].windows.teb + pointer_offset).unwrap();
+            assert_ne!(vector, parent_vector);
+            let tls = read_pointer(&emu, vector).unwrap();
+            assert_eq!(emu.maps.read_qword(tls), Some(INITIAL as u64));
+            assert!(emu.maps.write_qword(tls, u64::MAX));
+            assert_eq!(emu.maps.read_dword(parent_data), Some(PARENT));
         }
     }
 }
@@ -439,6 +531,35 @@ fn windows_thread_context_targets_the_handle_and_selected_registers() {
 }
 
 #[test]
+fn free_library_and_exit_thread_keeps_the_process_image_loaded() {
+    for is64 in [false, true] {
+        let (mut emu, image) = prepare_winapi(is64);
+        emu.base = image;
+        emu.enable_threading(true);
+        assert_ne!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "CreateThread",
+                &[0, 0, image, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(ThreadScheduler::switch_to_thread(&mut emu, 1));
+        call(
+            &mut emu,
+            "kernel32.dll",
+            "FreeLibraryAndExitThread",
+            &[image, 123],
+        );
+        assert_eq!(emu.threads[1].exit_value, Some(123));
+        assert_eq!(emu.threads[0].exit_value, None);
+        assert!(!emu.process_terminated);
+        assert!(emu.maps.is_mapped(image));
+    }
+}
+
+#[test]
 fn windows_thread_return_finishes_only_the_child() {
     for is_64 in [false, true] {
         let mut emu = if is_64 { emu64() } else { emu32() };
@@ -470,12 +591,11 @@ fn windows_thread_return_finishes_only_the_child() {
 
 #[test]
 fn native_tls_reports_status_and_shares_slots_with_win32() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, output) = helpers::prepare_winapi(is64);
         let value = if is64 { 0x1_1234_5678 } else { 0x1234_5678 };
         let first = call(&mut emu, "kernel32.dll", "TlsAlloc", &[]);
+        assert_ne!(first, 0);
         emu.set_last_error(ERROR_ACCESS_DENIED);
         assert!(emu.maps.write_qword(output, u64::MAX));
         assert_eq!(
@@ -628,6 +748,34 @@ fn windows_thread_identity_and_suspend_counts_share_handles_and_survive_snapshot
 }
 
 #[test]
+fn rtl_get_current_peb_reads_the_active_teb_at_guest_pointer_width() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let offset = if is64 {
+            TEB64::PROCESS_ENVIRONMENT_BLOCK_OFFSET
+        } else {
+            TEB::PROCESS_ENVIRONMENT_BLOCK_OFFSET
+        };
+        let teb = 0x700000;
+        emu.maps
+            .create_map("teb", teb, PAGE_SIZE, Permission::READ_WRITE)
+            .unwrap();
+        let other = teb + PAGE_SIZE;
+        emu.maps
+            .create_map("other_teb", other, PAGE_SIZE, Permission::READ_WRITE)
+            .unwrap();
+        for (address, value) in [
+            (teb, 0x400000),
+            (other, if is64 { 0x1_4000_0000 } else { 0x500000 }),
+        ] {
+            emu.current_thread_mut().windows.teb = address;
+            assert!(write_pointer(&mut emu, address + offset, value));
+            assert_eq!(call(&mut emu, "ntdll.dll", "RtlGetCurrentPeb", &[]), value);
+        }
+    }
+}
+
+#[test]
 fn windows_thread_error_state_follows_teb_memory_and_survives_snapshots() {
     const CODE_BASE: u64 = 0x600000;
     const PRIMARY_TEB: u64 = 0x700000;
@@ -746,8 +894,6 @@ fn windows_thread_error_state_follows_teb_memory_and_survives_snapshots() {
 
 #[test]
 fn windows_waits_resume_on_signal_thread_exit_and_timeout() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let kernel = "kernel32.dll";
@@ -820,8 +966,6 @@ fn windows_waits_resume_on_signal_thread_exit_and_timeout() {
 
 #[test]
 fn alertable_waits_run_queued_apcs_and_timer_callbacks_on_the_owner() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let kernel = "kernel32.dll";
@@ -1047,6 +1191,39 @@ fn waits_observe_event_reset_mode_and_consume_semaphore_counts() {
 }
 
 #[test]
+fn high_resolution_timer_still_obeys_reset_mode() {
+    for (is64, manual) in iproduct!([false, true], [false, true]) {
+        let (mut emu, due) = prepare_winapi(is64);
+        let kernel = "kernel32.dll";
+        let flags = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION as u64 | u64::from(manual);
+        let access = (SYNCHRONIZE | TIMER_MODIFY_STATE) as u64;
+        let timer = call(
+            &mut emu,
+            kernel,
+            "CreateWaitableTimerExW",
+            &[0, 0, flags, access],
+        );
+        assert_ne!(timer, 0);
+        emu.maps.write_qword(due, (-10_000i64) as u64);
+        assert_eq!(
+            call(
+                &mut emu,
+                kernel,
+                "SetWaitableTimer",
+                &[timer, due, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            call(&mut emu, kernel, "WaitForSingleObject", &[timer, 50]),
+            WAIT_OBJECT_0
+        );
+        let again = call(&mut emu, kernel, "WaitForSingleObject", &[timer, 0]);
+        assert_eq!(again, if manual { WAIT_OBJECT_0 } else { WAIT_TIMEOUT });
+    }
+}
+
+#[test]
 fn mutex_recursion_and_relative_timer_waits_use_guest_state() {
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -1092,8 +1269,6 @@ fn mutex_recursion_and_relative_timer_waits_use_guest_state() {
 
 #[test]
 fn zero_tls_cell_clears_dynamic_slots_across_live_threads() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let main_teb = data + 0x10000;
@@ -1228,8 +1403,109 @@ fn zero_tls_cell_clears_dynamic_slots_across_live_threads() {
 }
 
 #[test]
+fn vectored_continue_handlers_run_after_acceptance_and_keep_separate_handles() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let code = 0x0050_0000;
+        emu.maps
+            .create_map("callbacks", code, PAGE_SIZE, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+        let (veh, first, last) = (code + 16, code + 32, code + 48);
+        let exception = call(
+            &mut emu,
+            "kernel32.dll",
+            "AddVectoredExceptionHandler",
+            &[0, veh],
+        );
+        let tail = call(
+            &mut emu,
+            "ntdll.dll",
+            "RtlAddVectoredContinueHandler",
+            &[0, last],
+        );
+        let head = call(
+            &mut emu,
+            "kernelbase.dll",
+            "AddVectoredContinueHandler",
+            &[1, first],
+        );
+        assert!(![0, exception].contains(&tail));
+        assert!(![0, exception, tail].contains(&head));
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "RemoveVectoredExceptionHandler",
+                &[head]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlRemoveVectoredContinueHandler",
+                &[exception]
+            ),
+            0
+        );
+        assert_eq!(emu.veh_list(), &[veh]);
+        emu = roundtrip_snapshot(&emu);
+
+        emu.set_pc(code);
+        let sp = emu.sp();
+        emu.exception(ExceptionType::Int3);
+        assert_eq!(emu.pc(), veh);
+        let context = emu.eh_ctx();
+        emu.regs_mut().rax = EXCEPTION_CONTINUE_EXECUTION64;
+        handlers::exit(&mut emu);
+        for address in [first, last] {
+            assert_eq!(emu.pc(), address);
+            let pointers = if is64 {
+                emu.regs().rcx
+            } else {
+                read_pointer(&emu, emu.sp() + 4).unwrap()
+            };
+            let width = if is64 { 8 } else { 4 };
+            assert_eq!(read_pointer(&emu, pointers + width), Some(context));
+            emu.regs_mut().rax = EXCEPTION_CONTINUE_SEARCH as u64;
+            handlers::exit(&mut emu);
+        }
+        assert_eq!((emu.pc(), emu.sp(), emu.eh_ctx()), (code, sp, 0));
+
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "RemoveVectoredContinueHandler",
+                &[head]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernelbase.dll",
+                "RemoveVectoredContinueHandler",
+                &[head]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlRemoveVectoredContinueHandler",
+                &[tail]
+            ),
+            1
+        );
+        assert_eq!(emu.veh_list(), &[veh]);
+    }
+}
+
+#[test]
 fn process_tls_and_vectored_handles_survive_thread_switch_and_snapshot() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, output) = helpers::prepare_winapi(is64);
         let mut next = emu.current_thread().clone();
@@ -1352,7 +1628,6 @@ fn kernel_context_capture_saves_integer_registers_through_each_dll() {
 
 #[test]
 fn kernel_address_wait_compares_guest_bytes_and_uses_timeout_as_a_value() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, ptr) = helpers::prepare_winapi(is64);
         let compare = ptr + 8;
@@ -1401,11 +1676,11 @@ fn kernel_address_wait_compares_guest_bytes_and_uses_timeout_as_a_value() {
             assert!(!emu.threads[index].is_runnable(emu.tick));
         }
         ThreadScheduler::switch_to_thread(&mut emu, 2);
-        call(&mut emu, kernel, "WakeByAddressSingle", &[ptr]);
+        call(&mut emu, "ntdll.dll", "RtlWakeAddressSingle", &[ptr]);
         assert!(!emu.threads[0].is_runnable(emu.tick));
         assert!(emu.threads[1].is_runnable(emu.tick));
         assert_eq!(emu.threads[1].regs_x86().rax, 1);
-        call(&mut emu, kernel, "WakeByAddressAll", &[ptr]);
+        call(&mut emu, "ntdll.dll", "RtlWakeAddressAll", &[ptr]);
         assert!(emu.threads[0].is_runnable(emu.tick));
         assert_eq!(emu.threads[0].regs_x86().rax, 1);
     }
@@ -1434,7 +1709,6 @@ fn counter_callback(emu: &mut Emu, is64: bool) -> u64 {
 
 #[test]
 fn fls_free_calls_on_the_freeing_thread_and_drains_values_set_by_callbacks() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let code = counter_callback(&mut emu, is64);
@@ -1540,7 +1814,6 @@ fn fls_callback_failure_preserves_the_guest_fault_and_never_returns_success() {
 
 #[test]
 fn fls_exit_callbacks_follow_thread_and_process_termination_contracts() {
-    use helpers::call_winapi_export as call;
     for (is64, api) in iproduct!(
         [false, true],
         [
@@ -1609,6 +1882,128 @@ fn fls_exit_callbacks_follow_thread_and_process_termination_contracts() {
 }
 
 #[test]
+fn init_once_publishes_context_only_on_completion_and_can_retry_failure() {
+    for is64 in [false, true] {
+        let (mut emu, once) = prepare_winapi(is64);
+        let pending = once + 8;
+        let out = once + 16;
+        let value = once + 32;
+        let begin = |emu: &mut Emu, flags: u32| {
+            call(
+                emu,
+                "kernelbase.dll",
+                "InitOnceBeginInitialize",
+                &[once, flags as u64, pending, out],
+            )
+        };
+        let complete = |emu: &mut Emu, flags: u32, context| {
+            call(
+                emu,
+                "kernel32.dll",
+                "InitOnceComplete",
+                &[once, flags as u64, context],
+            )
+        };
+        assert!(write_pointer(&mut emu, once, 0));
+        assert!(write_pointer(&mut emu, out, 1));
+        assert_eq!(begin(&mut emu, INIT_ONCE_CHECK_ONLY), 0);
+        assert_eq!(emu.get_last_error(), ERROR_GEN_FAILURE);
+        assert_eq!(begin(&mut emu, 0), 1);
+        assert_eq!(emu.maps.read_dword(pending), Some(1));
+        assert_eq!(read_pointer(&emu, out), Some(1));
+        assert_eq!(complete(&mut emu, INIT_ONCE_INIT_FAILED, 0), 1);
+        assert_eq!(begin(&mut emu, INIT_ONCE_ASYNC), 1);
+        assert_eq!(begin(&mut emu, INIT_ONCE_ASYNC), 1);
+        assert_eq!(complete(&mut emu, INIT_ONCE_ASYNC, value | 1), 0);
+        assert_eq!(complete(&mut emu, INIT_ONCE_ASYNC, value), 1);
+        assert_eq!(complete(&mut emu, INIT_ONCE_ASYNC, 0), 0);
+        assert_eq!(begin(&mut emu, INIT_ONCE_CHECK_ONLY), 1);
+        assert_eq!(emu.maps.read_dword(pending), Some(0));
+        assert_eq!(read_pointer(&emu, out), Some(value));
+    }
+}
+
+#[test]
+fn thread_description_owns_the_name_and_returns_a_local_copy() {
+    for is64 in [false, true] {
+        let (mut emu, output) = prepare_winapi(is64);
+        let kernel = "kernel32.dll";
+        let base = "kernelbase.dll";
+        let name = output + 32;
+        let description = "worker №2";
+        emu.maps.write_wide_string(name, description);
+        emu.set_last_error(73);
+        assert_eq!(
+            call(
+                &mut emu,
+                base,
+                "SetThreadDescription",
+                &[NT_CURRENT_THREAD, name]
+            ),
+            FACILITY_NT_BIT
+        );
+        assert_eq!(emu.get_last_error(), 73);
+        emu.maps.write_word(name, 0);
+        assert_eq!(
+            call(
+                &mut emu,
+                kernel,
+                "GetThreadDescription",
+                &[NT_CURRENT_THREAD, output]
+            ),
+            FACILITY_NT_BIT
+        );
+        let copy = read_pointer(&emu, output).unwrap();
+        assert_eq!(emu.maps.read_wide_string(copy), description);
+        assert_eq!(call(&mut emu, kernel, "LocalFree", &[copy]), 0);
+        assert_eq!(
+            call(&mut emu, base, "SetThreadDescription", &[0, name]),
+            FACILITY_NT_BIT | STATUS_INVALID_HANDLE
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                base,
+                "GetThreadDescription",
+                &[NT_CURRENT_THREAD, 0]
+            ),
+            FACILITY_NT_BIT | STATUS_ACCESS_VIOLATION
+        );
+    }
+}
+
+#[test]
+fn stack_guarantee_reports_previous_size_and_only_grows_by_pages() {
+    for is64 in [false, true] {
+        let (mut emu, output) = prepare_winapi(is64);
+        let kernel = "kernel32.dll";
+        let base = "kernelbase.dll";
+        let page = PAGE_SIZE as u32;
+        let minimum = if is64 { 2 * page } else { page };
+        let name = "SetThreadStackGuarantee";
+        emu.set_last_error(73);
+        for (dll, request, previous) in [
+            (base, 0, 0),
+            (kernel, 1, 0),
+            (base, 2 * page + 1, minimum),
+            (kernel, 1, 3 * page),
+            (kernel, 0, 3 * page),
+        ] {
+            assert!(emu.maps.write_dword(output, request));
+            assert_eq!(call(&mut emu, dll, name, &[output]), 1);
+            assert_eq!(emu.maps.read_dword(output), Some(previous));
+            assert_eq!(emu.get_last_error(), 73);
+        }
+        assert!(emu.maps.write_dword(output, u32::MAX));
+        assert_eq!(call(&mut emu, kernel, name, &[output]), 0);
+        assert_eq!(emu.maps.read_dword(output), Some(3 * page));
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(call(&mut emu, kernel, name, &[0]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+    }
+}
+
+#[test]
 fn fiber_slots_reuse_indices_and_value2_preserves_last_error() {
     for is64 in [false, true] {
         let (mut emu, _) = prepare_winapi(is64);
@@ -1618,10 +2013,16 @@ fn fiber_slots_reuse_indices_and_value2_preserves_last_error() {
         assert!(slot > 0 && slot < 4080);
         assert_eq!(call(&mut emu, base, "FlsSetValue", &[slot, 123]), 1);
         emu.set_last_error(73);
-        assert_eq!(call(&mut emu, kernel, "FlsGetValue2", &[slot]), 123);
-        assert_eq!(emu.get_last_error(), 73);
-        assert_eq!(call(&mut emu, base, "FlsGetValue2", &[slot + 1]), 0);
-        assert_eq!(emu.get_last_error(), 73);
+        for (provider, getter) in [
+            (kernel, "FlsGetValue2"),
+            (base, "FlsGetValue2"),
+            ("ntdll.dll", "RtlFlsGetValue2"),
+        ] {
+            assert_eq!(call(&mut emu, provider, getter, &[slot]), 123);
+            assert_eq!(emu.get_last_error(), 73);
+            assert_eq!(call(&mut emu, provider, getter, &[slot + 1]), 0);
+            assert_eq!(emu.get_last_error(), 73);
+        }
         assert_eq!(call(&mut emu, base, "FlsFree", &[slot]), 1);
         assert_eq!(call(&mut emu, kernel, "FlsAlloc", &[0]), slot);
         assert_eq!(call(&mut emu, base, "FlsGetValue", &[slot]), 0);
@@ -1635,9 +2036,18 @@ fn fiber_slots_reuse_indices_and_value2_preserves_last_error() {
 
 #[test]
 fn srw_locks_track_shared_owners_and_exclude_writers() {
-    for (wide, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
+    for (wide, library) in iproduct!(
+        [false, true],
+        ["kernel32.dll", "kernelbase.dll", "ntdll.dll"]
+    ) {
         let (mut emu, lock) = helpers::prepare_winapi(wide);
-        let mut invoke = |name: &str| helpers::call_winapi_export(&mut emu, library, name, &[lock]);
+        let mut invoke = |name: &str| {
+            if library == "ntdll.dll" {
+                helpers::call_winapi_export(&mut emu, library, &format!("Rtl{name}"), &[lock])
+            } else {
+                helpers::call_winapi_export(&mut emu, library, name, &[lock])
+            }
+        };
         invoke("InitializeSRWLock");
         assert_eq!(invoke("TryAcquireSRWLockShared"), 1);
         assert_eq!(invoke("TryAcquireSRWLockShared"), 1);
@@ -1653,6 +2063,25 @@ fn srw_locks_track_shared_owners_and_exclude_writers() {
         invoke("AcquireSRWLockExclusive");
         invoke("ReleaseSRWLockExclusive");
         assert_eq!(emu.maps.read_qword(lock), Some(0));
+        if library == "ntdll.dll" {
+            helpers::call_winapi_export(&mut emu, library, "RtlAcquireSRWLockExclusive", &[lock]);
+            assert_eq!(
+                helpers::call_winapi_export(
+                    &mut emu,
+                    "kernel32.dll",
+                    "TryAcquireSRWLockShared",
+                    &[lock]
+                ),
+                0
+            );
+            helpers::call_winapi_export(
+                &mut emu,
+                "kernelbase.dll",
+                "ReleaseSRWLockExclusive",
+                &[lock],
+            );
+            assert_eq!(emu.maps.read_qword(lock), Some(0));
+        }
     }
 }
 
@@ -1693,8 +2122,6 @@ fn interlocked_exchange_and_add_return_the_previous_long() {
 
 #[test]
 fn timer2_arms_only_a_modifiable_extended_timer_and_obeys_its_deadline() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let due = data + 16;
@@ -1794,5 +2221,196 @@ fn timer2_arms_only_a_modifiable_extended_timer_and_obeys_its_deadline() {
                 STATUS_SUCCESS
             );
         }
+    }
+}
+
+#[test]
+fn condition_variables_share_pointer_sized_state_across_nt_and_win32() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let width = if is64 {
+            size_of::<u64>()
+        } else {
+            size_of::<u32>()
+        };
+        for (dll, init, wake) in [
+            (
+                "ntdll.dll",
+                "RtlInitializeConditionVariable",
+                "RtlWakeConditionVariable",
+            ),
+            (
+                "kernel32.dll",
+                "InitializeConditionVariable",
+                "WakeAllConditionVariable",
+            ),
+        ] {
+            emu.maps.write_bytes(data, &[0xff; 16]);
+            call(&mut emu, dll, init, &[data]);
+            assert_eq!(read_pointer(&emu, data), Some(0));
+            assert_eq!(emu.maps.read_byte(data + width as u64), Some(0xff));
+            call(&mut emu, dll, wake, &[data]);
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlWakeAllConditionVariable",
+                &[data],
+            );
+            assert_eq!(read_pointer(&emu, data), Some(0));
+        }
+    }
+}
+
+#[test]
+fn slist_exports_share_guest_links_depth_and_sequence() {
+    const NTDLL: &str = "ntdll.dll";
+    for (is64, dll) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
+        let (mut emu, head) = prepare_winapi(is64);
+        let first = head + 64;
+        let second = first + 32;
+        let pop = |emu: &mut Emu| call(emu, NTDLL, "RtlInterlockedPopEntrySList", &[head]);
+        call(&mut emu, NTDLL, "RtlInitializeSListHead", &[head]);
+        assert_eq!(pop(&mut emu), 0);
+        assert_eq!(
+            call(&mut emu, dll, "InterlockedPushEntrySList", &[head, first]),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                NTDLL,
+                "RtlInterlockedPushEntrySList",
+                &[head, second]
+            ),
+            first
+        );
+        assert_eq!(read_pointer(&emu, second), Some(first));
+        assert_eq!(call(&mut emu, dll, "QueryDepthSList", &[head]), 2);
+        let counter = if is64 { head } else { head + 4 };
+        let sequence = emu.maps.read_dword(counter).unwrap() >> 16;
+        assert_ne!(sequence, 0);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(pop(&mut emu), second);
+        assert_eq!(emu.maps.read_word(counter), Some(1));
+        assert_eq!(emu.maps.read_dword(counter).unwrap() >> 16, sequence);
+        assert_eq!(call(&mut emu, NTDLL, "RtlFirstEntrySList", &[head]), first);
+        assert_eq!(
+            call(&mut emu, dll, "InterlockedPopEntrySList", &[head]),
+            first
+        );
+        assert_eq!(pop(&mut emu), 0);
+        assert_eq!(call(&mut emu, NTDLL, "RtlQueryDepthSList", &[head]), 0);
+        assert_eq!(
+            call(
+                &mut emu,
+                NTDLL,
+                "RtlInterlockedPushEntrySList",
+                &[head, first]
+            ),
+            0
+        );
+        assert_eq!(call(&mut emu, dll, "InterlockedFlushSList", &[head]), first);
+        assert_eq!(pop(&mut emu), 0);
+    }
+}
+
+#[test]
+fn switch_to_thread_yields_only_to_a_runnable_peer_after_api_return() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let switch = |emu: &mut Emu| call(emu, "kernel32.dll", "SwitchToThread", &[]);
+        emu.cfg.enable_threading = true;
+        assert_eq!(switch(&mut emu), 0);
+        let mut peer = emu.current_thread().clone();
+        peer.id += 1;
+        peer.suspended = true;
+        emu.threads.push(peer);
+        assert_eq!(switch(&mut emu), 0);
+        emu.threads[1].suspended = false;
+        emu.cfg.enable_threading = false;
+        assert_eq!(switch(&mut emu), 0);
+        emu.cfg.enable_threading = true;
+        let tick = emu.tick;
+        assert_eq!(switch(&mut emu), 1);
+        assert_eq!(emu.current_thread_id, 0);
+        assert_eq!(emu.tick, tick);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(emu.current_thread_id, 1);
+    }
+}
+
+#[test]
+fn condition_wait_releases_the_srw_lock_and_reacquires_it_before_returning() {
+    const KERNEL: &str = "kernel32.dll";
+    for (is64, shared) in iproduct!([false, true], [false, true]) {
+        let (mut emu, cv) = prepare_winapi(is64);
+        let lock = cv + 16;
+        let (acquire, mode) = if shared {
+            (
+                "AcquireSRWLockShared",
+                CONDITION_VARIABLE_LOCKMODE_SHARED as u64,
+            )
+        } else {
+            ("AcquireSRWLockExclusive", 0)
+        };
+        let sleep = |emu: &mut Emu, timeout| {
+            call(
+                emu,
+                "kernelbase.dll",
+                "SleepConditionVariableSRW",
+                &[cv, lock, timeout, mode],
+            )
+        };
+        call(&mut emu, KERNEL, acquire, &[lock]);
+        let held = read_pointer(&emu, lock);
+        assert_eq!(sleep(&mut emu, 0), 0);
+        assert_eq!(emu.get_last_error(), ERROR_TIMEOUT);
+        assert_eq!(read_pointer(&emu, lock), held);
+
+        let worker = counter_callback(&mut emu, is64);
+        emu.enable_threading(true);
+        assert_ne!(
+            call(&mut emu, KERNEL, "CreateThread", &[0, 0, worker, 0, 0, 0]),
+            0
+        );
+        sleep(&mut emu, INFINITE as u64);
+        assert_eq!(read_pointer(&emu, lock), Some(0));
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        call(&mut emu, KERNEL, "AcquireSRWLockExclusive", &[lock]);
+        call(&mut emu, "ntdll.dll", "RtlWakeConditionVariable", &[cv]);
+        assert!(!ThreadScheduler::schedule_next_thread(&mut emu));
+        call(&mut emu, KERNEL, "ReleaseSRWLockExclusive", &[lock]);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(read_pointer(&emu, lock), held);
+        assert_eq!(emu.regs().rax, 1);
+        sleep(&mut emu, 5);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        emu.advance_to_guest_tick(emu.tick + 5);
+        assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+        assert_eq!(read_pointer(&emu, lock), held);
+        assert_eq!(emu.regs().rax, 0);
+        assert_eq!(emu.get_last_error(), ERROR_TIMEOUT);
+    }
+}
+
+#[test]
+fn execution_state_persists_only_for_continuous_requests_on_the_calling_thread() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let set = |emu: &mut Emu, flags: u32| {
+            helpers::call_winapi(emu, Kernel32::SetThreadExecutionState, &[flags as u64]) as u32
+        };
+        let keep_display = ES_CONTINUOUS | ES_DISPLAY_REQUIRED;
+        assert_eq!(set(&mut emu, keep_display), ES_CONTINUOUS);
+        assert_eq!(set(&mut emu, ES_SYSTEM_REQUIRED), keep_display);
+        assert_eq!(set(&mut emu, ES_USER_PRESENT | ES_CONTINUOUS), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        let mut emu = roundtrip_snapshot(&emu);
+        emu.threads.push(ThreadContext::new(17, emu.cfg.arch));
+        emu.current_thread_id = 1;
+        assert_eq!(set(&mut emu, ES_SYSTEM_REQUIRED), ES_CONTINUOUS);
+        emu.current_thread_id = 0;
+        assert_eq!(set(&mut emu, ES_CONTINUOUS), keep_display);
+        assert_eq!(set(&mut emu, ES_SYSTEM_REQUIRED), ES_CONTINUOUS);
     }
 }

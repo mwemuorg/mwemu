@@ -58,8 +58,14 @@ pub(crate) fn get_text(
     Ok(ApiExit::Return(length as u64))
 }
 
-pub(crate) fn set_text(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
-    let [hwnd, text] = call.args(emu)?;
+pub(crate) fn set_text(emu: &mut Emu, call: WindowsAbi, wide: bool, dialog: bool) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
+    let (hwnd, text) = if dialog {
+        let id = call.arg_u32(emu, 1)?;
+        (emu.guest_windows.control(hwnd, id), call.arg(emu, 2)?)
+    } else {
+        (hwnd, call.arg(emu, 1)?)
+    };
     let encoding = Encoding::from_wide(wide);
     log_api!(
         emu,
@@ -77,6 +83,7 @@ pub(crate) fn set_text(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult
             .get_mut(hwnd)
             .ok_or(ERROR_INVALID_WINDOW_HANDLE)?;
         window.title = String::from_utf16_lossy(&units);
+        emu.guest_windows.user.edit_selection.remove(&hwnd);
         Ok(())
     });
     if let Err(error) = result {

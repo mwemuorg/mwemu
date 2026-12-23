@@ -177,8 +177,13 @@ pub struct WindowsThreadState {
     pub msvcrt: CrtThreadState,
     pub(crate) fls: Vec<u64>,
     pub ucrt: CrtThreadState,
+    pub(crate) stack_guarantee: u32,
+    pub(crate) execution_requirements: u32,
+    pub(crate) description: Vec<u8>,
     pub suspend_count: u32,
     pub last_error: u32,
+    /// Initial x86 EXE return slot and the mapped system thunk it names.
+    pub(crate) entry_return: Option<(u64, u64)>,
     /// The primary thread holds the process-wide top-level exception filter.
     pub(crate) top_level_filter: u64,
     pub teb: u64,
@@ -276,7 +281,11 @@ impl ThreadContext {
             && self.joining.is_none()
             && self.blocked_on_lock.is_none()
             && self.cond_wait.is_none()
-            && self.windows.pending_wait.is_none()
+            && self
+                .windows
+                .pending_wait
+                .as_ref()
+                .is_none_or(|wait| wait.ready_to_resume())
     }
 }
 

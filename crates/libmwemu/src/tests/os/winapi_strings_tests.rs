@@ -4,10 +4,12 @@ use crate::emu::Emu;
 use crate::emu32;
 use crate::kernel::windows::rtl;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::tests::helpers::{
     self, call_winapi_export as call, prepare_winapi as prepare, roundtrip_snapshot,
 };
-use crate::winapi::catalog::Kernel32;
+use crate::winapi::catalog::{Kernel32, User32};
+use crate::winapi::common::memory::{pointer_size, write_pointer};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 use crate::windows::constants::system::{
@@ -664,7 +666,12 @@ fn locale_case_maps_counted_latin_strings_on_both_abis() {
             let width = if api.ends_with('W') { 2 } else { 1 };
             let length = (input.len() / width) as u64;
             emu.maps.write_bytes(source, input);
-            for (flags, expected) in [(LCMAP_LOWERCASE, lower), (LCMAP_UPPERCASE, upper)] {
+            for (flags, expected) in [
+                (LCMAP_LOWERCASE, lower),
+                (LCMAP_UPPERCASE, upper),
+                (LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING, lower),
+                (LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, upper),
+            ] {
                 let mut args = [0, u64::from(flags), source, length, 0, 0];
                 assert_eq!(call(&mut emu, "kernel32.dll", api, &args), length);
                 args[4] = output;
@@ -1391,5 +1398,278 @@ fn strsafe_counts_wide_units_and_preserves_output_guards() {
             S_OK
         );
         assert_eq!(emu.maps.read_dword(count), Some(4));
+    }
+}
+
+#[test]
+fn string_sort_uses_punctuation_weights_and_a_separate_case_flag() {
+    for is64 in [false, true] {
+        let (mut emu, left) = prepare(is64);
+        let right = left + 128;
+        for (api, wide) in [("CompareStringA", false), ("CompareStringW", true)] {
+            for (a, b, ignore_case, expected) in [
+                ("a-b", "ab", true, CSTR_LESS_THAN),
+                ("x_1", "x.1", true, CSTR_GREATER_THAN),
+                ("File.DLL", "file.dll", true, CSTR_EQUAL),
+                ("File.DLL", "file.dll", false, CSTR_GREATER_THAN),
+                ("a+b", "a0b", false, CSTR_LESS_THAN),
+            ] {
+                if wide {
+                    emu.maps.write_wide_string(left, a);
+                    emu.maps.write_wide_string(right, b);
+                } else {
+                    emu.maps.write_string(left, a);
+                    emu.maps.write_string(right, b);
+                }
+                let flags = if ignore_case {
+                    SORT_STRINGSORT | NORM_IGNORECASE
+                } else {
+                    SORT_STRINGSORT
+                };
+                let entire = u32::MAX as u64;
+                let args = [
+                    LOCALE_USER_DEFAULT,
+                    flags as u64,
+                    left,
+                    entire,
+                    right,
+                    entire,
+                ];
+                assert_eq!(
+                    call(&mut emu, "kernel32.dll", api, &args),
+                    expected,
+                    "{a} vs {b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn canonical_shell_comparison_returns_the_first_code_unit_difference() {
+    for is64 in [false, true] {
+        let (mut emu, left) = prepare(is64);
+        let right = left + 128;
+        for (api, wide) in [("StrCmpCA", false), ("StrCmpCW", true)] {
+            for (a, b, expected) in [("a", "A", 32), ("a", "ab", -98), ("abc", "abc", 0)] {
+                if wide {
+                    emu.maps.write_wide_string(left, a);
+                    emu.maps.write_wide_string(right, b);
+                } else {
+                    emu.maps.write_string(left, a);
+                    emu.maps.write_string(right, b);
+                }
+                assert_eq!(
+                    call(&mut emu, "shlwapi.dll", api, &[left, right]) as i32,
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn word_sort_compares_spaces_and_defers_hyphens_and_apostrophes_until_after_case() {
+    for is64 in [false, true] {
+        let (mut emu, left) = prepare(is64);
+        let right = left + 128;
+        for (api, wide) in [
+            (Kernel32::CompareStringA, false),
+            (Kernel32::CompareStringW, true),
+        ] {
+            for (a, b, flags, expected) in [
+                ("My Text Style", "Picture", NORM_IGNORECASE, CSTR_LESS_THAN),
+                ("A B", "a b", NORM_IGNORECASE, CSTR_EQUAL),
+                ("a b", "ab", 0, CSTR_LESS_THAN),
+                ("a_b", "a.b", 0, CSTR_GREATER_THAN),
+                ("co-op", "coop", 0, CSTR_GREATER_THAN),
+                ("co-op", "coop", SORT_STRINGSORT, CSTR_LESS_THAN),
+                ("ab'", "a'b", 0, CSTR_LESS_THAN),
+                ("a'b", "a-b", 0, CSTR_LESS_THAN),
+                ("a-", "A", 0, CSTR_LESS_THAN),
+                ("a-", "A", NORM_IGNORECASE, CSTR_GREATER_THAN),
+                ("a\0b", "ab", 0, CSTR_EQUAL),
+            ] {
+                for (ptr, text) in [(left, a), (right, b)] {
+                    if wide {
+                        emu.maps.write_wide_string(ptr, text);
+                    } else {
+                        emu.maps.write_string(ptr, text);
+                    }
+                }
+                let args = [
+                    LOCALE_USER_DEFAULT,
+                    flags as u64,
+                    left,
+                    a.len() as u64,
+                    right,
+                    b.len() as u64,
+                ];
+                assert_eq!(
+                    helpers::call_winapi(&mut emu, api, &args),
+                    expected,
+                    "{a:?} vs {b:?} flags={flags:#x}"
+                );
+            }
+        }
+        emu.maps.write_wide_string(left, "co-op");
+        emu.maps.write_wide_string(right, "coop");
+        assert_eq!(
+            helpers::call_winapi(
+                &mut emu,
+                Kernel32::CompareStringOrdinal,
+                &[left, 5, right, 4, 0]
+            ),
+            CSTR_LESS_THAN
+        );
+    }
+}
+
+#[test]
+fn wvsprintf_reads_a_pointer_sized_argument_list_and_preserves_failed_output() {
+    for (is64, wide) in iproduct!([false, true], [false, true]) {
+        let (mut emu, base) = prepare(is64);
+        let text = base + 0x100;
+        let list = base + 0x200;
+        let out = base + 0x300;
+        let format = "%s%s%03d";
+        let api = if wide {
+            emu.maps.write_wide_string(base, format);
+            emu.maps.write_wide_string(text, "Ж");
+            User32::wvsprintfW
+        } else {
+            emu.maps.write_string(base, format);
+            emu.maps.write_string(text, "A");
+            User32::wvsprintfA
+        };
+        let width = pointer_size(&emu);
+        for (index, value) in [text, text, 7].into_iter().enumerate() {
+            assert!(write_pointer(&mut emu, list + index as u64 * width, value));
+        }
+        assert_eq!(helpers::call_winapi(&mut emu, api, &[out, base, list]), 5);
+        if wide {
+            assert_eq!(emu.maps.read_wide_string(out), "ЖЖ007");
+        } else {
+            assert_eq!(emu.maps.read_string(out), "AA007");
+        }
+        emu.maps.write_dword(out, MARKER);
+        let truncated = base + PAGE_SIZE - width;
+        assert!(write_pointer(&mut emu, truncated, text));
+        for invalid in [0, truncated] {
+            assert_eq!(
+                helpers::call_winapi(&mut emu, api, &[out, base, invalid]),
+                0
+            );
+            assert_eq!(emu.maps.read_dword(out), Some(MARKER));
+            assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        }
+    }
+}
+
+#[test]
+fn installed_and_supported_locales_match_guest_profile() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare(is64);
+        for (locale, flags, expected) in [
+            (EN_US_LOCALE as u64, LCID_INSTALLED as u64, 1),
+            (EN_US_LOCALE as u64, LCID_SUPPORTED as u64, 1),
+            (u32::MAX as u64, LCID_SUPPORTED as u64, 0),
+            (EN_US_LOCALE as u64, 0, 0),
+        ] {
+            assert_eq!(
+                call(&mut emu, "kernel32.dll", "IsValidLocale", &[locale, flags]),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn thread_ui_fallback_lists_include_the_neutral_language() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        let capacity = data + 4;
+        let output = data + 8;
+        let flags =
+            (MUI_LANGUAGE_NAME | MUI_MERGE_SYSTEM_FALLBACK | MUI_MERGE_USER_FALLBACK) as u64;
+        for destination in [0, output] {
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "kernel32.dll",
+                    "GetThreadPreferredUILanguages",
+                    &[flags, data, destination, capacity]
+                ),
+                1
+            );
+            assert_eq!(emu.maps.read_dword(data), Some(2));
+            assert_eq!(emu.maps.read_dword(capacity), Some(10));
+        }
+        assert_eq!(emu.maps.read_wide_string(output), "en-US");
+        assert_eq!(emu.maps.read_wide_string(output + 12), "en");
+        assert_eq!(emu.maps.read_word(output + 18), Some(0));
+    }
+}
+
+#[test]
+fn calendar_enumeration_calls_the_guest_with_the_localized_era() {
+    const CALLBACK: u64 = 0x2800_0000;
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare(is64);
+        emu.maps
+            .create_map(
+                "enum_era",
+                CALLBACK,
+                PAGE_SIZE,
+                Permission::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        // Return the first byte of the string to stop on an empty value.
+        let code: &[u8] = if is64 {
+            &[0x0f, 0xb6, 0x01, 0xc3]
+        } else {
+            &[0x8b, 0x44, 0x24, 0x04, 0x0f, 0xb6, 0x00, 0xc2, 0x04, 0x00]
+        };
+        emu.maps.write_bytes(CALLBACK, code);
+        for export in ["EnumCalendarInfoA", "EnumCalendarInfoW"] {
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "kernel32.dll",
+                    export,
+                    &[
+                        CALLBACK,
+                        EN_US_LOCALE as u64,
+                        CAL_GREGORIAN as u64,
+                        CAL_IYEAROFFSETRANGE
+                    ]
+                ),
+                1
+            );
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "kernel32.dll",
+                    export,
+                    &[
+                        CALLBACK,
+                        EN_US_LOCALE as u64,
+                        CAL_GREGORIAN as u64,
+                        CAL_SERASTRING
+                    ]
+                ),
+                1
+            );
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "kernel32.dll",
+                    export,
+                    &[0, EN_US_LOCALE as u64, CAL_GREGORIAN as u64, CAL_SERASTRING]
+                ),
+                0
+            );
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        }
     }
 }

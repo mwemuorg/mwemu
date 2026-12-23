@@ -116,6 +116,8 @@ impl Default for FPU {
 }
 
 impl FPU {
+    const MXCSR_RESET: u32 = 0x1f80;
+
     pub fn new() -> FPU {
         FPU {
             st: FPUStack::new(),
@@ -133,7 +135,7 @@ impl FPU {
             reserved: [0; 14],
             reserved2: [0; 96],
             xmm: [0; 16],
-            mxcsr: 0,
+            mxcsr: Self::MXCSR_RESET,
             fpu_control_word: 0,
             opcode: 0,
             trace: false,

@@ -4,12 +4,19 @@ use crate::winapi::common::shell_strings::Search;
 use crate::winapi::environment_store::Encoding;
 
 mod drive_type;
+mod file_info;
+mod file_operation;
 
 pub(crate) mod folder_paths;
 pub use folder_paths::{SHGetFolderPathEx, SHGetKnownFolderPath};
 
 windows_exports! {
     Shell32, EXPORTS, {
+        SHFileOperationA => file_operation::perform(false),
+        SHFileOperationW => file_operation::perform(true),
+        SHGetFileInfo => file_info::query(false),
+        SHGetFileInfoA => file_info::query(false),
+        SHGetFileInfoW => file_info::query(true),
         StrChrA => shell_strings::search(Encoding::Ansi, false, Search::Character),
         StrChrW => shell_strings::search(Encoding::Wide, false, Search::Character),
         StrChrIA => shell_strings::search(Encoding::Ansi, true, Search::Character),
@@ -140,8 +147,6 @@ windows_exports! {
         "SHEmptyRecycleBinW",
         "SHEnableServiceObject",
         "SHFileOperation",
-        "SHFileOperationA",
-        "SHFileOperationW",
         "SHFindFiles",
         "SHFlushSFCache",
         "SHFormatDrive",
@@ -149,9 +154,6 @@ windows_exports! {
         "SHGetDiskFreeSpaceA",
         "SHGetDiskFreeSpaceExA",
         "SHGetDiskFreeSpaceExW",
-        "SHGetFileInfo",
-        "SHGetFileInfoA",
-        "SHGetFileInfoW",
         "SHGetFolderLocation",
         "SHGetNewLinkInfo",
         "SHGetNewLinkInfoA",

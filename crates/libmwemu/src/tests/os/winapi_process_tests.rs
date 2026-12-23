@@ -1,8 +1,12 @@
+use std::fs;
+
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
 use itertools::iproduct;
 use rs_header::pe::pe32::PE32;
+use rs_header::pe::pe64::PE64;
+use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
+use tempfile::tempdir;
 
-use crate::api::windows::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::emu::Emu;
 use crate::emu::object_handle::ServiceObject;
 use crate::exception::types::ExceptionType;
@@ -16,11 +20,16 @@ use crate::syscall::windows::syscall64;
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
 use crate::threading::context::ThreadContext;
 use crate::winapi::catalog::Kernel32;
-use crate::winapi::common::strings;
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::common::{buffers, strings};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::{
     EXCEPTION_CONTINUE_EXECUTION32, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER,
 };
+use crate::windows::constants::files::{
+    MAX_PATH, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use crate::windows::constants::memory::HEAP_ENABLE_TERMINATION_ON_CORRUPTION;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::*;
 use crate::windows::constants::syscalls::{
@@ -29,9 +38,9 @@ use crate::windows::constants::syscalls::{
 use crate::windows::constants::system::*;
 use crate::windows::peb::{peb32, peb64};
 use crate::windows::structures::{
-    RtlUserProcessParameters32, RtlUserProcessParameters64, Structure, UnicodeString64,
+    RtlUserProcessParameters32, RtlUserProcessParameters64, Structure, TEB, TEB64, UnicodeString64,
 };
-use crate::{emu_aarch64, emu64};
+use crate::{ApiMode, emu_aarch64, emu64};
 
 const SYSTEM_BASIC_INFORMATION_SIZE_32: u64 = 44;
 const SYSTEM_BASIC_INFORMATION_SIZE_64: u64 = 64;
@@ -250,8 +259,6 @@ fn close_handle_preserves_objects_owned_by_other_subsystems() {
 
 #[test]
 fn top_level_filter_shares_registration_and_returns_the_guest_disposition() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, info) = helpers::prepare_winapi(is64);
         let record = info + 0x100;
@@ -1250,7 +1257,6 @@ fn environment_queries_validate_complete_output_ranges() {
 
 #[test]
 fn access_mask_exports_expand_generic_bits_and_distinguish_all_from_any() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, mask) = helpers::prepare_winapi(is64);
         let mapping = mask + 16;
@@ -1305,8 +1311,6 @@ fn access_mask_exports_expand_generic_bits_and_distinguish_all_from_any() {
 }
 #[test]
 fn acl_exports_report_used_space_and_return_an_entry_in_the_callers_buffer() {
-    use crate::winapi::common::memory::read_pointer;
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, base) = helpers::prepare_winapi(is64);
         let output = base + 0x100;
@@ -1391,8 +1395,6 @@ fn acl_exports_report_used_space_and_return_an_entry_in_the_callers_buffer() {
 
 #[test]
 fn shell_app_id_is_owned_by_the_process_and_returned_in_task_memory() {
-    use crate::winapi::common::{buffers, memory::read_pointer};
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let out = data + 0x400;
@@ -1422,8 +1424,6 @@ fn shell_app_id_is_owned_by_the_process_and_returned_in_task_memory() {
 
 #[test]
 fn process_and_thread_error_modes_survive_dll_and_thread_switches() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, out) = helpers::prepare_winapi(is64);
         for (dll, other) in [
@@ -1513,8 +1513,6 @@ fn process_and_thread_error_modes_survive_dll_and_thread_switches() {
 
 #[test]
 fn process_and_thread_queries_validate_object_kind_and_exit_status() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, out) = helpers::prepare_winapi(is64);
         let pid = call(&mut emu, "kernel32.dll", "GetCurrentProcessId", &[]);
@@ -1559,7 +1557,6 @@ fn process_and_thread_queries_validate_object_kind_and_exit_status() {
 
 #[test]
 fn thread_information_uses_the_selected_thread_and_a_dword_return_length() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         for entry in [
             ProcessQueryEntry::Hook("NtQueryInformationThread"),
@@ -1665,8 +1662,6 @@ fn system_exports_preserve_signed_arithmetic_and_probe_whole_guest_ranges() {
 
 #[test]
 fn native_module_lookup_uses_counted_names_and_never_loads_a_missing_dll() {
-    use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let width = pointer_size(&emu);
@@ -1710,8 +1705,6 @@ fn native_module_lookup_uses_counted_names_and_never_loads_a_missing_dll() {
 
 #[test]
 fn native_and_win32_heap_enumeration_share_counts_and_pointer_arrays() {
-    use crate::winapi::common::memory::{pointer_size, read_pointer};
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, out) = helpers::prepare_winapi(is64);
         let process = call(&mut emu, "kernel32.dll", "GetProcessHeap", &[]);
@@ -1827,7 +1820,6 @@ fn service_handles_reopen_installed_names_across_encodings() {
 
 #[test]
 fn system_queries_preserve_output_boundaries_and_report_the_guest_platform() {
-    use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
     for is64 in [false, true] {
         let (mut emu, data) = prepare_winapi(is64);
         for library in ["kernel32.dll", "kernelbase.dll"] {
@@ -1911,6 +1903,65 @@ fn system_queries_preserve_output_boundaries_and_report_the_guest_platform() {
             assert_eq!(emu.maps.read_word(data + 2), Some(IMAGE_FILE_MACHINE_AMD64));
             assert_eq!(emu.maps.read_byte(data + 4), Some(0xa5));
         }
+    }
+}
+
+#[test]
+fn etw_provider_registrations_share_the_native_handle_and_qword_abi() {
+    for (is64, native) in iproduct!([false, true], [false, true]) {
+        let (mut emu, guid) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let (provider, register, set_info, unregister) = if native {
+            (
+                "ntdll.dll",
+                "EtwEventRegister",
+                "EtwEventSetInformation",
+                "EtwEventUnregister",
+            )
+        } else {
+            (
+                "advapi32.dll",
+                "EventRegister",
+                "EventSetInformation",
+                "EventUnregister",
+            )
+        };
+        let output = guid + size_of::<u128>() as u64;
+        let traits = output + 16;
+        emu.maps.write_qword(output, u64::MAX);
+        emu.maps.write_byte(output + 8, 0x7f);
+        assert_eq!(
+            call(&mut emu, provider, register, &[0, 0, 0, output]),
+            ERROR_INVALID_PARAMETER
+        );
+        assert_eq!(emu.maps.read_qword(output), Some(u64::MAX));
+        assert_eq!(
+            call(&mut emu, provider, register, &[guid, 0, 0, output]),
+            ERROR_SUCCESS
+        );
+        let handle = emu.maps.read_qword(output).unwrap();
+        assert_ne!(handle, 0);
+        assert_ne!(handle, u64::MAX);
+        assert_eq!(emu.maps.read_byte(output + 8), Some(0x7f));
+        let words = if is64 {
+            vec![handle]
+        } else {
+            vec![handle & u32::MAX as u64, handle >> u32::BITS]
+        };
+        let mut args = words.clone();
+        const SET_TRAITS: u64 = 2;
+        emu.maps.write_bytes(traits, &[4, 0, b'A', 0]);
+        args.extend([SET_TRAITS, traits, 4]);
+        assert_eq!(call(&mut emu, provider, set_info, &args), ERROR_SUCCESS);
+        let mut restored = roundtrip_snapshot(&emu);
+        assert_eq!(
+            call(&mut restored, provider, unregister, &words),
+            ERROR_SUCCESS
+        );
+        assert_eq!(
+            call(&mut restored, provider, unregister, &words),
+            ERROR_INVALID_HANDLE
+        );
     }
 }
 
@@ -1999,7 +2050,6 @@ fn process_outputs_match_guest_layout_and_queries_preserve_guards() {
 
 #[test]
 fn deleting_an_ace_moves_the_next_entry_with_its_flags_and_mask() {
-    use crate::winapi::common::memory::read_pointer;
     const INHERIT_TO_CHILD_OBJECTS: u64 = 1;
     const WRITE: u64 = 2;
     let library = "advapi32.dll";
@@ -2176,8 +2226,6 @@ fn duplicate_handle_produces_independent_process_handles() {
 
 #[test]
 fn process_invalid_close_policy_raises_for_stale_handles() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let current = if is64 {
@@ -2309,8 +2357,6 @@ fn process_invalid_close_policy_raises_for_stale_handles() {
 
 #[test]
 fn process_and_event_duplicates_keep_per_handle_attributes_across_restore() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let current = if is64 {
@@ -2444,26 +2490,54 @@ fn process_and_event_duplicates_keep_per_handle_attributes_across_restore() {
 }
 
 #[test]
-fn lsa_status_translation_returns_win32_codes_and_preserves_last_error() {
+fn nt_status_translation_returns_win32_codes_and_preserves_last_error() {
     for is64 in [false, true] {
         let (mut emu, _) = helpers::prepare_winapi(is64);
+        let teb = emu.windows_teb().unwrap_or_else(|| {
+            let base = 0x2000_0000;
+            emu.maps
+                .create_map("teb", base, 2 * PAGE_SIZE, Permission::READ_WRITE)
+                .unwrap();
+            base
+        });
+        let slot = teb
+            + if is64 {
+                TEB64::LAST_STATUS_VALUE_OFFSET
+            } else {
+                TEB::LAST_STATUS_VALUE_OFFSET
+            };
+        const UNKNOWN_STATUS: u64 = 0xc0fe_abcd;
         emu.set_last_error(ERROR_ACCESS_DENIED);
         for (status, code) in [
+            (UNKNOWN_STATUS, ERROR_MR_MID_NOT_FOUND),
             (STATUS_SUCCESS, ERROR_SUCCESS),
             (STATUS_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION),
             (STATUS_BUFFER_TOO_SMALL, ERROR_INSUFFICIENT_BUFFER),
             (STATUS_NO_MEMORY, ERROR_NOT_ENOUGH_MEMORY),
+            (STATUS_OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND),
+            (STATUS_OBJECT_PATH_NOT_FOUND, ERROR_PATH_NOT_FOUND),
         ] {
-            assert_eq!(
-                helpers::call_winapi_export(
-                    &mut emu,
-                    "advapi32.dll",
-                    "LsaNtStatusToWinError",
-                    &[status]
+            for (dll, name, expected) in [
+                ("advapi32.dll", "LsaNtStatusToWinError", status),
+                ("ntdll.dll", "RtlNtStatusToDosError", status),
+                (
+                    "ntdll.dll",
+                    "RtlNtStatusToDosErrorNoTeb",
+                    STATUS_INVALID_HANDLE,
                 ),
-                code
-            );
-            assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+            ] {
+                assert!(emu.maps.write_dword(slot, STATUS_INVALID_HANDLE as u32));
+                assert_eq!(
+                    helpers::call_winapi_export(&mut emu, dll, name, &[status]),
+                    code
+                );
+                assert_eq!(emu.maps.read_dword(slot), Some(expected as u32), "{name}");
+                assert_eq!(
+                    helpers::call_winapi_export(&mut emu, "ntdll.dll", "RtlGetLastNtStatus", &[]),
+                    expected
+                );
+                assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+            }
         }
     }
 }
@@ -2514,4 +2588,611 @@ fn win64_process_parameter_strings_survive_loader_relocation() {
     )
     .unwrap();
     assert!(emu.maps.read_wide_string(cmd.buffer).ends_with("café 🐈"));
+}
+
+#[test]
+fn debugger_exit_policy_requires_an_attached_debug_object() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        for kill in [0, 1] {
+            emu.set_last_error(ERROR_SUCCESS);
+            assert_eq!(
+                helpers::call_winapi_import(
+                    &mut emu,
+                    "kernel32.dll",
+                    "DebugSetProcessKillOnExit",
+                    &[kill]
+                ),
+                0
+            );
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_HANDLE);
+        }
+    }
+}
+
+#[test]
+fn heap_termination_policy_is_process_wide_and_survives_snapshot() {
+    let class = HEAP_ENABLE_TERMINATION_ON_CORRUPTION as u64;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        assert!(!emu.heap_terminate_on_corruption);
+        for invalid in [[1, class, 0, 0], [0, class, data, 0], [0, class, 0, 1]] {
+            assert_eq!(
+                call(&mut emu, "kernel32.dll", "HeapSetInformation", &invalid),
+                0
+            );
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+            assert!(!emu.heap_terminate_on_corruption);
+        }
+        for dll in ["kernelbase.dll", "kernel32.dll"] {
+            assert_eq!(
+                call(&mut emu, dll, "HeapSetInformation", &[0, class, 0, 0]),
+                1
+            );
+            assert!(emu.heap_terminate_on_corruption);
+        }
+        assert!(roundtrip_snapshot(&emu).heap_terminate_on_corruption);
+        assert!(!prepare_winapi(is64).0.heap_terminate_on_corruption);
+    }
+}
+
+#[test]
+fn process_version_uses_the_main_images_subsystem_version() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        if is64 {
+            let mut image = PE64::parse("version.exe", helpers::LOADER64).unwrap();
+            image.opt.major_subsystem_version = 6;
+            image.opt.minor_subsystem_version = 3;
+            emu.pe64 = Some(image);
+        } else {
+            let mut image = PE32::parse("version.exe", helpers::LOADER32).unwrap();
+            image.opt.major_subsystem_version = 6;
+            image.opt.minor_subsystem_version = 3;
+            emu.pe32 = Some(image);
+        }
+        let pid = call(&mut emu, "kernel32.dll", "GetCurrentProcessId", &[]);
+        for current in [0, pid] {
+            assert_eq!(
+                call(&mut emu, "kernel32.dll", "GetProcessVersion", &[current]),
+                0x0006_0003
+            );
+        }
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "GetProcessVersion", &[pid + 1]),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+    }
+}
+
+#[test]
+fn wer_flags_distinguish_a_missing_setting_from_explicit_zero() {
+    for is64 in [false, true] {
+        let (mut emu, output) = prepare_winapi(is64);
+        let kernel = "kernel32.dll";
+        let base = "kernelbase.dll";
+        let args = [NT_CURRENT_PROCESS, output];
+        emu.maps.write_dword(output, u32::MAX);
+        assert_eq!(
+            call(&mut emu, kernel, "WerGetFlags", &args),
+            HRESULT_NOT_FOUND
+        );
+        assert_eq!(emu.maps.read_dword(output), Some(u32::MAX));
+        for value in [1, 0] {
+            assert_eq!(call(&mut emu, base, "WerSetFlags", &[value]), S_OK);
+            assert_eq!(call(&mut emu, kernel, "WerGetFlags", &args), S_OK);
+            assert_eq!(emu.maps.read_dword(output), Some(value as u32));
+        }
+        let (mut other, data) = prepare_winapi(is64);
+        assert_eq!(
+            call(&mut other, base, "WerGetFlags", &[NT_CURRENT_PROCESS, data]),
+            HRESULT_NOT_FOUND
+        );
+    }
+}
+
+#[test]
+fn process_priority_boost_checks_access_and_preserves_state() {
+    let dll = "kernel32.dll";
+    for is64 in [false, true] {
+        let (mut emu, out) = prepare_winapi(is64);
+        let current = NT_CURRENT_PROCESS;
+        let pid = call(&mut emu, dll, "GetCurrentProcessId", &[]) as u32;
+        let query = emu
+            .handle_management
+            .insert_process_handle(pid, PROCESS_QUERY_INFORMATION, 0) as u64;
+        let set = emu
+            .handle_management
+            .insert_process_handle(pid, PROCESS_SET_INFORMATION, 0) as u64;
+        let get = "GetProcessPriorityBoost";
+        let change = "SetProcessPriorityBoost";
+        assert_eq!(call(&mut emu, dll, get, &[query, out]), 1);
+        assert_eq!(emu.maps.read_dword(out), Some(0));
+        assert_eq!(call(&mut emu, dll, change, &[query, 1]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(call(&mut emu, dll, get, &[set, out]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(call(&mut emu, dll, change, &[set, 2]), 1);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(call(&mut emu, dll, get, &[current, out]), 1);
+        assert_eq!(emu.maps.read_dword(out), Some(1));
+        assert_eq!(call(&mut emu, dll, change, &[current, 0]), 1);
+        assert_eq!(call(&mut emu, dll, get, &[current, 0]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        assert_eq!(call(&mut emu, dll, get, &[current, out]), 1);
+        assert_eq!(emu.maps.read_dword(out), Some(0));
+        assert_eq!(call(&mut emu, dll, change, &[0, 1]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_HANDLE);
+    }
+}
+
+#[test]
+fn console_control_registrations_survive_snapshot_and_remove_one_at_a_time() {
+    let dll = "kernel32.dll";
+    let api = "SetConsoleCtrlHandler";
+    for is64 in [false, true] {
+        let (mut emu, handler) = prepare_winapi(is64);
+        for address in [handler, handler + 4, handler, 0] {
+            assert_eq!(call(&mut emu, dll, api, &[address, 1]), 1);
+        }
+        let mut emu = roundtrip_snapshot(&emu);
+        for address in [handler, 0, handler, handler + 4] {
+            assert_eq!(call(&mut emu, dll, api, &[address, 0]), 1);
+        }
+        assert_eq!(call(&mut emu, dll, api, &[handler, 0]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+    }
+}
+
+#[test]
+fn duplicate_current_thread_binds_a_real_handle_to_the_calling_thread() {
+    let dll = "kernel32.dll";
+    for is64 in [false, true] {
+        let (mut emu, out) = prepare_winapi(is64);
+        emu.threads[0].id = 17;
+        emu.threads.push(ThreadContext::new(23, emu.cfg.arch));
+        let current = NT_CURRENT_PROCESS;
+        let copy = |emu: &mut Emu, source, inherit| {
+            let args = [
+                current,
+                source,
+                current,
+                out,
+                0,
+                inherit,
+                DUPLICATE_SAME_ACCESS as u64,
+            ];
+            assert_eq!(call(emu, dll, "DuplicateHandle", &args), 1);
+            read_pointer(emu, out).unwrap()
+        };
+        let handle = copy(&mut emu, NT_CURRENT_THREAD, 1);
+        assert_eq!(
+            emu.handle_management.thread_handle(handle),
+            Some((17, THREAD_ALL_ACCESS))
+        );
+        assert_eq!(
+            emu.handle_management.handle_attributes(handle),
+            Some(OBJ_INHERIT)
+        );
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(
+            emu.handle_management.handle_attributes(handle),
+            Some(OBJ_INHERIT)
+        );
+        emu.current_thread_id = 1;
+        let other = copy(&mut emu, handle, 0);
+        assert_ne!(other, handle);
+        assert_eq!(emu.handle_management.handle_attributes(other), Some(0));
+        assert_eq!(call(&mut emu, dll, "CloseHandle", &[handle]), 1);
+        assert_eq!(call(&mut emu, dll, "GetThreadId", &[other]), 17);
+        assert_eq!(call(&mut emu, dll, "GetThreadId", &[NT_CURRENT_THREAD]), 23);
+    }
+}
+
+#[test]
+fn duplicate_console_handles_keep_the_mode_but_have_independent_lifetimes() {
+    for (is64, stream) in iproduct!([false, true], [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE]) {
+        let (mut emu, out) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let std_handle =
+            |emu: &mut Emu| helpers::call_winapi(emu, Kernel32::GetStdHandle, &[stream as u64]);
+        let original = std_handle(&mut emu);
+        let process = helpers::call_winapi(&mut emu, Kernel32::GetCurrentProcess, &[]);
+        let args = [
+            process,
+            original,
+            process,
+            out,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS as u64,
+        ];
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::DuplicateHandle, &args),
+            1
+        );
+        let copy = read_pointer(&emu, out).unwrap();
+        assert_ne!(copy, original);
+        assert_eq!(
+            emu.handle_management.handle_attributes(copy),
+            Some(OBJ_INHERIT)
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::SetConsoleMode, &[copy, 1]),
+            1
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::GetConsoleMode, &[original, out]),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(out), Some(1));
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(std_handle(&mut emu), original);
+        assert_eq!(
+            emu.handle_management.handle_attributes(copy),
+            Some(OBJ_INHERIT)
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::CloseHandle, &[original]),
+            1
+        );
+        assert_ne!(std_handle(&mut emu), copy);
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::GetConsoleMode, &[copy, out]),
+            1
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::CloseHandle, &[copy]),
+            1
+        );
+        assert!(!emu.api_policy.stopped());
+    }
+}
+
+#[test]
+fn shell_execute_opens_an_exe_and_returns_a_waitable_guest_process() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("c").join("guest files");
+    fs::create_dir_all(&folder).unwrap();
+    for is64 in [false, true] {
+        let image = if is64 {
+            helpers::LOADER64
+        } else {
+            helpers::LOADER32
+        };
+        fs::write(folder.join("child.exe"), image).unwrap();
+        for api in ["ShellExecuteEx", "ShellExecuteExA", "ShellExecuteExW"] {
+            let (mut emu, data) = helpers::prepare_file_api(is64, dir.path());
+            let (size, file, instance, process) = if is64 {
+                (112u32, 24, 56, 104)
+            } else {
+                (60, 16, 32, 56)
+            };
+            let name = data + 256;
+            let path = r"C:\guest files\child.exe";
+            if api.ends_with('W') {
+                emu.maps.write_wide_string(name, path);
+            } else {
+                emu.maps.write_string(name, path);
+            }
+            emu.maps.write_dword(data, size);
+            let flags = if api.ends_with('W') {
+                SEE_MASK_NOCLOSEPROCESS | SEE_MASK_CONNECTNETDRV | SEE_MASK_NOASYNC
+            } else {
+                SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI
+            };
+            emu.maps.write_dword(data + 4, flags);
+            assert!(write_pointer(&mut emu, data + file, name));
+            assert_eq!(call(&mut emu, "shell32.dll", api, &[data]), 1);
+            let handle = read_pointer(&emu, data + process).unwrap();
+            assert!(read_pointer(&emu, data + instance).unwrap() > 32);
+            assert_ne!(handle, 0);
+            let child = emu
+                .handle_management
+                .child_for_handle(handle, false)
+                .unwrap();
+            assert_eq!(child.image, path);
+            assert_eq!(child.command_line, format!("\"{path}\""));
+            let start = emu.tick;
+            assert_eq!(
+                call(&mut emu, "user32.dll", "WaitForInputIdle", &[handle, 2000]),
+                WAIT_FAILED
+            );
+            assert_eq!(emu.get_last_error(), ERROR_NOT_GUI_PROCESS);
+            assert_eq!(emu.tick, start);
+            assert!(
+                emu.handle_management
+                    .child_for_handle(handle, false)
+                    .unwrap()
+                    .pending_image
+                    .is_some()
+            );
+            assert_eq!(
+                call(&mut emu, "kernel32.dll", "TerminateProcess", &[handle, 17]),
+                1
+            );
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "kernel32.dll",
+                    "WaitForSingleObject",
+                    &[handle, 0]
+                ),
+                WAIT_OBJECT_0
+            );
+            emu.maps.write_dword(data, size - 1);
+            assert_eq!(call(&mut emu, "shell32.dll", api, &[data]), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+    }
+}
+
+#[test]
+fn create_process_publishes_separate_child_handles_and_tracks_termination() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("c").join("guest files");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("invalid.exe"), b"not a PE").unwrap();
+    for (is64, wide) in iproduct!([false, true], [false, true]) {
+        let (mut emu, base) = helpers::prepare_file_api(is64, dir.path());
+        let child = if is64 {
+            helpers::LOADER64
+        } else {
+            helpers::LOADER32
+        };
+        fs::write(folder.join("child.exe"), child).unwrap();
+        emu.cfg.cwd_path = r"C:\guest files".into();
+        emu.set_api_mode(ApiMode::Strict);
+        let startup = base + 0x200;
+        let output = base + 0x300;
+        let status = base + 0x400;
+        let width = pointer_size(&emu);
+        helpers::call_winapi(&mut emu, Kernel32::GetStartupInfoW, &[startup]);
+        // Ordinary STARTUPINFO is readable even when its caller left cb at zero.
+        emu.maps.write_dword(startup, 0);
+        let create = |emu: &mut Emu, name: &str, info: u64| {
+            if wide {
+                emu.maps.write_wide_string(base, name);
+            } else {
+                emu.maps.write_string(base, name);
+            }
+            let args = [0, base, 0, 0, 0, 0, 0, 0, startup, info];
+            call(
+                emu,
+                "kernelbase.dll",
+                if wide {
+                    "CreateProcessW"
+                } else {
+                    "CreateProcessA"
+                },
+                &args,
+            )
+        };
+        let truncated = base + PAGE_SIZE - width;
+        let api = if wide {
+            Kernel32::CreateProcessW
+        } else {
+            Kernel32::CreateProcessA
+        };
+        assert_eq!(
+            helpers::call_winapi(
+                &mut emu,
+                api,
+                &[0, base, 0, 0, 0, 0, 0, 0, truncated, output]
+            ),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        assert_eq!(create(&mut emu, "missing.exe", output), 0);
+        assert_eq!(emu.get_last_error(), ERROR_FILE_NOT_FOUND);
+        assert_eq!(create(&mut emu, "invalid.exe", output), 0);
+        assert_eq!(emu.get_last_error(), ERROR_BAD_EXE_FORMAT);
+        let command = r#""C:\guest files\child.exe" "two words""#;
+        assert_eq!(create(&mut emu, command, base + PAGE_SIZE - width), 0);
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        assert_eq!(create(&mut emu, command, output), 1);
+        let process = read_pointer(&emu, output).unwrap();
+        let thread = read_pointer(&emu, output + width).unwrap();
+        let pid = emu.maps.read_dword(output + 2 * width).unwrap() as u64;
+        let tid = emu.maps.read_dword(output + 2 * width + 4).unwrap() as u64;
+        assert_ne!(process, thread);
+        assert_ne!(
+            pid,
+            helpers::call_winapi(&mut emu, Kernel32::GetCurrentProcessId, &[])
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::GetProcessId, &[process]),
+            pid
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::GetProcessIdOfThread, &[thread]),
+            pid
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::GetThreadId, &[thread]),
+            tid
+        );
+        let mut emu = roundtrip_snapshot(&emu);
+        let path = base + 0x500;
+        emu.maps.write_dword(status, MAX_PATH as u32);
+        assert_eq!(
+            helpers::call_winapi(
+                &mut emu,
+                Kernel32::QueryFullProcessImageNameW,
+                &[process, 0, path, status]
+            ),
+            1
+        );
+        assert_eq!(emu.maps.read_wide_string(path), r"C:\guest files\child.exe");
+        let child = emu.handle_management.child(pid as u32).unwrap();
+        assert_eq!(child.command_line, command);
+        assert_eq!(child.directory, r"C:\guest files");
+        // An exhausted instruction budget must not create a successful exit.
+        let mut blocked = roundtrip_snapshot(&emu);
+        blocked.cfg.max_instructions = Some(1);
+        blocked.set_api_mode(ApiMode::Strict);
+        helpers::with_winapi_args(
+            &mut blocked,
+            |emu| Kernel32::WaitForSingleObject.invoke(emu),
+            &[process, 100],
+        );
+        assert!(blocked.api_stopped());
+        assert_eq!(
+            blocked
+                .handle_management
+                .child(pid as u32)
+                .unwrap()
+                .exit_code,
+            None
+        );
+        assert!(blocked.instruction_count <= 1);
+
+        let handles = base + 0x100;
+        assert!(write_pointer(&mut emu, handles, process));
+        assert!(write_pointer(&mut emu, handles + width, thread));
+        assert_eq!(
+            helpers::call_winapi(
+                &mut emu,
+                Kernel32::WaitForMultipleObjects,
+                &[2, handles, 1, 0]
+            ),
+            WAIT_TIMEOUT
+        );
+        for (handle, query) in [
+            (process, Kernel32::GetExitCodeProcess),
+            (thread, Kernel32::GetExitCodeThread),
+        ] {
+            assert_eq!(helpers::call_winapi(&mut emu, query, &[handle, status]), 1);
+            assert_eq!(emu.maps.read_dword(status), Some(STATUS_PENDING as u32));
+            assert_eq!(
+                helpers::call_winapi(&mut emu, Kernel32::WaitForSingleObject, &[handle, 0]),
+                WAIT_TIMEOUT
+            );
+        }
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::TerminateProcess, &[process, 37]),
+            1
+        );
+        assert_eq!(
+            helpers::call_winapi(
+                &mut emu,
+                Kernel32::WaitForMultipleObjects,
+                &[2, handles, 1, 0]
+            ),
+            WAIT_OBJECT_0
+        );
+        for (handle, query) in [
+            (process, Kernel32::GetExitCodeProcess),
+            (thread, Kernel32::GetExitCodeThread),
+        ] {
+            assert_eq!(helpers::call_winapi(&mut emu, query, &[handle, status]), 1);
+            assert_eq!(emu.maps.read_dword(status), Some(37));
+            assert_eq!(
+                helpers::call_winapi(&mut emu, Kernel32::WaitForSingleObject, &[handle, 0]),
+                WAIT_OBJECT_0
+            );
+            assert_eq!(
+                helpers::call_winapi(&mut emu, Kernel32::CloseHandle, &[handle]),
+                1
+            );
+        }
+        assert!(emu.handle_management.child(pid as u32).is_none());
+        assert!(!emu.process_terminated);
+        assert!(!emu.api_policy.stopped());
+    }
+}
+
+#[test]
+fn create_process_inherits_console_copies_and_a_private_environment() {
+    const FLAGS32: u64 = 44;
+    const FLAGS64: u64 = 60;
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("c").join("work");
+    fs::create_dir_all(&folder).unwrap();
+    for is64 in [false, true] {
+        let (mut emu, base) = helpers::prepare_file_api(is64, dir.path());
+        fs::write(
+            folder.join("child.exe"),
+            if is64 {
+                helpers::LOADER64
+            } else {
+                helpers::LOADER32
+            },
+        )
+        .unwrap();
+        let startup = base + 0x100;
+        let info = base + 0x200;
+        let env = base + 0x300;
+        let cwd = base + 0x400;
+        let width = pointer_size(&emu);
+        helpers::call_winapi(&mut emu, Kernel32::GetStartupInfoW, &[startup]);
+        let size = emu.maps.read_dword(startup).unwrap() as u64;
+        emu.maps.write_dword(
+            startup + if is64 { FLAGS64 } else { FLAGS32 },
+            STARTF_USESTDHANDLES,
+        );
+        let process = helpers::call_winapi(&mut emu, Kernel32::GetCurrentProcess, &[]);
+        let mut handles = [0; 3];
+        let first = startup + size - handles.len() as u64 * width;
+        for (index, selector) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .enumerate()
+        {
+            let stream = helpers::call_winapi(&mut emu, Kernel32::GetStdHandle, &[selector as u64]);
+            let slot = first + index as u64 * width;
+            let args = [
+                process,
+                stream,
+                process,
+                slot,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS as u64,
+            ];
+            assert_eq!(
+                helpers::call_winapi(&mut emu, Kernel32::DuplicateHandle, &args),
+                1
+            );
+            handles[index] = read_pointer(&emu, slot).unwrap();
+        }
+        emu.maps.write_wide_string(base, r"C:\work\child.exe");
+        emu.maps.write_wide_string(cwd, r"C:\work");
+        emu.maps.write_wide_string(env, "MODE=guest\0");
+        let args = [
+            base,
+            0,
+            0,
+            0,
+            1,
+            CREATE_UNICODE_ENVIRONMENT as u64,
+            env,
+            cwd,
+            startup,
+            info,
+        ];
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::CreateProcessW, &args),
+            1
+        );
+        let pid = emu.maps.read_dword(info + 2 * width).unwrap();
+        emu.maps.write_wide_string(env, "MODE=other\0");
+        for handle in handles {
+            assert_eq!(
+                helpers::call_winapi(&mut emu, Kernel32::CloseHandle, &[handle]),
+                1
+            );
+        }
+        let emu = roundtrip_snapshot(&emu);
+        let child = emu.handle_management.child(pid).unwrap();
+        assert_eq!(child.standard_handles, Some(handles));
+        assert_eq!(child.consoles.len(), 3);
+        assert_eq!(child.consoles[&handles[0]].0, STD_INPUT_HANDLE);
+        let name: Vec<_> = "MODE".encode_utf16().collect();
+        let value = child.environment.get(&name).unwrap();
+        assert_eq!(String::from_utf16(value).unwrap(), "guest");
+        assert_eq!(child.directory, r"C:\work");
+    }
 }

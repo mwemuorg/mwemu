@@ -1,36 +1,34 @@
-use crate::maps::mem64::Permission;
-use crate::winapi::common::completion::CompletionState;
-use crate::winapi::common::wait::WaitObject;
-use crate::winapi::libraries::gdi32::{DeviceContext, GraphicHandle};
-use crate::windows::constants::files::STD_INPUT_HANDLE;
-use crate::windows::constants::security::{
-    GENERIC_ALL, GENERIC_READ, KEY_QUERY_VALUE, MAXIMUM_ALLOWED,
-};
-pub(crate) use file_handle::FileHandle;
-pub(crate) use heap_handle::HeapHandle;
-pub(crate) use mapping_handle::MappingHandle;
 use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use slab::Slab;
-use toolhelp::ToolhelpSnapshot;
+
+use self::internet::InternetHandle;
+use self::toolhelp::ToolhelpSnapshot;
+use crate::maps::mem64::Permission;
+use crate::winapi::common::completion::CompletionState;
+use crate::winapi::common::wait::WaitObject;
+use crate::winapi::environment_store::Environment;
+use crate::winapi::libraries::gdi32::{DeviceContext, GraphicHandle};
+use crate::windows::constants::files::STD_INPUT_HANDLE;
+use crate::windows::constants::process::OBJ_INHERIT;
+use crate::windows::constants::security::{
+    GENERIC_ALL, GENERIC_READ, KEY_QUERY_VALUE, MAXIMUM_ALLOWED,
+};
 
 pub mod file_handle;
 pub mod heap_handle;
 mod hive_parser;
 pub(crate) mod internet;
-mod registry_watch;
-use internet::InternetHandle;
 pub mod mapping_handle;
 mod registry_handle;
+mod registry_watch;
 pub(crate) mod toolhelp;
 mod windows_path;
-// TODO: support more handle: registry, thread, etc
-/*
-Here the handle management is control by Slab and return a number, that number can be used as
-handle id to get the right handle. In the document, it doesn't specific that the handle need to be divided by 4.
 
-*/
+pub(crate) use file_handle::FileHandle;
+pub(crate) use heap_handle::HeapHandle;
+pub(crate) use mapping_handle::MappingHandle;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SectionHandle {
@@ -81,16 +79,44 @@ pub(crate) struct RegistryHandle {
     notifications: Vec<registry_watch::NameNotification>,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ConsoleHandle {
+    selector: u32,
+    mode: u32,
+    attributes: u32,
+    standard: bool,
+}
+
+/// Parent-visible state. A child has its own identity, never a thread in the parent scheduler.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ChildProcess {
+    pub pid: u32,
+    pub tid: u32,
+    pub image: String,
+    /// Snapshot the executable at creation. A later rename or replacement cannot change it.
+    pub pending_image: Option<Vec<u8>>,
+    pub depth: u8,
+    pub command_line: String,
+    pub directory: String,
+    pub environment: Environment,
+    pub standard_handles: Option<[u64; 3]>,
+    pub consoles: BTreeMap<u64, (u32, u32)>,
+    pub exit_code: Option<u32>,
+}
+
 enum HandleType {
     /// Permanently occupies slab slot 0 so no real handle ever gets the
     /// NULL-like key 0 (guests treat handle 0 as "no handle").
     Reserved,
-    FileHandle(FileHandle),
+    FileHandle {
+        object: usize,
+        attributes: u32,
+    },
     MappingHandle(MappingHandle),
     HeapHandle(HeapHandle),
     SectionHandle(SectionHandle),
     Toolhelp(ToolhelpSnapshot),
-    Thread(u64, u32),
+    Thread(u64, HandleGrant),
     RegistryKey(RegistryHandle),
     FileSearch(VecDeque<FoundFile>),
     Process(u32),
@@ -98,7 +124,7 @@ enum HandleType {
     ProcessToken(u32),
     Waitable(u64, HandleGrant),
     ProcessAccess(u32, HandleGrant),
-    Console(u32, u32),
+    Console(ConsoleHandle),
     DeviceContext(DeviceContext),
     Service(ServiceObject),
     Internet(InternetHandle),
@@ -129,13 +155,14 @@ pub(crate) struct MemoryHandles {
 pub(crate) struct WindowsHandles {
     entries: Vec<(usize, WindowsHandle)>,
     waitables: BTreeMap<u64, WaitObject>,
+    children: BTreeMap<u32, ChildProcess>,
     completions: CompletionState,
 }
 
 #[derive(Serialize, Deserialize)]
 enum WindowsHandle {
     Toolhelp(ToolhelpSnapshot),
-    Thread(u64, u32),
+    Thread(u64, HandleGrant),
     RegistryKey(String),
     FileSearch(VecDeque<FoundFile>),
     Process(u32),
@@ -143,7 +170,7 @@ enum WindowsHandle {
     ProcessToken(u32),
     Waitable(u64, HandleGrant),
     ProcessAccess(u32, HandleGrant),
-    Console(u32, u32),
+    Console(ConsoleHandle),
     DeviceContext(DeviceContext),
     RegistryKeyAccess(String, u32),
     Service(ServiceObject),
@@ -155,9 +182,17 @@ enum WindowsHandle {
     TaggedRegistryKey(RegistryHandle),
 }
 
+// File data and position belong to the open file. Handle attributes belong to each slot.
+struct OpenFile {
+    file: FileHandle,
+    references: usize,
+}
+
 pub struct HandleManagement {
+    open_files: Slab<OpenFile>,
     pub(crate) completions: CompletionState,
     waitables: BTreeMap<u64, WaitObject>,
+    children: BTreeMap<u32, ChildProcess>,
     number_of_handle: usize,
     handle_types: Slab<HandleType>,
     process_heap_key: Option<u32>,
@@ -176,10 +211,12 @@ impl HandleManagement {
         handle_types.insert(HandleType::Reserved);
         Self {
             handle_types,
+            open_files: Slab::new(),
             number_of_handle: 0,
             process_heap_key: None,
             sections: BTreeMap::new(),
             waitables: BTreeMap::new(),
+            children: BTreeMap::new(),
             completions: CompletionState::default(),
         }
     }
@@ -225,10 +262,12 @@ impl HandleManagement {
             .count();
         Self {
             handle_types,
+            open_files: Slab::new(),
             number_of_handle,
             process_heap_key: snapshot.process_heap_key,
             sections: snapshot.sections,
             waitables: BTreeMap::new(),
+            children: BTreeMap::new(),
             completions: CompletionState::default(),
         }
     }
@@ -240,12 +279,12 @@ impl HandleManagement {
             .filter_map(|(key, handle)| {
                 let saved = match handle {
                     HandleType::Toolhelp(snapshot) => WindowsHandle::Toolhelp(snapshot.clone()),
-                    HandleType::Thread(id, access) => WindowsHandle::Thread(*id, *access),
+                    HandleType::Thread(id, grant) => WindowsHandle::Thread(*id, *grant),
                     HandleType::Process(id) => WindowsHandle::Process(*id),
                     HandleType::ProcessAccess(id, mask) => WindowsHandle::ProcessAccess(*id, *mask),
                     HandleType::Ipc => WindowsHandle::Ipc,
                     HandleType::Waitable(id, grant) => WindowsHandle::Waitable(*id, *grant),
-                    HandleType::Console(selector, mode) => WindowsHandle::Console(*selector, *mode),
+                    HandleType::Console(console) => WindowsHandle::Console(*console),
                     HandleType::UrlCacheGroup => WindowsHandle::UrlCacheGroup,
                     HandleType::Internet(handle) => WindowsHandle::Internet(handle.clone()),
                     HandleType::Native(object) => WindowsHandle::Native(*object),
@@ -266,12 +305,14 @@ impl HandleManagement {
         WindowsHandles {
             entries,
             waitables: self.waitables.clone(),
+            children: self.children.clone(),
             completions: self.completions.clone(),
         }
     }
 
     pub(crate) fn restore_windows_snapshot(&mut self, snapshot: WindowsHandles) {
         self.waitables = snapshot.waitables;
+        self.children = snapshot.children;
         self.completions = snapshot.completions;
         // The memory snapshot reserves these keys, keeping older formats unchanged.
         for (key, saved) in snapshot.entries {
@@ -279,12 +320,12 @@ impl HandleManagement {
                 *handle = match saved {
                     WindowsHandle::Toolhelp(snapshot) => HandleType::Toolhelp(snapshot),
                     WindowsHandle::FileSearch(entries) => HandleType::FileSearch(entries),
-                    WindowsHandle::Thread(id, access) => HandleType::Thread(id, access),
+                    WindowsHandle::Thread(id, grant) => HandleType::Thread(id, grant),
                     WindowsHandle::Process(id) => HandleType::Process(id),
                     WindowsHandle::ProcessAccess(id, mask) => HandleType::ProcessAccess(id, mask),
                     WindowsHandle::Ipc => HandleType::Ipc,
                     WindowsHandle::Waitable(id, grant) => HandleType::Waitable(id, grant),
-                    WindowsHandle::Console(selector, mode) => HandleType::Console(selector, mode),
+                    WindowsHandle::Console(console) => HandleType::Console(console),
                     WindowsHandle::UrlCacheGroup => HandleType::UrlCacheGroup,
                     WindowsHandle::Internet(handle) => HandleType::Internet(handle),
                     WindowsHandle::Native(object) => HandleType::Native(object),
@@ -314,26 +355,29 @@ impl HandleManagement {
         }
     }
 
-    fn insert_registry_key(&mut self, path: String, access: Option<u32>) -> u32 {
-        // Guest advapi32 uses the low two bits of a local HKEY to tag other providers.
+    // Windows reserves the low two bits for application tags. A guest may mask
+    // them off before closing one of several simultaneously open objects.
+    fn insert_untagged(&mut self, object: HandleType) -> u32 {
         const OBJ_HANDLE_TAGBITS: usize = 0x3;
         let mut skipped = Vec::new();
         while self.handle_types.vacant_key() & OBJ_HANDLE_TAGBITS != 0 {
             skipped.push(self.handle_types.insert(HandleType::Reserved));
         }
-        let handle = self
-            .handle_types
-            .insert(HandleType::RegistryKey(RegistryHandle {
-                path,
-                access,
-                tags: 0,
-                notifications: Vec::new(),
-            })) as u32;
+        let handle = self.handle_types.insert(object);
         for slot in skipped.into_iter().rev() {
             self.handle_types.remove(slot);
         }
         self.number_of_handle += 1;
-        handle
+        handle as u32
+    }
+
+    fn insert_registry_key(&mut self, path: String, access: Option<u32>) -> u32 {
+        self.insert_untagged(HandleType::RegistryKey(RegistryHandle {
+            path,
+            access,
+            tags: 0,
+            notifications: Vec::new(),
+        }))
     }
 
     pub(crate) fn open_registry_key(&mut self, path: String) -> u32 {
@@ -464,33 +508,85 @@ impl HandleManagement {
     pub(crate) fn console_handle(&mut self, selector: u32, default_mode: u32) -> u64 {
         let mut mode = default_mode;
         for (key, entry) in &self.handle_types {
-            if let HandleType::Console(existing, flags) = entry {
-                if *existing == selector {
+            if let HandleType::Console(console) = entry {
+                if console.standard && console.selector == selector {
                     return key as u64;
                 }
-                if *existing != STD_INPUT_HANDLE && selector != STD_INPUT_HANDLE {
-                    mode = *flags;
+                if (console.selector == STD_INPUT_HANDLE) == (selector == STD_INPUT_HANDLE) {
+                    mode = console.mode;
                 }
             }
         }
         self.number_of_handle += 1;
+        self.handle_types.insert(HandleType::Console(ConsoleHandle {
+            selector,
+            mode,
+            attributes: 0,
+            standard: true,
+        })) as u64
+    }
+
+    pub(crate) fn detach_console(&mut self) {
+        let before = self.handle_types.len();
         self.handle_types
-            .insert(HandleType::Console(selector, mode)) as u64
+            .retain(|_, entry| !matches!(entry, HandleType::Console(_)));
+        self.number_of_handle -= before - self.handle_types.len();
+    }
+
+    pub(crate) fn inherit_consoles(&mut self, child: &ChildProcess) {
+        for (&handle, &(selector, mode)) in &child.consoles {
+            // The numeric value of an inherited handle must survive CreateProcess.
+            while self.handle_types.vacant_key() < handle as usize {
+                self.handle_types.insert(HandleType::Reserved);
+            }
+            self.handle_types.insert(HandleType::Console(ConsoleHandle {
+                selector,
+                mode,
+                attributes: OBJ_INHERIT,
+                standard: child.standard_handles.is_none(),
+            }));
+            self.number_of_handle += 1;
+        }
+    }
+
+    pub(crate) fn inheritable_consoles(&self) -> Option<BTreeMap<u64, (u32, u32)>> {
+        let mut consoles = BTreeMap::new();
+        for (key, _) in &self.handle_types {
+            let handle = key as u64;
+            if self
+                .handle_attributes(handle)
+                .is_some_and(|attr| attr & OBJ_INHERIT != 0)
+            {
+                // Inheriting another object type needs its own lifetime model.
+                consoles.insert(handle, self.console(handle)?);
+            }
+        }
+        Some(consoles)
+    }
+
+    pub(crate) fn duplicate_console_handle(&mut self, source: u64, attributes: u32) -> Option<u64> {
+        let (selector, mode) = self.console(source)?;
+        Some(self.insert_untagged(HandleType::Console(ConsoleHandle {
+            selector,
+            mode,
+            attributes,
+            standard: false,
+        })) as u64)
     }
 
     pub(crate) fn console(&self, handle: u64) -> Option<(u32, u32)> {
         match self.handle_types.get(usize::try_from(handle).ok()?)? {
-            HandleType::Console(selector, mode) => Some((*selector, *mode)),
+            HandleType::Console(console) => Some((console.selector, console.mode)),
             _ => None,
         }
     }
 
     pub(crate) fn set_console_mode(&mut self, selector: u32, mode: u32) {
         for (_, entry) in &mut self.handle_types {
-            if let HandleType::Console(existing, flags) = entry
-                && (*existing == STD_INPUT_HANDLE) == (selector == STD_INPUT_HANDLE)
+            if let HandleType::Console(console) = entry
+                && (console.selector == STD_INPUT_HANDLE) == (selector == STD_INPUT_HANDLE)
             {
-                *flags = mode;
+                console.mode = mode;
             }
         }
     }
@@ -635,6 +731,59 @@ impl HandleManagement {
         self.handle_types.insert(HandleType::Ipc) as u32
     }
 
+    pub(crate) fn child(&self, pid: u32) -> Option<&ChildProcess> {
+        self.children.get(&pid)
+    }
+
+    pub(crate) fn child_for_handle(&self, handle: u64, thread: bool) -> Option<&ChildProcess> {
+        if thread {
+            let (id, _) = self.thread_handle(handle)?;
+            self.children.values().find(|child| child.tid as u64 == id)
+        } else {
+            self.child(self.process_handle_id(handle)?)
+        }
+    }
+
+    pub(crate) fn pending_image_bytes(&self) -> u64 {
+        self.children
+            .values()
+            .filter_map(|child| child.pending_image.as_ref())
+            .map(|bytes| bytes.len() as u64)
+            .sum()
+    }
+
+    pub(crate) fn take_child_image(&mut self, pid: u32) -> Option<(ChildProcess, Vec<u8>)> {
+        let child = self.children.get_mut(&pid)?;
+        let bytes = child.pending_image.take()?;
+        Some((child.clone(), bytes))
+    }
+
+    pub(crate) fn register_child(&mut self, child: ChildProcess) {
+        self.children.insert(child.pid, child);
+    }
+
+    pub(crate) fn terminate_child(&mut self, pid: u32, code: u32) -> bool {
+        if let Some(child) = self.children.get_mut(&pid)
+            && child.exit_code.is_none()
+        {
+            child.pending_image = None;
+            child.exit_code = Some(code);
+            return true;
+        }
+        false
+    }
+
+    fn release_child(&mut self, pid: u32) {
+        let Some(child) = self.child(pid) else { return };
+        if !self.handle_types.iter().any(|(_, entry)| match entry {
+            HandleType::ProcessAccess(id, _) => *id == pid,
+            HandleType::Thread(id, _) => *id == child.tid as u64,
+            _ => false,
+        }) {
+            self.children.remove(&pid);
+        }
+    }
+
     pub(crate) fn insert_process_handle(&mut self, id: u32, access: u32, attributes: u32) -> u32 {
         self.number_of_handle += 1;
         self.handle_types.insert(HandleType::ProcessAccess(
@@ -652,7 +801,9 @@ impl HandleManagement {
 
     pub(crate) fn native_type_name(&self, handle: u64) -> Option<&'static str> {
         match self.handle_types.get(usize::try_from(handle).ok()?)? {
-            HandleType::FileHandle(_) | HandleType::Console(..) | HandleType::Ipc => Some("File"),
+            HandleType::FileHandle { .. } | HandleType::Console(..) | HandleType::Ipc => {
+                Some("File")
+            }
             HandleType::SectionHandle(_) | HandleType::MappingHandle(_) => Some("Section"),
             HandleType::Process(_) | HandleType::ProcessAccess(..) => Some("Process"),
             HandleType::Thread(..) => Some("Thread"),
@@ -680,10 +831,14 @@ impl HandleManagement {
 
     pub(crate) fn handle_attributes(&self, handle: u64) -> Option<u32> {
         match self.handle_types.get(usize::try_from(handle).ok()?)? {
-            HandleType::ProcessAccess(_, grant) | HandleType::Waitable(_, grant) => {
-                Some(grant.attributes)
+            HandleType::Thread(_, grant)
+            | HandleType::ProcessAccess(_, grant)
+            | HandleType::Waitable(_, grant) => Some(grant.attributes),
+            HandleType::FileHandle { attributes, .. }
+            | HandleType::Native(NativeObject::ConsoleDevice { attributes, .. }) => {
+                Some(*attributes)
             }
-            HandleType::Native(NativeObject::ConsoleDevice { attributes, .. }) => Some(*attributes),
+            HandleType::Console(console) => Some(console.attributes),
             HandleType::Process(_) => Some(0),
             _ => None,
         }
@@ -698,20 +853,14 @@ impl HandleManagement {
         }
     }
 
-    pub(crate) fn insert_thread_handle(&mut self, id: u64, access: u32) -> u32 {
-        let key = self.handle_types.insert(HandleType::Thread(id, access));
-        self.number_of_handle += 1;
-        key as u32
-    }
-
-    pub(crate) fn thread_handle_id(&self, handle: u64) -> Option<u64> {
-        self.thread_handle(handle).map(|(id, _)| id)
+    pub(crate) fn insert_thread_handle(&mut self, id: u64, access: u32, attributes: u32) -> u32 {
+        self.insert_untagged(HandleType::Thread(id, HandleGrant { access, attributes }))
     }
 
     pub(crate) fn thread_handle(&self, handle: u64) -> Option<(u64, u32)> {
         let key = usize::try_from(handle).ok()?;
         match self.handle_types.get(key) {
-            Some(HandleType::Thread(id, access)) => Some((*id, *access)),
+            Some(HandleType::Thread(id, grant)) => Some((*id, grant.access)),
             _ => None,
         }
     }
@@ -760,32 +909,52 @@ impl HandleManagement {
     }
 
     pub fn insert_file_handle(&mut self, file_handle: FileHandle) -> u32 {
-        let key = self
-            .handle_types
-            .insert(HandleType::FileHandle(file_handle));
-        self.number_of_handle += 1;
-        key as u32 // Assuming u32 is sufficient for slab keys in your context
+        let object = self.open_files.insert(OpenFile {
+            file: file_handle,
+            references: 1,
+        });
+        self.insert_untagged(HandleType::FileHandle {
+            object,
+            attributes: 0,
+        })
+    }
+
+    pub(crate) fn duplicate_file_handle(&mut self, source: u64, attributes: u32) -> Option<u64> {
+        let object = self.file_object(source)?;
+        self.open_files.get_mut(object)?.references += 1;
+        Some(self.insert_untagged(HandleType::FileHandle { object, attributes }) as u64)
     }
 
     pub fn insert_mapping_handle(&mut self, mapping_handle: MappingHandle) -> u32 {
-        let key = self
-            .handle_types
-            .insert(HandleType::MappingHandle(mapping_handle));
-        self.number_of_handle += 1;
-        key as u32
+        self.insert_untagged(HandleType::MappingHandle(mapping_handle))
     }
 
-    // Method to get a mutable reference to a FileHandle by its key
-    pub fn get_mut_file_handle(&mut self, key: u32) -> Option<&mut FileHandle> {
-        if let Some(handle_type) = self.handle_types.get_mut(key as usize) {
-            match handle_type {
-                HandleType::FileHandle(fh) => Some(fh),
-                // Add other handle type matches if/when they are implemented
-                _ => None, // Handle exists but is not a FileHandle
-            }
-        } else {
-            None // Handle key does not exist
+    fn file_object(&self, handle: u64) -> Option<usize> {
+        match self.handle_types.get(usize::try_from(handle).ok()?)? {
+            HandleType::FileHandle { object, .. } => Some(*object),
+            _ => None,
         }
+    }
+
+    pub(crate) fn is_file_open(&self, name: &str) -> bool {
+        self.open_files
+            .iter()
+            .any(|(_, open)| open.file.guest_name().eq_ignore_ascii_case(name))
+    }
+
+    pub(crate) fn file_pending_unlink(&self, handle: u64) -> Option<&FileHandle> {
+        let open = self.open_files.get(self.file_object(handle)?)?;
+        (open.references == 1 && open.file.posix_delete_pending).then_some(&open.file)
+    }
+
+    pub(crate) fn file_handle(&self, handle: u64) -> Option<&FileHandle> {
+        let object = self.file_object(handle)?;
+        Some(&self.open_files.get(object)?.file)
+    }
+
+    pub fn get_mut_file_handle(&mut self, key: u32) -> Option<&mut FileHandle> {
+        let object = self.file_object(key as u64)?;
+        Some(&mut self.open_files.get_mut(object)?.file)
     }
 
     pub fn get_mut_mapping_handle(&mut self, key: u32) -> Option<&mut MappingHandle> {
@@ -799,25 +968,27 @@ impl HandleManagement {
         }
     }
 
-    // Method to remove a FileHandle (useful for CloseHandle)
+    /// Close one handle and return the closed file only when its last reference is gone.
     pub fn remove_file_handle(&mut self, key: u32) -> Option<FileHandle> {
-        let file_handle = self.get_mut_file_handle(key)?;
-        file_handle.close();
-        if let Some(handle_type) = self.handle_types.try_remove(key as usize) {
-            match handle_type {
-                HandleType::FileHandle(fh) => {
-                    self.number_of_handle -= 1;
-                    Some(fh)
-                }
-                _ => {
-                    // Put it back if it wasn't a FileHandle, though this indicates a logic error
-                    self.handle_types.insert(handle_type);
-                    None
-                }
-            }
-        } else {
-            None
+        let object = self.file_object(key as u64)?;
+        self.handle_types.try_remove(key as usize)?;
+        self.number_of_handle -= 1;
+        self.release_file(object)
+    }
+
+    fn release_file(&mut self, object: usize) -> Option<FileHandle> {
+        let open = self.open_files.get_mut(object)?;
+        open.references -= 1;
+        if open.references != 0 {
+            return None;
         }
+        let mut file = self.open_files.try_remove(object)?.file;
+        file.close();
+        Some(file)
+    }
+
+    pub(crate) fn close_file_handle(&mut self, key: u32) -> bool {
+        self.file_object(key as u64).is_some() && self.close_handle(key as u64)
     }
 
     pub fn remove_mapping_handle(&mut self, key: u32) -> Option<MappingHandle> {
@@ -1004,7 +1175,7 @@ impl HandleManagement {
         if !matches!(
             self.handle_types.get(key),
             Some(
-                HandleType::FileHandle(_)
+                HandleType::FileHandle { .. }
                     | HandleType::MappingHandle(_)
                     | HandleType::SectionHandle(_)
                     | HandleType::Toolhelp(_)
@@ -1013,7 +1184,7 @@ impl HandleManagement {
                     | HandleType::ProcessAccess(_, _)
                     | HandleType::Ipc
                     | HandleType::Native(_)
-                    | HandleType::Console(_, _)
+                    | HandleType::Console(_)
                     | HandleType::ProcessToken(_)
                     | HandleType::Waitable(..)
             )
@@ -1021,12 +1192,20 @@ impl HandleManagement {
             return false;
         }
         match self.handle_types.try_remove(key) {
-            Some(HandleType::FileHandle(mut file)) => file.close(),
+            Some(HandleType::FileHandle { object, .. }) => {
+                self.release_file(object);
+            }
             Some(HandleType::Native(
                 NativeObject::IoCompletion | NativeObject::WaitCompletionPacket,
             )) => {
                 for id in self.completions.close(key as u64) {
                     self.release_unreferenced_waitable(id);
+                }
+            }
+            Some(HandleType::ProcessAccess(id, _)) => self.release_child(id),
+            Some(HandleType::Thread(tid, _)) => {
+                if let Some(child) = self.children.values().find(|child| child.tid as u64 == tid) {
+                    self.release_child(child.pid);
                 }
             }
             Some(HandleType::Waitable(id, _)) => self.release_unreferenced_waitable(id),
@@ -1040,9 +1219,7 @@ impl HandleManagement {
         self.sections
             .entry(section.storage)
             .or_insert_with(|| section.clone());
-        let key = self.handle_types.insert(HandleType::SectionHandle(section));
-        self.number_of_handle += 1;
-        key as u32
+        self.insert_untagged(HandleType::SectionHandle(section))
     }
 
     pub fn get_mut_section_handle(&mut self, key: u32) -> Option<&mut SectionHandle> {

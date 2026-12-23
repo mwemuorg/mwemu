@@ -2,31 +2,39 @@ use super::{Contract, Layout, NtApi};
 
 contracts! {
     Ntdll frames {
-        NtGetTickCount => Layout::stdcall(0),
+        NtGetTickCount | RtlGetCurrentPeb | RtlGetLastNtStatus => Layout::stdcall(0),
         DeleteCriticalSection | EnterCriticalSection | LeaveCriticalSection | RestoreLastError
+        | RtlNtStatusToDosError | RtlNtStatusToDosErrorNoTeb
         | RtlCaptureContext | RtlDecodePointer | RtlDeleteCriticalSection
         | RtlDeleteFunctionTable | RtlEncodePointer | RtlEnterCriticalSection
-        | RtlExitUserProcess | RtlExitUserThread | RtlFormatCurrentUserKeyPath
+        | RtlExitUserProcess | RtlExitUserThread | RtlFlsGetValue2 | RtlFormatCurrentUserKeyPath
         | RtlFreeAnsiString | RtlFreeUnicodeString | RtlGetVersion | RtlInitializeCriticalSection
-        | RtlInitializeSListHead | RtlLeaveCriticalSection | RtlRaiseException
-        | RtlRemoveVectoredExceptionHandler | RtlRestoreLastWin32Error
+        | RtlAcquireSRWLockExclusive | RtlAcquireSRWLockShared | RtlInitializeSRWLock
+        | RtlReleaseSRWLockExclusive | RtlReleaseSRWLockShared
+        | RtlTryAcquireSRWLockExclusive | RtlTryAcquireSRWLockShared
+        | RtlWakeAddressAll | RtlWakeAddressSingle
+        | RtlInitializeConditionVariable | RtlWakeConditionVariable | RtlWakeAllConditionVariable
+        | RtlFirstEntrySList | RtlInitializeSListHead | RtlInterlockedFlushSList
+        | RtlInterlockedPopEntrySList | RtlQueryDepthSList | RtlLeaveCriticalSection | RtlRaiseException
+        | RtlQueryPerformanceCounter | RtlRemoveVectoredContinueHandler | RtlRemoveVectoredExceptionHandler | RtlRestoreLastWin32Error
         | RtlSetUnhandledExceptionFilter | RtlTlsAlloc | RtlTlsFree | RtlTlsGetValue => Layout::stdcall(1),
-        CheckRemoteDebuggerPresent | RtlAddVectoredExceptionHandler | RtlAreAllAccessesGranted
+        CheckRemoteDebuggerPresent | EtwEventUnregister | RtlAddVectoredContinueHandler | RtlAddVectoredExceptionHandler | RtlAreAllAccessesGranted
         | RtlAreAnyAccessesGranted | RtlDispatchException | RtlGetProcessHeaps
         | RtlInitAnsiString | RtlInitAnsiStringEx | RtlInitString | RtlInitUTF8String
         | RtlInitUnicodeString | RtlInitUnicodeStringEx
-        | RtlInitializeCriticalSectionAndSpinCount | RtlMapGenericMask | RtlOpenCurrentUser
+        | RtlInitializeCriticalSectionAndSpinCount | RtlInterlockedPushEntrySList | RtlMapGenericMask | RtlOpenCurrentUser
         | RtlSecureZeroMemory | RtlTlsSetValue | RtlVectoredExceptionHandler | RtlZeroMemory
         | ZeroMemory => Layout::stdcall(2),
         CopyMemory | CopyMemoryNonTemporal | EtwEventEnabled | FillMemory | MoveMemory
-        | RtlAddFunctionTable | RtlCompareMemory | RtlCopyMemory | RtlCreateAcl | RtlFillMemory
+        | RtlAddFunctionTable | RtlCompareMemory | RtlComputeCrc32 | RtlCopyMemory | RtlCreateAcl | RtlFillMemory
         | RtlGetAce | RtlInitializeCriticalSectionEx | RtlLookupFunctionEntry | RtlMoveMemory => Layout::stdcall(3),
-        LdrLoadDll | LdrLoadDll_gul | RtlDosPathNameToNtPathName_U | RtlQueryInformationAcl
+        EtwEventRegister | LdrLoadDll | LdrLoadDll_gul | NtdllDefWindowProc_A | NtdllDefWindowProc_W
+        | RtlDosPathNameToNtPathName_U | RtlQueryInformationAcl
         | RtlUnwind | RtlUnwind32 | VerSetConditionMask | __C_specific_handler => Layout::stdcall(4),
-        LdrGetDllHandleEx => Layout::stdcall(5),
+        EtwEventSetInformation | LdrGetDllHandleEx => Layout::stdcall(5),
         RtlDecompressBuffer | RtlUnwindEx => Layout::stdcall(6),
         RtlVirtualUnwind => Layout::stdcall(8),
-        _stricmp | strcat | stricmp | strlen => Layout::CRT,
+        _stricmp | sscanf | strcat | stricmp | strlen => Layout::CRT,
         NtCreateFile => NtApi::NtCreateFile.import(),
         NtFlushInstructionCache => NtApi::NtFlushInstructionCache.import(),
         NtGetContextThread => NtApi::NtGetContextThread.import(),

@@ -156,13 +156,18 @@ pub(crate) fn string_operation(
     Ok(ApiExit::after_exception(emu))
 }
 
-pub(crate) fn StrCmpCA(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+pub(crate) fn compare_canonical(emu: &mut Emu, call: WindowsAbi, width: usize) -> ApiResult {
     let [left, right] = call.args(emu)?;
     log_api!(emu, "left={left:#x} right={right:#x}");
-    match compare(emu, left, right, u64::MAX, 1, false) {
+    match compare(emu, left, right, u64::MAX, width, false) {
         Ok(value) => Ok(ApiExit::Return(value)),
         Err((address, access)) => {
-            emu.memory_exception(ExceptionType::BadAddressDereferencing, address, 1, access);
+            emu.memory_exception(
+                ExceptionType::BadAddressDereferencing,
+                address,
+                width,
+                access,
+            );
             Ok(ApiExit::after_exception(emu))
         }
     }

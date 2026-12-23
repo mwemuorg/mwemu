@@ -1,6 +1,8 @@
 //! Read-only NT file operations provided by guest code. Only an export that redirects
 //! into guest executable memory is eligible. Ordinary ntdll stubs use the usual file provider.
 
+use std::fs::File;
+use std::io::{self, ErrorKind, Read};
 use std::mem::offset_of;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
@@ -8,6 +10,7 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::memory::{pointer_size, read_guest_bytes, read_pointer, write_pointer};
+use crate::winapi::common::ntdll::ObjectAttributes;
 use crate::winapi::common::{file_names, handles, sections};
 use crate::winapi::policy;
 use crate::windows::constants::errors::*;
@@ -64,16 +67,6 @@ pub(crate) fn win32_error(status: u64) -> u64 {
         STATUS_NAME_TOO_LONG => ERROR_FILENAME_EXCED_RANGE,
         _ => ERROR_GEN_FAILURE,
     }
-}
-
-#[repr(C)]
-struct ObjectAttributes<P> {
-    length: u32,
-    root: P,
-    name: P,
-    attributes: u32,
-    descriptor: P,
-    qos: P,
 }
 
 #[repr(C)]
@@ -224,6 +217,7 @@ fn invoke<const N: usize>(
     *emu.regs_mut() = regs;
     *emu.flags_overwrite_mut() = flags;
     let status = u64::from(result as u32);
+    log::debug!("guest file operation {api} returned {status:#x}");
     if status == STATUS_PENDING {
         policy::callback_failed(emu, "ntdll", api);
         return Err(Failure::Stopped);
@@ -517,6 +511,7 @@ fn read(emu: &mut Emu, path: &str, share: u32, prefer_section: bool) -> GuestFil
     match result {
         Ok(bytes) => GuestFileRead::File(bytes),
         Err(Failure::Status(status) | Failure::UnsupportedSection(status)) => {
+            log::debug!("guest read failed for {path:?} with status {status:#x}");
             GuestFileRead::Failed(status)
         }
         Err(Failure::Stopped) => GuestFileRead::Stopped,
@@ -527,6 +522,37 @@ pub(crate) fn read_file(emu: &mut Emu, path: &str, share: u32) -> GuestFileRead 
     read(emu, path, share, false)
 }
 
+/// Resolve an image only through the guest drive or an explicit guest mapping.
+pub(crate) fn read_mapped_image(emu: &Emu, path: &str, limit: u64) -> io::Result<Vec<u8>> {
+    let metadata = emu.guest_file_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    if metadata.len() > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let file = File::open(emu.guest_operation_path(path, false)?)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn read_image_file(emu: &mut Emu, path: &str, share: u32) -> GuestFileRead {
-    read(emu, path, share, true)
+    // A guest hook can supply a virtual image, including an explicit failure.
+    // Only fall back to the guest filesystem when no hook handled the request.
+    match read(emu, path, share, true) {
+        GuestFileRead::NotIntercepted => {}
+        result => return result,
+    }
+    match read_mapped_image(emu, path, emu.maps.max_alloc_size) {
+        Ok(bytes) => GuestFileRead::File(bytes),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => GuestFileRead::NotIntercepted,
+            ErrorKind::FileTooLarge => GuestFileRead::Failed(STATUS_NO_MEMORY),
+            _ => GuestFileRead::Failed(STATUS_ACCESS_DENIED),
+        },
+    }
 }

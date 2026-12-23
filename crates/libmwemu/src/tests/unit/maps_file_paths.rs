@@ -1,9 +1,8 @@
-use crate::windows::constants::errors::*;
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path};
 
 use itertools::iproduct;
-use tempfile::Builder;
+use tempfile::{Builder, tempdir};
 
 use crate::config::Config;
 use crate::emu::Emu;
@@ -11,7 +10,7 @@ use crate::emu::winver::{cache_folder, resolve_build};
 use crate::maps::mem64::Permission;
 use crate::syscall::windows::syscall64::memory::nt_open_section;
 use crate::tests::helpers::roundtrip_snapshot;
-
+use crate::windows::constants::errors::*;
 use crate::windows::peb::{peb32, peb64};
 use crate::{emu32, emu64};
 
@@ -58,7 +57,7 @@ fn maps_file_paths_read_relative_absolute_and_canonical_folders() {
 
 #[test]
 fn common_controls_exports_resolve_without_a_dll_file() {
-    let empty = tempfile::tempdir().unwrap();
+    let empty = tempdir().unwrap();
     for is_x64 in [false, true] {
         let mut emu = if is_x64 { emu64() } else { emu32() };
         emu.cfg.maps_folder = empty.path().to_string_lossy().into_owned();
@@ -83,7 +82,7 @@ fn common_controls_exports_resolve_without_a_dll_file() {
     }
 }
 
-fn dll_image(is_x64: bool) -> Vec<u8> {
+pub(super) fn dll_image(is_x64: bool) -> Vec<u8> {
     let mut emu = if is_x64 { emu64() } else { emu32() };
     if is_x64 {
         assert_ne!(emu.create_stub_pe64("probe.dll", &["ProbeExport"]), 0);
@@ -103,7 +102,7 @@ fn dll_image(is_x64: bool) -> Vec<u8> {
 
 #[test]
 fn offline_winver_checks_startup_and_late_dlls_in_the_selected_cache() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempdir().unwrap();
     let build = resolve_build("win11");
     for is_x64 in [false, true] {
         let mut emu = if is_x64 { emu64() } else { emu32() };

@@ -352,8 +352,14 @@ impl Frame {
                     .read_dword(self.record() + ExceptionRecord::FLAGS_OFFSET);
                 if flags.is_some_and(|flags| flags & EXCEPTION_NONCONTINUABLE != 0) {
                     self.invalid_disposition(emu, STATUS_NONCONTINUABLE_EXCEPTION);
-                } else {
+                } else if emu.continue_handlers.is_empty() {
                     self.release(emu);
+                } else if let Some(record) = ExceptionRecord::load(&emu.maps, self.record(), false)
+                {
+                    self.release(emu);
+                    handlers::continue_seh32(emu, &record);
+                } else {
+                    self.stop(emu, "invalid x86 exception record for continuation");
                 }
             }
             value if value == ExceptionDisposition::ContinueSearch as u32 => {

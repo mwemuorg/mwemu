@@ -7,6 +7,7 @@ use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
 use crate::winapi::common::modules::main_module_path;
 use crate::winapi::environment_store;
+use crate::windows::constants::exceptions::EXCEPTION_CHAIN_END;
 use crate::windows::structures::{
     ImageExportDirectory, LdrDataTableEntry, ListEntry, OrdinalTable, Peb, PebLdrData,
     RtlUserProcessParameters32, Structure, TEB, heap32,
@@ -48,7 +49,7 @@ pub fn init_ldr(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
 
 pub fn init_arguments(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     let image_path = main_module_path(emu);
-    let params = command_line(&image_path, &emu.cfg.arguments);
+    let params = command_line(emu, &image_path);
     let filename_len = unicode_capacity(&image_path)?;
     let cmdline_len = unicode_capacity(&params)?;
 
@@ -124,6 +125,11 @@ pub fn init_peb(emu: &mut emu::Emu) -> Result<(), MwemuError> {
         .map_err(|error| MwemuError::new(&error))?;
     emu.maps.memset(teb_addr, 0, TEB::map_size());
     let mut teb = TEB::new(peb_addr as u32);
+    teb.nt_tib.exception_list = EXCEPTION_CHAIN_END;
+    teb.nt_tib.self_pointer = teb_addr as u32;
+    if let Some(child) = &emu.windows_child {
+        teb.process_id = child.pid;
+    }
     teb.thread_id = emu.current_thread().id as u32;
     teb.save(teb_addr, &mut emu.maps)?;
     Ok(())

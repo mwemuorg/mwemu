@@ -10,10 +10,9 @@ use itertools::iproduct;
 use rs_header::pe::shared::{
     IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, ImageDosHeader,
 };
+use tempfile::tempdir;
 
 use crate::api::abi::windows::{X64_SHADOW_SPACE, X64_STACK_ALIGNMENT};
-use crate::api::windows::common::{memory, sections};
-use crate::api::windows::{winapi32, winapi64};
 use crate::emu::{Emu, PeLoadOptions};
 use crate::err::MwemuError;
 use crate::maps::Maps;
@@ -26,6 +25,8 @@ use crate::tests::helpers::{
 };
 use crate::winapi::catalog::Kernel32;
 use crate::winapi::common::nt_api::NtApi;
+use crate::winapi::common::{memory, sections};
+use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::errors::{STATUS_PARTIAL_COPY, STATUS_SUCCESS};
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::{DLL_PROCESS_ATTACH, NT_CURRENT_PROCESS};
@@ -605,7 +606,7 @@ fn low_alignment_last_page_is_owned_but_not_read_from_overlay() {
 #[test]
 fn pe_startup_can_reset_registers_and_flags_independently() {
     for loader in [Loader::Pe32, Loader::Pe64] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let raw = image(loader, PAGE, PAGE, PLACEMENT_SECTION, 0x200, PAGE);
         for name in ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "sample.exe"] {
             fs::write(directory.path().join(name), &raw).unwrap();
@@ -635,7 +636,7 @@ fn dll_attach_can_return_to_the_image_base_on_both_abis() {
     const ATTACH_ARGS: u8 = 3;
     const SLOT: u64 = size_of::<u64>() as u64;
     for loader in [Loader::Pe32, Loader::Pe64] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let mut raw = image(loader, PAGE, PAGE, PLACEMENT_SECTION, 0x200, PAGE);
         let nt = ImageDosHeader::load(&raw, 0).e_lfanew as usize;
         let opt = nt + SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
@@ -692,9 +693,12 @@ fn process_loader_respects_preferred_base_and_reports_allocation_failure() {
         }
         let filename = directory.join("sample.exe");
         let preferred = ALLOC32_MIN as u32;
+        const LOW_IMAGE_BASE: u32 = 0x0040_0000;
         for (base, span, succeeds) in [
             (0, 0x4000, true),
             (preferred, 0x4000, true),
+            (0, 32 * 1024 * 1024, true),
+            (LOW_IMAGE_BASE, 2 * 1024 * 1024, true),
             (0, u32::MAX - PAGE + 1, false),
         ] {
             let mut input = raw.clone();
@@ -806,7 +810,7 @@ fn placement_image(
 
 #[test]
 fn main_image_placement_honors_aslr_relocations_and_address_conflicts() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let path = directory.path().join("placement.exe");
     let filename = path.to_str().unwrap();
 

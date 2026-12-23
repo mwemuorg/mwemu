@@ -2,10 +2,12 @@ use std::array;
 
 use serde::{Deserialize, Serialize};
 
+use super::BITS_PER_PIXEL;
+use super::dib::Dib;
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::common::{memory, strings};
+use crate::winapi::common::{heap, memory, strings};
 
 const OBJ_PEN: u32 = 1;
 const OBJ_BRUSH: u32 = 2;
@@ -58,13 +60,14 @@ pub(crate) enum GraphicObject {
         width: i32,
         height: i32,
         depth: u16,
+        dib: Option<Dib>,
     },
     Font {
         header: [u8; LOGFONT_HEADER],
         face: String,
     },
     Region([i32; 4]),
-    Palette,
+    Palette(Vec<[u8; 4]>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -91,7 +94,7 @@ impl GraphicHandle {
             GraphicObject::Brush { .. } => GDI_BRUSH_TYPE,
             GraphicObject::Pen { .. } => GDI_PEN_TYPE,
             GraphicObject::Font { .. } => GDI_FONT_TYPE,
-            GraphicObject::Palette => GDI_PALETTE_TYPE,
+            GraphicObject::Palette(_) => GDI_PALETTE_TYPE,
             _ => return slot as u64,
         };
         ((GDI_STOCK_OBJECT | kind) as u64) << u16::BITS | slot as u64
@@ -115,11 +118,11 @@ impl GraphicObject {
             Self::Bitmap { .. } => OBJ_BITMAP,
             Self::Font { .. } => OBJ_FONT,
             Self::Region(_) => OBJ_REGION,
-            Self::Palette => OBJ_PAL,
+            Self::Palette(_) => OBJ_PAL,
         }
     }
 
-    fn bytes(&self, is64: bool, wide: bool) -> Option<Vec<u8>> {
+    fn bytes(&self, is64: bool, wide: bool, capacity: usize) -> Option<Vec<u8>> {
         let pointer = if is64 { 8 } else { 4 };
         let mut data = Vec::new();
         match self {
@@ -146,15 +149,24 @@ impl GraphicObject {
                 width,
                 height,
                 depth,
+                dib,
             } => {
-                let stride = bitmap_stride(*width, *depth)?;
+                let stride = match dib {
+                    Some(section) => section.stride,
+                    None => bitmap_stride(*width, *depth)?,
+                };
                 data.extend(0i32.to_le_bytes());
                 data.extend(width.to_le_bytes());
                 data.extend(height.to_le_bytes());
                 data.extend(stride.to_le_bytes());
                 data.extend(1u16.to_le_bytes());
                 data.extend(depth.to_le_bytes());
-                data.resize(if is64 { 32 } else { 24 }, 0);
+                data.resize(if is64 { 24 } else { 20 }, 0);
+                let bits = dib.map_or(0, |section| section.bits);
+                data.extend(&bits.to_le_bytes()[..pointer]);
+                if let Some(section) = dib {
+                    section.append_info(&mut data, capacity, is64, *width, *height, *depth)?;
+                }
             }
             Self::Font { header, face } => {
                 data.extend(header);
@@ -164,7 +176,7 @@ impl GraphicObject {
                 data.extend(text);
                 data.resize(LOGFONT_HEADER + LF_FACESIZE * unit, 0);
             }
-            Self::Palette => data.extend(0u16.to_le_bytes()),
+            Self::Palette(entries) => data.extend((entries.len() as u16).to_le_bytes()),
             Self::Region(_) => return None,
         }
         Some(data)
@@ -176,7 +188,7 @@ fn bitmap_stride(width: i32, depth: u16) -> Option<i32> {
     i32::try_from(bits.div_ceil(16).checked_mul(2)?).ok()
 }
 
-fn create(emu: &mut Emu, object: Option<GraphicObject>) -> u64 {
+pub(super) fn create(emu: &mut Emu, object: Option<GraphicObject>) -> u64 {
     object.map_or(0, |object| {
         emu.handle_management.insert_graphic(GraphicHandle {
             object,
@@ -225,11 +237,12 @@ fn stock_object(emu: &mut Emu, index: i32) -> u64 {
             }
             .into(),
         },
-        DEFAULT_PALETTE => GraphicObject::Palette,
+        DEFAULT_PALETTE => GraphicObject::Palette(Vec::new()),
         INITIAL_BITMAP => GraphicObject::Bitmap {
             width: 1,
             height: 1,
             depth: 1,
+            dib: None,
         },
         _ => return 0,
     };
@@ -262,6 +275,10 @@ fn selected(emu: &mut Emu, dc: u64, kind: u32) -> Option<u64> {
     } else {
         selected
     })
+}
+
+pub(super) fn current_bitmap(emu: &mut Emu, dc: u64) -> Option<u64> {
+    selected(emu, dc, OBJ_BITMAP)
 }
 
 pub(super) fn current_font(emu: &mut Emu, dc: u64) -> Option<u64> {
@@ -341,11 +358,49 @@ pub(crate) fn SelectObject(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(previous))
 }
 
+const LOGPALETTE_VERSION: u16 = 0x0300;
+
+pub(crate) fn create_palette(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    let object = (|| {
+        let [version_lo, version_hi, count_lo, count_hi] = memory::read_array(emu, source)?;
+        let version = u16::from_le_bytes([version_lo, version_hi]);
+        let count = u16::from_le_bytes([count_lo, count_hi]);
+        if source == 0 || version != LOGPALETTE_VERSION || count == 0 {
+            return None;
+        }
+        let entries = source.checked_add(size_of::<[u16; 2]>() as u64)?;
+        let len = count as usize * size_of::<[u8; 4]>();
+        let bytes = memory::read_guest_bytes(emu, entries, len)?;
+        Some(GraphicObject::Palette(bytes.as_chunks::<4>().0.to_vec()))
+    })();
+    let handle = create(emu, object);
+    log_api!(emu, "palette={source:#x} handle={handle:#x}");
+    Ok(ApiExit::Return(handle))
+}
+
 pub(crate) fn DeleteObject(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let object = call.arg(emu, 0)?;
-    let removed = emu.handle_management.delete_graphic(object);
+    let removed = delete(emu, object);
     log_api!(emu, "object={object:#x} success={removed}");
     Ok(ApiExit::Return(removed.into()))
+}
+
+pub(crate) fn delete(emu: &mut Emu, object: u64) -> bool {
+    let backing = emu
+        .handle_management
+        .graphic(object)
+        .and_then(|entry| match entry.object {
+            GraphicObject::Bitmap {
+                dib: Some(section), ..
+            } => Some(section.bits),
+            _ => None,
+        });
+    let removed = emu.handle_management.delete_graphic(object);
+    if removed && let Some(bits) = backing {
+        heap::heap_free(emu, 0, bits);
+    }
+    removed
 }
 
 pub(crate) fn CreateSolidBrush(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -479,6 +534,26 @@ pub fn CreatePenIndirect(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(object))
 }
 
+fn bitmap_object(width: i32, height: i32, depth: u16) -> Option<GraphicObject> {
+    bitmap_stride(width, depth)?.checked_mul(height)?;
+    Some(GraphicObject::Bitmap {
+        width,
+        height,
+        depth,
+        dib: None,
+    })
+}
+
+pub(crate) fn create_display_bitmap(
+    emu: &mut Emu,
+    width: i32,
+    height: i32,
+    monochrome: bool,
+) -> u64 {
+    let depth = if monochrome { 1 } else { BITS_PER_PIXEL };
+    create(emu, bitmap_object(width, height, depth))
+}
+
 pub(crate) fn CreateCompatibleBitmap(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let dc = call.arg(emu, 0)?;
     let width = call.arg_i32(emu, 1)?;
@@ -493,6 +568,7 @@ pub(crate) fn CreateCompatibleBitmap(emu: &mut Emu, call: WindowsAbi) -> ApiResu
                 width: 1,
                 height: 1,
                 depth: 1,
+                dib: None,
             });
         }
         let depth = if memory {
@@ -504,14 +580,9 @@ pub(crate) fn CreateCompatibleBitmap(emu: &mut Emu, call: WindowsAbi) -> ApiResu
             };
             depth
         } else {
-            32
+            BITS_PER_PIXEL
         };
-        bitmap_stride(width, depth)?.checked_mul(height)?;
-        Some(GraphicObject::Bitmap {
-            width,
-            height,
-            depth,
-        })
+        bitmap_object(width, height, depth)
     })();
     let object = create(emu, bitmap);
     log_api!(
@@ -602,11 +673,17 @@ pub(crate) fn get_object(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResu
     let output = call.arg(emu, 2)?;
     let count = (|| {
         let entry = emu.handle_management.graphic(object)?;
-        let mut bytes = entry.object.bytes(emu.cfg.arch.is_64bits(), wide)?;
+        let capacity = if output == 0 {
+            0
+        } else {
+            usize::try_from(capacity).ok()?
+        };
+        let mut bytes = entry
+            .object
+            .bytes(emu.cfg.arch.is_64bits(), wide, capacity)?;
         if output == 0 {
             return Some(bytes.len());
         }
-        let capacity = usize::try_from(capacity).ok()?;
         if capacity < bytes.len() {
             if !matches!(entry.object, GraphicObject::Font { .. }) {
                 return None;

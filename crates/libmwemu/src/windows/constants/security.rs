@@ -1,3 +1,4 @@
+pub const DELETE: u32 = 0x0001_0000;
 pub const READ_CONTROL: u32 = 0x0002_0000;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;
 
@@ -20,6 +21,23 @@ pub const ACL_REVISION_DS: u32 = 4;
 pub const ACL_REVISION_INFORMATION: u32 = 1;
 pub const ACL_SIZE_INFORMATION: u32 = 2;
 
+pub const GRANT_ACCESS: u32 = 1;
+pub const SET_ACCESS: u32 = 2;
+pub const DENY_ACCESS: u32 = 3;
+pub const REVOKE_ACCESS: u32 = 4;
+
+pub const TRUSTEE_IS_SID: u32 = 0;
+pub const TRUSTEE_IS_USER: u32 = 1;
+
+pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+pub const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+pub const OBJECT_INHERIT_ACE: u8 = 0x01;
+pub const CONTAINER_INHERIT_ACE: u8 = 0x02;
+pub const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
+pub const INHERIT_ONLY_ACE: u8 = 0x08;
+pub const INHERITED_ACE: u8 = 0x10;
+
 pub const RRF_RT_REG_DWORD: u32 = 0x10;
 pub const RRF_RT_DWORD: u32 = 0x18;
 pub const RRF_RT_QWORD: u32 = 0x48;
@@ -41,6 +59,12 @@ pub const TOKEN_IS_APP_CONTAINER: u32 = 29;
 pub const TOKEN_PRIVATE_NAME_SPACE: u32 = 42;
 pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
+pub const SE_FILE_OBJECT: u32 = 1;
+
+pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+pub const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
 pub const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
 pub const SE_OWNER_DEFAULTED: u16 = 1;
 pub const SE_GROUP_DEFAULTED: u16 = 2;
@@ -48,10 +72,8 @@ pub const SE_DACL_PRESENT: u16 = 4;
 pub const SE_DACL_DEFAULTED: u16 = 8;
 pub const SE_SACL_PRESENT: u16 = 0x10;
 pub const SE_SACL_DEFAULTED: u16 = 0x20;
+pub const SE_DACL_PROTECTED: u16 = 0x1000;
 pub const SE_SELF_RELATIVE: u16 = 0x8000;
-
-pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-pub const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
 pub const WIN_NULL_SID: u32 = 0;
 pub const WIN_WORLD_SID: u32 = 1;
@@ -73,3 +95,4 @@ pub const DOMAIN_ALIAS_RID_DEFAULT_ACCOUNT: u32 = 581;
 pub const SID_TYPE_USER: u32 = 1;
 
 pub const APP_POLICY_PROCESS_TERMINATION_METHOD_EXIT_PROCESS: u32 = 0;
+pub const APP_POLICY_THREAD_INITIALIZATION_TYPE_NONE: u32 = 0;

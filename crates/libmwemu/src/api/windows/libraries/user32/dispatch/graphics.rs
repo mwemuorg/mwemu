@@ -1,7 +1,9 @@
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::libraries::gdi32;
-use crate::winapi::libraries::gdi32::{BeginPaint, EndPaint, ReleaseDC};
+use crate::winapi::libraries::gdi32::{EndPaint, ReleaseDC};
+use crate::winapi::libraries::user32::bitmaps;
 use crate::winapi::libraries::user32::display_profile;
+use crate::winapi::libraries::user32::paint;
 use crate::winapi::libraries::user32::rectangles;
 use crate::winapi::libraries::user32::user_objects;
 use crate::winapi::libraries::user32::user_objects::IMAGE_ICON;
@@ -12,9 +14,15 @@ use crate::winapi::libraries::user32::{
 };
 
 windows_exports! {
-    User32, EXPORTS, {
+    User32, EXPORTS, |_library, api| {
         ReleaseDC => ReleaseDC(),
-        BeginPaint => BeginPaint(),
+        DrawEdge => paint::draw_edge(),
+        BeginPaint => paint::begin(api),
+        RedrawWindow => paint::redraw(api),
+        UpdateWindow => paint::update(api),
+        GetUpdateRect => paint::get_update_rect(api),
+        InvalidateRect => paint::change_rect(true),
+        ValidateRect => paint::change_rect(false),
         EndPaint => EndPaint(),
         CopyIcon => CopyIcon(),
         CopyRect => CopyRect(),
@@ -44,12 +52,13 @@ windows_exports! {
         OffsetRect => rectangles::adjust(false),
         SubtractRect => rectangles::combine(rectangles::Rect::subtract),
         UnionRect => rectangles::combine(rectangles::Rect::union),
-        LoadIconA => user_objects::load_image(Some(IMAGE_ICON)),
-        LoadIconW => user_objects::load_image(Some(IMAGE_ICON)),
-        LoadImageA => user_objects::load_image(None),
-        LoadImageW => user_objects::load_image(None),
+        LoadBitmapA => bitmaps::load(false),
+        LoadBitmapW => bitmaps::load(true),
+        LoadIconA => user_objects::load_image(Some(IMAGE_ICON), false),
+        LoadIconW => user_objects::load_image(Some(IMAGE_ICON), true),
+        LoadImageA => user_objects::load_image(None, false),
+        LoadImageW => user_objects::load_image(None, true),
     } unsupported {
-        "InvalidateRect",
         "FillRect",
         "DrawTextA",
         "DrawTextW",
@@ -77,7 +86,6 @@ windows_exports! {
         "DrawCaption",
         "DrawCaptionTempA",
         "DrawCaptionTempW",
-        "DrawEdge",
         "DrawFocusRect",
         "DrawFrame",
         "DrawFrameControl",
@@ -132,7 +140,6 @@ windows_exports! {
         "GetSystemMetricsForDpi",
         "GetThreadDpiAwarenessContext",
         "GetThreadDpiHostingBehavior",
-        "GetUpdateRect",
         "GetUpdateRgn",
         "GetWindowDisplayAffinity",
         "GetWindowDpiAwarenessContext",
@@ -147,12 +154,9 @@ windows_exports! {
         "InternalGetWindowIcon",
         "InvalidateRgn",
         "InvertRect",
-        "IsIconic",
         "IsValidDpiAwarenessContext",
         "IsWindowDisplayChangeSuppressed",
         "IsWindowRedirectedForPrint",
-        "LoadBitmapA",
-        "LoadBitmapW",
         "LoadLocalFonts",
         "LoadRemoteFonts",
         "LogicalToPhysicalPoint",
@@ -173,7 +177,6 @@ windows_exports! {
         "PrivateExtractIconsA",
         "PrivateExtractIconsW",
         "QueryDisplayConfig",
-        "RedrawWindow",
         "RemoveVisualIdentifier",
         "ScrollChildren",
         "ScrollDC",
@@ -210,7 +213,6 @@ windows_exports! {
         "UserLpkPSMTextOut",
         "UserLpkTabbedTextOut",
         "UserRealizePalette",
-        "ValidateRect",
         "ValidateRgn",
         "WindowFromDC",
     }

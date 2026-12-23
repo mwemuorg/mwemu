@@ -1,8 +1,12 @@
-use crate::emu::Emu;
+use std::array;
+
+use crate::emu::{self, Emu};
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
 use crate::winapi::catalog::{Gdi32, User32};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
+use crate::winapi::libraries::gdi32::TA_UPDATECP;
+use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
 use crate::winapi::window_table::Window;
 use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::*;
@@ -11,7 +15,7 @@ use crate::windows::constants::process::{
 };
 use crate::windows::constants::shell::*;
 use crate::windows::constants::system::*;
-use crate::{ApiMode, emu, emu32, emu64};
+use crate::{emu32, emu64};
 
 // ─── GDI32 64-bit ───
 
@@ -792,7 +796,10 @@ fn create_test_window(emu: &mut Emu, title: &str) -> u64 {
             extended_style: 0,
             instance: 0,
             user_data: 0,
+            window_procedure: None,
+            dialog: None,
             parent: 0,
+            owner: 0,
             class: "STATIC".into(),
             title: title.into(),
             thread: emu.current_thread().id,
@@ -804,6 +811,432 @@ fn create_test_window(emu: &mut Emu, title: &str) -> u64 {
             menu: 0,
         })
         .unwrap()
+}
+
+#[test]
+fn owned_windows_stay_top_level_until_the_owner_is_destroyed() {
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, name) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let owner = create_test_window(&mut emu, "owner");
+        emu.maps.write_string(name, "Static");
+        let create = |emu: &mut Emu, style: u32, parent| {
+            invoke(
+                emu,
+                User32::CreateWindowExA,
+                &[0, name, 0, style as u64, 0, 0, 20, 20, parent, 0, 0, 0],
+            )
+        };
+        let child = create(&mut emu, WS_CHILD, owner);
+        let owned = create(&mut emu, 0, child);
+        let popup = create(&mut emu, WS_POPUP, owned);
+        let nested = create(&mut emu, WS_CHILD, popup);
+        assert!([child, owned, popup, nested].into_iter().all(|h| h != 0));
+        let query = if is64 {
+            User32::GetWindowLongPtrW
+        } else {
+            User32::GetWindowLongW
+        };
+        for (hwnd, parent, relation, expected_owner) in [
+            (child, owner, owner, 0),
+            (owned, 0, owner, owner),
+            (popup, owned, owned, owned),
+            (nested, popup, popup, 0),
+        ] {
+            assert_eq!(invoke(&mut emu, User32::GetParent, &[hwnd]), parent);
+            assert_eq!(
+                invoke(&mut emu, query, &[hwnd, GWLP_HWNDPARENT as u64]),
+                relation
+            );
+            assert_eq!(
+                invoke(&mut emu, User32::GetWindow, &[hwnd, GW_OWNER as u64]),
+                expected_owner
+            );
+        }
+        assert_eq!(invoke(&mut emu, User32::IsChild, &[owner, owned]), 0);
+        assert_eq!(emu.guest_windows.enumerate(owner), [child]);
+        assert_eq!(emu.guest_windows.enumerate(0), [owner, owned, popup]);
+        assert_eq!(
+            invoke(&mut emu, User32::GetAncestor, &[nested, GA_ROOT as u64]),
+            popup
+        );
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::GetAncestor,
+                &[nested, GA_ROOTOWNER as u64]
+            ),
+            owned
+        );
+        assert_eq!(
+            invoke(&mut emu, User32::GetAncestor, &[owned, GA_PARENT as u64]),
+            DESKTOP_WINDOW
+        );
+        assert_eq!(invoke(&mut emu, User32::SetParent, &[owner, nested]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(invoke(&mut emu, User32::DestroyWindow, &[child]), 1);
+        assert_eq!(invoke(&mut emu, User32::IsWindow, &[owned]), 1);
+        assert_eq!(invoke(&mut emu, User32::DestroyWindow, &[owner]), 1);
+        for hwnd in [owned, popup, nested] {
+            assert_eq!(invoke(&mut emu, User32::IsWindow, &[hwnd]), 0);
+        }
+        assert_eq!(create(&mut emu, 0, owner), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    }
+}
+
+#[test]
+fn button_setstyle_changes_only_the_button_type_for_both_encodings() {
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, name) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let parent = create_test_window(&mut emu, "parent");
+        emu.maps.write_wide_string(name, "bUtToN");
+        let flags = WS_CHILD | WS_TABSTOP | BS_FLAT;
+        let style = flags | BS_DEFPUSHBUTTON;
+        let button = invoke(
+            &mut emu,
+            User32::CreateWindowExW,
+            &[0, name, 0, style as u64, 0, 0, 30, 30, parent, 1, 0, 0],
+        );
+        assert_ne!(button, 0);
+        for (send, kind, redraw) in [
+            (User32::SendMessageW, BS_PUSHBUTTON, 1),
+            (User32::SendMessageA, BS_DEFPUSHBUTTON, 0),
+        ] {
+            let style = kind | WS_DISABLED | BS_MULTILINE;
+            assert_eq!(
+                invoke(
+                    &mut emu,
+                    send,
+                    &[button, BM_SETSTYLE as u64, style as u64, redraw]
+                ),
+                0
+            );
+            assert_eq!(
+                invoke(
+                    &mut emu,
+                    User32::GetWindowLongW,
+                    &[button, GWL_STYLE as u64]
+                ),
+                (flags | kind) as u64
+            );
+        }
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::SendMessageA,
+                &[0, BM_SETSTYLE as u64, 0, 1]
+            ),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+        let msg = name + 128;
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::PostMessageA,
+                &[button, BM_SETSTYLE as u64, BS_PUSHBUTTON as u64, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::PeekMessageW,
+                &[msg, button, 0, 0, PM_REMOVE as u64]
+            ),
+            1
+        );
+        assert_eq!(invoke(&mut emu, User32::DispatchMessageW, &[msg]), 0);
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::GetWindowLongW,
+                &[button, GWL_STYLE as u64]
+            ),
+            flags as u64
+        );
+        helpers::with_winapi_args(
+            &mut emu,
+            |emu| User32::SendMessageW.invoke(emu),
+            &[parent, BM_SETSTYLE as u64, BS_DEFPUSHBUTTON as u64, 0],
+        );
+        assert!(emu.api_policy.stopped());
+        assert_eq!(emu.guest_windows.get(parent).unwrap().style, 0);
+    }
+}
+
+#[test]
+fn dialog_focus_follows_explicit_and_relative_navigation() {
+    const BUTTON: u16 = 0x80;
+    const EDIT: u16 = 0x81;
+    const DEFAULT_ID: u16 = 1;
+    const OTHER_ID: u16 = 2;
+    const DISABLED_ID: u16 = 3;
+    const EDIT_ID: u16 = 4;
+    let controls = [
+        (DEFAULT_ID, BUTTON, BS_DEFPUSHBUTTON),
+        (OTHER_ID, BUTTON, BS_PUSHBUTTON),
+        (DISABLED_ID, BUTTON, WS_DISABLED),
+        (EDIT_ID, EDIT, 0),
+    ];
+    let mut template = Vec::from(WS_POPUP.to_le_bytes());
+    template.extend(0u32.to_le_bytes());
+    template.extend(
+        [controls.len() as u16, 0, 0, 100, 60, 0, 0, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    for (id, class, flags) in controls {
+        template.resize(template.len().next_multiple_of(4), 0);
+        template.extend((WS_VISIBLE | WS_CHILD | WS_TABSTOP | flags).to_le_bytes());
+        template.extend(0u32.to_le_bytes());
+        template.extend(
+            [0, 0, 10, 10, id, u16::MAX, class, 0, 0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+    }
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let owner = create_test_window(&mut emu, "owner");
+        assert!(emu.maps.write_bytes(data, &template));
+        let dialog = invoke(
+            &mut emu,
+            User32::CreateDialogIndirectParamW,
+            &[0, data, owner, 0, 0],
+        );
+        assert_ne!(dialog, 0);
+        assert_eq!(invoke(&mut emu, User32::GetParent, &[dialog]), owner);
+        let [first, second, _, edit] =
+            controls.map(|(id, _, _)| invoke(&mut emu, User32::GetDlgItem, &[dialog, id as u64]));
+        assert_eq!(
+            invoke(&mut emu, User32::GetNextDlgTabItem, &[dialog, second, 0]),
+            edit
+        );
+        assert_eq!(
+            invoke(&mut emu, User32::GetNextDlgTabItem, &[dialog, first, 1]),
+            edit
+        );
+        for (send, wparam, lparam, focus, highlighted) in [
+            (User32::SendMessageW, second, 1, second, second),
+            (User32::SendMessageA, 0, 0, edit, first),
+            (User32::SendMessageW, 0, 0, first, first),
+            (User32::SendMessageA, 1, 0, edit, first),
+        ] {
+            assert_eq!(
+                invoke(
+                    &mut emu,
+                    send,
+                    &[dialog, WM_NEXTDLGCTL as u64, wparam, lparam]
+                ),
+                1
+            );
+            assert_eq!(invoke(&mut emu, User32::GetFocus, &[]), focus);
+            for hwnd in [first, second] {
+                let style = invoke(&mut emu, User32::GetWindowLongW, &[hwnd, GWL_STYLE as u64]);
+                let kind = if hwnd == highlighted {
+                    BS_DEFPUSHBUTTON
+                } else {
+                    BS_PUSHBUTTON
+                };
+                assert_eq!(style as u32 & BS_TYPEMASK, kind);
+            }
+            assert_eq!(
+                invoke(&mut emu, send, &[dialog, DM_GETDEFID as u64, 0, 0]),
+                (DC_HASDEFID as u64) << 16 | DEFAULT_ID as u64
+            );
+        }
+        assert_eq!(invoke(&mut emu, User32::DestroyWindow, &[owner]), 1);
+        assert_eq!(invoke(&mut emu, User32::GetFocus, &[]), 0);
+        assert!(!emu.guest_windows.contains(dialog));
+    }
+}
+
+#[test]
+fn list_view_messages_share_columns_between_ansi_and_unicode() {
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let parent = create_test_window(&mut emu, "parent");
+        emu.maps.write_string(data, "SysListView32");
+        let list = invoke(
+            &mut emu,
+            User32::CreateWindowExA,
+            &[
+                0,
+                data,
+                0,
+                (WS_CHILD | LVS_REPORT) as u64,
+                0,
+                0,
+                100,
+                40,
+                parent,
+                1,
+                0,
+                0,
+            ],
+        );
+        let column = data + 128;
+        let text = data + 256;
+        let width = column + 8;
+        let pointer = column + if is64 { 16 } else { 12 };
+        let capacity = pointer + pointer_size(&emu);
+        let subitem = capacity + 4;
+        let send = |emu: &mut Emu, message: u32, index, value| {
+            invoke(
+                emu,
+                User32::SendMessageW,
+                &[list, message as u64, index, value],
+            )
+        };
+        assert!(
+            emu.maps
+                .write_dword(column, LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM)
+        );
+        assert!(emu.maps.write_dword(width, 120));
+        assert!(emu.maps.write_dword(subitem, 3));
+        assert!(write_pointer(&mut emu, pointer, text));
+        emu.maps.write_string(text, "Name");
+        assert_eq!(send(&mut emu, LVM_INSERTCOLUMNA, 0, column), 0);
+        emu.maps.write_wide_string(text, "Value");
+        emu.maps.write_dword(width, 70);
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::SendMessageA,
+                &[list, LVM_INSERTCOLUMNW as u64, 4, column]
+            ),
+            1
+        );
+        let failure = if is64 { u64::MAX } else { u32::MAX as u64 };
+        assert_eq!(send(&mut emu, LVM_INSERTCOLUMNA, u64::MAX, column), failure);
+        assert!(write_pointer(&mut emu, pointer, u64::MAX));
+        assert_eq!(send(&mut emu, LVM_INSERTCOLUMNA, 0, column), failure);
+        assert_eq!(send(&mut emu, LVM_GETCOLUMNWIDTH, 0, 0), 120);
+        let colors = [
+            (LVM_SETBKCOLOR, LVM_GETBKCOLOR, 0x00ff_ffff, 0),
+            (LVM_SETTEXTCOLOR, LVM_GETTEXTCOLOR, CLR_DEFAULT, 0xff00),
+            (LVM_SETTEXTBKCOLOR, LVM_GETTEXTBKCOLOR, CLR_DEFAULT, 0xff),
+        ];
+        for (set, get, initial, color) in colors {
+            assert_eq!(send(&mut emu, get, 0, 0), initial as u64);
+            assert_eq!(send(&mut emu, set, 0, color), 1);
+        }
+        let mut emu = roundtrip_snapshot(&emu);
+        assert!(write_pointer(&mut emu, pointer, text));
+        emu.maps.write_dword(capacity, 4);
+        emu.maps.write_dword(subitem, 0);
+        emu.maps.write_dword(text + 8, u32::MAX);
+        for (_, get, _, color) in colors {
+            assert_eq!(send(&mut emu, get, 0, 0), color);
+        }
+        assert_eq!(send(&mut emu, LVM_GETCOLUMNW, 0, column), 1);
+        assert_eq!(emu.maps.read_wide_string(text), "Nam");
+        assert_eq!(emu.maps.read_dword(text + 8), Some(u32::MAX));
+        assert_eq!(emu.maps.read_dword(subitem), Some(3));
+        emu.maps
+            .write_dword(column, LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM);
+        emu.maps.write_dword(width, u32::MAX);
+        write_pointer(&mut emu, pointer, u64::MAX);
+        assert_eq!(send(&mut emu, LVM_GETCOLUMNA, 0, column), 0);
+        assert_eq!(emu.maps.read_dword(width), Some(u32::MAX));
+        write_pointer(&mut emu, pointer, text);
+        assert_eq!(send(&mut emu, LVM_DELETECOLUMN, 0, 0), 1);
+        emu.maps.write_dword(capacity, 8);
+        assert_eq!(send(&mut emu, LVM_GETCOLUMNA, 0, column), 1);
+        assert_eq!(emu.maps.read_string(text), "Value");
+        assert_eq!(emu.maps.read_dword(width), Some(70));
+        assert_eq!(send(&mut emu, LVM_GETCOLUMNA, 1, column), 0);
+        assert_eq!(
+            send(
+                &mut emu,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                0,
+                LVS_EX_FULLROWSELECT as u64
+            ),
+            0
+        );
+        assert_eq!(
+            send(
+                &mut emu,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                LVS_EX_GRIDLINES as u64,
+                LVS_EX_GRIDLINES as u64
+            ),
+            LVS_EX_FULLROWSELECT as u64
+        );
+        assert_eq!(
+            send(&mut emu, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0),
+            (LVS_EX_GRIDLINES | LVS_EX_FULLROWSELECT) as u64
+        );
+        assert_eq!(invoke(&mut emu, User32::DestroyWindow, &[parent]), 1);
+    }
+}
+
+#[test]
+fn progress_messages_share_a_bounded_range_and_position() {
+    const RANGE_MAX: u64 = 30_000;
+    const MIN: u64 = 10;
+    const MAX: u64 = 100;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let parent = create_test_window(&mut emu, "parent");
+        emu.maps.write_string(data, "msctls_progress32");
+        let bar = helpers::call_winapi(
+            &mut emu,
+            User32::CreateWindowExA,
+            &[0, data, 0, WS_CHILD as u64, 0, 0, 100, 8, parent, 1, 0, 0],
+        );
+        let send = |emu: &mut Emu, message: u32, wparam, lparam| {
+            helpers::call_winapi(
+                emu,
+                User32::SendMessageW,
+                &[bar, message as u64, wparam, lparam],
+            )
+        };
+        assert_eq!(send(&mut emu, PBM_SETRANGE, 0, RANGE_MAX << 16), MAX << 16);
+        assert_eq!(send(&mut emu, PBM_SETRANGE32, MIN, MAX), RANGE_MAX << 16);
+        assert_eq!(send(&mut emu, PBM_GETRANGE, 1, data), MIN);
+        assert_eq!(emu.maps.read_dword(data), Some(MIN as u32));
+        assert_eq!(emu.maps.read_dword(data + 4), Some(MAX as u32));
+        assert_eq!(send(&mut emu, PBM_SETPOS, 99, 0), MIN);
+        assert_eq!(send(&mut emu, PBM_STEPIT, 0, 0), 99);
+        assert_eq!(send(&mut emu, PBM_DELTAPOS, -20i64 as u64, 0), 19);
+        assert_eq!(send(&mut emu, PBM_SETSTEP, -2i64 as u64, 0), 10);
+        assert_eq!(send(&mut emu, PBM_STEPIT, 0, 0), MIN);
+        assert_eq!(send(&mut emu, PBM_GETPOS, 0, 0), 98);
+        let step = if is64 {
+            -2i64 as u64
+        } else {
+            (u32::MAX - 1) as u64
+        };
+        assert_eq!(send(&mut emu, PBM_GETSTEP, 0, 0), step);
+        assert_eq!(send(&mut emu, PBM_SETPOS, MAX + 1, 0), 98);
+        assert_eq!(send(&mut emu, PBM_GETPOS, 0, 0), MAX);
+        for (set, get, color) in [
+            (PBM_SETBARCOLOR, PBM_GETBARCOLOR, 0xff00),
+            (PBM_SETBKCOLOR, PBM_GETBKCOLOR, 0xff),
+        ] {
+            assert_eq!(send(&mut emu, set, 0, color), CLR_DEFAULT as u64);
+            assert_eq!(send(&mut emu, get, 0, 0), color);
+            assert_eq!(send(&mut emu, set, 0, CLR_DEFAULT as u64), color);
+        }
+        assert_eq!(
+            helpers::call_winapi(&mut emu, User32::DestroyWindow, &[parent]),
+            1
+        );
+        assert!(!emu.guest_windows.contains(bar));
+    }
 }
 
 #[test]
@@ -848,7 +1281,6 @@ fn oem_and_window_handles_keep_guest_data_isolated() {
 
 #[test]
 fn unsupported_shell_launch_does_not_report_a_started_process() {
-    use crate::winapi::policy::ApiMode;
     for is64 in [false, true] {
         let (mut emu, path) = prepare_winapi(is64);
         emu.maps.write_wide_string(path, "notepad.exe");
@@ -927,8 +1359,6 @@ fn shell_argument_array_uses_guest_pointers_and_local_free() {
 
 #[test]
 fn failed_enumeration_callbacks_do_not_return_false_to_the_guest() {
-    use crate::winapi::policy::{ApiDisposition, ApiStopReason};
-
     const CALLBACK: u64 = 0x2800_0000;
     for is64 in [false, true] {
         for (export, args) in [
@@ -955,8 +1385,6 @@ fn failed_enumeration_callbacks_do_not_return_false_to_the_guest() {
 
 #[test]
 fn display_enumeration_calls_back_with_the_primary_monitor_and_clip() {
-    use crate::winapi::policy::ApiMode;
-
     const CALLBACK: u64 = 0x2800_0000;
     const SCREEN: [i32; 4] = [0, 0, 1920, 1080];
     for is64 in [true, false] {
@@ -1121,7 +1549,6 @@ fn message_waits_respect_the_wake_mask_and_leave_input_for_peek() {
 
 #[test]
 fn queued_messages_use_the_guest_msg_layout_and_only_quit_returns_zero() {
-    use crate::winapi::policy::{ApiDisposition, ApiMode};
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let dll = "user32.dll";
@@ -1450,5 +1877,1535 @@ fn timer_replacement_resets_the_deadline_and_leaves_materialized_messages_in_the
         );
         assert_eq!(call(&mut emu, DLL, "SetTimer", &[hwnd, 33, 10, 0]), 0);
         assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    }
+}
+
+#[test]
+fn logical_palette_checks_entries_and_owns_its_object_after_creation() {
+    const OBJ_PAL: u64 = 5;
+    const VERSION: u16 = 0x0300;
+    const COUNT: u16 = 2;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let create = |emu: &mut Emu, source| {
+            helpers::call_winapi_import(emu, "gdi32.dll", "CreatePalette", &[source])
+        };
+        let count = data + size_of::<u16>() as u64;
+        emu.maps.write_word(count, COUNT);
+        assert_eq!(create(&mut emu, data), 0);
+        emu.maps.write_word(data, VERSION);
+        emu.maps.write_word(count, 0);
+        assert_eq!(create(&mut emu, data), 0);
+        let end = emu.maps.get_mem_by_addr(data).unwrap().get_bottom();
+        let short = end - size_of::<[u16; 2]>() as u64;
+        emu.maps.write_word(short, VERSION);
+        emu.maps.write_word(short + size_of::<u16>() as u64, COUNT);
+        assert_eq!(create(&mut emu, short), 0);
+
+        emu.maps.write_word(count, COUNT);
+        let palette = create(&mut emu, data);
+        assert_ne!(palette, 0);
+        emu.maps.write_dword(data, 0);
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Gdi32::GetObjectType, &[palette]),
+            OBJ_PAL
+        );
+        let size = size_of::<u16>() as u64;
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Gdi32::GetObjectW, &[palette, size, data]),
+            size
+        );
+        assert_eq!(emu.maps.read_word(data), Some(COUNT));
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Gdi32::DeleteObject, &[palette]),
+            1
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Gdi32::GetObjectType, &[palette]),
+            0
+        );
+    }
+}
+
+#[test]
+fn shell_wow64_query_agrees_with_the_guest_architecture() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let wow64 = call(&mut emu, "shlwapi.dll", "IsOS", &[OS_WOW6432 as u64]);
+        assert_eq!(wow64, (!is64) as u64);
+    }
+}
+
+#[test]
+fn shell_decimal_conversion_stops_at_non_digits_without_skipping_space() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        for (text, expected) in [
+            ("-123x", -123),
+            (" 5", 0),
+            ("+7", 0),
+            ("012", 12),
+            ("0x20", 0),
+            ("4294967297", 1),
+        ] {
+            emu.maps.write_string(data, text);
+            emu.maps.write_wide_string(data + 64, text);
+            for (api, address) in [("StrToIntA", data), ("StrToIntW", data + 64)] {
+                assert_eq!(
+                    call(&mut emu, "shlwapi.dll", api, &[address]) as i32,
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn system_font_provides_float_spacing_and_rejects_truetype_only_queries() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let dc = call(&mut emu, "user32.dll", "GetDC", &[0]);
+        for api in ["GetCharABCWidthsFloatA", "GetCharABCWidthsFloatW"] {
+            assert!(emu.maps.fill_range(data, 0xff, 28));
+            assert_eq!(call(&mut emu, "gdi32.dll", api, &[dc, 65, 66, data]), 1);
+            for at in [data, data + 12] {
+                assert_eq!(emu.maps.read_dword(at), Some(0));
+                assert_eq!(emu.maps.read_dword(at + 4), Some(8f32.to_bits()));
+                assert_eq!(emu.maps.read_dword(at + 8), Some(0));
+            }
+            assert_eq!(emu.maps.read_dword(data + 24), Some(u32::MAX));
+        }
+        assert_eq!(
+            call(&mut emu, "gdi32.dll", "GetCharWidthI", &[dc, 5, 1, 0, data]),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "gdi32.dll",
+                "GetCharABCWidthsI",
+                &[dc, 5, 1, 0, data]
+            ),
+            0
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(8));
+    }
+}
+
+#[test]
+fn registered_classes_survive_reused_buffers_and_convert_between_class_layouts() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let name = data + 256;
+        let other = name + 128;
+        let pointer = pointer_size(&emu);
+        let ex_size = if is64 { 80 } else { 48 };
+        let name_offset = if is64 { 64 } else { 40 };
+        let instance_offset = name_offset - 5 * pointer;
+        let small_icon = name_offset + pointer;
+        let instance = 0x400000;
+        let proc = instance + 0x1000;
+        emu.maps.write_string(name, "ClassA");
+        emu.maps.write_wide_string(other, "classa");
+        emu.maps.write_dword(data, ex_size);
+        emu.maps.write_dword(data + 4, 3);
+        assert!(write_pointer(&mut emu, data + 8, proc));
+        assert!(write_pointer(&mut emu, data + instance_offset, instance));
+        assert!(write_pointer(&mut emu, data + name_offset, name));
+        assert!(write_pointer(&mut emu, data + small_icon, 99));
+        let atom = call(&mut emu, "user32.dll", "RegisterClassExA", &[data]);
+        assert_ne!(atom, 0);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert!(emu.maps.fill_range(data, 0xff, ex_size as usize));
+        assert_eq!(
+            call(
+                &mut emu,
+                "user32.dll",
+                "GetClassInfoW",
+                &[instance, other, data]
+            ),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(data), Some(3));
+        assert_eq!(read_pointer(&emu, data + pointer), Some(proc));
+        assert_eq!(
+            read_pointer(&emu, data + if is64 { 64 } else { 36 }),
+            Some(other)
+        );
+        assert_eq!(emu.maps.read_dword(data + small_icon), Some(u32::MAX));
+        emu.maps.write_dword(data, ex_size);
+        assert_eq!(
+            call(
+                &mut emu,
+                "user32.dll",
+                "GetClassInfoExA",
+                &[instance, atom, data]
+            ),
+            1
+        );
+        assert_eq!(read_pointer(&emu, data + small_icon), Some(99));
+        assert_eq!(
+            call(
+                &mut emu,
+                "user32.dll",
+                "UnregisterClassA",
+                &[atom, instance]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "user32.dll",
+                "GetClassInfoA",
+                &[instance, name, data]
+            ),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_CLASS_DOES_NOT_EXIST);
+    }
+}
+
+#[test]
+fn message_reads_preserve_the_callers_saved_frame_after_msg() {
+    const SAVED_FRAME: u32 = 0x002f_fc10;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let size = if is64 { 48 } else { 28 };
+        let saved_frame = data + size;
+        for (api, peek) in [
+            ("PeekMessageA", true),
+            ("PeekMessageW", true),
+            ("GetMessageA", false),
+            ("GetMessageW", false),
+        ] {
+            assert!(emu.maps.write_dword(saved_frame, SAVED_FRAME));
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "user32.dll",
+                    "PostMessageW",
+                    &[0, WM_APP as u64, 1, 2]
+                ),
+                1
+            );
+            let args = [data, 0, 0, 0, PM_REMOVE as u64];
+            let count = if peek { 5 } else { 4 };
+            assert_eq!(call(&mut emu, "user32.dll", api, &args[..count]), 1);
+            assert_eq!(emu.maps.read_dword(data + pointer_size(&emu)), Some(WM_APP));
+            assert_eq!(
+                emu.maps.read_dword(saved_frame),
+                Some(SAVED_FRAME),
+                "{api} x64={is64}"
+            );
+        }
+    }
+}
+
+#[test]
+fn subclassing_changes_only_one_window_and_keeps_the_original_procedure_callable() {
+    const DLL: &str = "user32.dll";
+    const INDEX: u64 = GWLP_WNDPROC as u32 as u64;
+    let message = WM_APP as u64;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let (get, set) = if is64 {
+            ("GetWindowLongPtrW", "SetWindowLongPtrW")
+        } else {
+            ("GetWindowLongA", "SetWindowLongA")
+        };
+        let original = if is64 { 0x1_2800_0000 } else { 0x2800_0000 };
+        let replacement = original + 0x40;
+        emu.maps
+            .create_map(
+                "window_procedures",
+                original,
+                0x1000,
+                Permission::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        for (addr, value) in [(original, 11), (replacement, 22)] {
+            // mov eax, value; ret (stdcall pops the four message arguments on x86)
+            emu.maps.write_bytes(addr, &[0xb8, value, 0, 0, 0]);
+            let ret: &[u8] = if is64 { &[0xc3] } else { &[0xc2, 16, 0] };
+            emu.maps.write_bytes(addr + 5, ret);
+        }
+        emu.set_pc(original + 0x80);
+        let class_name = data + 256;
+        let msg = data + 512;
+        let word = pointer_size(&emu);
+        let name_offset = if is64 { 64 } else { 36 };
+        emu.maps.write_string(class_name, "SubclassTest");
+        assert!(write_pointer(&mut emu, data + word, original));
+        assert!(write_pointer(&mut emu, data + name_offset, class_name));
+        let class = call(&mut emu, DLL, "RegisterClassA", &[data]);
+        assert_ne!(class, 0);
+        let args = [0, class, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0];
+        let first = call(&mut emu, DLL, "CreateWindowExA", &args);
+        let second = call(&mut emu, DLL, "CreateWindowExA", &args);
+        assert_ne!(first, second);
+        let old = call(&mut emu, DLL, set, &[first, INDEX, replacement]);
+        assert_eq!(old, original);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(call(&mut emu, DLL, get, &[first, INDEX]), replacement);
+        assert_eq!(call(&mut emu, DLL, get, &[second, INDEX]), original);
+        assert_eq!(
+            call(&mut emu, DLL, "SendMessageA", &[first, message, 0, 0]),
+            22
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                DLL,
+                "CallWindowProcA",
+                &[old, first, message, 0, 0]
+            ),
+            11
+        );
+        assert_eq!(
+            call(&mut emu, DLL, "PostMessageA", &[first, message, 0, 0]),
+            1
+        );
+        assert_eq!(call(&mut emu, DLL, "GetMessageA", &[msg, 0, 0, 0]), 1);
+        assert_eq!(call(&mut emu, DLL, "DispatchMessageA", &[msg]), 22);
+    }
+}
+
+#[test]
+fn message_read_accepts_an_exact_size_x86_buffer_at_a_map_boundary() {
+    const MSG_SIZE: u64 = 28;
+    let (mut emu, _) = prepare_winapi(false);
+    let out = 0x2800_0000;
+    emu.maps
+        .create_map("msg", out, MSG_SIZE, Permission::READ_WRITE)
+        .unwrap();
+    let message = WM_APP as u64;
+    assert_eq!(
+        call(&mut emu, "user32.dll", "PostMessageA", &[0, message, 0, 0]),
+        1
+    );
+    assert_eq!(
+        call(&mut emu, "user32.dll", "GetMessageA", &[out, 0, 0, 0]),
+        1
+    );
+    assert_eq!(emu.maps.read_dword(out + pointer_size(&emu)), Some(WM_APP));
+}
+
+#[test]
+fn gdiplus_startup_issues_independent_pointer_sized_tokens() {
+    const DLL: &str = "gdiplus.dll";
+    const UNSUPPORTED_VERSION: u64 = 17;
+    const INVALID_PARAMETER: u64 = 2;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let token = data + 64;
+        let word = pointer_size(&emu);
+        let args = [token, data, 0];
+        emu.maps.write_dword(token, 123);
+        emu.maps.write_dword(token + word, 456);
+        assert_eq!(
+            call(&mut emu, DLL, "GdiplusStartup", &args),
+            UNSUPPORTED_VERSION
+        );
+        assert_eq!(emu.maps.read_dword(token), Some(123));
+        emu.maps.write_dword(data, 1);
+        emu.maps.write_dword(data + 2 * word, 1);
+        assert_eq!(
+            call(&mut emu, DLL, "GdiplusStartup", &args),
+            INVALID_PARAMETER
+        );
+        emu.maps.write_dword(data + 2 * word, 0);
+        let [first, second] = [1, 2].map(|version| {
+            emu.maps.write_dword(data, version);
+            assert_eq!(call(&mut emu, DLL, "GdiplusStartup", &args), 0);
+            let id = read_pointer(&emu, token).unwrap();
+            assert_ne!(id, 0);
+            assert_eq!(emu.maps.read_dword(token + word), Some(456));
+            id
+        });
+        assert_ne!(first, second);
+        let mut emu = roundtrip_snapshot(&emu);
+        call(&mut emu, DLL, "GdiplusShutdown", &[first]);
+        assert!(!emu.guest_windows.user.gdiplus_tokens.contains(&first));
+        assert!(emu.guest_windows.user.gdiplus_tokens.contains(&second));
+        call(&mut emu, DLL, "GdiplusShutdown", &[second]);
+        assert!(emu.guest_windows.user.gdiplus_tokens.is_empty());
+    }
+}
+
+#[test]
+fn default_window_procedures_share_icons_between_user32_and_ntdll() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let hwnd = create_test_window(&mut emu, "icon");
+        let icon = if is64 { 0x1_0000_1234 } else { 0x1234 };
+        let set = WM_SETICON as u64;
+        let get = WM_GETICON as u64;
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "NtdllDefWindowProc_A",
+                &[hwnd, set, ICON_BIG, icon]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "user32.dll",
+                "DefWindowProcW",
+                &[hwnd, get, ICON_BIG, 0]
+            ),
+            icon
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "NtdllDefWindowProc_W",
+                &[hwnd, get, ICON_SMALL, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "user32.dll",
+                "DefWindowProcA",
+                &[hwnd, set, ICON_BIG, 0]
+            ),
+            icon
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "NtdllDefWindowProc_A",
+                &[hwnd, get, ICON_BIG, 0]
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn window_class_values_are_shared_by_class_and_keep_their_guest_width() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let first = create_test_window(&mut emu, "first");
+        let second = create_test_window(&mut emu, "second");
+        let other = create_test_window(&mut emu, "other");
+        emu.guest_windows.get_mut(other).unwrap().class = "BUTTON".into();
+        let icon = GCL_HICON as u64;
+        let handle = if is64 { 0x1_0000_0012 } else { 0x12 };
+        let (set, get) = if is64 {
+            (User32::SetClassLongPtrA, User32::GetClassLongPtrW)
+        } else {
+            (User32::SetClassLongA, User32::GetClassLongW)
+        };
+        let invoke = helpers::call_winapi;
+        assert_eq!(invoke(&mut emu, set, &[first, icon, handle]), 0);
+        assert_eq!(invoke(&mut emu, get, &[second, icon]), handle);
+        assert_eq!(invoke(&mut emu, get, &[other, icon]), 0);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(invoke(&mut emu, set, &[second, icon, 0]), handle);
+        assert_eq!(invoke(&mut emu, get, &[first, icon]), 0);
+        assert_eq!(invoke(&mut emu, set, &[0, icon, data]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    }
+}
+
+#[test]
+fn active_windows_follow_the_thread_and_top_level_parent() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let parent = create_test_window(&mut emu, "parent");
+        let child = create_test_window(&mut emu, "child");
+        emu.guest_windows.get_mut(child).unwrap().parent = parent;
+        let other = create_test_window(&mut emu, "other");
+        let active = |emu: &mut Emu| helpers::call_winapi(emu, User32::GetActiveWindow, &[]);
+        assert_eq!(active(&mut emu), 0);
+        helpers::call_winapi(&mut emu, User32::SetFocus, &[child]);
+        assert_eq!(active(&mut emu), parent);
+        assert_eq!(
+            helpers::call_winapi(&mut emu, User32::SetActiveWindow, &[other]),
+            parent
+        );
+        assert_eq!(active(&mut emu), other);
+        let alien = create_test_window(&mut emu, "another thread");
+        emu.guest_windows.get_mut(alien).unwrap().thread += 1;
+        assert_eq!(
+            helpers::call_winapi(&mut emu, User32::SetActiveWindow, &[alien]),
+            0
+        );
+        assert_eq!(active(&mut emu), other);
+        assert_eq!(
+            helpers::call_winapi(&mut emu, User32::GetForegroundWindow, &[]),
+            0
+        );
+        helpers::call_winapi(&mut emu, User32::DestroyWindow, &[other]);
+        assert_eq!(active(&mut emu), 0);
+    }
+}
+
+#[test]
+fn registered_class_fields_and_extra_bytes_have_distinct_storage() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let word = pointer_size(&emu);
+        let name = data + 256;
+        let output = data + 512;
+        let name_offset = if is64 { 64 } else { 40 };
+        let size = name_offset + 2 * word;
+        let class_extra = 8 + word;
+        let original = 0x401000;
+        let new_proc = data + 1024;
+        let call = helpers::call_winapi;
+        emu.maps.write_string(name, "ClassLong");
+        assert!(emu.maps.write_dword(data, size as u32));
+        assert!(write_pointer(&mut emu, data + 8, original));
+        assert!(emu.maps.write_dword(data + class_extra, word as u32));
+        assert!(write_pointer(&mut emu, data + name_offset, name));
+        let atom = call(&mut emu, User32::RegisterClassExA, &[data]);
+        assert_ne!(atom, 0);
+        let args = [0, atom, 0, 0, 0, 0, 30, 30, 0, 0, 0, 0];
+        let first = call(&mut emu, User32::CreateWindowExA, &args);
+        let set = if is64 {
+            User32::SetClassLongPtrW
+        } else {
+            User32::SetClassLongW
+        };
+        let get = if is64 {
+            User32::GetClassLongPtrA
+        } else {
+            User32::GetClassLongA
+        };
+        assert_eq!(call(&mut emu, get, &[first, GCW_ATOM as u64]), atom);
+        assert_eq!(
+            call(&mut emu, set, &[first, GCL_WNDPROC as u64, new_proc]),
+            original
+        );
+        let second = call(&mut emu, User32::CreateWindowExA, &args);
+        assert_eq!(
+            emu.guest_windows.get(first).unwrap().window_procedure,
+            Some(original)
+        );
+        assert_eq!(
+            emu.guest_windows.get(second).unwrap().window_procedure,
+            Some(new_proc)
+        );
+        assert_eq!(call(&mut emu, set, &[first, 0, data]), 0);
+        assert_eq!(call(&mut emu, get, &[second, 0]), data);
+        assert_eq!(call(&mut emu, set, &[first, 1, 0]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_INDEX);
+        assert_eq!(call(&mut emu, get, &[second, 0]), data);
+        assert_eq!(
+            call(
+                &mut emu,
+                User32::SetClassLongW,
+                &[first, GCL_STYLE as u64, 3]
+            ),
+            0
+        );
+        assert!(emu.maps.write_dword(output, size as u32));
+        assert_eq!(
+            call(&mut emu, User32::GetClassInfoExA, &[0, atom, output]),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(output + 4), Some(3));
+        assert_eq!(read_pointer(&emu, output + 8), Some(new_proc));
+    }
+}
+
+#[test]
+fn system_menus_follow_their_window_across_reset_and_destruction() {
+    const DLL: &str = "user32.dll";
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let first = create_test_window(&mut emu, "First");
+        let second = create_test_window(&mut emu, "Second");
+        let system = |emu: &mut Emu, hwnd| call(emu, DLL, "GetSystemMenu", &[hwnd, 0]);
+        assert_eq!(system(&mut emu, 0), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+        assert_eq!(system(&mut emu, first), 0);
+        for hwnd in [first, second] {
+            emu.guest_windows.get_mut(hwnd).unwrap().style |= WS_SYSMENU;
+        }
+        let menu = system(&mut emu, first);
+        let other = system(&mut emu, second);
+        assert_ne!(menu, 0);
+        assert_ne!(menu, other);
+        assert_eq!(call(&mut emu, DLL, "GetMenu", &[first]), 0);
+        let count = call(&mut emu, DLL, "GetMenuItemCount", &[menu]);
+        assert_eq!(count, 7);
+        assert_eq!(
+            call(&mut emu, DLL, "GetMenuItemID", &[menu, count - 1]),
+            SC_CLOSE as u64
+        );
+        assert_eq!(
+            call(&mut emu, DLL, "DeleteMenu", &[menu, SC_CLOSE as u64, 0]),
+            1
+        );
+        assert_eq!(
+            call(&mut emu, DLL, "DeleteMenu", &[menu, SC_CLOSE as u64, 0]),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                DLL,
+                "DeleteMenu",
+                &[menu, 0, MF_BYPOSITION as u64]
+            ),
+            1
+        );
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(system(&mut emu, first), menu);
+        assert_eq!(call(&mut emu, DLL, "GetMenuItemCount", &[menu]), count - 2);
+        assert_eq!(call(&mut emu, DLL, "GetMenuItemCount", &[other]), count);
+        assert_eq!(call(&mut emu, DLL, "GetSystemMenu", &[first, 1]), 0);
+        assert_eq!(call(&mut emu, DLL, "IsMenu", &[menu]), 0);
+        let reset = system(&mut emu, first);
+        assert_ne!(reset, menu);
+        assert_eq!(call(&mut emu, DLL, "GetMenuItemCount", &[reset]), count);
+        assert_eq!(call(&mut emu, DLL, "DestroyWindow", &[first]), 1);
+        assert_eq!(call(&mut emu, DLL, "IsMenu", &[reset]), 0);
+        assert_eq!(call(&mut emu, DLL, "IsMenu", &[other]), 1);
+    }
+}
+
+#[test]
+fn enable_menu_item_returns_the_previous_state_by_command_or_position() {
+    const DLL: &str = "user32.dll";
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let hwnd = create_test_window(&mut emu, "Menu");
+        emu.guest_windows.get_mut(hwnd).unwrap().style |= WS_SYSMENU;
+        let menu = call(&mut emu, DLL, "GetSystemMenu", &[hwnd, 0]);
+        let close = SC_CLOSE as u64;
+        let last = call(&mut emu, DLL, "GetMenuItemCount", &[menu]) - 1;
+        let set = |emu: &mut Emu, id, flags| call(emu, DLL, "EnableMenuItem", &[menu, id, flags]);
+        assert_eq!(set(&mut emu, close, MF_GRAYED as u64), 0);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(
+            set(&mut emu, last, MF_BYPOSITION as u64 | MF_DISABLED as u64),
+            MF_GRAYED as u64
+        );
+        assert_eq!(set(&mut emu, close, 0), MF_DISABLED as u64);
+        assert_eq!(call(&mut emu, DLL, "DeleteMenu", &[menu, close, 0]), 1);
+        assert_eq!(set(&mut emu, close, MF_GRAYED as u64) as u32, u32::MAX);
+        assert_eq!(emu.get_last_error(), ERROR_MENU_ITEM_NOT_FOUND);
+        assert_eq!(call(&mut emu, DLL, "GetSystemMenu", &[hwnd, 1]), 0);
+        assert_eq!(set(&mut emu, close, 0) as u32, u32::MAX);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_MENU_HANDLE);
+    }
+}
+
+#[test]
+fn keyboard_layout_list_counts_and_writes_only_the_available_guest_layouts() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let width = pointer_size(&emu);
+        let layout = helpers::call_winapi(&mut emu, User32::GetKeyboardLayout, &[0]);
+        let list = |emu: &mut Emu, count, ptr| {
+            call(emu, "user32.dll", "GetKeyboardLayoutList", &[count, ptr])
+        };
+        assert_eq!(list(&mut emu, 0, 0), 1);
+        assert_eq!(list(&mut emu, 2, 0), 1);
+        assert!(emu.maps.fill_range(data, 0xa5, 16));
+        assert_eq!(list(&mut emu, 0, data), 1);
+        assert_eq!(emu.maps.read_byte(data), Some(0xa5));
+        assert_eq!(list(&mut emu, 4, data), 1);
+        assert_eq!(read_pointer(&emu, data), Some(layout));
+        assert_eq!(emu.maps.read_byte(data + width), Some(0xa5));
+        assert_eq!(list(&mut emu, u32::MAX as u64, data), 0);
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        let end = emu.maps.get_mem_by_addr(data).unwrap().get_bottom();
+        assert_eq!(list(&mut emu, 1, end - width + 1), 0);
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+    }
+}
+
+#[test]
+fn dib_section_exposes_aligned_rows_and_only_releases_unselected_storage() {
+    const GDI: &str = "gdi32.dll";
+    for is64 in [false, true] {
+        let (mut emu, info) = prepare_winapi(is64);
+        let output = info + 48;
+        let object = info + 64;
+        let (bitmap_size, section_size) = if is64 { (32, 104) } else { (24, 84) };
+        let pointer_offset = bitmap_size - pointer_size(&emu);
+        let invoke = |emu: &mut Emu, name, args: &[u64]| call(emu, GDI, name, args);
+        let dc = invoke(&mut emu, "CreateCompatibleDC", &[0]);
+        for height in [2i32, -2] {
+            emu.maps.write_dword(info, BITMAPINFOHEADER);
+            emu.maps.write_dword(info + 4, 3);
+            emu.maps.write_dword(info + 8, height as u32);
+            emu.maps.write_word(info + 12, 1);
+            emu.maps.write_word(info + 14, 24);
+            let bitmap = invoke(&mut emu, "CreateDIBSection", &[dc, info, 0, output, 0, 0]);
+            assert_ne!(bitmap, 0);
+            let bits = read_pointer(&emu, output).unwrap();
+            assert_ne!(bits, 0);
+            assert!(emu.maps.write_dword(bits + 20, 42));
+            assert_eq!(invoke(&mut emu, "GetObjectW", &[bitmap, 0, 0]), bitmap_size);
+            assert_eq!(
+                invoke(&mut emu, "GetObjectA", &[bitmap, bitmap_size, object]),
+                bitmap_size
+            );
+            assert_eq!(read_pointer(&emu, object + pointer_offset), Some(bits));
+            assert_eq!(emu.maps.read_dword(object + 12), Some(12));
+            assert_eq!(
+                invoke(&mut emu, "GetObjectW", &[bitmap, section_size, object]),
+                section_size
+            );
+            let header = object + bitmap_size;
+            assert_eq!(emu.maps.read_dword(header), Some(BITMAPINFOHEADER));
+            assert_eq!(emu.maps.read_dword(header + 8), Some(2));
+            assert_eq!(emu.maps.read_dword(header + 20), Some(24));
+            let original = invoke(&mut emu, "SelectObject", &[dc, bitmap]);
+            assert_eq!(
+                invoke(&mut emu, "GetDIBColorTable", &[dc, 0, 256, object]),
+                0
+            );
+            assert_eq!(read_pointer(&emu, object + pointer_offset), Some(bits));
+            let top = if height < 0 { bits } else { bits + 12 };
+            let color = 0x0012_3456;
+            assert_eq!(invoke(&mut emu, "SetPixel", &[dc, 1, 0, color]), color);
+            assert_eq!(
+                emu.maps.read_bytes(top + 3, 3).as_ref(),
+                &[0x12, 0x34, 0x56]
+            );
+            assert_eq!(invoke(&mut emu, "GetPixel", &[dc, 1, 0]), color);
+            assert_eq!(invoke(&mut emu, "GetPixel", &[dc, 3, 0]), u32::MAX as u64);
+            assert_eq!(
+                invoke(&mut emu, "SetPixel", &[dc, 0, 2, color]),
+                u32::MAX as u64
+            );
+            assert_eq!(invoke(&mut emu, "DeleteObject", &[bitmap]), 0);
+            assert_eq!(emu.maps.read_dword(bits + 20), Some(42));
+            assert_eq!(invoke(&mut emu, "SelectObject", &[dc, original]), bitmap);
+            assert_eq!(invoke(&mut emu, "DeleteObject", &[bitmap]), 1);
+            assert_eq!(invoke(&mut emu, "GetObjectW", &[bitmap, 0, 0]), 0);
+        }
+        emu.maps.write_dword(info + 8, i32::MIN as u32);
+        assert_eq!(
+            invoke(&mut emu, "CreateDIBSection", &[dc, info, 0, output, 0, 0]),
+            0
+        );
+    }
+}
+
+#[test]
+fn dib_section_file_mapping_uses_the_selected_fallback_policy() {
+    const DLL: &str = "gdi32.dll";
+    const API: &str = "CreateDIBSection";
+    for is64 in [false, true] {
+        for mode in [
+            ApiMode::Strict,
+            ApiMode::SimulateFail,
+            ApiMode::SimulateSuccess,
+        ] {
+            let (mut emu, info) = prepare_winapi(is64);
+            emu.set_api_mode(mode);
+            emu.cfg.skip_unimplemented = false;
+            let output = info + 48;
+            emu.maps.write_dword(info, BITMAPINFOHEADER);
+            emu.maps.write_dword(info + 4, 1);
+            emu.maps.write_dword(info + 8, 1);
+            emu.maps.write_word(info + 12, 1);
+            emu.maps.write_word(info + 14, 32);
+            write_pointer(&mut emu, output, 0x1234);
+            let args = [0, info, 0, output, 1, 0];
+            if mode == ApiMode::Strict {
+                helpers::with_winapi_args(
+                    &mut emu,
+                    |emu| helpers::invoke_winapi_export(emu, DLL, API),
+                    &args,
+                );
+                assert!(emu.api_policy.stopped());
+            } else {
+                assert_eq!(call(&mut emu, DLL, API, &args), 0);
+                assert_eq!(
+                    emu.api_policy.last_outcome.as_ref().unwrap().disposition,
+                    ApiDisposition::SimulatedGeneric
+                );
+            }
+            assert_eq!(read_pointer(&emu, output), Some(0x1234));
+        }
+    }
+}
+
+fn read_coordinates<const N: usize>(emu: &Emu, addr: u64) -> [i32; N] {
+    array::from_fn(|i| emu.maps.read_dword(addr + i as u64 * 4).unwrap() as i32)
+}
+
+#[test]
+fn client_coordinates_follow_parent_clients_but_not_owners() {
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, point) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let owner = create_test_window(&mut emu, "owner");
+        emu.guest_windows.get_mut(owner).unwrap().bounds = [500, 300, 40, 40];
+        let popup = create_test_window(&mut emu, "popup");
+        let parent = emu.guest_windows.get_mut(popup).unwrap();
+        parent.owner = owner;
+        parent.style = WS_POPUP;
+        parent.bounds = [-87, 51, 110, 86];
+        let child = create_test_window(&mut emu, "child");
+        let window = emu.guest_windows.get_mut(child).unwrap();
+        window.parent = popup;
+        window.style = WS_CHILD;
+        window.bounds = [13, 22, 25, 24];
+
+        emu.maps.write_dword(point, -12i32 as u32);
+        emu.maps.write_dword(point + 4, 9);
+        let args = [child, point];
+        assert_eq!(invoke(&mut emu, User32::ClientToScreen, &args), 1);
+        assert_eq!(read_coordinates(&emu, point), [-86, 82]);
+        assert_eq!(invoke(&mut emu, User32::ScreenToClient, &args), 1);
+        assert_eq!(read_coordinates(&emu, point), [-12, 9]);
+        assert_eq!(invoke(&mut emu, User32::ScreenToClient, &[0, point]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+        assert_eq!(read_coordinates(&emu, point), [-12, 9]);
+        assert_eq!(
+            invoke(&mut emu, User32::ClientToScreen, &[DESKTOP_WINDOW, point]),
+            1
+        );
+        assert_eq!(read_coordinates(&emu, point), [-12, 9]);
+
+        emu.guest_windows.get_mut(popup).unwrap().style |= WS_BORDER | WS_DLGFRAME;
+        assert_eq!(invoke(&mut emu, User32::GetClientRect, &[popup, point]), 1);
+        assert_eq!(read_coordinates(&emu, point), [0, 0, 104, 57]);
+        assert_eq!(invoke(&mut emu, User32::GetWindowRect, &args), 1);
+        assert_eq!(read_coordinates(&emu, point), [-71, 99, -46, 123]);
+        assert_eq!(invoke(&mut emu, User32::ScreenToClient, &args), 1);
+        assert_eq!(read_coordinates(&emu, point), [0, 0, -46, 123]);
+
+        let short = 0x2800_0000;
+        emu.maps
+            .create_map("short_point", short, 4, Permission::READ_WRITE)
+            .unwrap();
+        emu.maps.write_dword(short, 42);
+        assert_eq!(invoke(&mut emu, User32::ClientToScreen, &[child, short]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        assert_eq!(emu.maps.read_dword(short), Some(42));
+    }
+}
+
+#[test]
+fn redraw_tracks_visible_clients_and_validates_on_paint() {
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, rect) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let hwnd = create_test_window(&mut emu, "popup");
+        emu.guest_windows.get_mut(hwnd).unwrap().bounds = [0, 0, 110, 86];
+        let flags = (RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME) as u64;
+        assert_eq!(
+            invoke(&mut emu, User32::RedrawWindow, &[hwnd, 0, 0, flags]),
+            1
+        );
+        assert_eq!(invoke(&mut emu, User32::GetUpdateRect, &[hwnd, rect, 0]), 0);
+        assert_eq!(read_coordinates(&emu, rect), [0; 4]);
+        assert_eq!(
+            invoke(&mut emu, User32::RedrawWindow, &[0xdead, 0, 0, flags]),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+
+        emu.guest_windows.get_mut(hwnd).unwrap().style = WS_VISIBLE;
+        let child = create_test_window(&mut emu, "child");
+        let window = emu.guest_windows.get_mut(child).unwrap();
+        window.parent = hwnd;
+        window.style = WS_CHILD | WS_VISIBLE;
+        window.bounds = [13, 22, 25, 24];
+
+        let clip = rect + 32;
+        let msg = rect + 64;
+        let paint = rect + 128;
+        let word = pointer_size(&emu);
+        assert_eq!(
+            invoke(&mut emu, User32::SetRect, &[rect, -4i32 as u64, 9, 23, 39]),
+            1
+        );
+        let parent_only = (RDW_INVALIDATE | RDW_NOCHILDREN) as u64;
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::RedrawWindow,
+                &[hwnd, rect, 0, parent_only]
+            ),
+            1
+        );
+        assert_eq!(
+            invoke(&mut emu, User32::GetUpdateRect, &[child, clip, 0]),
+            0
+        );
+        assert_eq!(
+            invoke(&mut emu, User32::RedrawWindow, &[hwnd, rect, 0, flags]),
+            1
+        );
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(
+            invoke(&mut emu, User32::GetUpdateRect, &[child, clip, 0]),
+            1
+        );
+        assert_eq!(read_coordinates(&emu, clip), [0, 0, 10, 17]);
+        assert_eq!(invoke(&mut emu, User32::UpdateWindow, &[child]), 1);
+        assert_eq!(invoke(&mut emu, User32::GetUpdateRect, &[child, 0, 0]), 0);
+
+        let peek = [msg, 0, 0, 0, PM_REMOVE as u64];
+        assert_eq!(
+            invoke(&mut emu, User32::PostMessageA, &[hwnd, WM_APP as u64, 0, 0]),
+            1
+        );
+        for id in [WM_APP, WM_PAINT, WM_PAINT] {
+            assert_eq!(invoke(&mut emu, User32::PeekMessageW, &peek), 1);
+            assert_eq!(emu.maps.read_dword(msg + word), Some(id));
+            assert_eq!(read_pointer(&emu, msg), Some(hwnd));
+        }
+        assert_eq!(invoke(&mut emu, User32::BeginPaint, &[hwnd, 0]), 0);
+        assert_eq!(invoke(&mut emu, User32::GetUpdateRect, &[hwnd, clip, 0]), 1);
+        assert_eq!(read_coordinates(&emu, clip), [0, 9, 23, 39]);
+        let dc = invoke(&mut emu, User32::BeginPaint, &[hwnd, paint]);
+        assert_ne!(dc, 0);
+        assert_eq!(read_pointer(&emu, paint), Some(dc));
+        assert_eq!(read_coordinates(&emu, paint + word + 4), [0, 9, 23, 39]);
+        assert_ne!(invoke(&mut emu, Gdi32::GetClipBox, &[dc, clip]), 0);
+        assert_eq!(read_coordinates(&emu, clip), [0, 9, 23, 39]);
+        assert_eq!(invoke(&mut emu, User32::EndPaint, &[hwnd, paint]), 1);
+        assert_eq!(invoke(&mut emu, User32::PeekMessageW, &peek), 0);
+    }
+}
+
+#[test]
+fn redraw_distinguishes_internal_paint_from_dirty_regions() {
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let hwnd = create_test_window(&mut emu, "visible");
+        let window = emu.guest_windows.get_mut(hwnd).unwrap();
+        window.style = WS_VISIBLE;
+        window.bounds = [0, 0, 80, 60];
+        let peek = [data, hwnd, 0, 0, PM_REMOVE as u64];
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::RedrawWindow,
+                &[hwnd, 0, 0, RDW_INTERNALPAINT as u64]
+            ),
+            1
+        );
+        assert_eq!(invoke(&mut emu, User32::GetUpdateRect, &[hwnd, data, 0]), 0);
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::PeekMessageA,
+                &[data, hwnd, 0, 0, (QS_TIMER << 16) as u64]
+            ),
+            0
+        );
+        assert_eq!(
+            invoke(&mut emu, User32::PeekMessageA, &[data, hwnd, 0, 0, 0]),
+            1
+        );
+        assert_eq!(invoke(&mut emu, User32::PeekMessageA, &peek), 1);
+        assert_eq!(invoke(&mut emu, User32::PeekMessageA, &peek), 0);
+
+        assert_eq!(invoke(&mut emu, User32::InvalidateRect, &[hwnd, 0, 0]), 1);
+        for (left, right) in [(20, 40), (0, 20)] {
+            invoke(&mut emu, User32::SetRect, &[data, left, 0, right, 60]);
+            assert_eq!(invoke(&mut emu, User32::ValidateRect, &[hwnd, data]), 1);
+        }
+        assert_eq!(invoke(&mut emu, User32::GetUpdateRect, &[hwnd, data, 0]), 1);
+        assert_eq!(read_coordinates(&emu, data), [40, 0, 80, 60]);
+        let now = (RDW_INVALIDATE | RDW_UPDATENOW) as u64;
+        assert_eq!(
+            invoke(&mut emu, User32::RedrawWindow, &[hwnd, 0, 0, now]),
+            1
+        );
+        assert_eq!(invoke(&mut emu, User32::PeekMessageA, &peek), 0);
+        assert_eq!(invoke(&mut emu, User32::InvalidateRect, &[hwnd, 0, 0]), 1);
+        assert_eq!(invoke(&mut emu, User32::DestroyWindow, &[hwnd]), 1);
+        assert!(emu.guest_windows.user.paints.is_empty());
+    }
+}
+
+#[test]
+fn redraw_now_calls_the_window_procedure_with_a_live_update_region() {
+    const CALLBACK: u64 = 0x2800_0000;
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let hwnd = create_test_window(&mut emu, "paint callback");
+        let window = emu.guest_windows.get_mut(hwnd).unwrap();
+        window.style = WS_VISIBLE;
+        window.bounds = [0, 0, 100, 90];
+        window.window_procedure = Some(CALLBACK);
+        emu.maps
+            .create_map(
+                "paint_callback",
+                CALLBACK,
+                0x1000,
+                Permission::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        // Return without validating the update region.
+        let ret: &[u8] = if is64 { &[0xc3] } else { &[0xc2, 16, 0] };
+        emu.maps.write_bytes(CALLBACK, ret);
+        emu.set_pc(CALLBACK + 0x80);
+        let observed = data + 32;
+        emu.maps.write_dword(observed, 0);
+        emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
+            if pc == CALLBACK {
+                let (window, message) = if is64 {
+                    (emu.regs().rcx, emu.regs().rdx as u32)
+                } else {
+                    let sp = emu.sp();
+                    (
+                        emu.maps.read_dword(sp + 4).unwrap() as u64,
+                        emu.maps.read_dword(sp + 8).unwrap(),
+                    )
+                };
+                assert_eq!((window, message), (hwnd, WM_PAINT));
+                assert!(emu.guest_windows.user.paints.contains_key(&window));
+                emu.maps.write_dword(observed, message);
+                emu.regs_mut().rax = 0;
+            }
+            true
+        });
+        let region = invoke(&mut emu, Gdi32::CreateRectRgn, &[4, 5, 120, 45]);
+        assert_ne!(region, 0);
+        let now = (RDW_INVALIDATE | RDW_UPDATENOW) as u64;
+        assert_eq!(
+            invoke(&mut emu, User32::RedrawWindow, &[hwnd, 0, region, now]),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(observed), Some(WM_PAINT));
+        assert_eq!(invoke(&mut emu, Gdi32::DeleteObject, &[region]), 1);
+        assert_eq!(invoke(&mut emu, User32::GetUpdateRect, &[hwnd, data, 0]), 1);
+        assert_eq!(read_coordinates(&emu, data), [4, 5, 100, 45]);
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::DefWindowProcW,
+                &[hwnd, WM_PAINT as u64, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(invoke(&mut emu, User32::GetUpdateRect, &[hwnd, data, 0]), 0);
+    }
+}
+
+#[test]
+fn iconic_state_survives_visibility_changes_until_restore() {
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let hwnd = create_test_window(&mut emu, "popup");
+        let iconic = |emu: &mut Emu, hwnd| invoke(emu, User32::IsIconic, &[hwnd]);
+        emu.set_last_error(ERROR_INVALID_DATA);
+        assert_eq!(iconic(&mut emu, DESKTOP_WINDOW), 0);
+        assert_eq!(iconic(&mut emu, hwnd), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_DATA);
+        assert_eq!(invoke(&mut emu, User32::CloseWindow, &[hwnd]), 1);
+        assert_eq!(iconic(&mut emu, hwnd), 1);
+        for (command, expected) in [(SW_HIDE, 1), (SW_SHOWNA, 1), (SW_SHOW, 1), (SW_RESTORE, 0)] {
+            invoke(&mut emu, User32::ShowWindow, &[hwnd, command as u64]);
+            assert_eq!(iconic(&mut emu, hwnd), expected);
+        }
+        assert_eq!(invoke(&mut emu, User32::DestroyWindow, &[hwnd]), 1);
+        for invalid in [0, hwnd] {
+            emu.set_last_error(0);
+            assert_eq!(iconic(&mut emu, invalid), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+        }
+    }
+}
+
+#[test]
+fn private_dialog_messages_return_the_message_result_instead_of_the_callback_flag() {
+    const CALLBACK: u64 = 0x2800_0000;
+    const PRIVATE: u32 = WM_USER + 5;
+    const RESULT_SLOT: u64 = DWLP_MSGRESULT as u64;
+    let invoke = helpers::call_winapi;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let (get, set) = if is64 {
+            (User32::GetWindowLongPtrW, User32::SetWindowLongPtrA)
+        } else {
+            (User32::GetWindowLongW, User32::SetWindowLongA)
+        };
+        let result = if is64 { 0x123_4567_89ab } else { 0x8765_4321 };
+        let parent = create_test_window(&mut emu, "parent");
+        let mut template = Vec::from(WS_CHILD.to_le_bytes());
+        template.extend(0u32.to_le_bytes());
+        template.extend(
+            [0u16, 0, 0, 80, 60, 0, 0, 0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        assert!(emu.maps.write_bytes(data, &template));
+        emu.maps
+            .create_map(
+                "dialog_result",
+                CALLBACK,
+                0x1000,
+                Permission::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        let ret: &[u8] = if is64 { &[0xc3] } else { &[0xc2, 16, 0] };
+        emu.maps.write_bytes(CALLBACK, ret);
+        emu.set_pc(CALLBACK + 0x80);
+        let observed = data + 128;
+        emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
+            if pc != CALLBACK {
+                return true;
+            }
+            let [hwnd, msg, wparam, lparam] = if is64 {
+                let regs = emu.regs();
+                [regs.rcx, regs.rdx, regs.r8, regs.r9]
+            } else {
+                [4, 8, 12, 16].map(|offset| emu.maps.read_dword(emu.sp() + offset).unwrap() as u64)
+            };
+            emu.maps.write_dword(observed, msg as u32);
+            if msg as u32 == PRIVATE {
+                assert_eq!(lparam, result);
+                assert_eq!(invoke(emu, get, &[hwnd, RESULT_SLOT]), 0);
+                if wparam != 2 {
+                    assert_eq!(invoke(emu, set, &[hwnd, RESULT_SLOT, lparam]), 0);
+                }
+                emu.regs_mut().rax = wparam;
+            } else {
+                emu.regs_mut().rax = 0;
+            }
+            true
+        });
+        let dialog = invoke(
+            &mut emu,
+            User32::CreateDialogIndirectParamW,
+            &[0, data, parent, CALLBACK, 0],
+        );
+        assert_ne!(dialog, 0);
+        for (send, handled, expected) in [
+            (User32::SendMessageA, 1, result),
+            (User32::SendMessageW, 2, 0),
+            (User32::SendMessageW, 0, 0),
+        ] {
+            emu.maps.write_dword(observed, 0);
+            assert_eq!(
+                invoke(&mut emu, send, &[dialog, PRIVATE as u64, handled, result]),
+                expected
+            );
+            assert_eq!(emu.maps.read_dword(observed), Some(PRIVATE));
+        }
+        assert_eq!(invoke(&mut emu, get, &[dialog, RESULT_SLOT]), result);
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::PostMessageW,
+                &[dialog, PRIVATE as u64, 1, result]
+            ),
+            1
+        );
+        assert_eq!(
+            invoke(&mut emu, User32::GetMessageA, &[data, dialog, 0, 0]),
+            1
+        );
+        assert_eq!(invoke(&mut emu, User32::DispatchMessageA, &[data]), result);
+    }
+}
+
+#[test]
+fn display_text_advances_the_current_position_only_when_requested() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let dc = call(&mut emu, "user32.dll", "GetDC", &[0]);
+        let lib = "gdi32.dll";
+        let previous = data + 64;
+        emu.maps.write_string(data, "abc");
+        call(&mut emu, lib, "MoveToEx", &[dc, 10, 20, 0]);
+        assert_eq!(call(&mut emu, lib, "TextOutA", &[dc, 5, 6, data, 3]), 1);
+        assert_eq!(
+            call(&mut emu, lib, "SetTextAlign", &[dc, TA_UPDATECP as u64]),
+            0
+        );
+        emu.maps.write_wide_string(data, "xyz");
+        assert_eq!(call(&mut emu, lib, "TextOutW", &[dc, 5, 6, data, 3]), 1);
+        let clipped_opaque = (ETO_OPAQUE | ETO_CLIPPED) as u64;
+        assert_eq!(
+            call(
+                &mut emu,
+                lib,
+                "ExtTextOutW",
+                &[dc, 5, 6, clipped_opaque, previous, data, 3, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                lib,
+                "ExtTextOutA",
+                &[dc, 5, 6, clipped_opaque, 0, data, 3, 0]
+            ),
+            0
+        );
+        assert_eq!(call(&mut emu, lib, "TextOutA", &[dc, 5, 6, 0, 3]), 0);
+        call(&mut emu, lib, "MoveToEx", &[dc, 0, 0, previous]);
+        assert_eq!(emu.maps.read_dword(previous), Some(10 + 6 * 8));
+        assert_eq!(emu.maps.read_dword(previous + 4), Some(20));
+    }
+}
+
+#[test]
+fn selected_font_dimensions_drive_metrics_widths_and_text_extents() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let invoke = helpers::call_winapi;
+        let dc = invoke(&mut emu, Gdi32::CreateCompatibleDC, &[0]);
+        emu.maps.write_string(data, "Arial");
+        let font = invoke(
+            &mut emu,
+            Gdi32::CreateFontA,
+            &[18, 7, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, data],
+        );
+        invoke(&mut emu, Gdi32::SelectObject, &[dc, font]);
+        let out = data + 96;
+        for (api, wide) in [
+            (Gdi32::GetTextExtentPoint32A, false),
+            (Gdi32::GetTextExtentPoint32W, true),
+        ] {
+            if wide {
+                emu.maps.write_wide_string(data, "abc");
+            }
+            assert_eq!(invoke(&mut emu, api, &[dc, data, 3, out]), 1);
+            assert_eq!(emu.maps.read_dword(out), Some(21));
+            assert_eq!(emu.maps.read_dword(out + 4), Some(18));
+        }
+        assert_eq!(invoke(&mut emu, Gdi32::GetTextMetricsA, &[dc, out]), 1);
+        assert_eq!(emu.maps.read_dword(out), Some(18));
+        assert_eq!(emu.maps.read_dword(out + 20), Some(7));
+        assert_eq!(
+            invoke(&mut emu, Gdi32::GetCharWidth32W, &[dc, 65, 66, out]),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(out + 4), Some(7));
+    }
+}
+
+#[test]
+fn window_position_changes_sibling_order_without_resizing() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let first = create_test_window(&mut emu, "first");
+        let second = create_test_window(&mut emu, "second");
+        let original = emu.guest_windows.get(second).unwrap().bounds;
+        let invoke = helpers::call_winapi;
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::SetWindowPos,
+                &[second, 0, 12, 25, 0, 0, 1]
+            ),
+            1
+        );
+        assert_eq!(
+            emu.guest_windows.get(second).unwrap().bounds,
+            [12, 25, original[2], original[3]]
+        );
+        for (hwnd, relation, expected) in [
+            (first, GW_HWNDFIRST, second),
+            (second, GW_HWNDNEXT, first),
+            (first, GW_HWNDPREV, second),
+        ] {
+            assert_eq!(
+                invoke(&mut emu, User32::GetWindow, &[hwnd, relation as u64]),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn edit_selection_round_trips_and_collapses_in_both_directions() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let edit = create_test_window(&mut emu, "abcde");
+        let control = emu.guest_windows.get_mut(edit).unwrap();
+        control.class = "Edit".into();
+        control.title = "abcde".into();
+        for (start, end, lo, hi) in [
+            (0, u32::MAX, 0, 5),
+            (4, 1, 1, 4),
+            (u32::MAX, 0, 1, 1),
+            (3, 99, 3, 5),
+        ] {
+            helpers::call_winapi(
+                &mut emu,
+                User32::SendMessageW,
+                &[edit, EM_SETSEL as u64, start as u64, end as u64],
+            );
+            let result = helpers::call_winapi(
+                &mut emu,
+                User32::SendMessageA,
+                &[edit, EM_GETSEL as u64, data, data + 4],
+            );
+            assert_eq!(result, ((hi << 16) | lo) as u64);
+            assert_eq!(emu.maps.read_dword(data), Some(lo));
+            assert_eq!(emu.maps.read_dword(data + 4), Some(hi));
+        }
+        emu.maps.write_wide_string(data, "XY");
+        helpers::call_winapi(
+            &mut emu,
+            User32::SendMessageW,
+            &[edit, EM_REPLACESEL as u64, 0, data],
+        );
+        assert_eq!(emu.guest_windows.get(edit).unwrap().title, "abcXY");
+        emu.maps.write_string(data, "!");
+        helpers::call_winapi(
+            &mut emu,
+            User32::SendMessageA,
+            &[edit, EM_REPLACESEL as u64, 0, data],
+        );
+        assert_eq!(emu.guest_windows.get(edit).unwrap().title, "abcXY!");
+    }
+}
+
+#[test]
+fn get_window_walks_direct_siblings_and_distinguishes_owners() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let root = create_test_window(&mut emu, "root");
+        let first = create_test_window(&mut emu, "first");
+        let nested = create_test_window(&mut emu, "nested");
+        let popup = create_test_window(&mut emu, "owned");
+        let last = create_test_window(&mut emu, "last");
+        for (child, parent) in [(first, root), (nested, first), (last, root)] {
+            let window = emu.guest_windows.get_mut(child).unwrap();
+            window.parent = parent;
+            window.style = WS_CHILD;
+        }
+        emu.guest_windows.get_mut(popup).unwrap().owner = root;
+        for (hwnd, command, expected) in [
+            (DESKTOP_WINDOW, GW_CHILD, root),
+            (root, GW_CHILD, first),
+            (first, GW_CHILD, nested),
+            (nested, GW_CHILD, 0),
+            (first, GW_HWNDNEXT, last),
+            (last, GW_HWNDPREV, first),
+            (first, GW_HWNDPREV, 0),
+            (last, GW_HWNDNEXT, 0),
+            (last, GW_HWNDFIRST, first),
+            (first, GW_HWNDLAST, last),
+            (first, GW_OWNER, 0),
+            (popup, GW_OWNER, root),
+            (root, GW_ENABLEDPOPUP, popup),
+            (first, GW_ENABLEDPOPUP, first),
+        ] {
+            assert_eq!(
+                helpers::call_winapi(&mut emu, User32::GetWindow, &[hwnd, command as u64]),
+                expected
+            );
+        }
+        assert_eq!(
+            helpers::call_winapi(&mut emu, User32::GetWindow, &[0, GW_CHILD as u64]),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    }
+}
+
+#[test]
+fn send_dialog_item_message_resolves_a_direct_control_and_returns_the_previous_image() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        let dialog = create_test_window(&mut emu, "dialog");
+        let control = create_test_window(&mut emu, "picture");
+        let child = emu.guest_windows.get_mut(control).unwrap();
+        child.parent = dialog;
+        child.style = WS_CHILD;
+        child.control_id = 108;
+        let send = |emu: &mut Emu, api, id, message, value| {
+            call(
+                emu,
+                "user32.dll",
+                api,
+                &[dialog, id, message as u64, 0, value],
+            )
+        };
+        let wide = "SendDlgItemMessageW";
+        let ansi = "SendDlgItemMessageA";
+        assert_eq!(send(&mut emu, wide, 108, STM_SETIMAGE, 2), 0);
+        assert_eq!(send(&mut emu, ansi, 108, STM_GETIMAGE, 0), 2);
+        assert_eq!(send(&mut emu, wide, 108, STM_SETIMAGE, 3), 2);
+        assert_eq!(
+            helpers::call_winapi(
+                &mut emu,
+                User32::SendMessageW,
+                &[control, STM_GETIMAGE as u64, 0, 0]
+            ),
+            3
+        );
+        assert_eq!(send(&mut emu, ansi, 108, STM_SETIMAGE, 0), 3);
+        assert_eq!(send(&mut emu, wide, 109, STM_GETIMAGE, 0), 0);
+        assert_eq!(emu.get_last_error(), ERROR_CONTROL_ID_NOT_FOUND);
+    }
+}
+
+#[test]
+fn edit_limits_and_backgrounds_respect_the_control_class_across_ansi_and_unicode_calls() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let parent = create_test_window(&mut emu, "parent");
+        emu.maps.write_string(data, "RichEdit20W");
+        let control = |emu: &mut Emu, id| {
+            helpers::call_winapi(
+                emu,
+                User32::CreateWindowExA,
+                &[0, data, 0, WS_CHILD as u64, 0, 0, 100, 8, parent, id, 0, 0],
+            )
+        };
+        let first = control(&mut emu, 104);
+        let other = control(&mut emu, 105);
+        let limit = |emu: &mut Emu, hwnd| {
+            helpers::call_winapi(
+                emu,
+                User32::SendMessageA,
+                &[hwnd, EM_GETLIMITTEXT as u64, 0, 0],
+            )
+        };
+        let large_limit = 4 * 1024 * 1024;
+        helpers::call_winapi(
+            &mut emu,
+            User32::SendMessageW,
+            &[first, EM_EXLIMITTEXT as u64, 0, large_limit],
+        );
+        assert_eq!(limit(&mut emu, first), large_limit);
+        for (export, size) in [(User32::SendMessageW, 92u32), (User32::SendMessageA, 84)] {
+            emu.maps.write_dword(data, size);
+            emu.maps.write_dword(data + size as u64, u32::MAX);
+            let mask =
+                helpers::call_winapi(&mut emu, export, &[first, EM_GETCHARFORMAT as u64, 0, data]);
+            assert_ne!(mask, 0);
+            assert_eq!(emu.maps.read_dword(data + 4), Some(mask as u32));
+            assert_eq!(emu.maps.read_dword(data + size as u64), Some(u32::MAX));
+        }
+        emu.maps.write_dword(data, 92);
+        emu.maps.write_dword(data + 4, CFM_BOLD);
+        emu.maps.write_dword(data + 8, CFE_BOLD);
+        assert_eq!(
+            helpers::call_winapi(
+                &mut emu,
+                User32::SendMessageW,
+                &[first, EM_SETCHARFORMAT as u64, SCF_SELECTION, data]
+            ),
+            1
+        );
+        for (hwnd, which, bold) in [
+            (first, SCF_SELECTION, CFE_BOLD),
+            (first, 0, 0),
+            (other, SCF_SELECTION, 0),
+        ] {
+            helpers::call_winapi(
+                &mut emu,
+                User32::SendMessageW,
+                &[hwnd, EM_GETCHARFORMAT as u64, which, data],
+            );
+            assert_eq!(emu.maps.read_dword(data + 8).unwrap() & CFE_BOLD, bold);
+        }
+        assert_eq!(limit(&mut emu, other), 32_767);
+        helpers::call_winapi(
+            &mut emu,
+            User32::SendMessageA,
+            &[first, EM_SETLIMITTEXT as u64, 25, 0],
+        );
+        assert_eq!(limit(&mut emu, first), 25);
+        helpers::call_winapi(
+            &mut emu,
+            User32::SendMessageW,
+            &[first, EM_EXLIMITTEXT as u64, 0, 0],
+        );
+        assert_eq!(limit(&mut emu, first), 64 * 1024);
+        emu.maps.write_string(data, "Edit");
+        let plain = control(&mut emu, 101);
+        assert_eq!(limit(&mut emu, plain), 30_000);
+        let send = |emu: &mut Emu, message: u32, wp, lp| {
+            helpers::call_winapi(emu, User32::SendMessageW, &[plain, message as u64, wp, lp])
+        };
+        const BACKGROUND: u64 = 0x30_30_30;
+        const SYSTEM_WINDOW: u64 = 0xff_ff_ff;
+        assert_eq!(send(&mut emu, EM_SETBKGNDCOLOR, 0, BACKGROUND), 0);
+        let background = |emu: &mut Emu, hwnd, system| {
+            helpers::call_winapi(
+                emu,
+                User32::SendMessageW,
+                &[hwnd, EM_SETBKGNDCOLOR as u64, system, BACKGROUND],
+            )
+        };
+        assert_eq!(background(&mut emu, first, 0), SYSTEM_WINDOW);
+        assert_eq!(background(&mut emu, other, 1), SYSTEM_WINDOW);
+        assert_eq!(background(&mut emu, first, 1), BACKGROUND);
+        assert_eq!(background(&mut emu, first, 0), SYSTEM_WINDOW);
+        assert_eq!(send(&mut emu, EM_SETLIMITTEXT, 25, 0), 1);
+        assert_eq!(send(&mut emu, EM_EXLIMITTEXT, 0, 64 * 1024), 0);
+        assert_eq!(limit(&mut emu, plain), 25);
+        assert_eq!(send(&mut emu, EM_SETLIMITTEXT, 0, 0), 1);
+        assert_eq!(limit(&mut emu, plain), i32::MAX as u64 - 1);
+        assert!(!emu.api_policy.stopped());
+        helpers::call_winapi(&mut emu, User32::DestroyWindow, &[parent]);
+    }
+}
+
+#[test]
+fn system_colors_distinguish_gray_text_and_return_zero_for_unknown_indices() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let mut color =
+            |index: u32| helpers::call_winapi(&mut emu, User32::GetSysColor, &[index as u64]);
+        assert_ne!(color(COLOR_GRAYTEXT), color(COLOR_WINDOWTEXT));
+        assert_ne!(color(COLOR_GRAYTEXT), color(COLOR_BTNFACE));
+        assert_eq!(color(COLOR_WINDOW), 0xffffff);
+        assert_eq!(color(u32::MAX), 0);
+        assert!(!emu.api_policy.stopped());
+    }
+}
+
+#[test]
+fn draw_edge_adjusts_only_requested_sides_of_the_display_rect() {
+    const ADJUST_LEFT_BOTTOM: u32 = BF_ADJUST | BF_LEFT | BF_BOTTOM;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let dc = call(&mut emu, "user32.dll", "GetDC", &[0]);
+        for (i, n) in [10, 20, 40, 60].into_iter().enumerate() {
+            assert!(emu.maps.write_dword(data + 4 * i as u64, n));
+        }
+        for (flags, rect) in [
+            (BF_RECT, [10, 20, 40, 60]),
+            (ADJUST_LEFT_BOTTOM, [12, 20, 40, 58]),
+        ] {
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "user32.dll",
+                    "DrawEdge",
+                    &[dc, data, EDGE_RAISED as u64, flags as u64]
+                ),
+                1
+            );
+            for (i, n) in rect.into_iter().enumerate() {
+                assert_eq!(emu.maps.read_dword(data + 4 * i as u64), Some(n));
+            }
+        }
     }
 }

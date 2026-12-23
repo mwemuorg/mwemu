@@ -1,10 +1,7 @@
-pub(crate) mod access_mask;
 pub(crate) mod account_queries;
 pub(crate) mod accounts;
-pub(crate) mod acl;
 pub(crate) mod crypto;
 pub(crate) mod event_log;
-mod lsa_nt_status_to_win_error;
 pub(crate) mod provider_crypto;
 pub(crate) mod provider_keys;
 pub(crate) mod registry_api;
@@ -25,10 +22,8 @@ pub(crate) use crate::winapi::libraries::crypt32::CryptGenRandom;
 pub use crate::winapi::registry::{
     BaseRegCloseKey, BaseRegDeleteKeyEx, BaseRegDeleteValue, BaseRegFlushKey, BaseRegOpenKey,
 };
-pub(crate) use access_mask::MapGenericMask;
 
-pub use acl::{DeleteAce, FindFirstFreeAce, IsValidAcl};
-pub use lsa_nt_status_to_win_error::LsaNtStatusToWinError;
+pub use crate::winapi::common::security::acl::{DeleteAce, FindFirstFreeAce, IsValidAcl};
 pub use service_control::CloseServiceHandle;
 
 pub(crate) use event_log::{

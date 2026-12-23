@@ -1,11 +1,25 @@
-use std::{fs, io};
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
-use super::{absolute_guest_path, attribute_bits, file_names, io_error, query_metadata};
+use goblin::pe::characteristic::IMAGE_FILE_DLL;
+use goblin::pe::header::{DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET, SIZEOF_COFF_HEADER};
+use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
+
+use super::{
+    DOS_ATTRIBUTES, absolute_guest_path, attribute_bits, file_names, io_error, query_metadata,
+};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::emu::object_handle::file_handle::GuestFileAttributes;
 use crate::winapi::catalog::windows_exports;
-use crate::windows::constants::{errors::*, files::*};
+use crate::winapi::common::memory::{writable_pointer, write_pointer};
+use crate::winapi::common::trace::input_string;
+use crate::winapi::environment_store;
+use crate::windows::constants::errors::*;
+use crate::windows::constants::files::*;
+use crate::windows::time::guest_file_time;
 
 fn temp_file(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     let directory = call.arg(emu, 0)?;
@@ -72,10 +86,35 @@ fn temp_file(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     Ok(ApiExit::Return(value))
 }
 
+fn set_readonly(host: &Path, meta: &fs::Metadata, readonly: bool) -> Result<(), u64> {
+    let mut permissions = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        const WRITE_BITS: u32 = 0o222;
+        const OWNER_WRITE: u32 = 0o200;
+        let mode = permissions.mode();
+        permissions.set_mode(if readonly {
+            mode & !WRITE_BITS
+        } else {
+            mode | OWNER_WRITE
+        });
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(readonly);
+    fs::set_permissions(host, permissions).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
+    Ok(())
+}
+
 fn attributes(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     let address = call.arg(emu, 0)?;
     let attrs = call.arg_u32(emu, 1)? as usize;
-    if !matches!(attrs, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL) {
+    log_api!(
+        emu,
+        "path={} attributes={attrs:#x}",
+        input_string(emu, address, file_names::encoding(emu, wide))
+    );
+    if attrs & !(DOS_ATTRIBUTES | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY) != 0 {
         return Ok(ApiExit::Unsupported);
     }
     let result = absolute_guest_path(emu, address, wide).and_then(|path| {
@@ -83,26 +122,25 @@ fn attributes(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
             .guest_operation_path(&path, true)
             .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
         let meta = fs::symlink_metadata(&host).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
-        if !meta.is_file() {
+        let mut flags = attrs & DOS_ATTRIBUTES & !FILE_ATTRIBUTE_NORMAL;
+        if meta.is_file() {
+            set_readonly(&host, &meta, attrs & FILE_ATTRIBUTE_READONLY != 0)?;
+        } else if meta.is_dir() {
+            // Directory read-only is a shell attribute. It must not block guest writes.
+            flags |= attrs & FILE_ATTRIBUTE_READONLY;
+        } else {
             return Err(ERROR_ACCESS_DENIED);
         }
-        let readonly = attrs == FILE_ATTRIBUTE_READONLY;
-        let mut permissions = meta.permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            const WRITE_BITS: u32 = 0o222;
-            const OWNER_WRITE: u32 = 0o200;
-            let mode = permissions.mode();
-            permissions.set_mode(if readonly {
-                mode & !WRITE_BITS
-            } else {
-                mode | OWNER_WRITE
-            });
-        }
-        #[cfg(not(unix))]
-        permissions.set_readonly(readonly);
-        fs::set_permissions(host, permissions).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))
+        let attributes = GuestFileAttributes {
+            flags: flags as u32,
+            changed: guest_file_time(emu),
+        };
+        let fs = emu
+            .windows_file_system
+            .as_mut()
+            .ok_or(ERROR_PATH_NOT_FOUND)?;
+        fs.set_file_attributes(&path, Some(attributes));
+        Ok(())
     });
     log_api!(emu, "=> {result:?}");
     if let Err(e) = result {
@@ -189,12 +227,6 @@ fn compressed_size(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
 }
 
 fn executable_kind(emu: &Emu, name: &str) -> Result<Option<u32>, u64> {
-    use goblin::pe::{
-        characteristic::IMAGE_FILE_DLL,
-        header::{DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET, SIZEOF_COFF_HEADER},
-        optional_header::{MAGIC_32, MAGIC_64},
-    };
-    use std::io::{Read, Seek, SeekFrom};
     const SCS_32BIT_BINARY: u32 = 0;
     const SCS_64BIT_BINARY: u32 = 6;
     let host = emu
@@ -258,8 +290,6 @@ fn binary_type(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
 }
 
 fn needs_current_directory(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
-    use crate::winapi::environment_store;
-
     let address = call.arg(emu, 0)?;
     let name = file_names::read_path(emu, address, wide);
     let key: Vec<_> = "NoDefaultCurrentDirectoryInExePath"
@@ -273,8 +303,6 @@ fn needs_current_directory(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiRe
 }
 
 fn search_path(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
-    use crate::winapi::common::memory::{writable_pointer, write_pointer};
-
     let dirs = call.arg(emu, 0)?;
     let input = call.arg(emu, 1)?;
     let extension = call.arg(emu, 2)?;

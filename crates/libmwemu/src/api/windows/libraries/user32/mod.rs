@@ -3,6 +3,7 @@ pub(crate) mod dispatch;
 mod get_async_key_state;
 pub(crate) use get_async_key_state::GetAsyncKeyState;
 
+pub(crate) mod bitmaps;
 pub(crate) mod rectangles;
 pub use rectangles::{CopyRect, EqualRect, IsRectEmpty, PtInRect, SetRect, SetRectEmpty};
 
@@ -30,7 +31,9 @@ pub(crate) use input_state::{
 pub(crate) mod timers;
 pub use timers::{KillTimer, SetTimer};
 
+mod list_view;
 pub(crate) mod messages;
+pub(crate) mod paint;
 pub(crate) use messages::registered_message;
 pub use messages::{
     GetMessageTime, MsgWaitForMultipleObjects, MsgWaitForMultipleObjectsEx, PostQuitMessage,
@@ -53,8 +56,8 @@ pub use display_profile::{
 
 pub(crate) mod user_objects;
 pub use user_objects::{
-    CopyIcon, DeleteMenu, DestroyMenu, GetCursor, GetMenu, GetMenuItemCount,
-    GetProcessWindowStation, GetSubMenu, OpenInputDesktop, SetCursor, SetCursorPos, ShowCursor,
+    CopyIcon, DestroyMenu, GetCursor, GetMenu, GetMenuItemCount, GetProcessWindowStation,
+    GetSubMenu, OpenInputDesktop, SetCursor, SetCursorPos, ShowCursor,
 };
 
 pub(crate) mod input_text;

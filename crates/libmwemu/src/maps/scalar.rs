@@ -56,6 +56,7 @@ impl ScalarTrace {
 
 pub(crate) trait LittleEndianScalar: Copy + Default {
     const SIZE: usize;
+    const KIND: ScalarKind;
 
     fn from_le_slice(bytes: &[u8]) -> Self;
 
@@ -68,9 +69,10 @@ pub(crate) trait LittleEndianScalar: Copy + Default {
 }
 
 macro_rules! impl_little_endian_scalar {
-    ($ty:ty, $size:expr) => {
+    ($ty:ty, $size:expr, $kind:ident) => {
         impl LittleEndianScalar for $ty {
             const SIZE: usize = $size;
+            const KIND: ScalarKind = ScalarKind::$kind;
 
             fn from_le_slice(bytes: &[u8]) -> Self {
                 let Ok(arr) = <[u8; $size]>::try_from(bytes) else {
@@ -91,11 +93,11 @@ macro_rules! impl_little_endian_scalar {
     };
 }
 
-impl_little_endian_scalar!(u8, 1);
-impl_little_endian_scalar!(u16, 2);
-impl_little_endian_scalar!(u32, 4);
-impl_little_endian_scalar!(u64, 8);
-impl_little_endian_scalar!(u128, 16);
+impl_little_endian_scalar!(u8, 1, Byte);
+impl_little_endian_scalar!(u16, 2, Word);
+impl_little_endian_scalar!(u32, 4, Dword);
+impl_little_endian_scalar!(u64, 8, Qword);
+impl_little_endian_scalar!(u128, 16, Oword);
 
 pub(crate) fn read_le<T: LittleEndianScalar>(bytes: &[u8]) -> Option<T> {
     if bytes.len() < T::SIZE {

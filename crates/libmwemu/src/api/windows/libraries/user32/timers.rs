@@ -1,3 +1,5 @@
+use super::messages::{control_message, invoke_window_proc};
+use super::paint;
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
@@ -76,6 +78,17 @@ pub(crate) fn dispatch(emu: &mut Emu, call: WindowsAbi, api: &str) -> ApiResult 
         emu,
         "hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
     );
+    deliver(emu, api, hwnd, id, wparam, lparam)
+}
+
+pub(super) fn deliver(
+    emu: &mut Emu,
+    api: &str,
+    hwnd: u64,
+    id: u32,
+    wparam: u64,
+    lparam: u64,
+) -> ApiResult {
     let mut result = 0;
     if id == WM_TIMER && lparam != 0 {
         // Windows checks the process's live callback addresses, even for an already queued message.
@@ -96,7 +109,30 @@ pub(crate) fn dispatch(emu: &mut Emu, call: WindowsAbi, api: &str) -> ApiResult 
             emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             return Ok(ApiExit::Return(0));
         };
-        if id != WM_TIMER || emu.guest_windows.class_wide(&window.class).is_some() {
+        if let Some(procedure) = window.window_procedure {
+            return invoke_window_proc(emu, api, procedure, [hwnd, id as u64, wparam, lparam]);
+        }
+        let dialog = window.dialog;
+        let wide = window.wide;
+        if let Some(exit) = control_message(emu, api, hwnd, id, wparam, lparam, wide) {
+            return Ok(exit);
+        }
+        if let Some(procedure) = dialog.and_then(|dialog| dialog.procedure) {
+            let Some(handled) = policy::invoke_callback(
+                emu,
+                "user32",
+                api,
+                procedure,
+                [hwnd, id as u64, wparam, lparam],
+            ) else {
+                return Ok(ApiExit::Stopped);
+            };
+            if handled == 0 {
+                paint::default_paint(emu, hwnd, id);
+            }
+        } else if let Some(value) = paint::default_paint(emu, hwnd, id) {
+            result = value;
+        } else if id != WM_TIMER {
             return Ok(ApiExit::Unsupported);
         }
     }

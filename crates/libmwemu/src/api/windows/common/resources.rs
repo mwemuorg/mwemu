@@ -303,8 +303,23 @@ pub(crate) fn numeric_payload(
     kind: u32,
     name: u32,
 ) -> Result<(u64, u32), u64> {
+    payload(emu, module, kind, ResourceKey::Id(name))
+}
+
+pub(crate) fn resource_payload(
+    emu: &Emu,
+    module: u64,
+    kind: u32,
+    name: u64,
+    wide: bool,
+) -> Result<(u64, u32), u64> {
+    let name = ResourceName::read(emu, name, wide)?;
+    payload(emu, module, kind, name.key())
+}
+
+fn payload(emu: &Emu, module: u64, kind: u32, name: ResourceKey<'_>) -> Result<(u64, u32), u64> {
     let image = ResourceImage::load(emu, module)?;
-    let entry = image.lookup(emu, ResourceKey::Id(kind), ResourceKey::Id(name), 0)?;
+    let entry = image.lookup(emu, ResourceKey::Id(kind), name, 0)?;
     Ok((image.payload(emu, &entry.data)?, entry.data.size))
 }
 

@@ -6,7 +6,7 @@ use crate::emu::Emu;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::read_guest_bytes;
 use crate::winapi::common::{
-    shell_strings::{compare_units, source_units},
+    shell_strings::{SortMode, compare_units, source_units},
     strings,
 };
 use crate::winapi::environment_store::Encoding;
@@ -21,6 +21,15 @@ enum LocaleQuery {
     FromId,
     FromName,
     Validate,
+}
+
+fn valid_locale(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let locale = call.arg_u32(emu, 0)?;
+    let flags = call.arg_u32(emu, 1)?;
+    let valid = matches!(flags, LCID_INSTALLED | LCID_SUPPORTED)
+        && (locale == EN_US_LOCALE || locale as u64 == LOCALE_INVARIANT);
+    log_api!(emu, "locale={locale:#x} flags={flags:#x} valid={valid}");
+    Ok(ApiExit::Return(valid.into()))
 }
 
 fn query_locale(emu: &mut Emu, call: WindowsAbi, query: LocaleQuery) -> ApiResult {
@@ -86,12 +95,21 @@ fn query_locale(emu: &mut Emu, call: WindowsAbi, query: LocaleQuery) -> ApiResul
     Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn preferred_languages(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+pub(crate) fn preferred_languages(emu: &mut Emu, call: WindowsAbi, thread: bool) -> ApiResult {
     let flags = call.arg_u32(emu, 0)?;
     let count = call.arg(emu, 1)?;
     let out = call.arg(emu, 2)?;
     let size = call.arg(emu, 3)?;
-    let text = match flags {
+    let merge_flags = MUI_MERGE_USER_FALLBACK | MUI_MERGE_SYSTEM_FALLBACK;
+    let merge = if thread { flags & merge_flags } else { 0 };
+    if merge == MUI_MERGE_SYSTEM_FALLBACK {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let include_neutral = merge == merge_flags;
+    let text = match flags & !merge {
+        0 | MUI_LANGUAGE_NAME if include_neutral => "en-US\0en",
+        MUI_LANGUAGE_ID if include_neutral => "0409\x000009",
         0 | MUI_LANGUAGE_NAME => "en-US",
         MUI_LANGUAGE_ID => "0409",
         _ => {
@@ -117,7 +135,8 @@ pub(crate) fn preferred_languages(emu: &mut Emu, call: WindowsAbi) -> ApiResult 
             return Err(ERROR_NOACCESS);
         }
         emu.maps.write_dword(size, required);
-        emu.maps.write_dword(count, 1);
+        emu.maps
+            .write_dword(count, if include_neutral { 2 } else { 1 });
         if out == 0 && capacity == 0 {
             return Ok(());
         }
@@ -291,14 +310,22 @@ fn compare_strings(emu: &mut Emu, call: WindowsAbi, wide: bool, ordinal: bool) -
                 LOCALE_INVARIANT,
             ]
             .contains(&u64::from(locale))
-                || flags & !NORM_IGNORECASE != 0)
+                || flags & !(NORM_IGNORECASE | SORT_STRINGSORT) != 0)
         {
             return Ok(None);
         }
         let length = |count: i32| if ordinal { count } else { count.max(-1) };
         let left = source_units(emu, left, length(left_count), wide)?;
         let right = source_units(emu, right, length(right_count), wide)?;
-        let Some(order) = compare_units(&left, &right, ordinal, flags != 0) else {
+        let ignore_case = flags & NORM_IGNORECASE != 0;
+        let mode = if ordinal {
+            SortMode::Ordinal
+        } else if flags & SORT_STRINGSORT != 0 {
+            SortMode::String
+        } else {
+            SortMode::Word
+        };
+        let Some(order) = compare_units(&left, &right, mode, ignore_case) else {
             return Ok(None);
         };
         Ok(Some(collation_result(order)))
@@ -527,6 +554,7 @@ windows_exports! {
         GetSystemDefaultLocaleName => query_locale(LocaleQuery::DefaultName),
         LCIDToLocaleName => query_locale(LocaleQuery::FromId),
         LocaleNameToLCID => query_locale(LocaleQuery::FromName),
+        IsValidLocale => valid_locale(),
         IsValidLocaleName => query_locale(LocaleQuery::Validate),
     }
 }

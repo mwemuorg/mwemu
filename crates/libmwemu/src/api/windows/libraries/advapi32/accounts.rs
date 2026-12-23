@@ -1,11 +1,11 @@
 use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::nt_status;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::libraries::advapi32;
 use crate::winapi::libraries::advapi32::account_queries;
 
 windows_exports! {
     Advapi32, EXPORTS, {
-        LsaNtStatusToWinError => advapi32::LsaNtStatusToWinError(),
+        LsaNtStatusToWinError => nt_status::to_win32(),
         GetUserNameA => account_queries::get_user_name(Encoding::Ansi),
         GetUserNameW => account_queries::get_user_name(Encoding::Wide),
         LookupAccountNameA => account_queries::lookup_account(Encoding::Ansi),

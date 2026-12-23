@@ -7,7 +7,14 @@ use crate::winapi::common::security::read_sid;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::security::*;
 
+mod entries;
+mod named;
+
+pub(crate) use entries::set_entries;
+pub(crate) use named::{get_named_security, set_named_security};
+
 const ACL_HEADER: usize = 8;
+const ACCESS_ACE_HEADER: usize = 2 * size_of::<u32>();
 const DWORD_MASK: u32 = size_of::<u32>() as u32 - 1;
 const MAX_ACL_SIZE: u32 = (u16::MAX as u32) & !DWORD_MASK;
 
@@ -170,7 +177,7 @@ fn return_result(emu: &mut Emu, result: AclResult<()>, kind: ReturnType) -> ApiR
     Ok(ApiExit::Return(value))
 }
 
-pub(crate) fn create_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
+pub(crate) fn initialize_acl(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
     let base = call.arg(emu, 0)?;
     let length = call.arg_u32(emu, 1)?;
     let revision = call.arg_u32(emu, 2)?;
@@ -179,7 +186,11 @@ pub(crate) fn create_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> A
     return_result(emu, result, kind)
 }
 
-pub(crate) fn query_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
+pub(crate) fn query_acl_information(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    kind: ReturnType,
+) -> ApiResult {
     let base = call.arg(emu, 0)?;
     let out = call.arg(emu, 1)?;
     let length = call.arg_u32(emu, 2)?;
@@ -189,7 +200,7 @@ pub(crate) fn query_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> Ap
     return_result(emu, result, kind)
 }
 
-pub(crate) fn ace_api(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
+pub(crate) fn get_ace_by_index(emu: &mut Emu, call: WindowsAbi, kind: ReturnType) -> ApiResult {
     let base = call.arg(emu, 0)?;
     let index = call.arg_u32(emu, 1)?;
     let out = call.arg(emu, 2)?;
@@ -217,6 +228,16 @@ pub fn FindFirstFreeAce(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(u64::from(written && position.is_some())))
 }
 
+fn access_ace(ty: u8, flags: u8, mask: u32, sid: &[u8]) -> Vec<u8> {
+    let size = ACCESS_ACE_HEADER + sid.len();
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend([ty, flags]);
+    bytes.extend((size as u16).to_le_bytes());
+    bytes.extend(mask.to_le_bytes());
+    bytes.extend_from_slice(sid);
+    bytes
+}
+
 pub(crate) fn append_access_ace(
     emu: &mut Emu,
     call: WindowsAbi,
@@ -238,7 +259,7 @@ pub(crate) fn append_access_ace(
         let offset = acl
             .offset_after(emu, acl.count)
             .map_err(|_| ERROR_INVALID_ACL)?;
-        let ace_size = ACL_HEADER + sid.len();
+        let ace_size = ACCESS_ACE_HEADER + sid.len();
         if u64::from(offset) + ace_size as u64 > u64::from(acl.size) {
             return Err(ERROR_ALLOTTED_SPACE_EXCEEDED);
         }
@@ -249,13 +270,8 @@ pub(crate) fn append_access_ace(
         } else {
             ACCESS_ALLOWED_ACE_TYPE
         };
-        let mut bytes = vec![
-            ty,
-            u8::try_from(flags).map_err(|_| ERROR_INVALID_PARAMETER)?,
-        ];
-        bytes.extend((ace_size as u16).to_le_bytes());
-        bytes.extend(mask.to_le_bytes());
-        bytes.extend(sid);
+        let flags = u8::try_from(flags).map_err(|_| ERROR_INVALID_PARAMETER)?;
+        let bytes = access_ace(ty, flags, mask, &sid);
         if !emu.maps.validate_write_range(ptr, ACL_HEADER as u64)
             || !emu.maps.validate_write_range(start, ace_size as u64)
         {

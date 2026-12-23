@@ -1,16 +1,22 @@
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::libraries::user32::user_objects;
-use crate::winapi::libraries::user32::{
-    DeleteMenu, DestroyMenu, GetMenu, GetMenuItemCount, GetSubMenu,
-};
+use crate::winapi::libraries::user32::{DestroyMenu, GetMenu, GetMenuItemCount, GetSubMenu};
 
 windows_exports! {
     User32, EXPORTS, {
-        DeleteMenu => DeleteMenu(),
+        DeleteMenu => user_objects::change_menu_item(user_objects::MenuAction::Delete),
+        EnableMenuItem => user_objects::change_menu_item(user_objects::MenuAction::Enable),
         DestroyMenu => DestroyMenu(),
         GetMenu => GetMenu(),
         GetMenuItemCount => GetMenuItemCount(),
         GetSubMenu => GetSubMenu(),
+        GetMenuItemID => user_objects::menu_item_id(),
+        GetSystemMenu => user_objects::system_menu(),
+        IsMenu => user_objects::is_menu(),
+        LoadAcceleratorsA => user_objects::load_accelerators(false),
+        LoadAcceleratorsW => user_objects::load_accelerators(true),
+        LoadMenuA => user_objects::load_menu(false),
+        LoadMenuW => user_objects::load_menu(true),
         CreateMenu => user_objects::new_menu(),
     } unsupported {
         "AppendMenuA",
@@ -27,30 +33,22 @@ windows_exports! {
         "DestroyAcceleratorTable",
         "DrawMenuBar",
         "DrawMenuBarTemp",
-        "EnableMenuItem",
         "EndMenu",
         "GetMenuCheckMarkDimensions",
         "GetMenuContextHelpId",
         "GetMenuDefaultItem",
-        "GetMenuItemID",
         "GetMenuItemInfoA",
         "GetMenuItemInfoW",
         "GetMenuState",
         "GetMenuStringA",
         "GetMenuStringW",
-        "GetSystemMenu",
         "HiliteMenuItem",
         "InsertMenuA",
         "InsertMenuItemA",
         "InsertMenuItemW",
         "InsertMenuW",
-        "IsMenu",
-        "LoadAcceleratorsA",
-        "LoadAcceleratorsW",
-        "LoadMenuA",
         "LoadMenuIndirectA",
         "LoadMenuIndirectW",
-        "LoadMenuW",
         "MenuItemFromPoint",
         "MenuWindowProcA",
         "MenuWindowProcW",

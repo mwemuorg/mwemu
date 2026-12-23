@@ -1,19 +1,18 @@
+use super::display_profile::insets;
+use super::rectangles::Rect;
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::windows::constants::controls::{DESKTOP_WINDOW, WS_VISIBLE};
+use crate::winapi::common::memory::read_array;
+use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::{
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,
 };
 
-const WS_MINIMIZE: u32 = 0x2000_0000;
-const SW_HIDE: u32 = 0;
-const SW_SHOWMINIMIZED: u32 = 2;
-const SW_MINIMIZE: u32 = 6;
-const SW_SHOWMINNOACTIVE: u32 = 7;
 const SWP_NOSIZE: u32 = 1;
 const SWP_NOMOVE: u32 = 2;
 const SWP_NOZORDER: u32 = 4;
+const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_SHOWWINDOW: u32 = 0x40;
 const SWP_HIDEWINDOW: u32 = 0x80;
 pub(super) const SCREEN_WIDTH: i32 = 1920;
@@ -29,53 +28,97 @@ fn extent(value: i32, default: i32) -> i32 {
     }
 }
 
-pub(crate) fn rectangle(emu: &mut Emu, call: WindowsAbi, client: bool) -> ApiResult {
-    let [window, output] = call.args(emu)?;
-    let geometry = if window == DESKTOP_WINDOW {
-        Some([0, 0, SCREEN_WIDTH, SCREEN_HEIGHT])
-    } else {
-        emu.guest_windows.get(window).map(|w| w.bounds)
-    };
-    let result = if let Some([x, y, width, height]) = geometry {
-        let mut origin = if client {
-            [0, 0]
-        } else {
-            [extent(x, 0), extent(y, 0)]
-        };
-        if !client {
-            let mut parent = emu.guest_windows.get(window).map_or(0, |w| w.parent);
-            while let Some(w) = emu.guest_windows.get(parent) {
-                origin[0] = origin[0].wrapping_add(extent(w.bounds[0], 0));
-                origin[1] = origin[1].wrapping_add(extent(w.bounds[1], 0));
-                parent = w.parent;
-            }
-        }
-        let [x, y] = origin;
-        let rect = [
-            x,
-            y,
-            x.wrapping_add(extent(width, SCREEN_WIDTH).max(0)),
-            y.wrapping_add(extent(height, WORK_HEIGHT).max(0)),
-        ]
-        .map(i32::to_le_bytes);
-        if output != 0
-            && emu.maps.validate_write_range(output, 16)
-            && emu.maps.write_bytes(output, rect.as_flattened())
-        {
-            true
-        } else {
-            emu.set_last_error(ERROR_NOACCESS);
-            false
-        }
-    } else {
-        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        false
-    };
-    log_api!(emu, "hwnd={window:#x} rect={output:#x} success={result}");
-    Ok(ApiExit::Return(result.into()))
+pub(super) struct Geometry {
+    pub client: Rect,
+    pub origin: [i32; 2],
+    outer: Rect,
 }
 
-fn visible(emu: &Emu, mut hwnd: u64) -> bool {
+pub(super) fn geometry(emu: &Emu, hwnd: u64) -> Option<Geometry> {
+    if hwnd == DESKTOP_WINDOW {
+        let desktop = Rect::new(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+        return Some(Geometry {
+            client: desktop,
+            origin: [0; 2],
+            outer: desktop,
+        });
+    }
+
+    let window = emu.guest_windows.get(hwnd)?;
+    let [x, y, width, height] = window.bounds;
+    let (mut x, mut y) = (extent(x, 0), extent(y, 0));
+    let width = extent(width, SCREEN_WIDTH).max(0);
+    let height = extent(height, WORK_HEIGHT).max(0);
+    let mut parent = window.parent;
+    while let Some(w) = emu.guest_windows.get(parent) {
+        let [left, top] = insets(w.style, w.extended_style, w.menu != 0);
+        x = x.wrapping_add(extent(w.bounds[0], 0)).wrapping_add(left);
+        y = y.wrapping_add(extent(w.bounds[1], 0)).wrapping_add(top);
+        parent = w.parent;
+    }
+
+    let [left, top] = insets(window.style, window.extended_style, window.menu != 0);
+    Some(Geometry {
+        client: Rect::new(
+            0,
+            0,
+            (width - 2 * left).max(0),
+            (height - top - left).max(0),
+        ),
+        origin: [x.wrapping_add(left), y.wrapping_add(top)],
+        outer: Rect::new(x, y, x.wrapping_add(width), y.wrapping_add(height)),
+    })
+}
+
+pub(crate) fn rectangle(emu: &mut Emu, call: WindowsAbi, client: bool) -> ApiResult {
+    let [hwnd, output] = call.args(emu)?;
+    log_api!(emu, "hwnd={hwnd:#x} rect={output:#x}");
+    let Some(bounds) = geometry(emu, hwnd) else {
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return Ok(ApiExit::Return(0));
+    };
+    let rect = if client { bounds.client } else { bounds.outer };
+    let ok = rect.write(emu, output);
+    if !ok {
+        emu.set_last_error(ERROR_NOACCESS);
+    }
+    Ok(ApiExit::Return(ok.into()))
+}
+
+pub(crate) fn convert_point(emu: &mut Emu, call: WindowsAbi, to_screen: bool) -> ApiResult {
+    const POINT_BYTES: usize = size_of::<[i32; 2]>();
+    let [hwnd, point] = call.args(emu)?;
+    log_api!(emu, "hwnd={hwnd:#x} point={point:#x}");
+    let Some(bounds) = geometry(emu, hwnd) else {
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return Ok(ApiExit::Return(0));
+    };
+    let Some(bytes) = read_array::<POINT_BYTES>(emu, point)
+        .filter(|_| point != 0 && emu.maps.validate_write_range(point, POINT_BYTES as u64))
+    else {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
+    };
+    let (words, _) = bytes.as_chunks::<4>();
+    let translate = if to_screen {
+        i32::wrapping_add
+    } else {
+        i32::wrapping_sub
+    };
+    let [dx, dy] = bounds.origin;
+    let result = [
+        translate(i32::from_le_bytes(words[0]), dx),
+        translate(i32::from_le_bytes(words[1]), dy),
+    ]
+    .map(i32::to_le_bytes);
+    let ok = emu.maps.write_bytes(point, result.as_flattened());
+    if !ok {
+        emu.set_last_error(ERROR_NOACCESS);
+    }
+    Ok(ApiExit::Return(ok.into()))
+}
+
+pub(super) fn visible(emu: &Emu, mut hwnd: u64) -> bool {
     if hwnd == DESKTOP_WINDOW {
         return true;
     }
@@ -91,6 +134,20 @@ fn visible(emu: &Emu, mut hwnd: u64) -> bool {
     false
 }
 
+pub(crate) fn is_iconic(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
+    log_api!(emu, "hwnd={hwnd:#x}");
+    let minimized = if hwnd == DESKTOP_WINDOW {
+        false
+    } else if let Some(window) = emu.guest_windows.get(hwnd) {
+        window.style & WS_MINIMIZE != 0
+    } else {
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        false
+    };
+    Ok(ApiExit::Return(minimized.into()))
+}
+
 pub(crate) fn show(emu: &mut Emu, call: WindowsAbi, close: bool) -> ApiResult {
     let hwnd = call.arg(emu, 0)?;
     let command = if close {
@@ -99,7 +156,7 @@ pub(crate) fn show(emu: &mut Emu, call: WindowsAbi, close: bool) -> ApiResult {
         call.arg_u32(emu, 1)?
     };
     log_api!(emu, "hwnd={hwnd:#x} command={command}");
-    if command > 11 {
+    if command > SW_FORCEMINIMIZE {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         Ok(ApiExit::Return(0))
     } else if let Some(w) = emu.guest_windows.get_mut(hwnd) {
@@ -110,18 +167,50 @@ pub(crate) fn show(emu: &mut Emu, call: WindowsAbi, close: bool) -> ApiResult {
             w.style |= WS_VISIBLE;
             if matches!(
                 command,
-                SW_MINIMIZE | SW_SHOWMINIMIZED | SW_SHOWMINNOACTIVE | 11
+                SW_MINIMIZE | SW_SHOWMINIMIZED | SW_SHOWMINNOACTIVE | SW_FORCEMINIMIZE
             ) {
                 w.style |= WS_MINIMIZE;
-            } else {
+            } else if !matches!(command, SW_SHOW | SW_SHOWNA) {
                 w.style &= !WS_MINIMIZE;
             }
         }
+        let activate = !matches!(command, SW_SHOWNOACTIVATE | SW_SHOWMINNOACTIVE | SW_SHOWNA);
+        update_activation(emu, hwnd, activate);
         Ok(ApiExit::Return(u64::from(close || previous)))
     } else {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         Ok(ApiExit::Return(0))
     }
+}
+
+pub(super) fn update_activation(emu: &mut Emu, hwnd: u64, activate: bool) {
+    let Some(window) = emu.guest_windows.get(hwnd) else {
+        return;
+    };
+    let thread = window.thread;
+    if window.style & (WS_VISIBLE | WS_MINIMIZE) != WS_VISIBLE {
+        if emu.guest_windows.active(thread) == hwnd {
+            emu.guest_windows.activate(thread, 0);
+        }
+    } else if activate && window.parent == 0 && window.extended_style & WS_EX_NOACTIVATE == 0 {
+        emu.guest_windows.activate(thread, hwnd);
+    }
+}
+
+pub(super) fn active_window(emu: &mut Emu, call: WindowsAbi, set: bool) -> ApiResult {
+    let thread = emu.current_thread().id;
+    let previous = emu.guest_windows.active(thread);
+    if set {
+        let hwnd = call.arg(emu, 0)?;
+        log_api!(emu, "hwnd={hwnd:#x} previous={previous:#x}");
+        if emu.guest_windows.activate(thread, hwnd).is_none() {
+            emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return Ok(ApiExit::Return(0));
+        }
+    } else {
+        log_api!(emu, "hwnd={previous:#x}");
+    }
+    Ok(ApiExit::Return(previous))
 }
 
 pub fn GetDesktopWindow(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
@@ -176,10 +265,9 @@ pub fn GetForegroundWindow(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(result))
 }
 
-pub fn SetFocus(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
-    let hwnd = call.arg(emu, 0)?;
+pub(super) fn set_focus(emu: &mut Emu, hwnd: u64) -> u64 {
     let thread = emu.current_thread().id;
-    let old = if hwnd != 0
+    if hwnd != 0
         && emu
             .guest_windows
             .get(hwnd)
@@ -188,6 +276,9 @@ pub fn SetFocus(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         0
     } else {
+        if let Some(parent) = emu.guest_windows.top_level(hwnd) {
+            emu.guest_windows.activate(thread, parent);
+        }
         let old = emu
             .guest_windows
             .user
@@ -199,14 +290,23 @@ pub fn SetFocus(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         } else {
             0
         }
-    };
+    }
+}
+
+pub fn SetFocus(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
+    let old = set_focus(emu, hwnd);
     log_api!(emu, "hwnd={hwnd:#x} previous={old:#x}");
     Ok(ApiExit::Return(old))
 }
 
 pub fn SetForegroundWindow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let hwnd = call.arg(emu, 0)?;
-    let ok = emu.guest_windows.contains(hwnd);
+    let ok = emu
+        .guest_windows
+        .get(hwnd)
+        .map(|w| w.thread)
+        .is_some_and(|thread| emu.guest_windows.activate(thread, hwnd).is_some());
     if ok {
         emu.guest_windows.user.foreground = hwnd;
     }
@@ -224,9 +324,15 @@ pub fn SetWindowPos(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     if !emu.guest_windows.contains(hwnd) {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return Ok(ApiExit::Return(0));
-    } else if flags & SWP_NOZORDER == 0 {
-        return Ok(ApiExit::Unsupported);
-    } else if let Some(w) = emu.guest_windows.get_mut(hwnd) {
+    }
+    if flags & SWP_NOZORDER == 0 && !emu.guest_windows.position_after(hwnd, insert_after) {
+        if matches!(insert_after as i32, -1 | -2) {
+            return Ok(ApiExit::Unsupported);
+        }
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return Ok(ApiExit::Return(0));
+    }
+    if let Some(w) = emu.guest_windows.get_mut(hwnd) {
         if flags & SWP_NOMOVE == 0 {
             w.bounds[0] = x as i32;
             w.bounds[1] = y as i32;
@@ -241,6 +347,7 @@ pub fn SetWindowPos(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         if flags & SWP_HIDEWINDOW != 0 {
             w.style &= !WS_VISIBLE;
         }
+        update_activation(emu, hwnd, flags & SWP_NOACTIVATE == 0);
         return Ok(ApiExit::Return(1));
     }
     Ok(ApiExit::Return(0))
