@@ -1,10 +1,13 @@
 //! FILE_ID_BOTH_DIR_INFO pages for GetFileInformationByHandleEx.
 
-use std::fs::{File, Metadata};
+#[cfg(windows)]
+use std::fs::File;
+use std::fs::Metadata;
 
 use super::{allocation_size, file, guest_attributes, information_times, io_error};
 use crate::emu::Emu;
 use crate::windows::constants::errors::*;
+#[cfg(windows)]
 use crate::windows::constants::files::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
