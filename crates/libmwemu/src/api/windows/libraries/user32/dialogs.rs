@@ -448,7 +448,7 @@ impl ModalDialog {
         !matches!(
             emu.guest_windows.user.modal_results.get(&self.hwnd),
             Some(None)
-        ) || messages::has_input(emu, thread)
+        ) || messages::has_dialog_input(emu, thread)
     }
 
     fn pump(&self, emu: &mut Emu) -> ApiResult {

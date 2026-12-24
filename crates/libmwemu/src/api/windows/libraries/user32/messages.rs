@@ -160,6 +160,7 @@ struct MessageFilter {
     maximum: u64,
     include_timers: bool,
     include_paint: bool,
+    guest_timers_only: bool,
 }
 
 impl MessageFilter {
@@ -170,6 +171,13 @@ impl MessageFilter {
         maximum: 0,
         include_timers: true,
         include_paint: true,
+        guest_timers_only: false,
+    };
+    // A modal pump runs no guest code between messages. A timer that reaches no
+    // guest procedure would keep it spinning with no instruction executed.
+    const DIALOG: Self = Self {
+        guest_timers_only: true,
+        ..Self::ALL
     };
 
     fn accepts_window(&self, windows: &WindowTable, hwnd: u64) -> bool {
@@ -248,9 +256,10 @@ fn materialize_timer(
         return None;
     }
     let windows = &emu.guest_windows;
-    let ((hwnd, id), timer) = emu
-        .user_timers
-        .next(thread, |hwnd| filter.accepts_window(windows, hwnd))?;
+    let ((hwnd, id), timer) = emu.user_timers.next(thread, |hwnd, timer| {
+        filter.accepts_window(windows, hwnd)
+            && (!filter.guest_timers_only || timer.runs_guest_code(windows, hwnd))
+    })?;
     let now = emu.tick as u64;
     if timer.deadline > now {
         let deadline = usize::try_from(timer.deadline).ok()?;
@@ -286,7 +295,7 @@ fn materialize_timer(
     Some((index, m))
 }
 
-pub(super) fn has_input(emu: &Emu, thread: u64) -> bool {
+pub(super) fn has_dialog_input(emu: &Emu, thread: u64) -> bool {
     emu.guest_windows
         .user
         .messages
@@ -295,13 +304,13 @@ pub(super) fn has_input(emu: &Emu, thread: u64) -> bool {
         || MessageFilter::ALL.paint_window(emu, thread).is_some()
         || emu
             .user_timers
-            .deadline(thread)
+            .guest_deadline(thread, &emu.guest_windows)
             .is_some_and(|due| due <= emu.tick as u64)
 }
 
 pub(super) fn next_dialog_message(emu: &mut Emu) -> Option<PostedMessage> {
     let thread = emu.current_thread().id;
-    let (source, message) = MessageFilter::ALL.next(emu, thread, None)?;
+    let (source, message) = MessageFilter::DIALOG.next(emu, thread, None)?;
     // The outer message pump must still see the quit code.
     if message.id == WM_QUIT {
         return Some(message);
@@ -348,6 +357,7 @@ pub(crate) fn receive(emu: &mut Emu, call: WindowsAbi, peek: bool) -> ApiResult 
             maximum,
             include_paint: flags >> 16 == 0 || ((flags >> 16) & QS_PAINT) != 0,
             include_timers: flags >> 16 == 0 || ((flags >> 16) & QS_TIMER) != 0,
+            guest_timers_only: false,
         };
         let wait_until = peek.then_some(emu.tick as u64);
         if let Some((source, m)) = filter.next(emu, thread, wait_until) {
@@ -613,10 +623,12 @@ fn character_format(
     let mut buffer = [0; CHAR_FORMAT_2W as usize];
     for (field, value) in
         buffer
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip([size, MASK, effects, DEFAULT_HEIGHT_TWIPS])
     {
-        field.copy_from_slice(&value.to_le_bytes());
+        *field = value.to_le_bytes();
     }
     if emu.maps.write_bytes(address, &buffer[..size as usize]) {
         ApiExit::Return(MASK as u64)

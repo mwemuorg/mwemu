@@ -170,8 +170,10 @@ fn preview_strings(emu: &mut Emu, streams: &Streams<'_>) {
             break;
         }
         let units: Vec<_> = utf16
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         log_red!(emu, "#US {:?}", String::from_utf16_lossy(&units));
         heap = tail;

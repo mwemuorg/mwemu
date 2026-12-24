@@ -398,6 +398,15 @@ fn set_default_dll_directories(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(1))
 }
 
+/// The directories whose DLLs the emulator supplies from its maps.
+fn is_system_directory(emu: &Emu, dir: &str) -> bool {
+    let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
+    let wow64 = format!(r"{}\SysWOW64", emu.cfg.windows_directory);
+    [SYSTEM_DIRECTORY, &emu.cfg.system_directory, &wow64]
+        .iter()
+        .any(|system| dir.eq_ignore_ascii_case(system))
+}
+
 /// None means the nested guest operation stopped emulation.
 fn load_named(emu: &mut Emu, name: &str, flags: u32) -> Option<Result<u64, u64>> {
     let Some(dll) = normalize_library_name(name, true) else {
@@ -412,7 +421,7 @@ fn load_named(emu: &mut Emu, name: &str, flags: u32) -> Option<Result<u64, u64>>
         }
         let system_path = path
             .rsplit_once('\\')
-            .is_some_and(|(dir, _)| dir.eq_ignore_ascii_case(SYSTEM_DIRECTORY));
+            .is_some_and(|(dir, _)| is_system_directory(emu, dir));
         // An explicit DLL location is authoritative. A missing file outside
         // System32 must not resolve to a maps DLL just because its name matches.
         return load_path(emu, &path, system_path);

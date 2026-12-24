@@ -2516,6 +2516,11 @@ fn nt_status_translation_returns_win32_codes_and_preserves_last_error() {
             (STATUS_NO_MEMORY, ERROR_NOT_ENOUGH_MEMORY),
             (STATUS_OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND),
             (STATUS_OBJECT_PATH_NOT_FOUND, ERROR_PATH_NOT_FOUND),
+            (STATUS_SHARING_VIOLATION, ERROR_SHARING_VIOLATION),
+            (STATUS_DELETE_PENDING, ERROR_ACCESS_DENIED),
+            (STATUS_DIRECTORY_NOT_EMPTY, ERROR_DIR_NOT_EMPTY),
+            (STATUS_PIPE_BROKEN, ERROR_BROKEN_PIPE),
+            (STATUS_ENTRYPOINT_NOT_FOUND, ERROR_PROC_NOT_FOUND),
         ] {
             for (dll, name, expected) in [
                 ("advapi32.dll", "LsaNtStatusToWinError", status),

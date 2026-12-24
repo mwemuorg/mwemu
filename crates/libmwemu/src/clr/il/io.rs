@@ -62,8 +62,10 @@ pub(super) fn utf16(raw: &[u8]) -> CliResult<String> {
         return Err("invalid managed UTF-16 length");
     }
     let units: Vec<_> = raw
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     String::from_utf16(&units).map_err(|_| "invalid managed UTF-16 text")
 }

@@ -874,6 +874,32 @@ fn altered_search_path_respects_explicit_guest_paths_and_rejects_mixed_flags() {
 }
 
 #[test]
+fn every_spelling_of_a_system_directory_resolves_to_the_mapped_dll() {
+    for is64 in [false, true] {
+        let (mut emu, data, _) = guest_dll_caller(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let mut load = |path: &str| {
+            emu.maps.write_wide_string(data, path);
+            let base = call(&mut emu, "kernel32.dll", "LoadLibraryW", &[data]);
+            (base, emu.get_last_error())
+        };
+        let (base, _) = load(r"C:\Windows\System32\ws2_32.dll");
+        assert_ne!(base, 0);
+        for path in [
+            r"C:\Windows\SysWOW64\ws2_32.dll",
+            r"c:\windows\syswow64\WS2_32.DLL",
+            r"\\?\C:\Windows\System32\ws2_32.dll",
+        ] {
+            assert_eq!(load(path).0, base, "{path}");
+        }
+        assert_eq!(
+            load(r"C:\Windows\Temp\ws2_32.dll"),
+            (0, ERROR_MOD_NOT_FOUND)
+        );
+    }
+}
+
+#[test]
 fn dll_directory_tracks_empty_reset_and_capacity_across_snapshots() {
     for is64 in [false, true] {
         let (mut emu, data) = prepare(is64);

@@ -4894,6 +4894,32 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
 }
 
 #[test]
+fn modal_dialog_stops_when_only_a_timer_without_a_guest_procedure_is_pending() {
+    const DLL: &str = "user32.dll";
+    for is64 in [false, true] {
+        let (mut emu, base, _) = prepare_modal_dialog(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let period = USER_TIMER_MINIMUM as u64;
+        let timer = call(&mut emu, DLL, "SetTimer", &[0, 0, period, 0]);
+        assert_ne!(timer, 0);
+        emu.set_hook_on_pre_instruction(|emu, pc, _, _| {
+            if pc == DIALOG_PROC {
+                emu.regs_mut().rax = 0;
+            }
+            true
+        });
+        // The procedure never ends the dialog and the timer message reaches no guest code.
+        let invoke = |emu: &mut Emu| helpers::invoke_winapi_export(emu, DLL, "DialogBoxParamW");
+        let args = [base, RESOURCE_NAME_ID, 0, DIALOG_PROC, 0];
+        helpers::with_winapi_args(&mut emu, invoke, &args);
+        assert!(emu.api_policy.stopped());
+        assert!(emu.guest_windows.enumerate(0).is_empty());
+        assert!(emu.guest_windows.user.modal_results.is_empty());
+        assert!(emu.user_timers.kill(0, timer));
+    }
+}
+
+#[test]
 fn modal_dialog_waits_for_a_worker_and_delivers_messages_on_the_owner_thread() {
     const RESULT: u64 = 42;
     for (is64, wide) in iproduct!([false, true], [false, true]) {
