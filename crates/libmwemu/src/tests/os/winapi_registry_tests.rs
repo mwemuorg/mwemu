@@ -1,4 +1,7 @@
-use crate::api::windows::registry_store::HKEY_LOCAL_MACHINE;
+use std::fs;
+
+use tempfile::tempdir;
+
 use crate::emu::Emu;
 use crate::emu::object_handle::HandleManagement;
 use crate::maps::mem64::Permission;
@@ -9,7 +12,8 @@ use crate::tests::helpers::{
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::common::security::{process_user_sid, sid_string};
 use crate::winapi::registry_store::{
-    HKEY_CURRENT_USER, REG_DWORD, REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC, REG_SZ, dword,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_NOTIFY_CHANGE_NAME,
+    REG_NOTIFY_THREAD_AGNOSTIC, REG_SZ, dword,
 };
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::NT_CURRENT_PROCESS;
@@ -23,7 +27,6 @@ use crate::windows::structures::{Peb, Peb64};
 
 #[test]
 fn registry_handles_share_values_within_one_guest_and_keep_pointer_width() {
-    use helpers::call_winapi_export as call;
     const VALUE: u32 = 0x0123_4567;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -191,7 +194,6 @@ fn checked_arguments_preserve_outputs_before_late_registry_read_failure() {
 
 #[test]
 fn user_token_sid_key_path_and_current_key_agree() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let width = if is64 { 8 } else { 4 };
@@ -291,8 +293,6 @@ fn user_token_sid_key_path_and_current_key_agree() {
 
 #[test]
 fn native_registry_reads_the_guest_store_through_handles_and_syscalls() {
-    use helpers::call_winapi_export as call;
-
     fn string(emu: &mut Emu, desc: u64, text: &str) {
         let buf = desc + 0x20;
         let bytes = (text.encode_utf16().count() * 2) as u16;
@@ -562,9 +562,240 @@ fn kernel_security_buffers_use_sid_length_and_guest_descriptor_layout() {
 }
 
 #[test]
-fn remote_registry_delete_keeps_the_parent_open_until_close() {
-    use helpers::call_winapi_export as call;
+fn explicit_sid_entries_build_local_acls_and_merge_without_mutating_the_original() {
+    for is64 in [false, true] {
+        let (mut emu, entry) = prepare_winapi(is64);
+        let sid = entry + 128;
+        let output = entry + 256;
+        let trustee = entry + if is64 { 16 } else { 12 };
+        let name = entry + if is64 { 40 } else { 28 };
+        let user = process_user_sid();
+        let flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        emu.maps.write_bytes(sid, &user);
+        emu.maps.write_dword(entry + 8, flags as u32);
+        emu.maps
+            .write_dword(trustee + pointer_size(&emu) + 4, TRUSTEE_IS_SID);
+        emu.maps
+            .write_dword(trustee + pointer_size(&emu) + 8, TRUSTEE_IS_USER);
+        assert!(write_pointer(&mut emu, name, sid));
+        let dll = "advapi32.dll";
+        let update = |emu: &mut Emu, api: &str, mode, mask, old| {
+            emu.maps.write_dword(entry, mask);
+            emu.maps.write_dword(entry + 4, mode);
+            assert_eq!(call(emu, dll, api, &[1, entry, old, output]), ERROR_SUCCESS);
+            let acl = read_pointer(emu, output).unwrap();
+            assert_ne!(acl, 0);
+            assert_eq!(call(emu, dll, "IsValidAcl", &[acl]), 1);
+            acl
+        };
+        let original = update(&mut emu, "SetEntriesInAclA", SET_ACCESS, GENERIC_READ, 0);
+        assert_eq!(emu.maps.read_word(original + 4), Some(1));
+        assert_eq!(
+            emu.maps.read_byte(original + 8),
+            Some(ACCESS_ALLOWED_ACE_TYPE)
+        );
+        assert_eq!(emu.maps.read_byte(original + 9), Some(flags));
+        assert_eq!(
+            emu.maps
+                .try_read_bytes(original + 16, user.len())
+                .unwrap()
+                .as_ref(),
+            user.as_slice()
+        );
+        let grant = update(
+            &mut emu,
+            "SetEntriesInAclW",
+            GRANT_ACCESS,
+            GENERIC_WRITE,
+            original,
+        );
+        assert_eq!(emu.maps.read_word(grant + 4), Some(1));
+        assert_eq!(
+            emu.maps.read_dword(grant + 12),
+            Some(GENERIC_READ | GENERIC_WRITE)
+        );
+        assert_eq!(emu.maps.read_dword(original + 12), Some(GENERIC_READ));
+        let denied = update(
+            &mut emu,
+            "SetEntriesInAclA",
+            DENY_ACCESS,
+            GENERIC_EXECUTE,
+            grant,
+        );
+        assert_eq!(emu.maps.read_word(denied + 4), Some(2));
+        assert_eq!(emu.maps.read_byte(denied + 8), Some(ACCESS_DENIED_ACE_TYPE));
+        let revoked = update(&mut emu, "SetEntriesInAclW", REVOKE_ACCESS, 0, original);
+        assert_eq!(emu.maps.read_word(revoked + 4), Some(0));
+        // An array uses the guest stride. New deny ACEs precede new allow ACEs.
+        let stride = if is64 { 48 } else { 32 };
+        emu.maps.write_dword(entry, GENERIC_READ);
+        emu.maps.write_dword(entry + 4, SET_ACCESS);
+        let copy = emu.maps.try_read_bytes(entry, stride).unwrap().to_vec();
+        let other = entry + stride as u64;
+        emu.maps.write_bytes(other, &copy);
+        emu.maps.write_dword(other, GENERIC_WRITE);
+        emu.maps.write_dword(other + 4, DENY_ACCESS);
+        assert_eq!(
+            call(&mut emu, dll, "SetEntriesInAclA", &[2, entry, 0, output]),
+            ERROR_SUCCESS
+        );
+        let pair = read_pointer(&emu, output).unwrap();
+        assert_eq!(emu.maps.read_word(pair + 4), Some(2));
+        assert_eq!(emu.maps.read_byte(pair + 8), Some(ACCESS_DENIED_ACE_TYPE));
+        let next = pair + 8 + emu.maps.read_word(pair + 10).unwrap() as u64;
+        assert_eq!(emu.maps.read_byte(next), Some(ACCESS_ALLOWED_ACE_TYPE));
+        for acl in [original, grant, denied, revoked, pair] {
+            assert_eq!(call(&mut emu, "kernel32.dll", "LocalFree", &[acl]), 0);
+        }
+        assert_eq!(
+            call(&mut emu, dll, "SetEntriesInAclA", &[0, 0, 0, output]),
+            ERROR_SUCCESS
+        );
+        assert_eq!(read_pointer(&emu, output), Some(0));
+        assert!(write_pointer(&mut emu, output, entry));
+        emu.maps.write_byte(sid, 0);
+        assert_eq!(
+            call(&mut emu, dll, "SetEntriesInAclA", &[1, entry, 0, output]),
+            ERROR_INVALID_PARAMETER
+        );
+        assert_eq!(read_pointer(&emu, output), Some(0));
+    }
+}
 
+#[test]
+fn named_file_dacls_survive_the_input_buffer_and_report_guest_protection() {
+    let sandbox = tempdir().unwrap();
+    let dir = sandbox.path().join("c/acl");
+    fs::create_dir_all(&dir).unwrap();
+    let library = "advapi32.dll";
+    let object = SE_FILE_OBJECT as u64;
+    let dacl = DACL_SECURITY_INFORMATION as u64;
+    let protect = PROTECTED_DACL_SECURITY_INFORMATION as u64;
+    for is64 in [false, true] {
+        let (mut emu, ansi) = helpers::prepare_file_api(is64, sandbox.path());
+        let (wide, acl, sid, descriptor, output) =
+            (ansi + 64, ansi + 192, ansi + 320, ansi + 448, ansi + 464);
+        emu.maps.write_string(ansi, r"C:\acl");
+        emu.maps.write_wide_string(wide, r"c:\ACL");
+        emu.maps.write_bytes(sid, &process_user_sid());
+        assert_eq!(
+            call(
+                &mut emu,
+                library,
+                "InitializeAcl",
+                &[acl, 128, ACL_REVISION as u64]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                library,
+                "AddAccessAllowedAce",
+                &[acl, ACL_REVISION as u64, GENERIC_READ as u64, sid]
+            ),
+            1
+        );
+        let set = |emu: &mut Emu, api: &str, path, flags, ptr| {
+            call(emu, library, api, &[path, object, flags, 0, 0, ptr, 0])
+        };
+        let get = |emu: &mut Emu, api: &str, path| {
+            call(
+                emu,
+                library,
+                api,
+                &[path, object, dacl, 0, 0, output, 0, descriptor],
+            )
+        };
+        assert_eq!(
+            set(&mut emu, "SetNamedSecurityInfoA", ansi, dacl | protect, acl),
+            ERROR_SUCCESS
+        );
+        emu.maps.memset(acl, 0, 128);
+        assert_eq!(
+            set(&mut emu, "SetNamedSecurityInfoW", wide, dacl, acl),
+            ERROR_INVALID_ACL
+        );
+        assert_eq!(get(&mut emu, "GetNamedSecurityInfoW", wide), ERROR_SUCCESS);
+        let sd = read_pointer(&emu, descriptor).unwrap();
+        let copy = read_pointer(&emu, output).unwrap();
+        assert_ne!(copy, acl);
+        assert_eq!(
+            emu.maps.read_word(sd + 2),
+            Some(SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED)
+        );
+        assert_eq!(call(&mut emu, library, "IsValidAcl", &[copy]), 1);
+        assert_eq!(emu.maps.read_dword(copy + 12), Some(GENERIC_READ));
+        assert_eq!(call(&mut emu, "kernel32.dll", "LocalFree", &[sd]), 0);
+        let unprotect = UNPROTECTED_DACL_SECURITY_INFORMATION as u64;
+        assert_eq!(
+            set(&mut emu, "SetNamedSecurityInfoW", wide, dacl | unprotect, 0),
+            ERROR_SUCCESS
+        );
+        assert_eq!(get(&mut emu, "GetNamedSecurityInfoA", ansi), ERROR_SUCCESS);
+        let sd = read_pointer(&emu, descriptor).unwrap();
+        assert_eq!(
+            emu.maps.read_word(sd + 2),
+            Some(SE_SELF_RELATIVE | SE_DACL_PRESENT)
+        );
+        assert_eq!(read_pointer(&emu, output), Some(0));
+        assert_eq!(call(&mut emu, "kernel32.dll", "LocalFree", &[sd]), 0);
+        // A stored empty ACL remains distinct from the preceding null DACL.
+        assert_eq!(
+            call(
+                &mut emu,
+                library,
+                "InitializeAcl",
+                &[acl, 128, ACL_REVISION as u64]
+            ),
+            1
+        );
+        assert_eq!(
+            set(&mut emu, "SetNamedSecurityInfoA", ansi, dacl, acl),
+            ERROR_SUCCESS
+        );
+        let renamed = ansi + 512;
+        emu.maps.write_string(renamed, r"C:\renamed");
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "MoveFileA", &[ansi, renamed]),
+            1
+        );
+        assert_eq!(
+            get(&mut emu, "GetNamedSecurityInfoA", renamed),
+            ERROR_SUCCESS
+        );
+        let sd = read_pointer(&emu, descriptor).unwrap();
+        let empty = read_pointer(&emu, output).unwrap();
+        assert_ne!(empty, 0);
+        assert_eq!(emu.maps.read_word(empty + 4), Some(0));
+        assert_eq!(call(&mut emu, "kernel32.dll", "LocalFree", &[sd]), 0);
+        assert_eq!(
+            call(&mut emu, "kernel32.dll", "RemoveDirectoryA", &[renamed]),
+            1
+        );
+        assert!(
+            emu.windows_file_system
+                .as_ref()
+                .unwrap()
+                .file_dacl(r"C:\renamed")
+                .is_none()
+        );
+        fs::create_dir(&dir).unwrap();
+        emu.maps.write_wide_string(wide, r"C:\acl\absent");
+        assert_eq!(
+            set(&mut emu, "SetNamedSecurityInfoW", wide, dacl, 0),
+            ERROR_FILE_NOT_FOUND
+        );
+        assert_eq!(
+            get(&mut emu, "GetNamedSecurityInfoW", wide),
+            ERROR_FILE_NOT_FOUND
+        );
+        assert_eq!(read_pointer(&emu, descriptor), Some(0));
+    }
+}
+
+#[test]
+fn remote_registry_delete_keeps_the_parent_open_until_close() {
     let dll = "advapi32.dll";
     let parent = r"HKEY_CURRENT_USER\Remote";
     let child = r"HKEY_CURRENT_USER\Remote\Leaf";
@@ -792,8 +1023,6 @@ fn subkey_value_operations_agree_with_ordinary_queries() {
 
 #[test]
 fn desktop_token_queries_report_session_and_security_flags_on_both_windows_abis() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         let peb = emu.maps.map("peb", 4096, Permission::READ_WRITE);
@@ -805,6 +1034,15 @@ fn desktop_token_queries_report_session_and_security_flags_on_both_windows_abis(
         emu.maps.write_dword(peb + session_offset, 3);
         let returned = data + 16;
         let token = CURRENT_PROCESS_TOKEN as i64 as u64;
+        for lib in ["kernel32.dll", "kernelbase.dll"] {
+            let api = "AppPolicyGetThreadInitializationType";
+            emu.maps.write_qword(data, u64::MAX);
+            assert_eq!(call(&mut emu, lib, api, &[0, data]), ERROR_INVALID_HANDLE);
+            assert_eq!(emu.maps.read_qword(data), Some(u64::MAX));
+            assert_eq!(call(&mut emu, lib, api, &[token, data]), ERROR_SUCCESS);
+            assert_eq!(emu.maps.read_dword(data), Some(0));
+            assert_eq!(emu.maps.read_dword(data + 4), Some(u32::MAX));
+        }
         for (class, expected) in [
             (TOKEN_SESSION_ID, 3),
             (TOKEN_ELEVATION, 0),
@@ -866,8 +1104,6 @@ fn desktop_token_queries_report_session_and_security_flags_on_both_windows_abis(
 
 #[test]
 fn native_membership_check_distinguishes_the_call_status_from_the_access_decision() {
-    use helpers::call_winapi_export as call;
-
     for is64 in [false, true] {
         let (mut emu, sd) = helpers::prepare_winapi(is64);
         let width = if is64 { 8 } else { 4 };
@@ -1153,4 +1389,42 @@ fn registry_name_notifications_signal_once_on_change_or_close() {
     assert_eq!(wait(&mut emu), STATUS_SUCCESS);
     assert_eq!(emu.maps.read_qword(iosb), Some(u64::MAX));
     assert_eq!(emu.maps.read_qword(iosb + 8), Some(u64::MAX));
+}
+
+#[test]
+fn shell_and_token_checks_share_the_guests_desktop_groups() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let sid = data + 32;
+        let output = data + 128;
+        let is_admin = call(&mut emu, "shell32.dll", "IsUserAnAdmin", &[]);
+        assert_eq!(is_admin, 0);
+        for (kind, expected) in [
+            (WIN_BUILTIN_ADMINISTRATORS_SID, is_admin),
+            (WIN_BUILTIN_USERS_SID, 1),
+        ] {
+            emu.maps.write_dword(data, 64);
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "advapi32.dll",
+                    "CreateWellKnownSid",
+                    &[kind as u64, 0, sid, data]
+                ),
+                1
+            );
+            emu.maps.write_qword(output, u64::MAX);
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "advapi32.dll",
+                    "CheckTokenMembership",
+                    &[0, sid, output]
+                ),
+                1
+            );
+            assert_eq!(emu.maps.read_dword(output), Some(expected as u32));
+            assert_eq!(emu.maps.read_dword(output + 4), Some(u32::MAX));
+        }
+    }
 }

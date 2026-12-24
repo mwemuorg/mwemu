@@ -1,11 +1,18 @@
-use std::{fs, io, path::Path};
+use std::path::Path;
+use std::{fs, io};
 
+use tempfile::NamedTempFile;
+
+use super::cleanup::MAX_CREATED_ENTRIES;
+use super::information::path_identity;
 use super::{absolute_guest_path, io_error};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::catalog::windows_exports;
-use crate::windows::constants::{errors::*, files::*};
+use crate::winapi::common::security;
+use crate::windows::constants::errors::*;
+use crate::windows::constants::files::*;
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -30,8 +37,7 @@ fn copy(source: &Path, dest: &Path, replace: bool) -> io::Result<()> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
-    let mut temp =
-        tempfile::NamedTempFile::new_in(dest.parent().ok_or(io::ErrorKind::NotADirectory)?)?;
+    let mut temp = NamedTempFile::new_in(dest.parent().ok_or(io::ErrorKind::NotADirectory)?)?;
     io::copy(&mut &input, temp.as_file_mut())?;
     temp.as_file().set_permissions(metadata.permissions())?;
     if replace {
@@ -43,14 +49,23 @@ fn copy(source: &Path, dest: &Path, replace: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn rename(emu: &Emu, from: u64, to: u64) -> Result<(), u64> {
+pub(crate) fn unlink(emu: &mut Emu, name: &str, directory: bool) -> Result<(), u64> {
+    let operation = if directory {
+        Operation::RemoveDirectory
+    } else {
+        Operation::DeleteFile
+    };
+    mutate(emu, operation, name, None, false)
+}
+
+pub(crate) fn rename(emu: &mut Emu, from: u64, to: u64) -> Result<(), u64> {
     let source = absolute_guest_path(emu, from, true)?;
     let destination = absolute_guest_path(emu, to, true)?;
     mutate(emu, Operation::Move, &source, Some(&destination), false)
 }
 
 fn mutate(
-    emu: &Emu,
+    emu: &mut Emu,
     op: Operation,
     from: &str,
     to: Option<&str>,
@@ -60,7 +75,14 @@ fn mutate(
         .guest_operation_path(from, !matches!(op, Operation::Copy))
         .map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
     let result = match op {
-        Operation::CreateDirectory => fs::create_dir(path),
+        Operation::CreateDirectory => fs::create_dir(&path).inspect(|_| {
+            if let Some(fs) = emu.windows_file_system.as_mut()
+                && fs.created_entries.len() < MAX_CREATED_ENTRIES
+                && let Ok(id) = path_identity(&path)
+            {
+                fs.created_entries.insert(from.to_lowercase(), id);
+            }
+        }),
         Operation::RemoveDirectory => fs::remove_dir(path),
         Operation::DeleteFile => fs::remove_file(path),
         Operation::Copy | Operation::Move => {
@@ -80,6 +102,27 @@ fn mutate(
             }
         }
     };
+    if result.is_ok()
+        && let Some(fs) = emu.windows_file_system.as_mut()
+    {
+        if let Some(destination) = to {
+            fs.set_file_attributes(destination, fs.file_attributes(from));
+        }
+        if matches!(
+            op,
+            Operation::DeleteFile | Operation::RemoveDirectory | Operation::Move
+        ) {
+            fs.created_entries.remove(&from.to_lowercase());
+            fs.set_file_attributes(from, None);
+            let dacl = fs.remove_file_dacl(from);
+            if let Some(destination) = to {
+                fs.remove_file_dacl(destination);
+                if let Some(dacl) = dacl {
+                    fs.set_file_dacl(destination, dacl);
+                }
+            }
+        }
+    }
     result.map_err(|e| match (op, e.kind()) {
         (Operation::CreateDirectory, io::ErrorKind::AlreadyExists) => ERROR_ALREADY_EXISTS,
         (Operation::RemoveDirectory, io::ErrorKind::NotFound) => ERROR_PATH_NOT_FOUND,
@@ -103,7 +146,6 @@ fn mutate_file(
         Operation::DeleteFile | Operation::RemoveDirectory => {}
         Operation::Copy | Operation::Move => {
             let dest = call.arg(emu, 1)?;
-            to = Some(absolute_guest_path(emu, dest, wide));
             if extended && matches!(op, Operation::Copy) {
                 let callback = call.arg(emu, 2)?;
                 let cancel = call.arg(emu, 4)?;
@@ -116,11 +158,22 @@ fn mutate_file(
                 replace = call.arg_u32(emu, 2)? == 0;
             } else if extended {
                 let flags = call.arg_u32(emu, 2)?;
+                if flags == MOVEFILE_DELAY_UNTIL_REBOOT
+                    && dest == 0
+                    && from != 0
+                    && security::desktop_admin() == Some(false)
+                {
+                    // The desktop token cannot enqueue a deletion for the next boot.
+                    log_api!(emu, "source={from:#x} flags={flags:#x} access denied");
+                    emu.set_last_error(ERROR_ACCESS_DENIED);
+                    return Ok(ApiExit::Return(0));
+                }
                 if flags & !MOVEFILE_REPLACE_EXISTING != 0 {
                     return Ok(ApiExit::Unsupported);
                 }
                 replace = flags & MOVEFILE_REPLACE_EXISTING != 0;
             }
+            to = Some(absolute_guest_path(emu, dest, wide));
         }
     };
     let result = absolute_guest_path(emu, from, wide)

@@ -1,8 +1,11 @@
 use std::mem::offset_of;
 
+use crc32fast::Hasher;
+
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu;
+use crate::emu::object_handle::NativeObject;
 use crate::kernel::windows::structs::NT_BUILD_NUMBER;
 use crate::maps::mem64::Permission;
 use crate::winapi::catalog::windows_exports;
@@ -13,10 +16,7 @@ use crate::winapi::registry;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
-use crate::windows::constants::system::{
-    MANAGE_HOT_PATCH_CHECK_ENABLED, MANAGE_HOT_PATCH_QUERY_SINGLE_PATCH,
-    MANAGE_HOT_PATCH_QUERY_VERSION,
-};
+use crate::windows::constants::system::*;
 
 // Counted strings reserve one code unit for the terminator in a USHORT capacity.
 const ANSI_STRING_MAX_BYTES: u16 = u16::MAX;
@@ -504,9 +504,10 @@ pub(crate) fn rtl_decompress_buffer(
     }
 }
 
+const VER_CONDITION_MASK: u64 = 7;
+const VER_NUM_BITS_PER_CONDITION: u32 = 3;
+
 pub(crate) fn version_condition_mask(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
-    const VER_CONDITION_MASK: u64 = 7;
-    const VER_NUM_BITS_PER_CONDITION: u32 = 3;
     let mut mask = call.arg_u64(emu, 0)?;
     let type_index = if emu.cfg.arch.is_64bits() { 1 } else { 2 };
     let type_mask = call.arg_u32(emu, type_index)?;
@@ -674,6 +675,16 @@ pub(crate) fn free_counted_string(emu: &mut emu::Emu, call: WindowsAbi) -> ApiRe
     Ok(ApiExit::Void)
 }
 
+#[repr(C)]
+pub(crate) struct ObjectAttributes<P> {
+    pub length: u32,
+    pub root: P,
+    pub name: P,
+    pub attributes: u32,
+    pub descriptor: P,
+    pub qos: P,
+}
+
 pub(crate) fn read_unicode_string(emu: &emu::Emu, descriptor: u64) -> Result<String, u64> {
     let width = pointer_size(emu);
     if descriptor == 0
@@ -720,9 +731,126 @@ fn build_number(emu: &emu::Emu) -> u32 {
         .unwrap_or(u32::from(NT_BUILD_NUMBER))
 }
 
+const VERSION_HEADER: usize = 5 * size_of::<u32>();
+const SERVICE_PACK_UNITS: usize = 128;
+const EXTENDED_FIELDS: usize = 3 * size_of::<u16>() + 2;
+const PRODUCT_TYPE: usize = 3 * size_of::<u16>();
+const VER_PLATFORM_WIN32_NT: u32 = 2;
+const VER_NT_WORKSTATION: u8 = 1;
+
+const MAJOR_VERSION: u32 = 10;
+const MINOR_VERSION: u32 = 0;
+
+fn basic_version_size(wide: bool) -> usize {
+    VERSION_HEADER
+        + SERVICE_PACK_UNITS
+            * if wide {
+                size_of::<u16>()
+            } else {
+                size_of::<u8>()
+            }
+}
+
+fn version_matches(info: &[u8], mask: u32, conditions: u64, build: u32) -> Result<bool, u64> {
+    let basic = info.len() - EXTENDED_FIELDS;
+    let field = |offset: usize| {
+        u32::from_le_bytes([
+            info[offset],
+            info[offset + 1],
+            info[offset + 2],
+            info[offset + 3],
+        ])
+    };
+    let word =
+        |offset: usize| u16::from_le_bytes([info[basic + offset], info[basic + offset + 1]]) as u32;
+    let op = |member: u32| {
+        ((conditions >> (member.trailing_zeros() * VER_NUM_BITS_PER_CONDITION))
+            & VER_CONDITION_MASK) as u32
+    };
+    let compare = |value: u32, expected: u32, operation: u32| match operation {
+        VER_EQUAL => Ok(value == expected),
+        VER_GREATER => Ok(value > expected),
+        VER_GREATER_EQUAL => Ok(value >= expected),
+        VER_LESS => Ok(value < expected),
+        VER_LESS_EQUAL => Ok(value <= expected),
+        _ => Err(ERROR_INVALID_PARAMETER),
+    };
+    if mask == 0 || mask & !0xff != 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    for (member, value, expected) in [
+        (VER_BUILDNUMBER, build, field(12)),
+        (VER_PLATFORMID, VER_PLATFORM_WIN32_NT, field(16)),
+        (
+            VER_PRODUCT_TYPE,
+            VER_NT_WORKSTATION as u32,
+            info[basic + PRODUCT_TYPE] as u32,
+        ),
+    ] {
+        if mask & member != 0 && !compare(value, expected, op(member))? {
+            return Ok(false);
+        }
+    }
+    if mask & VER_SUITENAME != 0 {
+        // The modeled workstation has no suite flags.
+        match op(VER_SUITENAME) {
+            VER_OR => return Ok(false),
+            VER_AND if word(4) != 0 => return Ok(false),
+            VER_AND => (),
+            _ => return Err(ERROR_INVALID_PARAMETER),
+        }
+    }
+    // A newer major version wins even when the requested minor version is higher.
+    let mut equal = true;
+    for (member, value, expected) in [
+        (VER_MAJORVERSION, MAJOR_VERSION, field(4)),
+        (VER_MINORVERSION, MINOR_VERSION, field(8)),
+        (VER_SERVICEPACKMAJOR, 0, word(0)),
+        (VER_SERVICEPACKMINOR, 0, word(2)),
+    ] {
+        if mask & member == 0 {
+            continue;
+        }
+        equal = compare(value, expected, op(member))?;
+        if value != expected {
+            break;
+        }
+    }
+    Ok(equal)
+}
+
+pub(crate) fn verify_version(emu: &mut emu::Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let out = call.arg(emu, 0)?;
+    let fields = call.arg_u32(emu, 1)?;
+    let conditions = call.arg_u64(emu, 2)?;
+    let size = basic_version_size(wide) + EXTENDED_FIELDS;
+    let result = (|| {
+        if out == 0 {
+            return Err(ERROR_NOACCESS);
+        }
+        if emu.maps.read_dword(out).ok_or(ERROR_NOACCESS)? as usize != size {
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
+        let data = emu.maps.try_read_bytes(out, size).ok_or(ERROR_NOACCESS)?;
+        if version_matches(&data, fields, conditions, build_number(emu))? {
+            Ok(())
+        } else {
+            Err(ERROR_OLD_WIN_VERSION)
+        }
+    })();
+    log_api!(
+        emu,
+        "version={out:#x} fields={fields:#x} conditions={conditions:#x} result={result:?}"
+    );
+    if let Err(code) = result {
+        emu.set_last_error(code);
+    }
+    Ok(ApiExit::Return(result.is_ok() as u64))
+}
+
 pub(crate) fn packed_version(emu: &mut emu::Emu, _call: WindowsAbi) -> ApiResult {
     let build = build_number(emu) as u16;
-    let version = (u32::from(build) << u16::BITS) | 10;
+    let version = ((build as u32) << u16::BITS) | (MINOR_VERSION << 8) | MAJOR_VERSION;
     log_api!(emu, "=> {version:#x}");
     Ok(ApiExit::Return(u64::from(version)))
 }
@@ -733,20 +861,8 @@ pub(crate) fn version_info(
     wide: bool,
     native: bool,
 ) -> ApiResult {
-    const VERSION_HEADER: usize = 5 * size_of::<u32>();
-    const SERVICE_PACK_UNITS: usize = 128;
-    const EXTENDED_FIELDS: usize = 3 * size_of::<u16>() + 2;
-    const PRODUCT_TYPE: usize = 3 * size_of::<u16>();
-    const VER_PLATFORM_WIN32_NT: u32 = 2;
-    const VER_NT_WORKSTATION: u8 = 1;
-
     let out = call.arg(emu, 0)?;
-    let width = if !wide {
-        size_of::<u8>()
-    } else {
-        size_of::<u16>()
-    };
-    let basic = VERSION_HEADER + SERVICE_PACK_UNITS * width;
+    let basic = basic_version_size(wide);
     let extended = basic + EXTENDED_FIELDS;
     let result = (|| {
         let size = emu.maps.read_dword(out).ok_or(STATUS_ACCESS_VIOLATION)? as usize;
@@ -763,7 +879,13 @@ pub(crate) fn version_info(
             .as_chunks_mut::<{ size_of::<u32>() }>()
             .0
             .iter_mut()
-            .zip([size as u32, 10, 0, build, VER_PLATFORM_WIN32_NT])
+            .zip([
+                size as u32,
+                MAJOR_VERSION,
+                MINOR_VERSION,
+                build,
+                VER_PLATFORM_WIN32_NT,
+            ])
         {
             field.copy_from_slice(&value.to_le_bytes());
         }
@@ -789,6 +911,75 @@ pub(crate) fn version_info(
         u64::from(result.is_ok())
     };
     Ok(ApiExit::Return(value))
+}
+
+pub(crate) fn event_register(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let [provider, callback, context, output] = call.args(emu)?;
+    log_api!(
+        emu,
+        "provider_id={provider:#x} enable_callback={callback:#x} callback_context={context:#x} reg_handle={output:#x}"
+    );
+    if provider == 0 || output == 0 {
+        return Ok(ApiExit::Return(ERROR_INVALID_PARAMETER));
+    }
+    // REGHANDLE is 64 bits even when the caller uses x86 pointers.
+    if !emu
+        .maps
+        .can_access_range(provider, size_of::<u128>(), Permission::READ)
+        || !emu
+            .maps
+            .validate_write_range(output, size_of::<u64>() as u64)
+    {
+        return Ok(ApiExit::Return(ERROR_NOACCESS));
+    }
+    let registration = emu
+        .handle_management
+        .insert_native_object(NativeObject::EtwRegistration);
+    if !emu.maps.write_qword(output, registration) {
+        emu.handle_management.close_handle(registration);
+        return Ok(ApiExit::Return(ERROR_NOACCESS));
+    }
+    Ok(ApiExit::Return(ERROR_SUCCESS))
+}
+
+pub(crate) fn event_unregister(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let registration = call.arg_u64(emu, 0)?;
+    log_api!(emu, "reg_handle={registration:#x}");
+    if emu.handle_management.native_object(registration) != Some(NativeObject::EtwRegistration) {
+        return Ok(ApiExit::Return(ERROR_INVALID_HANDLE));
+    }
+    emu.handle_management.close_handle(registration);
+    Ok(ApiExit::Return(ERROR_SUCCESS))
+}
+
+pub(crate) fn event_set_information(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    const EVENT_PROVIDER_SET_TRAITS: u32 = 2;
+    let registration = call.arg_u64(emu, 0)?;
+    let index = if emu.cfg.arch.is_64bits() { 1 } else { 2 };
+    let class = call.arg_u32(emu, index)?;
+    let info = call.arg(emu, index + 1)?;
+    let length = call.arg_u32(emu, index + 2)?;
+    log_api!(
+        emu,
+        "reg_handle={registration:#x} information_class={class} event_information={info:#x} information_length={length}"
+    );
+    if emu.handle_management.native_object(registration) != Some(NativeObject::EtwRegistration) {
+        return Ok(ApiExit::Return(ERROR_INVALID_HANDLE));
+    }
+    if class != EVENT_PROVIDER_SET_TRAITS {
+        return Ok(ApiExit::Unsupported);
+    }
+    if info == 0 || length < size_of::<u16>() as u32 {
+        return Ok(ApiExit::Return(ERROR_INVALID_PARAMETER));
+    }
+    if !emu
+        .maps
+        .can_access_range(info, length as usize, Permission::READ)
+    {
+        return Ok(ApiExit::Return(ERROR_NOACCESS));
+    }
+    // With no enabled trace sessions, no consumer can observe the provider metadata.
+    Ok(ApiExit::Return(ERROR_SUCCESS))
 }
 
 pub(crate) fn event_enabled(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
@@ -1031,19 +1222,33 @@ fn query_single_hot_patch(
     Ok(size_of::<Native>() as u32)
 }
 
-pub(crate) fn RtlInitializeSListHead(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
-    let head = call.arg(emu, 0)?;
-    let size = 2 * pointer_size(emu);
-    log_api!(emu, "head={head:#x}");
-    if !emu.maps.validate_write_range(head, size) {
-        return Ok(ApiExit::bad_address(emu));
+fn compute_crc32(emu: &mut emu::Emu, call: WindowsAbi) -> ApiResult {
+    let seed = call.arg_u32(emu, 0)?;
+    let mut address = call.arg(emu, 1)?;
+    let mut remaining = call.arg_u32(emu, 2)? as usize;
+    log_api!(emu, "seed={seed:#x} buffer={address:#x} length={remaining}");
+    let mut checksum = Hasher::new_with_initial(seed);
+    while remaining > 0 {
+        const CHUNK_SIZE: usize = 64 * 1024;
+        let len = remaining.min(CHUNK_SIZE);
+        let Some(chunk) = emu.maps.try_read_bytes(address, len) else {
+            return Ok(ApiExit::bad_address(emu));
+        };
+        checksum.update(&chunk);
+        remaining -= len;
+        if remaining > 0 {
+            let Some(next) = address.checked_add(len as u64) else {
+                return Ok(ApiExit::bad_address(emu));
+            };
+            address = next;
+        }
     }
-    emu.maps.memset(head, 0, size as usize);
-    Ok(ApiExit::Void)
+    Ok(ApiExit::Return(checksum.finalize() as u64))
 }
 
 windows_exports! {
     Ntdll, EXPORTS, {
+        RtlComputeCrc32 => compute_crc32(),
         RtlFormatCurrentUserKeyPath => format_current_user_key_path(),
         RtlFreeUnicodeString => free_counted_string(),
         RtlFreeAnsiString => free_counted_string(),
@@ -1065,10 +1270,10 @@ windows_exports! {
 windows_exports! {
     Ntdll, ETW, {
         EtwEventEnabled => event_enabled(),
+        EtwEventRegister => event_register(),
+        EtwEventUnregister => event_unregister(),
+        EtwEventSetInformation => event_set_information(),
     } unsupported {
-        "EtwEventRegister",
-        "EtwEventUnregister",
-        "EtwEventSetInformation",
         "EtwEventWriteTransfer",
     }
 }

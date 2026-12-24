@@ -1,9 +1,8 @@
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::security;
+use crate::winapi::common::security::{access_mask, acl};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::libraries::advapi32;
-use crate::winapi::libraries::advapi32::access_mask;
-use crate::winapi::libraries::advapi32::acl;
 
 windows_exports! {
     Advapi32, EXPORTS, {
@@ -16,10 +15,16 @@ windows_exports! {
         ConvertSidToStringSidW => security::convert_sid_to_string(true),
         ConvertStringSidToSidA => security::convert_string_to_sid(Encoding::Ansi),
         ConvertStringSidToSidW => security::convert_string_to_sid(Encoding::Wide),
-        GetAce => acl::ace_api(acl::ReturnType::Win32),
-        GetAclInformation => acl::query_api(acl::ReturnType::Win32),
-        InitializeAcl => acl::create_api(acl::ReturnType::Win32),
-        MapGenericMask => advapi32::MapGenericMask(),
+        GetAce => acl::get_ace_by_index(acl::ReturnType::Win32),
+        GetAclInformation => acl::query_acl_information(acl::ReturnType::Win32),
+        GetNamedSecurityInfoA => acl::get_named_security(false),
+        GetNamedSecurityInfoW => acl::get_named_security(true),
+        SetNamedSecurityInfoA => acl::set_named_security(false),
+        SetNamedSecurityInfoW => acl::set_named_security(true),
+        SetEntriesInAclA => acl::set_entries(),
+        SetEntriesInAclW => acl::set_entries(),
+        InitializeAcl => acl::initialize_acl(acl::ReturnType::Win32),
+        MapGenericMask => access_mask::map_generic_mask(),
         AddAccessAllowedAceEx => acl::append_access_ace(false, true),
         AddAccessDeniedAceEx => acl::append_access_ace(true, true),
     } unsupported {
@@ -90,10 +95,8 @@ windows_exports! {
         "GetMultipleTrusteeOperationA",
         "GetMultipleTrusteeOperationW",
         "GetMultipleTrusteeW",
-        "GetNamedSecurityInfoA",
         "GetNamedSecurityInfoExA",
         "GetNamedSecurityInfoExW",
-        "GetNamedSecurityInfoW",
         "GetOverlappedAccessResults",
         "GetPrivateObjectSecurity",
         "GetSecurityDescriptorRMControl",
@@ -123,17 +126,13 @@ windows_exports! {
         "SetAclInformation",
         "SetEntriesInAccessListA",
         "SetEntriesInAccessListW",
-        "SetEntriesInAclA",
-        "SetEntriesInAclW",
         "SetFileSecurityA",
         "SetFileSecurityW",
         "SetInformationCodeAuthzLevelW",
         "SetInformationCodeAuthzPolicyW",
         "SetKernelObjectSecurity",
-        "SetNamedSecurityInfoA",
         "SetNamedSecurityInfoExA",
         "SetNamedSecurityInfoExW",
-        "SetNamedSecurityInfoW",
         "SetPrivateObjectSecurity",
         "SetPrivateObjectSecurityEx",
         "SetSecurityAccessMask",

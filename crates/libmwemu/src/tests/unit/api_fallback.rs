@@ -2,16 +2,13 @@ use csv::ReaderBuilder;
 use goblin::pe::header::{DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET};
 use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
+use serde_json::{from_str, to_string};
 
 use crate::api::abi::ArgumentFault;
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::api::dispatch_api;
-use crate::api::windows::common::{nt_api, trace};
-use crate::api::windows::policy::{
-    self, ApiDisposition, ApiMode, ApiPolicy, ApiRoute, ApiStopReason,
-};
-use crate::api::windows::prologue::unwind_x86;
 use crate::arch::{Arch, OperatingSystem};
+use crate::clr::clr_header;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
@@ -24,9 +21,11 @@ use crate::tests::helpers::{
     with_winapi_args,
 };
 use crate::winapi::catalog::{Gdi32, Kernel32, KernelBase, Library, Shlwapi};
-use crate::winapi::common::nt_api::NtApi;
+use crate::winapi::common::nt_api::{self, NtApi};
+use crate::winapi::common::trace;
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::libraries::mscoree::clr_header;
+use crate::winapi::policy::{self, ApiDisposition, ApiMode, ApiPolicy, ApiRoute, ApiStopReason};
+use crate::winapi::prologue::unwind_x86;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::{LIBS64_MIN, MEM_COMMIT, MEM_RESERVE};
@@ -302,7 +301,7 @@ fn api_fallback_respects_architecture_and_policy() {
             ("ntoskrnl", "UnknownCall"),
             ("libgcc_s_dw2-1", "UnknownCall"),
             ("winmm", "waveInOpen"),
-            ("gdiplus", "GdiplusStartup"),
+            ("gdiplus", "UnknownCall"),
             ("msvcp60", "UnknownCall"),
             ("missing", "NtYieldExecution"),
             ("not_loaded", "UnknownCall"),
@@ -612,8 +611,8 @@ fn api_mode_is_independent_of_banzai() {
         }
         assert_eq!(emu.api_mode(), expected);
         assert_eq!(emu.cfg.skip_unimplemented, skip);
-        let config = serde_json::to_string(&emu.cfg).unwrap();
-        emu.cfg = serde_json::from_str(&config).unwrap();
+        let config = to_string(&emu.cfg).unwrap();
+        emu.cfg = from_str(&config).unwrap();
         assert_eq!(emu.api_mode(), expected);
     }
 }
@@ -1068,8 +1067,8 @@ fn all_simulation_outcomes_survive_snapshots() {
             );
             assert_eq!(restored.api_policy.simulation_count, 1);
             assert_eq!(restored.get_last_error(), emu.get_last_error());
-            let json = serde_json::to_string(&emu.api_policy).unwrap();
-            let restored_json: ApiPolicy = serde_json::from_str(&json).unwrap();
+            let json = to_string(&emu.api_policy).unwrap();
+            let restored_json: ApiPolicy = from_str(&json).unwrap();
             assert_eq!(restored_json.mode, Some(mode));
             assert_eq!(restored_json.last_outcome, emu.api_policy.last_outcome);
         }
@@ -1673,7 +1672,7 @@ fn win32u_service_numbers_use_the_loaded_gui_table() {
 }
 
 #[test]
-fn registered_window_messages_use_the_same_user_atoms_at_both_entry_points() {
+fn registered_messages_and_clipboard_formats_use_the_same_user_atoms() {
     const GUI_SERVICE: u32 = 0x1032;
     for is64 in [false, true] {
         let (mut emu, data) = if is64 {
@@ -1688,8 +1687,21 @@ fn registered_window_messages_use_the_same_user_atoms_at_both_entry_points() {
         let text = data + 64;
         emu.maps.write_string(text, "MwEmu.Message");
         let id = call(&mut emu, "user32.dll", "RegisterWindowMessageA", &[text]);
+        assert_eq!(
+            call(&mut emu, "user32.dll", "RegisterClipboardFormatA", &[text]),
+            id
+        );
         assert!((0xc000..=0xffff).contains(&id));
         emu.maps.write_wide_string(text, "mwemu.message");
+        assert_eq!(
+            call(&mut emu, "user32.dll", "RegisterClipboardFormatW", &[text]),
+            id
+        );
+        assert_eq!(
+            call(&mut emu, "user32.dll", "RegisterClipboardFormatW", &[0]),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
         assert_eq!(
             call(&mut emu, "user32.dll", "RegisterWindowMessageW", &[text]),
             id
@@ -2139,8 +2151,6 @@ const UNSUPPORTED_OPERATIONS: &[(&str, &str, usize, UnsupportedResult)] = &[
         UnsupportedResult::Win32Bool,
     ),
     ("user32", "GetScrollInfo", 3, UnsupportedResult::Win32Bool),
-    ("kernel32", "LockFileEx", 6, UnsupportedResult::Win32Bool),
-    ("kernelbase", "LockFileEx", 6, UnsupportedResult::Win32Bool),
 ];
 
 #[test]
@@ -2443,12 +2453,11 @@ fn managed_entry_checks_the_guest_directory_and_requires_a_runtime() {
 
 #[test]
 fn unsupported_exports_obey_policy_without_writing_unused_arguments() {
-    use crate::winapi::policy::ApiMode;
     for is64 in [false, true] {
         for library in ["kernel32.dll", "kernelbase.dll"] {
             let (mut emu, data) = prepare_winapi(is64);
             emu.set_api_mode(ApiMode::Strict);
-            invoke_winapi_export(&mut emu, library, "WerSetFlags");
+            invoke_winapi_export(&mut emu, library, "ApplicationRecoveryInProgress");
             assert!(emu.api_policy.stopped());
             emu.api_policy.clear_outcome();
             emu.maps.write_dword(data, 0x12345678);
@@ -2477,7 +2486,10 @@ fn unsupported_exports_obey_policy_without_writing_unused_arguments() {
                     );
                 }
                 emu.regs_mut().rdx = data;
-                assert_eq!(call(&mut emu, library, "WerSetFlags", &[0]), hresult);
+                assert_eq!(
+                    call(&mut emu, library, "ApplicationRecoveryInProgress", &[0]),
+                    hresult
+                );
                 assert_eq!(call(&mut emu, library, "GetTapeStatus", &[0]), direct_error);
                 let ring_args = if is64 {
                     vec![1, 0, 8, 8, data]

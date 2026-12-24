@@ -5,7 +5,7 @@ use crate::maps::buffers::BufferKind;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::buffers;
 use crate::winapi::common::trace::input_string;
-use crate::winapi::environment_store::{self, Encoding, Environment, MAX_ENVIRONMENT_STRING};
+use crate::winapi::environment_store::{self, Encoding, Environment};
 use crate::windows::constants::errors::*;
 
 fn environment_result(emu: &mut Emu, result: Result<u64, u64>) -> ApiExit {
@@ -173,38 +173,11 @@ fn free_strings(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 fn set_strings(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
     let block = call.arg(emu, 0)?;
     log_api!(emu, "block={block:#x}");
-    let result = read_block(emu, block, encoding)
+    let result = Environment::read_block(emu, block, encoding)
         .and_then(|environment| environment_store::replace(emu, environment))
         .map(|()| 1);
 
     Ok(environment_result(emu, result))
-}
-
-fn read_block(emu: &Emu, mut address: u64, encoding: Encoding) -> Result<Environment, u64> {
-    let start = address;
-    let mut environment = Environment::default();
-    loop {
-        let line = encoding.read(emu, address)?;
-        if line.is_empty() {
-            return Ok(environment);
-        }
-        // Drive-current-directory entries may begin with '='.
-        let separator = line
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, unit)| **unit == b'=' as u16)
-            .map(|(index, _)| index)
-            .ok_or(ERROR_INVALID_PARAMETER)?;
-        let (name, value) = (&line[..separator], &line[separator + 1..]);
-        environment.set(name.to_vec(), Some(value.to_vec()));
-        address = address
-            .checked_add(((line.len() + 1) * encoding.width()) as u64)
-            .ok_or(ERROR_NOACCESS)?;
-        if address - start > emu.maps.max_alloc_size || line.len() > MAX_ENVIRONMENT_STRING {
-            return Err(ERROR_NOT_ENOUGH_MEMORY);
-        }
-    }
 }
 
 windows_exports! {

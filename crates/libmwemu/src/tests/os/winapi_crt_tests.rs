@@ -3,13 +3,13 @@ use std::fs;
 use std::rc::Rc;
 
 use itertools::iproduct;
+use tempfile::tempdir;
 
-use crate::ApiMode;
 use crate::emu::Emu;
-use crate::emu_aarch64;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, roundtrip_snapshot};
 use crate::threading::scheduler::ThreadScheduler;
+use crate::winapi::common::crt_arguments::init_command_cells;
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::ApiDisposition;
@@ -19,6 +19,7 @@ use crate::windows::constants::exceptions::{
     EXCEPTION_CONTINUE_EXECUTION32, EXCEPTION_CONTINUE_SEARCH,
 };
 use crate::windows::peb::{peb32, peb64};
+use crate::{ApiMode, emu_aarch64};
 
 const ERROR_MARKER: u64 = 0x1234;
 const CRT_LIBRARIES: [&str; 2] = ["msvcrt.dll", "ucrtbase.dll"];
@@ -621,7 +622,7 @@ fn tell_crt(emu: &mut Emu, library: &str, file: u64) -> u64 {
 fn crt_streams_share_binary_io_seek_widths_and_output_layouts() {
     const FILE_DATA: &[u8] = b"\xff\0A\nrest";
     const FAR_POSITION: i64 = 0x1_0000_0007;
-    let sandbox = tempfile::tempdir().unwrap();
+    let sandbox = tempdir().unwrap();
     let host_dir = sandbox.path().join("c/crt-streams");
     fs::create_dir_all(&host_dir).unwrap();
     for (is64, library, wide) in iproduct!([false, true], CRT_LIBRARIES, [false, true]) {
@@ -751,7 +752,7 @@ fn crt_streams_share_binary_io_seek_widths_and_output_layouts() {
 
 #[test]
 fn crt_streams_belong_to_the_emulator_and_runtime() {
-    let sandbox = tempfile::tempdir().unwrap();
+    let sandbox = tempdir().unwrap();
     for (is64, library) in iproduct!([false, true], CRT_LIBRARIES) {
         let mut emulators = Vec::new();
         for (index, bytes) in [b"first".as_slice(), b"second".as_slice()]
@@ -907,7 +908,7 @@ fn crt_environment_narrow_wide_mutation_and_invalid_parameters_share_contracts()
 
 #[test]
 fn crt_descriptors_share_stream_ownership_and_binary_file_effects() {
-    let sandbox = tempfile::tempdir().unwrap();
+    let sandbox = tempdir().unwrap();
     let host_dir = sandbox.path().join("c/crt-descriptors");
     fs::create_dir_all(&host_dir).unwrap();
     for (is64, library, wide) in iproduct!([false, true], CRT_LIBRARIES, [false, true]) {
@@ -1141,7 +1142,7 @@ fn crt_argument_parsing_handles_quotes_and_rejects_unmodeled_expansion() {
 
 #[test]
 fn standard_streams_share_descriptors_and_reopen_preserves_file_pointer() {
-    let sandbox = tempfile::tempdir().unwrap();
+    let sandbox = tempdir().unwrap();
     let dir = sandbox.path().join("c/crt-streams");
     fs::create_dir_all(&dir).unwrap();
     for (is64, library) in iproduct!([false, true], CRT_LIBRARIES) {
@@ -1492,6 +1493,95 @@ fn ucrt_imports_and_exports_preserve_crt_widths_state_and_caller_owned_arguments
 }
 
 #[test]
+fn crt_command_data_exports_and_accessors_share_the_same_guest_cell() {
+    for (is64, library, (symbol, accessor, wide)) in iproduct!(
+        [false, true],
+        CRT_LIBRARIES,
+        [
+            ("_acmdln", "__p__acmdln", false),
+            ("_wcmdln", "__p__wcmdln", true)
+        ]
+    ) {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        emu.cfg.filename = r"C:\tool.exe".into();
+        emu.cfg.arguments = "-v".into();
+        let exported = helpers::register_single_export(&mut emu, library, data, symbol);
+        init_command_cells(&mut emu).unwrap();
+        let cell = call_crt_route(&mut emu, library, accessor, &[], true);
+        assert_eq!(cell, exported);
+        let value = read_pointer(&emu, cell).unwrap();
+        assert_ne!(value, 0);
+        let units = Encoding::from_wide(wide).read(&emu, value).unwrap();
+        assert!(String::from_utf16(&units).unwrap().ends_with(" -v"));
+        assert!(write_pointer(&mut emu, cell, data));
+        init_command_cells(&mut emu).unwrap();
+        assert_eq!(read_pointer(&emu, cell), Some(data));
+    }
+}
+
+#[test]
+fn winmain_command_line_skips_only_the_image_and_leading_space() {
+    for (is64, wide, args) in iproduct!(
+        [false, true],
+        [false, true],
+        ["", "  \t\"two words\"  tail"]
+    ) {
+        let (mut emu, _) = helpers::prepare_winapi(is64);
+        emu.cfg.filename = r"C:\program files\tool.exe".into();
+        emu.cfg.arguments = args.into();
+        let (full, tail) = if wide {
+            ("GetCommandLineW", "_o__get_wide_winmain_command_line")
+        } else {
+            ("GetCommandLineA", "_get_narrow_winmain_command_line")
+        };
+        let base = helpers::call_winapi_export(&mut emu, "kernel32.dll", full, &[]);
+        let pointer = call_crt_route(&mut emu, "ucrtbase.dll", tail, &[], true);
+        let encoding = Encoding::from_wide(wide);
+        let units = encoding.read(&emu, base).unwrap();
+        let suffix = args.trim_start();
+        assert_eq!(
+            pointer,
+            base + ((units.len() - suffix.len()) * encoding.width()) as u64
+        );
+        assert_eq!(
+            encoding.read(&emu, pointer).unwrap(),
+            suffix.encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(call_crt(&mut emu, "msvcrt.dll", "_ismbblead", &[0x81]), 0);
+    }
+}
+
+#[test]
+fn ucrt_optimized_exports_forward_the_callers_cdecl_frame() {
+    for is64 in [false, true] {
+        let (mut emu, _) = helpers::prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        for (api, kind) in [("_o__set_app_type", 2), ("_set_app_type", 1)] {
+            call_crt_route(&mut emu, "ucrtbase.dll", api, &[kind], true);
+            let state = emu.maps.get_map_by_name("ucrt_app_type").unwrap();
+            assert_eq!(emu.maps.read_dword(state.get_base()), Some(kind as u32));
+        }
+    }
+}
+
+#[test]
+fn mfc42u_ordinal_returns_per_emulator_x86_module_state() {
+    const VERSION_OFFSET: u64 = 0x2040;
+    let state = |emu: &mut Emu| helpers::call_winapi_import(emu, "MFC42u.dll", "#1165", &[]);
+    let (mut emu, _) = helpers::prepare_winapi(false);
+    let first = state(&mut emu);
+    assert_ne!(first, 0);
+    assert!(emu.maps.write_dword(first + VERSION_OFFSET, 0x600));
+    assert_eq!(state(&mut emu), first);
+    let mut restored = roundtrip_snapshot(&emu);
+    let addr = state(&mut restored);
+    assert_eq!(restored.maps.read_dword(addr + VERSION_OFFSET), Some(0x600));
+    let (mut other, _) = helpers::prepare_winapi(false);
+    let fresh = state(&mut other);
+    assert_eq!(other.maps.read_dword(fresh + VERSION_OFFSET), Some(0));
+}
+
+#[test]
 fn command_line_pointers_agree_across_kernel_dlls_and_crt_accessors() {
     for (is64, initialized) in iproduct!([false, true], [false, true]) {
         let (mut emu, _) = helpers::prepare_winapi(is64);
@@ -1615,9 +1705,9 @@ fn crt_termination_runs_callbacks_in_reverse_order_and_keeps_the_runtimes_separa
 }
 
 #[test]
-fn crt_locale_mode_uses_one_argument_and_float_controls_follow_policy() {
+fn crt_locale_mode_uses_one_argument() {
     for is64 in [false, true] {
-        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let (mut emu, _) = helpers::prepare_winapi(is64);
         for dll in ["msvcrt.dll", "ucrtbase.dll"] {
             let change = |emu: &mut Emu, mode: i32| {
                 call_crt(emu, dll, "_configthreadlocale", &[u64::from(mode as u32)]) as i32
@@ -1633,13 +1723,6 @@ fn crt_locale_mode_uses_one_argument_and_float_controls_follow_policy() {
                 change(&mut emu, _DISABLE_PER_THREAD_LOCALE),
                 _ENABLE_PER_THREAD_LOCALE
             );
-            let (mut strict, _) = helpers::prepare_winapi(is64);
-            strict.set_api_mode(ApiMode::Strict);
-            let handler = |emu: &mut Emu| helpers::invoke_winapi_export(emu, dll, "_controlfp_s");
-            strict.maps.write_dword(data, 0xcafebabe);
-            helpers::with_winapi_args(&mut strict, handler, &[data, 0, 0]);
-            assert!(strict.api_policy.stopped());
-            assert_eq!(strict.maps.read_dword(data), Some(0xcafebabe));
         }
     }
 }
@@ -1678,7 +1761,7 @@ fn crt_operators_share_the_runtime_allocator() {
 #[test]
 fn crt_rename_moves_guest_files_and_reports_failures() {
     for (is64, library) in iproduct!([false, true], CRT_LIBRARIES) {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
         let dir = root.path().join("c/docs");
         fs::create_dir_all(&dir).unwrap();
         let (mut emu, old) = helpers::prepare_file_api(is64, root.path());
@@ -1907,5 +1990,180 @@ fn ucrt_access_violation_filter_observes_the_threads_signal_action() {
         assert_eq!(reg(&mut emu, SIG_GET), SIG_DFL);
         assert_eq!(run(&mut emu), EXCEPTION_CONTINUE_SEARCH);
         assert_eq!(read_pointer(&emu, pointers), Some(0));
+    }
+}
+
+#[test]
+fn crt_float_controls_share_thread_state_and_keep_caller_cleanup() {
+    const MXCSR_DEFAULT: u32 = 0x1f80;
+    for (is64, dll) in iproduct!([false, true], ["msvcrt.dll", "ucrtbase.dll"]) {
+        let (mut emu, out) = helpers::prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        assert_eq!(emu.fpu().mxcsr, MXCSR_DEFAULT);
+        let initial = if is64 { _MCW_EM } else { _MCW_EM | _PC_53 };
+        assert_eq!(
+            call_crt(&mut emu, dll, "_controlfp", &[0, 0]),
+            initial as u64
+        );
+        let ctrl = emu.fpu().get_ctrl();
+        let mask = if is64 { _MCW_RC } else { _MCW_PC | _MCW_RC };
+        let value = (_PC_24 | _RC_DOWN) & mask;
+        let result = call_crt_route(
+            &mut emu,
+            dll,
+            "_controlfp",
+            &[value as u64, mask as u64],
+            true,
+        );
+        assert_eq!(result as u32, value | _MCW_EM);
+        assert_eq!(call_crt(&mut emu, dll, "_controlfp_s", &[out, 0, 0]), 0);
+        assert_eq!(emu.maps.read_dword(out), Some(result as u32));
+        assert_eq!(emu.fpu().mxcsr, MXCSR_DEFAULT | (1 << 13));
+        if is64 {
+            assert_eq!(emu.fpu().get_ctrl(), ctrl);
+        } else {
+            let precision = call_crt(
+                &mut emu,
+                dll,
+                "_controlfp",
+                &[_PC_53 as u64, _MCW_PC as u64],
+            );
+            assert_eq!(precision as u32, _PC_53 | _RC_DOWN | _MCW_EM);
+            assert_eq!(emu.fpu().get_ctrl(), ctrl | (1 << 10));
+        }
+    }
+}
+
+#[test]
+fn crt_integer_scan_respects_output_width_and_assignment_count() {
+    for (is64, library) in iproduct!([false, true], ["ntdll.dll", "msvcrt.dll", "ucrtbase.dll"]) {
+        let (mut emu, input) = helpers::prepare_winapi(is64);
+        let format = input + 64;
+        let output = input + 128;
+        for import in [false, true] {
+            for (text, count, expected) in [
+                (" 12/31/2024", 3, [12, 31, 2024]),
+                ("12/x/34", 1, [12, u16::MAX, u16::MAX]),
+                ("x", 0, [u16::MAX; 3]),
+                ("", u32::MAX, [u16::MAX; 3]),
+            ] {
+                emu.maps.write_string(input, text);
+                emu.maps.write_string(format, "%hu/%hu/%hu");
+                assert!(emu.maps.fill_range(output, 0xff, 12));
+                let args = [input, format, output, output + 4, output + 8];
+                assert_eq!(
+                    call_crt_route(&mut emu, library, "sscanf", &args, import) as u32,
+                    count
+                );
+                for (offset, short) in [0, 4, 8].into_iter().zip(expected) {
+                    assert_eq!(
+                        emu.maps.read_dword(output + offset),
+                        Some(0xffff_0000 | short as u32)
+                    );
+                }
+            }
+            emu.maps.write_string(input, "100% 0x2a -4294967297");
+            emu.maps.write_string(format, "%*3u%% %i %I64d");
+            assert_eq!(
+                call_crt_route(
+                    &mut emu,
+                    library,
+                    "sscanf",
+                    &[input, format, output, output + 8],
+                    import
+                ),
+                2
+            );
+            assert_eq!(emu.maps.read_dword(output), Some(42));
+            assert_eq!(
+                emu.maps.read_qword(output + 8),
+                Some((-4294967297i64) as u64)
+            );
+        }
+    }
+}
+
+#[test]
+fn crt_secure_copy_clears_only_the_declared_destination_on_failure() {
+    for (is64, library) in iproduct!([false, true], ["msvcrt.dll", "ucrtbase.dll"]) {
+        let (mut emu, input) = helpers::prepare_winapi(is64);
+        let dest = input + 32;
+        emu.maps.write_string(input, "abcd");
+        for (src, count, error, expected) in [
+            (input, 3, 0, *b"abc!"),
+            (input, 4, ERANGE, *b"\0\0\0!"),
+            (0, 1, EINVAL, *b"\0\0\0!"),
+            (0, 0, 0, *b"!!!!"),
+        ] {
+            assert!(emu.maps.fill_range(dest, b'!', 4));
+            assert_eq!(
+                call_crt(&mut emu, library, "memcpy_s", &[dest, 3, src, count]),
+                error as u64
+            );
+            assert_eq!(
+                emu.maps.read_dword(dest),
+                Some(u32::from_le_bytes(expected))
+            );
+            if error != 0 {
+                let errno = call_crt(&mut emu, library, "_errno", &[]);
+                assert_eq!(emu.maps.read_dword(errno), Some(error as u32));
+            }
+        }
+    }
+}
+
+#[test]
+fn split_path_uses_character_capacities_and_clears_all_outputs_on_range_error() {
+    for (is64, library) in iproduct!([false, true], ["msvcrt.dll", "ucrtbase.dll"]) {
+        let (mut emu, path) = helpers::prepare_winapi(is64);
+        for (api, wide) in [("_splitpath_s", false), ("_wsplitpath_s", true)] {
+            let file = r"C:\folder.name\file.ext";
+            if wide {
+                emu.maps.write_wide_string(path, file);
+            } else {
+                emu.maps.write_string(path, file);
+            }
+            let drive = path + 128;
+            let name = path + 192;
+            let ext = path + 256;
+            let mut args = [path, drive, 3, 0, 0, name, 5, ext, 5];
+            assert_eq!(call_crt(&mut emu, library, api, &args), 0);
+            for (addr, expected) in [(drive, "C:"), (name, "file"), (ext, ".ext")] {
+                let value = if wide {
+                    emu.maps.read_wide_string(addr)
+                } else {
+                    emu.maps.read_string(addr)
+                };
+                assert_eq!(value, expected);
+            }
+            let make = if wide { "_wmakepath_s" } else { "_makepath_s" };
+            let dest = path + 384;
+            let dir = path + 320;
+            if wide {
+                emu.maps.write_wide_string(dir, "dir");
+            } else {
+                emu.maps.write_string(dir, "dir");
+            }
+            let expected = r"C:dir\file.ext";
+            let capacity = expected.len() as u64;
+            let mut compose = [dest, capacity + 1, drive, dir, name, ext];
+            assert_eq!(call_crt(&mut emu, library, make, &compose), 0);
+            let result = if wide {
+                emu.maps.read_wide_string(dest)
+            } else {
+                emu.maps.read_string(dest)
+            };
+            assert_eq!(result, expected);
+            compose[1] = capacity;
+            assert_eq!(call_crt(&mut emu, library, make, &compose), ERANGE as u64);
+            assert_eq!(emu.maps.read_byte(dest), Some(0));
+            args[6] = 4;
+            assert_eq!(call_crt(&mut emu, library, api, &args), ERANGE as u64);
+            for addr in [drive, name, ext] {
+                assert_eq!(emu.maps.read_byte(addr), Some(0));
+            }
+            args[4] = 1;
+            assert_eq!(call_crt(&mut emu, library, api, &args), EINVAL as u64);
+        }
     }
 }

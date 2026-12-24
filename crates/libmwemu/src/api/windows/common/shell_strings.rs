@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
@@ -23,37 +23,69 @@ fn folded(unit: u16, ignore_case: bool) -> u16 {
         .unwrap_or(unit)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SortMode {
+    Ordinal,
+    Word,
+    String,
+}
+
 pub(crate) fn compare_units(
     left: &[u16],
     right: &[u16],
-    ordinal: bool,
+    mode: SortMode,
     ignore_case: bool,
 ) -> Option<Ordering> {
-    if ordinal && !ignore_case || left == right {
-        return Some(left.cmp(right));
+    if left == right {
+        return Some(Ordering::Equal);
     }
-    if left
-        .iter()
-        .chain(right)
-        .any(|&unit| unit > 0x7f || !ordinal && !(unit as u8).is_ascii_alphanumeric())
-    {
+    if mode == SortMode::Ordinal {
+        if !ignore_case {
+            return Some(left.cmp(right));
+        }
+        if left.iter().chain(right).any(|&unit| unit > 0x7f) {
+            return None;
+        }
+        let upper = |&unit: &u16| (unit as u8).to_ascii_uppercase();
+        return Some(left.iter().map(upper).cmp(right.iter().map(upper)));
+    }
+
+    // en-US assigns primary weights to punctuation before digits and letters.
+    const SYMBOLS: &[u8] = b"'- \t\n\x0b\x0c\r!\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
+    let supported = |&unit: &u16| matches!(unit, 0 | 9..=13 | 32..=126);
+    if !left.iter().chain(right).all(supported) {
         return None;
     }
-    let primary = left
-        .iter()
-        .map(|&unit| (unit as u8).to_ascii_lowercase())
-        .cmp(right.iter().map(|&unit| (unit as u8).to_ascii_lowercase()));
-    let order = if ordinal {
-        left.iter()
-            .map(|&unit| (unit as u8).to_ascii_uppercase())
-            .cmp(right.iter().map(|&unit| (unit as u8).to_ascii_uppercase()))
-    } else if !ignore_case && primary.is_eq() {
-        left.iter()
-            .map(|&unit| (unit as u8).is_ascii_uppercase())
-            .cmp(right.iter().map(|&unit| (unit as u8).is_ascii_uppercase()))
-    } else {
-        primary
+    let weight = |byte: u8| {
+        if byte.is_ascii_alphanumeric() {
+            byte.to_ascii_lowercase() as usize
+        } else {
+            SYMBOLS
+                .iter()
+                .position(|&symbol| symbol == byte)
+                .unwrap_or(SYMBOLS.len())
+        }
     };
+    let units = |&unit: &u16| (unit != 0).then_some(unit as u8);
+    let deferred = |byte: u8| mode == SortMode::Word && matches!(byte, b'-' | b'\'');
+    let primary = |&byte: &u8| !deferred(byte);
+    let a = left.iter().filter_map(units);
+    let b = right.iter().filter_map(units);
+    let first = a.clone().filter(primary);
+    let second = b.clone().filter(primary);
+    let mut order = first.clone().map(weight).cmp(second.clone().map(weight));
+    if order.is_eq() && !ignore_case {
+        let upper = |byte: u8| byte.is_ascii_uppercase();
+        order = first.map(upper).cmp(second.map(upper));
+    }
+    if order.is_eq() && mode == SortMode::Word {
+        // Word sort breaks ties with apostrophes and hyphens, later positions first.
+        let position = |(index, byte)| deferred(byte).then_some((Reverse(index), byte));
+        order = a
+            .enumerate()
+            .filter_map(position)
+            .cmp(b.enumerate().filter_map(position));
+    }
     Some(order)
 }
 
@@ -89,7 +121,7 @@ pub(crate) fn compare_bounded(
     let order = u32::try_from(count).ok().and_then(|limit| {
         let first = bounded(emu, left, limit, codec)?;
         let second = bounded(emu, right, limit, codec)?;
-        compare_units(&first, &second, false, ignore)
+        compare_units(&first, &second, SortMode::Word, ignore)
     });
     log_api!(
         emu,
@@ -433,7 +465,9 @@ fn map_locale_string(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> A
         ]
         .contains(&locale)
     };
-    if !supported || !matches!(flags, LCMAP_UPPERCASE | LCMAP_LOWERCASE) {
+    // The guest en-US profile uses the same case pairs for both modes.
+    let casing = flags & !LCMAP_LINGUISTIC_CASING;
+    if !supported || !matches!(casing, LCMAP_UPPERCASE | LCMAP_LOWERCASE) {
         return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
@@ -444,7 +478,7 @@ fn map_locale_string(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> A
         if count < 0 {
             text.push(0);
         }
-        let upper = flags == LCMAP_UPPERCASE;
+        let upper = casing == LCMAP_UPPERCASE;
         for unit in &mut text {
             if *unit > u8::MAX as u16 && !WINDOWS_1252_HIGH.contains(unit) {
                 return Ok(None);

@@ -21,7 +21,7 @@ pub(crate) fn granted(emu: &mut Emu, call: WindowsAbi, all: bool) -> ApiResult {
     Ok(ApiExit::Return(result.into()))
 }
 
-pub(crate) fn MapGenericMask(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+pub(crate) fn map_generic_mask(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let destination = call.arg(emu, 0)?;
     let mapping = call.arg(emu, 1)?;
     let size = size_of::<u32>();

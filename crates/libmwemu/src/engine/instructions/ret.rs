@@ -5,6 +5,7 @@ use crate::exception::{
     types::{ExceptionType, MemoryAccess},
 };
 use crate::maps::mem64::Permission;
+use crate::winapi::common::threads;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::memory::*;
 
@@ -13,6 +14,7 @@ use iced_x86::{Code, Instruction, Mnemonic};
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_step: bool) -> bool {
     emu.last_ret = (emu.pos, ins.ip());
+    let return_slot = emu.sp();
 
     let ret_addr: u64 = if ins.mnemonic() == Mnemonic::Retf {
         let Some(target) = far_return_target(emu, ins) else {
@@ -98,6 +100,14 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_ste
     if emu.host_call_return == Some(ret_addr) {
         emu.regs_mut().rip = ret_addr;
         emu.force_reload = true;
+        return true;
+    }
+
+    if matches!(ins.code(), Code::Retnd | Code::Retnd_imm16)
+        && emu.current_thread().windows.entry_return == Some((return_slot, ret_addr))
+    {
+        emu.current_thread_mut().windows.entry_return = None;
+        threads::exit_with_code(emu, emu.regs().get_eax() as u32);
         return true;
     }
 

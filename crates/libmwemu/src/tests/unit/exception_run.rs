@@ -8,6 +8,8 @@ use crate::maps::mem64::Permission;
 use crate::winapi::catalog::Msvcrt;
 use crate::windows::constants::errors::{STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION};
 use crate::windows::constants::exceptions::*;
+use crate::windows::peb::peb32;
+use crate::windows::structures::{Structure, TEB};
 use crate::{emu32, emu64, tests::helpers};
 use itertools::iproduct;
 
@@ -64,6 +66,61 @@ fn assert_handler_runs(emu: &mut Emu) {
     assert!(!emu.process_terminated);
     assert!(!emu.force_reload);
     assert_eq!(emu.fault_count, 1);
+}
+
+#[test]
+fn x86_fs_registration_links_to_the_end_of_the_thread_exception_chain() {
+    let mut emu = faulting_emu(false);
+    peb32::init_peb(&mut emu).unwrap();
+    let teb = emu.windows_teb().unwrap();
+    assert_eq!(
+        TEB::load(teb, &emu.maps).unwrap().nt_tib.self_pointer,
+        teb as u32
+    );
+    let prologue = [
+        0x64, 0xff, 0x35, 0, 0, 0, 0, // push dword ptr fs:[0]
+        0x64, 0x89, 0x25, 0, 0, 0, 0, // mov fs:[0], esp
+        0x64, 0xa1, 0, 0, 0, 0, // mov eax, fs:[0]
+        0x8b, 0x08, // mov ecx, [eax]
+    ];
+    emu.maps.write_bytes(CODE, &prologue);
+    let end = CODE + prologue.len() as u64;
+    assert_eq!(emu.run(Some(end)).unwrap(), end);
+    assert_eq!(emu.regs().get_eax(), emu.sp());
+    assert_eq!(emu.regs().get_ecx(), EXCEPTION_CHAIN_END as u64);
+    assert_eq!(emu.maps.read_dword(teb), Some(emu.sp() as u32));
+    assert!(emu.has_exception_handler());
+
+    // A write via the linear TEB address must be visible via FS as well.
+    assert!(emu.maps.write_dword(teb, EXCEPTION_CHAIN_END));
+    assert!(!emu.has_exception_handler());
+    emu.set_seh(0);
+    assert_eq!(emu.maps.read_dword(teb), Some(0));
+    assert_eq!(emu.seh(), 0);
+}
+
+#[test]
+fn x86_fs_reads_the_active_teb_tls_vector_without_allocating_a_locale() {
+    let mut emu = faulting_emu(false);
+    peb32::init_peb(&mut emu).unwrap();
+    let teb = emu.windows_teb().unwrap();
+    let slot = TEB::THREAD_LOCAL_STORAGE_POINTER_OFFSET;
+    let vector = CODE + 0x200;
+    let block = CODE + 0x300;
+    assert!(emu.maps.write_dword(teb + slot, vector as u32));
+    assert!(emu.maps.write_dword(vector, block as u32));
+    let code = [
+        0x64, 0xa1, slot as u8, 0, 0, 0, // mov eax, fs:[ThreadLocalStoragePointer]
+        0x8b, 0x08, // mov ecx, [eax]
+        0x64, 0x8b, 0x15, slot as u8, 0, 0, 0, // mov edx, fs:[ThreadLocalStoragePointer]
+    ];
+    emu.maps.write_bytes(CODE, &code);
+    let end = CODE + code.len() as u64;
+    assert_eq!(emu.run(Some(end)).unwrap(), end);
+    assert_eq!(emu.regs().get_eax(), vector);
+    assert_eq!(emu.regs().get_ecx(), block);
+    assert_eq!(emu.regs().get_edx(), vector);
+    assert!(!emu.maps.exists_mapname("locale"));
 }
 
 #[test]
@@ -633,4 +690,23 @@ fn legacy_step_fetch_fault_executes_first_handler_instruction_once() {
         assert_eq!(emu.pc(), HANDLER_END);
         assert_eq!(emu.regs().rbx, MARKER);
     }
+}
+
+#[test]
+fn x86_process_entry_returns_to_the_mapped_startup_thunk_with_eax_status() {
+    let mut emu = faulting_emu(false);
+    let thunk =
+        helpers::register_single_export(&mut emu, "kernel32.dll", CODE, "BaseThreadInitThunk");
+    emu.install_pe32_entry_return().unwrap();
+    assert_eq!(emu.maps.read_dword(emu.sp()), Some(thunk as u32));
+    let entry = [
+        0xe8, 6, 0, 0, 0, // call nested
+        0xb8, 7, 0, 0, 0,    // mov eax, 7
+        0xc3, // return from the EXE
+        0xc3, // nested
+    ];
+    emu.maps.write_bytes(CODE, &entry);
+    emu.run(None).unwrap();
+    assert_eq!(emu.current_thread().exit_value, Some(7));
+    assert!(emu.current_thread().windows.entry_return.is_none());
 }

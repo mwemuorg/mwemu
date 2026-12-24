@@ -4,9 +4,14 @@ use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::winapi::catalog::windows_exports;
 
+const BITS_PER_PIXEL: u16 = 32;
+
 mod context;
+pub(crate) mod dib;
 mod objects;
 mod text;
+
+use text::Width;
 
 pub use context::{
     GetClipBox, GetDeviceCaps, GetNearestColor, GetWorldTransform, SelectClipRgn, SetWorldTransform,
@@ -15,11 +20,11 @@ pub use context::{
 pub(crate) use objects::{
     CreateBrushIndirect, CreateCompatibleBitmap, CreateHatchBrush, CreatePatternBrush, CreatePen,
     CreatePenIndirect, CreateSolidBrush, DeleteObject, GetCurrentObject, GetObjectType,
-    GetStockObject, GraphicHandle, SelectObject, stock_objects,
+    GetStockObject, GraphicHandle, SelectObject, create_display_bitmap, delete, stock_objects,
 };
 
 use crate::emu::Emu;
-use crate::winapi::common::memory::{read_pointer, write_pointer};
+use crate::winapi::common::memory::read_pointer;
 use crate::winapi::common::{strings, trace};
 use crate::windows::constants::controls::DESKTOP_WINDOW;
 use crate::windows::constants::errors::ERROR_INVALID_HANDLE;
@@ -32,13 +37,12 @@ const WINDING: u32 = 2;
 const R2_BLACK: u32 = 1;
 const R2_COPYPEN: u32 = 13;
 const R2_WHITE: u32 = 16;
+pub(crate) const TA_UPDATECP: u32 = 1;
 const TA_MASK: u32 = 0x11f;
 const LAYOUT_MASK: u32 = 0xf;
 
 const CLR_INVALID: u32 = u32::MAX;
 const RGB_WHITE: u32 = 0x00ff_ffff;
-const PAINTSTRUCT64_BYTES: u64 = 72;
-const PAINTSTRUCT32_BYTES: u64 = 64;
 const TRANSPARENT: u32 = 1;
 const OPAQUE: u32 = 2;
 
@@ -65,7 +69,7 @@ struct Attributes {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DeviceContext {
     pub(crate) window: Option<u64>,
-    memory: bool,
+    pub(crate) memory: bool,
     colors: Attributes,
     saved: Vec<Attributes>,
 }
@@ -131,25 +135,17 @@ pub(crate) fn acquire_window_dc(emu: &mut Emu, call: WindowsAbi, extended: bool)
     Ok(ApiExit::Return(dc))
 }
 
-pub fn BeginPaint(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
-    let window = call.arg(emu, 0)?;
-    let out = call.arg(emu, 1)?;
-    let size = if emu.cfg.arch.is_64bits() {
-        PAINTSTRUCT64_BYTES
-    } else {
-        PAINTSTRUCT32_BYTES
-    };
-    let dc = if window != 0 && emu.maps.validate_write_range(out, size) {
-        window_dc(emu, window)
-    } else {
-        0
-    };
-    if dc != 0 {
-        emu.maps.fill_range(out, 0, size as usize);
-        write_pointer(emu, out, dc);
+pub(crate) fn region_bounds(emu: &Emu, handle: u64) -> Option<[i32; 4]> {
+    match emu.handle_management.graphic(handle)?.object {
+        objects::GraphicObject::Region(bounds) => Some(bounds),
+        _ => None,
     }
-    log_api!(emu, "window={window:#x}");
-    Ok(ApiExit::Return(dc))
+}
+
+pub(crate) fn paint_dc(emu: &mut Emu, window: u64, clip: [i32; 4]) -> u64 {
+    let mut dc = DeviceContext::new(Some(window), false);
+    dc.colors.clip = Some(clip);
+    emu.handle_management.insert_dc(dc)
 }
 
 pub fn EndPaint(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -364,12 +360,13 @@ windows_exports! {
         GetCurrentObject => GetCurrentObject(),
         GetDeviceCaps => GetDeviceCaps(),
         GetNearestColor => GetNearestColor(),
-        GetPixel => raster(CLR_INVALID),
+        GetPixel => dib::pixel(false),
         GetWorldTransform => GetWorldTransform(),
         SelectClipRgn => SelectClipRgn(),
         SetWorldTransform => SetWorldTransform(),
         BitBlt => raster(0),
         CreateCompatibleBitmap => self::CreateCompatibleBitmap(),
+        CreateDIBSection => dib::create_section(),
         CreateCompatibleDC => self::CreateCompatibleDC(),
         CreateDCA => create_display_dc(false),
         CreateDCW => create_display_dc(true),
@@ -377,6 +374,7 @@ windows_exports! {
         CreateFontIndirectA => objects::create_font(false, true),
         CreateFontIndirectW => objects::create_font(true, true),
         CreateFontW => objects::create_font(true, false),
+        CreatePalette => objects::create_palette(),
         CreatePen => self::CreatePen(),
         CreateRectRgn => objects::rectangle(false),
         CreateRectRgnIndirect => objects::rectangle(true),
@@ -386,10 +384,15 @@ windows_exports! {
         ExcludeClipRect => context::clip_rect(true),
         GetBkColor => attribute(Attribute::Background, false),
         GetBkMode => attribute(Attribute::Mode, false),
-        GetCharABCWidthsA => text::widths(true),
-        GetCharABCWidthsW => text::widths(true),
-        GetCharWidth32A => text::widths(false),
-        GetCharWidth32W => text::widths(false),
+        GetCharABCWidthsA => text::widths(Width::Abc),
+        GetCharABCWidthsW => text::widths(Width::Abc),
+        GetCharABCWidthsFloatA => text::widths(Width::FloatAbc),
+        GetCharABCWidthsFloatW => text::widths(Width::FloatAbc),
+        GetCharABCWidthsI => text::glyph_widths(true),
+        GetCharWidthI => text::glyph_widths(false),
+        GetCharWidth32A => text::widths(Width::Integer),
+        GetCharWidth32W => text::widths(Width::Integer),
+        GetDIBColorTable => dib::color_table(),
         GetDCBrushColor => attribute(Attribute::Brush, false),
         GetDCPenColor => attribute(Attribute::Pen, false),
         GetLayout => attribute(Attribute::Layout, false),
@@ -420,7 +423,7 @@ windows_exports! {
         SetDCPenColor => attribute(Attribute::Pen, true),
         SetLayout => attribute(Attribute::Layout, true),
         SetMapMode => attribute(Attribute::Mapping, true),
-        SetPixel => raster(CLR_INVALID),
+        SetPixel => dib::pixel(true),
         SetPolyFillMode => attribute(Attribute::Fill, true),
         SetROP2 => attribute(Attribute::RasterOp, true),
         SetStretchBltMode => attribute(Attribute::Stretch, true),
@@ -428,23 +431,21 @@ windows_exports! {
         SetTextColor => attribute(Attribute::Text, true),
         SetViewportOrgEx => set_origin(Origin::Viewport),
         SetWindowOrgEx => set_origin(Origin::Window),
-        TextOutA => raster(0),
-        TextOutW => raster(0),
+        ExtTextOutA => text::output(false, true),
+        ExtTextOutW => text::output(true, true),
+        TextOutA => text::output(false, false),
+        TextOutW => text::output(true, false),
     } unsupported {
         "AddFontResourceExA",
         "AddFontResourceExW",
         "Arc",
         "Chord",
         "CombineRgn",
-        "CreateDIBSection",
         "Ellipse",
         "EndDoc",
         "EndPage",
         "EnumFontFamiliesExA",
         "EnumFontFamiliesExW",
-        "ExtTextOutA",
-        "ExtTextOutW",
-        "GetDIBColorTable",
         "GetDIBits",
         "GetSystemPaletteEntries",
         "LineTo",

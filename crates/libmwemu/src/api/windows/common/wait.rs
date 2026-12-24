@@ -15,8 +15,8 @@ use crate::windows::constants::errors::*;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED};
 use crate::windows::constants::system::{
-    TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_IR_TIMER, TIMER2_ATTRIBUTE_KNOWN_MASK,
-    TIMER2_ATTRIBUTE_NOTIFICATION,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_IR_TIMER,
+    TIMER2_ATTRIBUTE_KNOWN_MASK, TIMER2_ATTRIBUTE_NOTIFICATION,
 };
 use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
 use crate::windows::time::guest_file_time;
@@ -26,7 +26,10 @@ mod pending;
 
 pub(crate) use apc::{UserApc, deliver as deliver_apcs};
 use pending::wait;
-pub(crate) use pending::{PendingWait, alertable_delay, next_deadline, poll, remove_completion};
+pub(crate) use pending::{
+    PendingWait, alertable_delay, can_suspend, next_deadline, poll, remove_completion,
+    resume_dialog, sleep_condition, suspend_dialog, wake_condition,
+};
 
 const MAXIMUM_WAIT_OBJECTS: usize = 64;
 const MANUAL_RESET: u32 = 1;
@@ -222,7 +225,8 @@ fn create_or_open_object(
         {
             return return_win(emu, Err(ERROR_NOACCESS), 0);
         }
-        if emu.maps.read_dword(sa) != Some((3 * width) as u32) {
+        // CreateEvent reads the descriptor and inheritance flag even when nLength is zero.
+        if !matches!(kind, Kind::Event) && emu.maps.read_dword(sa) != Some((3 * width) as u32) {
             return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
         }
         if memory::read_pointer(emu, sa + width) != Some(0) {
@@ -280,8 +284,9 @@ fn create_or_open_object(
                 State::Semaphore { count, limit }
             }
             Kind::Timer | Kind::Timer2 => {
-                if ex && flags & !MANUAL_RESET != 0 {
-                    return Ok(ApiExit::Unsupported);
+                // Both resolutions use the guest clock. The reset mode is independent of resolution.
+                if ex && flags & !(MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) != 0 {
+                    return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
                 }
                 let manual = if ex {
                     flags & MANUAL_RESET != 0

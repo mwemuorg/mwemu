@@ -156,7 +156,7 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, _rep_ste
                 // If no exception handler is installed (no SEH/VEH), treat int3 as
                 // clean process exit rather than an emulation error. On real Windows,
                 // hitting int3 without a debugger terminates the process.
-                if emu.seh() == 0 && emu.veh() == 0 && emu.uef() == 0 {
+                if !emu.has_exception_handler() {
                     emu.stop();
                     return true;
                 }

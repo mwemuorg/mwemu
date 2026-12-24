@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::{absolute_guest_path, attribute_bits, file_names, io_error, to_filetime};
+use super::{absolute_guest_path, file_names, guest_attributes, io_error, metadata_times};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
@@ -67,11 +67,10 @@ fn find_entries(
             (!directories || metadata.is_dir()) && matches(pattern, name, sensitive)
         })
         .map(|(name, metadata)| FoundFile {
+            attributes: guest_attributes(emu, &format!("{directory}\\{name}"), &metadata),
             name,
-            attributes: attribute_bits(&metadata),
             size: if metadata.is_dir() { 0 } else { metadata.len() },
-            times: [metadata.created(), metadata.accessed(), metadata.modified()]
-                .map(|t| t.map(to_filetime).unwrap_or(0)),
+            times: metadata_times(&metadata),
         })
         .collect())
 }

@@ -1,3 +1,5 @@
+use goblin::pe::subsystem::IMAGE_SUBSYSTEM_WINDOWS_GUI;
+
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::dispatch_api;
@@ -13,7 +15,7 @@ use crate::winapi::common::{files, ipc, process, sections, security, threads};
 use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
-use crate::windows::constants::nls::CP_IBM437;
+use crate::windows::constants::nls::{CP_IBM437, CP_UTF8, CP_WINDOWS_1252};
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{CURRENT_THREAD_EFFECTIVE_TOKEN, GENERIC_ALL};
 
@@ -63,11 +65,22 @@ fn current_handle(emu: &mut Emu, _call: WindowsAbi, thread: bool) -> ApiResult {
 }
 
 pub(crate) fn standard_console(emu: &mut Emu, selector: u32) -> Option<u64> {
-    let mode = match selector {
-        STD_INPUT_HANDLE => DEFAULT_INPUT_MODE,
-        STD_OUTPUT_HANDLE | STD_ERROR_HANDLE => DEFAULT_OUTPUT_MODE,
+    let (index, mode) = match selector {
+        STD_INPUT_HANDLE => (0, DEFAULT_INPUT_MODE),
+        STD_OUTPUT_HANDLE => (1, DEFAULT_OUTPUT_MODE),
+        STD_ERROR_HANDLE => (2, DEFAULT_OUTPUT_MODE),
         _ => return None,
     };
+    if let Some(streams) = emu
+        .windows_child
+        .as_ref()
+        .and_then(|child| child.standard_handles)
+    {
+        return Some(streams[index]);
+    }
+    if emu.console_state.attached == Some(false) {
+        return Some(0);
+    }
     Some(emu.handle_management.console_handle(selector, mode))
 }
 
@@ -111,6 +124,7 @@ pub(crate) fn close_object(emu: &mut Emu, handle: u64) -> bool {
         emu.last_closed_section_dll = Some(name);
         return true;
     }
+    files::information::unlink_on_close(emu, handle);
     let bootstrap_file = emu.file_handles.remove(&handle).is_some();
     bootstrap_file
         || emu.file_section_names.remove(&handle).is_some()
@@ -302,19 +316,51 @@ fn native_query_object(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(status))
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ConsoleCursor {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ConsoleState {
+    attached: Option<bool>,
+    ignore_ctrl_c: bool,
+    control_handlers: Vec<u64>,
+    input_cp: u32,
+    output_cp: u32,
     size: u32,
     visible: bool,
 }
 
-impl Default for ConsoleCursor {
+impl Default for ConsoleState {
     fn default() -> Self {
         Self {
+            attached: None,
+            ignore_ctrl_c: false,
+            control_handlers: Vec::new(),
+            input_cp: CP_IBM437,
+            output_cp: CP_IBM437,
             size: 25,
             visible: true,
         }
     }
+}
+
+pub(crate) fn set_console_ctrl_handler(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let handler = call.arg(emu, 0)?;
+    let add = call.arg_u32(emu, 1)? != 0;
+    log_api!(emu, "handler={handler:#x} add={add}");
+    let console = &mut emu.console_state;
+    if handler == 0 {
+        console.ignore_ctrl_c = add;
+    } else if add {
+        console.control_handlers.push(handler);
+    } else if let Some(index) = console
+        .control_handlers
+        .iter()
+        .rposition(|&entry| entry == handler)
+    {
+        console.control_handlers.remove(index);
+    } else {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    Ok(ApiExit::Return(1))
 }
 
 pub(crate) fn cursor_info(emu: &mut Emu, call: WindowsAbi, set: bool) -> ApiResult {
@@ -336,14 +382,12 @@ pub(crate) fn cursor_info(emu: &mut Emu, call: WindowsAbi, set: bool) -> ApiResu
             if !(1..=100).contains(&size) {
                 return Err(ERROR_INVALID_PARAMETER);
             }
-            emu.console_cursor = ConsoleCursor {
-                size,
-                visible: bytes[4..].iter().any(|&b| b != 0),
-            };
+            emu.console_state.size = size;
+            emu.console_state.visible = bytes[4..].iter().any(|&b| b != 0);
         } else {
             let mut bytes = [0; 8];
-            bytes[..4].copy_from_slice(&emu.console_cursor.size.to_le_bytes());
-            bytes[4..].copy_from_slice(&u32::from(emu.console_cursor.visible).to_le_bytes());
+            bytes[..4].copy_from_slice(&emu.console_state.size.to_le_bytes());
+            bytes[4..].copy_from_slice(&u32::from(emu.console_state.visible).to_le_bytes());
             if !emu.maps.validate_write_range(ptr, 8) || !emu.maps.write_bytes(ptr, &bytes) {
                 return Err(ERROR_NOACCESS);
             }
@@ -413,11 +457,15 @@ pub(crate) fn write_console(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiR
                     .iter()
                     .map(|b| u16::from_le_bytes([b[0], b[1]]))
                     .collect::<Vec<_>>()
+            } else if emu.console_state.output_cp as u64 == CP_UTF8 {
+                String::from_utf8_lossy(&bytes).encode_utf16().collect()
             } else {
-                bytes
-                    .into_iter()
-                    .map(|b| Encoding::Oem.decode_byte(b))
-                    .collect()
+                let encoding = if emu.console_state.output_cp == CP_WINDOWS_1252 {
+                    Encoding::Ansi
+                } else {
+                    Encoding::Oem
+                };
+                bytes.into_iter().map(|b| encoding.decode_byte(b)).collect()
             };
             emu.emulated_stdout
                 .extend(String::from_utf16_lossy(&units).bytes());
@@ -433,9 +481,109 @@ pub(crate) fn write_console(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiR
     Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub(crate) fn console_code_page(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
-    log_api!(emu, "=> {CP_IBM437}");
-    Ok(ApiExit::Return(u64::from(CP_IBM437)))
+pub(crate) enum ConsoleAction {
+    Allocate,
+    Attach,
+    Free,
+}
+
+fn has_console(emu: &Emu) -> bool {
+    emu.console_state.attached.unwrap_or_else(|| {
+        let subsystem = emu
+            .pe64
+            .as_ref()
+            .map(|pe| pe.opt.subsystem)
+            .or_else(|| emu.pe32.as_ref().map(|pe| pe.opt.subsystem));
+        subsystem != Some(IMAGE_SUBSYSTEM_WINDOWS_GUI)
+    })
+}
+
+pub(crate) fn console_attachment(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    action: ConsoleAction,
+) -> ApiResult {
+    let pid = if matches!(action, ConsoleAction::Attach) {
+        Some(call.arg_u32(emu, 0)?)
+    } else {
+        None
+    };
+    let attach = !matches!(action, ConsoleAction::Free);
+    log_api!(emu, "process_id={pid:?} attach={attach}");
+    if attach && has_console(emu) {
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+        return Ok(ApiExit::Return(0));
+    }
+    if let Some(pid) = pid
+        && pid != ATTACH_PARENT_PROCESS
+    {
+        emu.set_last_error(if pid == process::current_process_id(emu) as u32 {
+            ERROR_INVALID_HANDLE
+        } else {
+            ERROR_INVALID_PARAMETER
+        });
+        return Ok(ApiExit::Return(0));
+    }
+    if !attach {
+        emu.handle_management.detach_console();
+    }
+    emu.console_state = ConsoleState {
+        attached: Some(attach),
+        ..ConsoleState::default()
+    };
+    Ok(ApiExit::Return(1))
+}
+
+pub(crate) fn console_window(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    // The guest console has standard handles but no top-level window.
+    log_api!(emu, "window=NULL");
+    Ok(ApiExit::Return(0))
+}
+
+pub(crate) fn console_process_list(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let capacity = call.arg_u32(emu, 1)?;
+    log_api!(emu, "process_list={output:#x} capacity={capacity}");
+    if !has_console(emu) {
+        emu.set_last_error(ERROR_INVALID_HANDLE);
+        return Ok(ApiExit::Return(0));
+    }
+    // Only the emulated process is attached to this console.
+    if capacity == 0 || output == 0 {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let pid = process::current_process_id(emu) as u32;
+    if !emu.maps.write_dword(output, pid) {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
+    }
+    Ok(ApiExit::Return(1))
+}
+
+pub(crate) fn console_code_page(emu: &mut Emu, _call: WindowsAbi, output: bool) -> ApiResult {
+    let code_page = if output {
+        emu.console_state.output_cp
+    } else {
+        emu.console_state.input_cp
+    };
+    log_api!(emu, "=> {code_page}");
+    Ok(ApiExit::Return(code_page as u64))
+}
+
+pub(crate) fn set_console_code_page(emu: &mut Emu, call: WindowsAbi, output: bool) -> ApiResult {
+    let code_page = call.arg_u32(emu, 0)?;
+    log_api!(emu, "code_page={code_page}");
+    if !matches!(code_page, CP_IBM437 | CP_WINDOWS_1252) && code_page as u64 != CP_UTF8 {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    if output {
+        emu.console_state.output_cp = code_page;
+    } else {
+        emu.console_state.input_cp = code_page;
+    }
+    Ok(ApiExit::Return(1))
 }
 
 pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiResult {
@@ -460,7 +608,7 @@ pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiRes
     let options = options as u32;
     let copy_attributes = native && options & DUPLICATE_SAME_ATTRIBUTES != 0;
     let attributes = if copy_attributes {
-        // Process pseudo-handles have no inheritable handle-table entry.
+        // Pseudo-handles have no inheritable handle-table entry.
         emu.handle_management
             .handle_attributes(source)
             .unwrap_or_default()
@@ -491,6 +639,18 @@ pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiRes
     {
         error = status;
         None
+    } else if options & DUPLICATE_SAME_ACCESS != 0
+        && let Some(handle) = emu
+            .handle_management
+            .duplicate_file_handle(source, attributes)
+    {
+        Some(handle)
+    } else if options & DUPLICATE_SAME_ACCESS != 0
+        && let Some(handle) = emu
+            .handle_management
+            .duplicate_console_handle(source, attributes)
+    {
+        Some(handle)
     } else if let Some(NativeObject::ConsoleDevice { access, .. }) =
         emu.handle_management.native_object(source)
     {
@@ -524,6 +684,21 @@ pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiRes
             emu.handle_management
                 .open_waitable(id, requested, attributes),
         )
+    } else if let Some((id, access)) = threads::resolve_thread_handle(emu, source) {
+        let requested = if options & DUPLICATE_SAME_ACCESS != 0 {
+            access
+        } else {
+            desired_access as u32
+        };
+        if requested & !access != 0 {
+            error = STATUS_ACCESS_DENIED;
+            None
+        } else {
+            Some(
+                emu.handle_management
+                    .insert_thread_handle(id, requested, attributes) as u64,
+            )
+        }
     } else if let Some(pid) = emu.handle_management.process_handle_id(source) {
         let rights = emu
             .handle_management
@@ -559,13 +734,7 @@ pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiRes
             rights,
             attributes,
         )))
-    } else if source
-        == if emu.cfg.arch.is_64bits() {
-            NT_CURRENT_THREAD
-        } else {
-            u64::from(NT_CURRENT_THREAD as u32)
-        }
-        || emu.handle_management.contains_handle(source)
+    } else if emu.handle_management.contains_handle(source)
         || emu.file_handles.contains_key(&source)
         || emu.section_handles.contains_key(&source)
         || emu.file_section_names.contains_key(&source)

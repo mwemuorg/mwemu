@@ -3,18 +3,20 @@ use std::time::Duration;
 
 use itertools::iproduct;
 
-use crate::api::windows::policy::ApiMode;
 use crate::emu64;
 use crate::maps::mem64::Permission;
 use crate::syscall::windows::syscall64;
-use crate::tests::helpers::{self, call_winapi_export, prepare_winapi};
+use crate::tests::helpers::{self, call_winapi_export, call_winapi_export as call, prepare_winapi};
 use crate::winapi::catalog::Kernel32;
+use crate::winapi::common::memory::{pointer_size, read_pointer};
+use crate::winapi::policy::ApiMode;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 use crate::windows::constants::syscalls::WIN64_NTDELAYEXECUTION;
-use crate::windows::constants::system::{TIME_ZONE_ID_INVALID, TIME_ZONE_ID_UNKNOWN};
-use crate::windows::constants::time::SYSTEM_TIME_INCREMENT;
+use crate::windows::constants::system::*;
+use crate::windows::constants::time::{SYSTEM_TIME_INCREMENT, TIMERR_NOCANDO, TIMERR_NOERROR};
 use crate::windows::kuser_shared::{KsystemTime, KuserSharedData, init_kuser_shared_data};
+use crate::windows::structures::{ACTIVE_PROCESSOR_MASK, PROCESSORS};
 
 const PERFORMANCE_COUNTER_FREQUENCY: u64 = 10_000_000;
 const HUNDRED_NS_PER_MILLISECOND: i64 = 10_000;
@@ -729,7 +731,6 @@ fn guest_clock_agrees_across_structured_and_file_time_queries() {
 
 #[test]
 fn multimedia_exports_use_guest_ticks_and_validate_the_caps_buffer() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
         for dll in ["kernel32.dll", "kernelbase.dll", "winmm.dll"] {
@@ -760,7 +761,6 @@ fn multimedia_exports_use_guest_ticks_and_validate_the_caps_buffer() {
 
 #[test]
 fn native_clock_and_version_outputs_match_win32_at_guest_width() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, out) = helpers::prepare_winapi(is64);
         let frequency = out + 16;
@@ -807,8 +807,93 @@ fn native_clock_and_version_outputs_match_win32_at_guest_width() {
 }
 
 #[test]
+fn logical_processor_queries_report_one_package_with_all_guest_cores() {
+    for is64 in [false, true] {
+        let (mut emu, out) = helpers::prepare_winapi(is64);
+        let length = out + 512;
+        let width = pointer_size(&emu);
+        let package = RELATION_PROCESSOR_PACKAGE as u64;
+        let classic = "GetLogicalProcessorInformation";
+        let ex = "GetLogicalProcessorInformationEx";
+        let kernel = "kernel32.dll";
+        let base = "kernelbase.dll";
+        emu.maps.write_dword(length, 0);
+        assert_eq!(call(&mut emu, kernel, classic, &[0, length]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        let stride = if is64 { 32 } else { 24 };
+        assert_eq!(emu.maps.read_dword(length), Some((PROCESSORS + 2) * stride));
+        assert_eq!(call(&mut emu, kernel, classic, &[out, length]), 1);
+        for i in 0..PROCESSORS {
+            let at = out + (i * stride) as u64;
+            assert_eq!(read_pointer(&emu, at), Some(1 << i));
+            assert_eq!(
+                emu.maps.read_dword(at + width),
+                Some(RELATION_PROCESSOR_CORE)
+            );
+        }
+        emu.maps.write_dword(length, 1);
+        emu.maps.write_byte(out, 0xcc);
+        assert_eq!(call(&mut emu, base, ex, &[package, out, length]), 0);
+        assert_eq!(emu.maps.read_byte(out), Some(0xcc));
+        assert_eq!(emu.maps.read_dword(length), Some(40 + width as u32));
+        assert_eq!(call(&mut emu, base, ex, &[package, out, length]), 1);
+        assert_eq!(emu.maps.read_dword(out), Some(RELATION_PROCESSOR_PACKAGE));
+        assert_eq!(emu.maps.read_word(out + 30), Some(1));
+        assert_eq!(
+            read_pointer(&emu, out + 32),
+            Some(ACTIVE_PROCESSOR_MASK as u64)
+        );
+        emu.maps.write_dword(length, 512);
+        assert_eq!(
+            call(&mut emu, kernel, ex, &[RELATION_GROUP as u64, out, length]),
+            1
+        );
+        assert_eq!(emu.maps.read_byte(out + 33), Some(PROCESSORS as u8));
+        assert_eq!(
+            read_pointer(&emu, out + 72),
+            Some(ACTIVE_PROCESSOR_MASK as u64)
+        );
+    }
+}
+
+#[test]
+fn version_comparisons_follow_the_guest_version_and_match_high_fields_first() {
+    for is64 in [false, true] {
+        let (mut emu, out) = helpers::prepare_winapi(is64);
+        emu.cfg.winver = Some("26100.7920".into());
+        for (api, size) in [("VerifyVersionInfoA", 156), ("VerifyVersionInfoW", 284)] {
+            let library = "kernel32.dll";
+            let mut mask = 0;
+            let fields = VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR;
+            for ty in [VER_MAJORVERSION, VER_MINORVERSION, VER_SERVICEPACKMAJOR] {
+                let mut args = vec![mask];
+                if !is64 {
+                    args.push(0);
+                }
+                args.extend([ty as u64, VER_GREATER_EQUAL as u64]);
+                mask = call(&mut emu, library, "VerSetConditionMask", &args);
+            }
+            let mut verify = |major, minor| {
+                emu.maps.write_bytes(out, &[0; 284]);
+                emu.maps.write_dword(out, size);
+                emu.maps.write_dword(out + 4, major);
+                emu.maps.write_dword(out + 8, minor);
+                let mut args = vec![out, fields as u64, mask];
+                if !is64 {
+                    args.push(0);
+                }
+                call(&mut emu, library, api, &args)
+            };
+            assert_eq!(verify(6, 1), 1);
+            assert_eq!(verify(10, 0), 1);
+            assert_eq!(verify(10, 1), 0);
+            assert_eq!(emu.get_last_error(), ERROR_OLD_WIN_VERSION);
+        }
+    }
+}
+
+#[test]
 fn kernel_interrupt_time_writes_the_guest_clock_in_100ns_units() {
-    use helpers::call_winapi_export as call;
     for is64 in [false, true] {
         let (mut emu, out) = helpers::prepare_winapi(is64);
         emu.tick = 12345;
@@ -847,5 +932,78 @@ fn packed_version_matches_the_configured_guest_os_on_each_provider() {
             emu.maps.read_dword(data + 8).unwrap()
         );
         assert_eq!(version >> 16, emu.maps.read_dword(data + 12).unwrap());
+    }
+}
+
+#[test]
+fn rtl_performance_counter_uses_the_win32_clock_and_writes_a_full_quadword() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        helpers::call_winapi(&mut emu, Kernel32::Sleep, &[25]);
+        let win32 = data + size_of::<u64>() as u64;
+        emu.maps.write_qword(data, u64::MAX);
+        assert_eq!(
+            helpers::call_winapi_import(
+                &mut emu,
+                "ntdll.dll",
+                "RtlQueryPerformanceCounter",
+                &[data]
+            ),
+            1
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::QueryPerformanceCounter, &[win32]),
+            1
+        );
+        assert_eq!(emu.maps.read_qword(data), emu.maps.read_qword(win32));
+        assert!(emu.maps.read_qword(data).unwrap() > 0);
+        let end = emu.maps.get_mem_by_addr(data).unwrap().get_bottom() - size_of::<u32>() as u64;
+        emu.maps.write_dword(end, u32::MAX);
+        assert_eq!(
+            call_winapi_export(&mut emu, "ntdll.dll", "RtlQueryPerformanceCounter", &[end]),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        assert_eq!(emu.maps.read_dword(end), Some(u32::MAX));
+    }
+}
+
+#[test]
+fn multimedia_period_requests_balance_across_providers_and_snapshots() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let winmm = "winmm.dll";
+        let begin = "timeBeginPeriod";
+        let end = "timeEndPeriod";
+        assert_eq!(
+            call_winapi_export(&mut emu, winmm, "timeGetDevCaps", &[data, 8]),
+            0
+        );
+        let min = emu.maps.read_dword(data).unwrap() as u64;
+        let max = emu.maps.read_dword(data + 4).unwrap() as u64;
+        for bad in [0, max + 1] {
+            assert_eq!(
+                call_winapi_export(&mut emu, winmm, begin, &[bad]),
+                TIMERR_NOCANDO
+            );
+        }
+        for period in [min, max, min] {
+            assert_eq!(
+                call_winapi_export(&mut emu, winmm, begin, &[period]),
+                TIMERR_NOERROR
+            );
+        }
+        let mut emu = helpers::roundtrip_snapshot(&emu);
+        for (dll, period) in [(winmm, min), ("kernel32.dll", min), ("kernelbase.dll", max)] {
+            assert_eq!(
+                call_winapi_export(&mut emu, dll, end, &[period]),
+                TIMERR_NOERROR
+            );
+        }
+        assert_eq!(
+            call_winapi_export(&mut emu, winmm, end, &[min]),
+            TIMERR_NOCANDO
+        );
     }
 }

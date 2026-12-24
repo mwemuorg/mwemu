@@ -1,19 +1,24 @@
-use std::io;
+use std::{fs, io};
 
+use goblin::pe::header::{PE_POINTER_OFFSET, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
+use goblin::pe::optional_header::{SIZEOF_STANDARD_FIELDS_32, SIZEOF_WINDOWS_FIELDS_32};
 use rs_header::pe::PeLoader;
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
+use tempfile::tempdir;
 
-use crate::api::windows::export_index::{
-    ExportIndexRegistry, IndexedExport, MAX_FORWARDER_DEPTH, ModuleExportIndex,
-    normalize_module_name,
-};
+use super::maps_file_paths::dll_image;
 use crate::arch::Arch;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{call_winapi_export, prepare_winapi};
 use crate::winapi::catalog::{Kernel32, Library};
+use crate::winapi::export_index::{
+    ExportIndexRegistry, IndexedExport, MAX_FORWARDER_DEPTH, ModuleExportIndex,
+    normalize_module_name,
+};
 use crate::winapi::libraries::import_address;
 use crate::windows::constants::errors::{ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
 use crate::windows::peb::{peb32, peb64};
+use crate::windows::structures::ImageExportDirectory;
 
 const FIRST_BASE: u64 = 0x1_0000;
 const SECOND_BASE: u64 = 0x5_0000;
@@ -540,6 +545,26 @@ fn pe_loader_resolves_ordinals_within_the_requested_module() {
 }
 
 #[test]
+fn core_com_forwarders_prefer_combase_over_legacy_ole32() {
+    const CONTRACT: &str = "api-ms-win-core-com-l1-1-0.dll";
+    for (is64, _) in GUEST_MODULES {
+        let (mut emu, _) = prepare_winapi(is64);
+        emu.export_indexes
+            .register(direct_module("ole32.dll", FIRST_BASE));
+        assert_eq!(
+            import_address(&mut emu, CONTRACT, "First"),
+            FIRST_BASE + FIRST_RVA as u64
+        );
+        emu.export_indexes
+            .register(direct_module("combase.dll", SECOND_BASE));
+        assert_eq!(
+            import_address(&mut emu, CONTRACT, "First"),
+            SECOND_BASE + FIRST_RVA as u64
+        );
+    }
+}
+
+#[test]
 fn api_set_imports_follow_the_current_provider_on_both_architectures() {
     const CONTRACT: &str = "API-MS-Win-Core-File-L1-1-0.DLL";
     for (is64, _) in GUEST_MODULES {
@@ -576,7 +601,7 @@ fn api_set_imports_follow_the_current_provider_on_both_architectures() {
 
 #[test]
 fn synthetic_system_dll_exports_match_the_guest_architecture() -> io::Result<()> {
-    let maps = tempfile::tempdir()?;
+    let maps = tempdir()?;
     for is64 in [false, true] {
         let (mut emu, name) = prepare_winapi(is64);
         emu.cfg.maps_folder = maps.path().display().to_string();
@@ -833,4 +858,109 @@ fn replacing_or_unloading_a_module_discards_all_address_bindings() {
     assert!(!registry.address_names.contains_key(&address));
     assert!(registry.remove("kernel32"));
     assert_eq!(resolve(&mut registry), None);
+}
+
+#[test]
+fn unresolved_x86_forwarder_does_not_bind_the_iat_to_the_export_string() {
+    const MODULE: &str = "ole32.dll";
+    const SYMBOL: &str = "CreateStreamOnHGlobal";
+    const TARGET: &str = "api-ms-win-core-com-l1-1-0.CreateStreamOnHGlobal";
+    const PE: u32 = 0x80;
+    const EXPORT_DIRECTORY: u64 = (SIZEOF_PE_MAGIC
+        + SIZEOF_COFF_HEADER
+        + SIZEOF_STANDARD_FIELDS_32
+        + SIZEOF_WINDOWS_FIELDS_32) as u64;
+    const TABLE: u32 = 0x200;
+    const FUNCTIONS: u32 = 0x240;
+    const NAMES: u32 = 0x250;
+    const ORDINALS: u32 = 0x260;
+    const NAME: u32 = 0x280;
+    const FORWARDER: u32 = 0x300;
+    let (mut emu, base) = prepare_winapi(false);
+    peb32::init_peb(&mut emu).unwrap();
+    let directory = base + PE as u64 + EXPORT_DIRECTORY;
+    emu.maps.write_dword(base + PE_POINTER_OFFSET as u64, PE);
+    emu.maps.write_dword(directory, TABLE);
+    emu.maps.write_dword(directory + 4, 0x200);
+    for (offset, value) in [
+        (ImageExportDirectory::NUMBER_OF_FUNCTIONS_OFFSET, 1),
+        (ImageExportDirectory::NUMBER_OF_NAMES_OFFSET, 1),
+        (ImageExportDirectory::ADDRESS_OF_FUNCTIONS_OFFSET, FUNCTIONS),
+        (ImageExportDirectory::ADDRESS_OF_NAMES_OFFSET, NAMES),
+        (ImageExportDirectory::ADDRESS_OF_ORDINALS_OFFSET, ORDINALS),
+    ] {
+        emu.maps.write_dword(base + TABLE as u64 + offset, value);
+    }
+    emu.maps.write_dword(base + FUNCTIONS as u64, FORWARDER);
+    emu.maps.write_dword(base + NAMES as u64, NAME);
+    emu.maps.write_word(base + ORDINALS as u64, 0);
+    emu.maps.write_string(base + NAME as u64, SYMBOL);
+    emu.maps.write_string(base + FORWARDER as u64, TARGET);
+    peb32::link_dynamic_entry(base, PE, MODULE, &mut emu).unwrap();
+    emu.export_indexes.register(module_index(
+        MODULE,
+        base,
+        EXPORT_BASE,
+        &[(
+            SYMBOL,
+            ExportTarget::Forwarder {
+                value: TARGET.into(),
+            },
+        )],
+    ));
+    assert_eq!(emu.resolve_api_name_in_module(MODULE, SYMBOL), 0);
+    assert_eq!(emu.resolve_api_name(SYMBOL), 0);
+    emu.export_indexes.register(module_index(
+        "combase.dll",
+        SECOND_BASE,
+        EXPORT_BASE,
+        &[(SYMBOL, ExportTarget::Direct { rva: FIRST_RVA })],
+    ));
+    assert_eq!(
+        emu.resolve_api_name_in_module(MODULE, SYMBOL),
+        SECOND_BASE + FIRST_RVA as u64
+    );
+}
+
+#[test]
+fn core_com_delay_load_resolves_names_and_ordinals_from_local_maps() -> io::Result<()> {
+    const HOST: &str = "combase.dll";
+    const EXPORT: &str = "CreateStreamOnHGlobal";
+    for (is64, base) in GUEST_MODULES {
+        for ordinal in [false, true] {
+            let maps = tempdir()?;
+            let (mut emu, name) = prepare_winapi(is64);
+            emu.cfg.maps_folder = maps.path().display().to_string();
+            emu.cfg.winver = None;
+            if is64 {
+                peb64::init_peb(&mut emu).unwrap();
+            } else {
+                peb32::init_peb(&mut emu).unwrap();
+            }
+            emu.export_indexes.register(module_index(
+                "ole32.dll",
+                base,
+                EXPORT_BASE,
+                &[(
+                    EXPORT,
+                    ExportTarget::Forwarder {
+                        value: "api-ms-win-core-com-l1-1-0.ProbeExport".into(),
+                    },
+                )],
+            ));
+            emu.maps.write_string(name, EXPORT);
+            let symbol = if ordinal { EXPORT_BASE as u64 } else { name };
+            let args = [base, symbol];
+            let resolve =
+                |emu: &mut _| call_winapi_export(emu, "kernel32.dll", "GetProcAddress", &args);
+            assert_eq!(resolve(&mut emu), 0);
+            assert_eq!(emu.get_last_error(), ERROR_PROC_NOT_FOUND);
+            fs::write(maps.path().join(HOST), dll_image(is64))?;
+            let address = resolve(&mut emu);
+            assert_ne!(address, 0);
+            assert_eq!(address, emu.resolve_api_name_in_module(HOST, "ProbeExport"));
+            assert_eq!(resolve(&mut emu), address);
+        }
+    }
+    Ok(())
 }

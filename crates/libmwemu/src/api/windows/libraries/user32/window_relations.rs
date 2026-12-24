@@ -3,21 +3,105 @@ use std::mem::replace;
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::windows::constants::controls::{
-    DESKTOP_WINDOW, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, WS_DISABLED,
-};
+use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::{
-    ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,
+    ERROR_INVALID_INDEX, ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,
 };
+
+pub(super) fn window_links(emu: &Emu, style: u32, hwnd: u64) -> Result<(u64, u64), u64> {
+    if style & WS_CHILD != 0 {
+        return emu
+            .guest_windows
+            .contains(hwnd)
+            .then_some((hwnd, 0))
+            .ok_or(ERROR_INVALID_WINDOW_HANDLE);
+    }
+    if hwnd == 0 || hwnd == DESKTOP_WINDOW {
+        return Ok((0, 0));
+    }
+    let owner = emu
+        .guest_windows
+        .top_level(hwnd)
+        .ok_or(ERROR_INVALID_WINDOW_HANDLE)?;
+    Ok((0, owner))
+}
 
 pub fn GetParent(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let hwnd = call.arg(emu, 0)?;
     log_api!(emu, "hwnd={hwnd:#x}");
-    let parent = emu.guest_windows.get(hwnd).map(|w| w.parent);
+    let parent = emu.guest_windows.get(hwnd).map(|w| w.reported_parent());
     if parent.is_none() {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     }
     Ok(ApiExit::Return(parent.unwrap_or(0)))
+}
+
+pub(crate) fn get_window(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
+    let command = call.arg_u32(emu, 1)?;
+    log_api!(emu, "hwnd={hwnd:#x} command={command}");
+    if command > GW_ENABLEDPOPUP {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let windows = &emu.guest_windows;
+    if hwnd == DESKTOP_WINDOW {
+        let result = match command {
+            GW_CHILD => windows.children(0).next().map_or(0, |(id, _)| id),
+            GW_HWNDFIRST | GW_HWNDLAST | GW_ENABLEDPOPUP => hwnd,
+            _ => 0,
+        };
+        return Ok(ApiExit::Return(result));
+    }
+    let Some(window) = windows.get(hwnd) else {
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return Ok(ApiExit::Return(0));
+    };
+
+    // Use the same stable order as EnumWindows, restricted to direct siblings.
+    let mut siblings = windows.children(window.parent);
+    let related = match command {
+        GW_HWNDFIRST => siblings.next(),
+        GW_HWNDLAST => siblings.next_back(),
+        GW_HWNDNEXT => siblings.skip_while(|&(id, _)| id != hwnd).nth(1),
+        GW_HWNDPREV => siblings.rev().skip_while(|&(id, _)| id != hwnd).nth(1),
+        GW_CHILD => windows.children(hwnd).next(),
+        GW_ENABLEDPOPUP => {
+            let popup = windows
+                .children(0)
+                .find(|(_, candidate)| candidate.owner == hwnd && candidate.enabled);
+            return Ok(ApiExit::Return(popup.map_or(hwnd, |(id, _)| id)));
+        }
+        GW_OWNER => return Ok(ApiExit::Return(window.owner)),
+        _ => None,
+    };
+    Ok(ApiExit::Return(related.map_or(0, |(id, _)| id)))
+}
+
+pub(crate) fn get_ancestor(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
+    let flags = call.arg_u32(emu, 1)?;
+    log_api!(emu, "hwnd={hwnd:#x} flags={flags}");
+    let windows = &emu.guest_windows;
+    let ancestor = match flags {
+        GA_PARENT => windows.get(hwnd).map(|w| {
+            if w.parent == 0 {
+                DESKTOP_WINDOW
+            } else {
+                w.parent
+            }
+        }),
+        GA_ROOT => windows.top_level(hwnd),
+        GA_ROOTOWNER => windows.root_owner(hwnd),
+        _ => {
+            emu.set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok(ApiExit::Return(0));
+        }
+    };
+    Ok(ApiExit::Return(ancestor.unwrap_or_else(|| {
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        0
+    })))
 }
 
 pub fn SetParent(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -28,10 +112,13 @@ pub fn SetParent(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     {
         emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         0
-    } else if hwnd == new_parent || emu.guest_windows.is_child(hwnd, new_parent) {
+    } else if emu.guest_windows.depends_on(new_parent, hwnd) {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     } else if let Some(window) = emu.guest_windows.get_mut(hwnd) {
+        if window.owner != 0 && new_parent != 0 {
+            return Ok(ApiExit::Unsupported);
+        }
         replace(&mut window.parent, new_parent)
     } else {
         0
@@ -73,19 +160,23 @@ pub fn IsWindowEnabled(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     ))
 }
 
-pub fn EnableWindow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
-    let [hwnd, enable] = call.args(emu)?;
-    log_api!(emu, "hwnd={hwnd:#x} enable={enable}");
-    let disabled = emu.guest_windows.get_mut(hwnd).is_some_and(|window| {
+pub(super) fn set_enabled(emu: &mut Emu, hwnd: u64, enabled: bool) -> bool {
+    emu.guest_windows.get_mut(hwnd).is_some_and(|window| {
         let previous = window.enabled;
-        window.enabled = enable as u32 != 0;
+        window.enabled = enabled;
         if window.enabled {
             window.style &= !WS_DISABLED;
         } else {
             window.style |= WS_DISABLED;
         }
         !previous
-    });
+    })
+}
+
+pub fn EnableWindow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [hwnd, enable] = call.args(emu)?;
+    log_api!(emu, "hwnd={hwnd:#x} enable={enable}");
+    let disabled = set_enabled(emu, hwnd, enable as u32 != 0);
     Ok(ApiExit::Return(disabled.into()))
 }
 
@@ -153,6 +244,15 @@ pub(crate) fn window_long(
     log_api!(emu, "hwnd={hwnd:#x} index={index}");
     let previous = if let Some(window) = emu.guest_windows.get_mut(hwnd) {
         match index {
+            DWLP_MSGRESULT => {
+                let Some(dialog) = window.dialog.as_mut() else {
+                    return Ok(ApiExit::Unsupported);
+                };
+                match value {
+                    Some(v) => replace(&mut dialog.message_result, v),
+                    None => dialog.message_result,
+                }
+            }
             GWL_STYLE => {
                 let prev = window.style;
                 if let Some(v) = value {
@@ -167,6 +267,21 @@ pub(crate) fn window_long(
                     window.extended_style = v as u32;
                 }
                 prev.into()
+            }
+            GWLP_HWNDPARENT if !setter => window.parent_or_owner(),
+            GWLP_WNDPROC => {
+                if !pointer_width && emu.cfg.arch.is_64bits() {
+                    emu.set_last_error(ERROR_INVALID_INDEX);
+                    return Ok(ApiExit::Return(0));
+                }
+                let Some(slot) = window.window_procedure.as_mut() else {
+                    // Built-in controls do not expose guest code for their default procedure.
+                    return Ok(ApiExit::Unsupported);
+                };
+                match value {
+                    Some(v) => replace(slot, v),
+                    None => *slot,
+                }
             }
             GWLP_ID | GWLP_USERDATA | GWLP_HINSTANCE => {
                 let slot = match index {

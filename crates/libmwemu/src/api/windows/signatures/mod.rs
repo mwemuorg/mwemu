@@ -150,7 +150,11 @@ contracts! {
 
 contracts! {
     GdiPlus frames {
-        GdipAlloc | GdipFree => Layout::stdcall(1),
+        GdipAlloc | GdipFree | GdiplusShutdown | GdipDisposeImage => Layout::stdcall(1),
+        GdipCreateBitmapFromStream | GdipLoadImageFromStream | GdipGetImageWidth
+        | GdipGetImageHeight | GdipGetImagePixelFormat => Layout::stdcall(2),
+        GdiplusStartup | GdipCreateHBITMAPFromBitmap => Layout::stdcall(3),
+        GdipBitmapGetPixel => Layout::stdcall(4),
     }
 }
 
@@ -171,6 +175,12 @@ contracts! {
 contracts! {
     Shfolder frames {
         SHGetFolderPathA | SHGetFolderPathW => Layout::stdcall(5),
+    }
+}
+
+contracts! {
+    Mfc42u frames {
+        AfxGetModuleState => Layout::stdcall(0),
     }
 }
 
@@ -206,7 +216,9 @@ contracts! {
 }
 
 contracts! {
-    Winmm frames {
+    Winmm prototypes {
+        timeBeginPeriod | timeEndPeriod => signature!(Stdcall, TimerStatus, 1; Dword(period)),
+    } frames {
         timeGetTime => Layout::stdcall(0),
         timeGetDevCaps => Layout::stdcall(2),
     }
@@ -228,6 +240,7 @@ pub(super) fn lookup(library: &str, name: &str) -> Option<Signature> {
         "urlmon" => UrlMon::lookup(name),
         "user32" => User32::lookup(name),
         "wininet" => WinInet::lookup(name),
+        "winmm" => Winmm::lookup(name),
         "ws2_32" => Ws2_32::lookup(name),
         _ => None,
     }
@@ -245,7 +258,7 @@ impl Layout {
         words: 0,
     };
 
-    const fn stdcall(words: usize) -> Self {
+    pub(crate) const fn stdcall(words: usize) -> Self {
         Self::native(WinApi(Stdcall), words)
     }
 

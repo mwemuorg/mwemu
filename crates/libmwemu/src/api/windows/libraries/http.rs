@@ -8,7 +8,7 @@ use crate::windows::constants::errors::*;
 use crate::windows::constants::network::*;
 
 mod urls;
-pub(crate) use urls::transform_url;
+pub(crate) use urls::{crack_url, transform_url};
 
 fn result(emu: &mut Emu, value: Result<u64, u64>) -> ApiResult {
     let value = value.unwrap_or_else(|error| {

@@ -3,6 +3,7 @@ mod banzai_mode_tests;
 mod breakpoint_functionality;
 mod buffer_memory;
 mod call_abi;
+mod clr;
 mod config_management;
 mod config_tests;
 mod console_control_tests;

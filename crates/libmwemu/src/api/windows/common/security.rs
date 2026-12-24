@@ -12,13 +12,15 @@ use crate::winapi::common::security_descriptor::{
 };
 use crate::winapi::common::{buffers, heap, memory, process, trace};
 use crate::winapi::environment_store::Encoding;
-use crate::winapi::libraries::advapi32::acl::append_access_ace;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::{
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use crate::windows::constants::security::*;
 use crate::windows::structures::{Peb, Peb64};
+
+pub(crate) mod access_mask;
+pub(crate) mod acl;
 
 const SID_REVISION: u8 = 1;
 const SID_MAX_SUB_AUTHORITIES: u8 = 15;
@@ -169,7 +171,7 @@ fn token_rights(emu: &Emu, handle: u64) -> Option<u32> {
     }
 }
 
-pub(crate) fn termination_policy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+pub(crate) fn desktop_policy(emu: &mut Emu, call: WindowsAbi, value: u32) -> ApiResult {
     let [token, output] = call.args(emu)?;
     let status = match token_rights(emu, token) {
         None => ERROR_INVALID_HANDLE,
@@ -177,13 +179,7 @@ pub(crate) fn termination_policy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
             ERROR_ACCESS_DENIED
         }
         Some(_) if output == 0 => ERROR_INVALID_PARAMETER,
-        Some(_)
-            if !emu
-                .maps
-                .write_dword(output, APP_POLICY_PROCESS_TERMINATION_METHOD_EXIT_PROCESS) =>
-        {
-            ERROR_NOACCESS
-        }
+        Some(_) if !emu.maps.write_dword(output, value) => ERROR_NOACCESS,
         Some(_) => ERROR_SUCCESS,
     };
     log_api!(emu, "token={token:#x} policy={output:#x} => {status}");
@@ -398,6 +394,42 @@ fn desktop_token_membership(sid: &[u8]) -> Option<bool> {
     sid.get(2..)
         .is_some_and(|suffix| suffix.starts_with(authority_and_domain))
         .then(|| well_known_sid(WIN_BUILTIN_USERS_SID).is_some_and(|group| group == sid))
+}
+
+pub(crate) fn desktop_admin() -> Option<bool> {
+    well_known_sid(WIN_BUILTIN_ADMINISTRATORS_SID).and_then(|sid| desktop_token_membership(&sid))
+}
+
+pub(crate) fn is_user_an_admin(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    let Some(member) = desktop_admin() else {
+        return Ok(ApiExit::Unsupported);
+    };
+    log_api!(emu, "member={member}");
+    Ok(ApiExit::Return(member.into()))
+}
+
+pub(crate) fn check_token_membership(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [token, address, output] = call.args(emu)?;
+    log_api!(
+        emu,
+        "token={token:#x} sid={address:#x} is_member={output:#x}"
+    );
+    // Only the effective desktop token has a modeled group list.
+    if token != 0 {
+        return Ok(ApiExit::Unsupported);
+    }
+    let Some(sid) = read_sid(emu, address) else {
+        emu.set_last_error(ERROR_INVALID_SID);
+        return Ok(ApiExit::Return(0));
+    };
+    let Some(member) = desktop_token_membership(&sid) else {
+        return Ok(ApiExit::Unsupported);
+    };
+    if !emu.maps.write_dword(output, member.into()) {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
+    }
+    Ok(ApiExit::Return(1))
 }
 
 pub(crate) fn native_access_check(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -777,8 +809,8 @@ windows_exports! {
         FreeSid => sid_storage(true),
         CreateWellKnownSid => well_known_sid_operation(true),
         IsWellKnownSid => well_known_sid_operation(false),
-        AddAccessAllowedAce => append_access_ace(false, false),
-        AddAccessDeniedAce => append_access_ace(true, false),
+        AddAccessAllowedAce => acl::append_access_ace(false, false),
+        AddAccessDeniedAce => acl::append_access_ace(true, false),
         GetSecurityDescriptorLength => security_descriptor_operation(DescriptorAction::Length),
         InitializeSecurityDescriptor => security_descriptor_operation(DescriptorAction::Initialize),
         GetSecurityDescriptorControl => security_descriptor_operation(DescriptorAction::Control),

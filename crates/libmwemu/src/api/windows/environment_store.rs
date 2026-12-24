@@ -35,6 +35,37 @@ impl Environment {
         }
     }
 
+    pub(crate) fn read_block(
+        emu: &Emu,
+        mut address: u64,
+        encoding: Encoding,
+    ) -> Result<Environment, u64> {
+        let start = address;
+        let mut environment = Environment::default();
+        loop {
+            let line = encoding.read(emu, address)?;
+            if line.is_empty() {
+                return Ok(environment);
+            }
+            // Drive-current-directory entries may begin with '='.
+            let separator = line
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, unit)| **unit == b'=' as u16)
+                .map(|(index, _)| index)
+                .ok_or(ERROR_INVALID_PARAMETER)?;
+            let (name, value) = (&line[..separator], &line[separator + 1..]);
+            environment.set(name.to_vec(), Some(value.to_vec()));
+            address = address
+                .checked_add(((line.len() + 1) * encoding.width()) as u64)
+                .ok_or(ERROR_NOACCESS)?;
+            if address - start > emu.maps.max_alloc_size || line.len() > MAX_ENVIRONMENT_STRING {
+                return Err(ERROR_NOT_ENOUGH_MEMORY);
+            }
+        }
+    }
+
     pub(crate) fn block(&self, encoding: Encoding) -> Vec<u8> {
         let mut text = Vec::new();
         for (name, value) in &self.variables {

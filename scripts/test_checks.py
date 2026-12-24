@@ -281,9 +281,17 @@ pub const BYTES: &[u8] = include_bytes!("bytes.rs");
         self.assertTrue(list(handler_issues(windows, "Layout::stdcall(2)")))
         self.assertTrue(list(handler_issues(signatures, "Handler::stdcall(2, handler)")))
         policy = Path("windows/policy.rs")
-        for path, fallback in [(policy, "apply_unsupported"), (Path("unix.rs"), "unsupported")]:
-            self.assertFalse(list(handler_issues(path, f"fn {fallback}() {{ call.set_return(emu, x); }}")))
+        pending = Path("windows/common/wait/pending.rs")
+        for path, adapter in [
+            (policy, "apply_unsupported"),
+            (Path("unix.rs"), "unsupported"),
+            (pending, "wake_address"),
+            (pending, "poll"),
+            (pending, "resume_dialog"),
+        ]:
+            self.assertFalse(list(handler_issues(path, f"fn {adapter}() {{ call.set_return(emu, x); }}")))
             self.assertTrue(list(handler_issues(path, "fn regular() { call.set_return(emu, x); }")))
+        self.assertTrue(list(handler_issues(windows, "fn resume_dialog() { call.set_return(emu, x); }")))
 
     def test_windows_module_style(self):
         good = 'mod text;\npub use text::{ApiA, ApiW};\nuse constants::*;\n'

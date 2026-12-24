@@ -41,6 +41,7 @@ impl Emu {
         loop {
             while self.is_running.load(atomic::Ordering::Relaxed) == 1 {
                 if !self.select_runnable_thread() {
+                    self.check_execution_stop()?;
                     return Err(MwemuError::new("all emulated threads blocked or suspended"));
                 }
                 if self.deliver_macos_alarm() {

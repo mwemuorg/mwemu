@@ -2,6 +2,7 @@ use std::iter;
 
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
+use crate::api::windows::Continuation;
 use crate::emu::Emu;
 use crate::maps::virtual_memory::MemoryKind;
 use crate::winapi::catalog::windows_exports;
@@ -9,9 +10,11 @@ use crate::winapi::common::guest_files::{self, GuestFileRead};
 use crate::winapi::common::memory::{writable_pointer, write_pointer};
 use crate::winapi::common::ntdll::read_unicode_string;
 use crate::winapi::common::{file_names, strings};
+use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use crate::windows::constants::process::*;
+use crate::windows::constants::system::SYSTEM_DIRECTORY;
 use crate::windows::peb::{peb32, peb64};
 
 fn starts_with_ignore_ascii_case(name: &str, prefix: &str) -> bool {
@@ -25,6 +28,10 @@ pub(crate) fn is_api_set_contract(module: &str) -> bool {
         || starts_with_ignore_ascii_case(name, "ext-ms-")
 }
 
+pub(crate) fn is_core_com_contract(module: &str) -> bool {
+    starts_with_ignore_ascii_case(module, "api-ms-win-core-com-l1-")
+}
+
 /// DLLs implementing an API set contract, the host first. ntdll's ApiSet
 /// schema (a per-build binary blob) is the authoritative mapping, but the
 /// prefixes are stable across builds.
@@ -33,6 +40,8 @@ pub(crate) fn api_set_hosts(contract: &str) -> &'static [&'static str] {
     let prefix = |p: &str| starts_with_ignore_ascii_case(contract, p);
     if prefix("api-ms-win-crt-") {
         &["ucrtbase.dll", "msvcp_win.dll", "kernelbase.dll"]
+    } else if is_core_com_contract(contract) {
+        &["combase.dll", "ole32.dll"]
     } else if prefix("api-ms-win-core-rtlsupport-") || prefix("api-ms-win-core-apiquery-") {
         // RtlCompareMemory, RtlUnwind, RtlCaptureContext, ApiSetQueryApiSetPresence
         &["ntdll.dll", "kernelbase.dll"]
@@ -211,10 +220,13 @@ pub fn module_path(emu: &Emu, handle: u64) -> Option<String> {
     }
     emu.export_indexes
         .get_by_base(handle)
-        .map(|module| format!("C:\\Windows\\System32\\{}", module.module_name))
+        .map(|module| format!("{SYSTEM_DIRECTORY}\\{}", module.module_name))
 }
 
 pub fn main_module_path(emu: &Emu) -> String {
+    if let Some(child) = &emu.windows_child {
+        return child.image.clone();
+    }
     format!("C:\\{}", emu.cfg.exe_name)
 }
 
@@ -270,6 +282,11 @@ windows_exports! {
         GetModuleHandleExW => get_module_handle(true, true),
         GetModuleFileNameA => get_module_file_name(false),
         GetModuleFileNameW => get_module_file_name(true),
+        SetDefaultDllDirectories => set_default_dll_directories(),
+        SetDllDirectoryA => set_dll_directory(Encoding::Ansi),
+        SetDllDirectoryW => set_dll_directory(Encoding::Wide),
+        GetDllDirectoryA => get_dll_directory(Encoding::Ansi),
+        GetDllDirectoryW => get_dll_directory(Encoding::Wide),
         LoadLibraryA => load_library(false, false),
         LoadLibraryW => load_library(true, false),
         LoadLibraryExA => load_library(false, true),
@@ -307,7 +324,7 @@ pub(crate) fn native_module(emu: &mut Emu, call: WindowsAbi, lookup: bool) -> Ap
         let base = if lookup {
             find_loaded_module(emu, &name).ok_or(STATUS_DLL_NOT_FOUND)?
         } else {
-            load_named(emu, &name).unwrap_or(Err(STATUS_UNSUCCESSFUL))?
+            load_named(emu, &name, emu.dll_search_flags).unwrap_or(Err(STATUS_UNSUCCESSFUL))?
         };
         write_pointer(emu, out, base)
             .then_some(())
@@ -320,31 +337,140 @@ pub(crate) fn native_module(emu: &mut Emu, call: WindowsAbi, lookup: bool) -> Ap
     Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
-/// None means the nested guest operation stopped emulation.
-fn load_named(emu: &mut Emu, name: &str) -> Option<Result<u64, u64>> {
-    if normalize_library_name(name, true).is_none() {
-        return Some(Err(STATUS_DLL_NOT_FOUND));
+const DEFAULT_SEARCH_PATH: u32 = LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+    | LOAD_LIBRARY_SEARCH_USER_DIRS
+    | LOAD_LIBRARY_SEARCH_SYSTEM32;
+const SEARCH_FLAGS: u32 = DEFAULT_SEARCH_PATH | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+
+fn set_dll_directory(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    let source = call.arg(emu, 0)?;
+    // NULL restores the standard search order. An empty string excludes the working directory.
+    let directory = if source == 0 {
+        None
+    } else {
+        let path = match encoding.read(emu, source) {
+            Ok(units) => String::from_utf16_lossy(&units),
+            Err(error) => {
+                emu.set_last_error(error);
+                return Ok(ApiExit::Return(0));
+            }
+        };
+        Some(path)
+    };
+    log_api!(emu, "directory={directory:?}");
+    emu.dll_directory = directory;
+    Ok(ApiExit::Return(1))
+}
+
+fn get_dll_directory(emu: &mut Emu, call: WindowsAbi, encoding: Encoding) -> ApiResult {
+    let capacity = call.arg_u32(emu, 0)? as usize;
+    let output = call.arg(emu, 1)?;
+    let directory = emu.dll_directory.as_deref().unwrap_or("");
+    let mut bytes = encoding.encode(&directory.encode_utf16().collect::<Vec<_>>());
+    let length = bytes.len() / encoding.width();
+    log_api!(
+        emu,
+        "capacity={capacity} output={output:#x} length={length}"
+    );
+    if capacity <= length {
+        return Ok(ApiExit::Return(if length == 0 {
+            0
+        } else {
+            (length + 1) as u64
+        }));
     }
-    let qualified = name.contains(['\\', '/', ':']);
-    if !qualified {
-        if let Some(base) = emu.retain_guest_dll(name) {
+    bytes.resize(bytes.len() + encoding.width(), 0);
+    if !emu.maps.write_bytes(output, &bytes) {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
+    }
+    Ok(ApiExit::Return(length as u64))
+}
+
+fn set_default_dll_directories(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
+    log_api!(emu, "flags={flags:#x}");
+    if flags == 0 || flags & !SEARCH_FLAGS != 0 {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    emu.dll_search_flags = flags;
+    Ok(ApiExit::Return(1))
+}
+
+/// None means the nested guest operation stopped emulation.
+fn load_named(emu: &mut Emu, name: &str, flags: u32) -> Option<Result<u64, u64>> {
+    let Some(dll) = normalize_library_name(name, true) else {
+        return Some(Err(STATUS_DLL_NOT_FOUND));
+    };
+    if name.contains(['\\', '/', ':']) {
+        let Ok(path) = file_names::absolute_text(emu, name) else {
+            return Some(Err(STATUS_INVALID_PARAMETER));
+        };
+        if let Some(base) = emu.retain_guest_dll(&path) {
             return Some(Ok(base));
         }
-        let base = find_loaded_module(emu, name).unwrap_or_else(|| emu.link_library(name));
+        let system_path = path
+            .rsplit_once('\\')
+            .is_some_and(|(dir, _)| dir.eq_ignore_ascii_case(SYSTEM_DIRECTORY));
+        // An explicit DLL location is authoritative. A missing file outside
+        // System32 must not resolve to a maps DLL just because its name matches.
+        return load_path(emu, &path, system_path);
+    }
+    if let Some(base) = emu
+        .retain_guest_dll(name)
+        .or_else(|| find_loaded_module(emu, name))
+    {
+        return Some(Ok(base));
+    }
+    let standard = flags == 0 || flags == LOAD_WITH_ALTERED_SEARCH_PATH;
+    let dirs = if standard || flags & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS != 0 {
+        DEFAULT_SEARCH_PATH
+    } else {
+        flags
+    };
+    if dirs & LOAD_LIBRARY_SEARCH_APPLICATION_DIR != 0
+        && let Some((dir, _)) = main_module_path(emu).rsplit_once('\\')
+    {
+        let result = load_path(emu, &format!("{dir}\\{dll}"), false)?;
+        if result != Err(STATUS_DLL_NOT_FOUND) {
+            return Some(result);
+        }
+    }
+    if dirs & LOAD_LIBRARY_SEARCH_USER_DIRS != 0
+        && let Some(dir) = emu.dll_directory.as_deref().filter(|dir| !dir.is_empty())
+    {
+        let Ok(path) = file_names::absolute_text(emu, &format!("{dir}\\{dll}")) else {
+            return Some(Err(STATUS_INVALID_PARAMETER));
+        };
+        let result = load_path(emu, &path, false)?;
+        if result != Err(STATUS_DLL_NOT_FOUND) {
+            return Some(result);
+        }
+    }
+    if standard {
+        let base = emu.link_library(name);
         if base != 0 {
             return Some(Ok(base));
         }
+        if emu.dll_directory.is_some() {
+            return Some(Err(STATUS_DLL_NOT_FOUND));
+        }
+        return match file_names::absolute_text(emu, &dll) {
+            Ok(path) => load_path(emu, &path, false),
+            Err(_) => Some(Err(STATUS_INVALID_PARAMETER)),
+        };
     }
-    let path = match file_names::absolute_text(emu, name) {
-        Ok(path) => path,
-        Err(_) => return Some(Err(STATUS_INVALID_PARAMETER)),
-    };
-    if qualified && let Some(base) = emu.retain_guest_dll(&path) {
-        return Some(Ok(base));
+    if dirs & LOAD_LIBRARY_SEARCH_SYSTEM32 != 0 {
+        return load_path(emu, &format!("{SYSTEM_DIRECTORY}\\{dll}"), true);
     }
-    let result = match guest_files::read_image_file(emu, &path, FILE_SHARE_READ | FILE_SHARE_DELETE)
+    Some(Err(STATUS_DLL_NOT_FOUND))
+}
+
+fn load_path(emu: &mut Emu, path: &str, allow_maps: bool) -> Option<Result<u64, u64>> {
+    let result = match guest_files::read_image_file(emu, path, FILE_SHARE_READ | FILE_SHARE_DELETE)
     {
-        GuestFileRead::File(bytes) => emu.load_guest_dll(&path, bytes).map_err(|error| {
+        GuestFileRead::File(bytes) => emu.load_guest_dll(path, bytes).map_err(|error| {
             log::debug!("LoadLibrary: cannot map {path}: {error}");
             match error.win32_error() {
                 ERROR_DLL_INIT_FAILED => STATUS_DLL_INIT_FAILED,
@@ -355,7 +481,11 @@ fn load_named(emu: &mut Emu, name: &str) -> Option<Result<u64, u64>> {
             }
         }),
         GuestFileRead::NotIntercepted => {
-            let base = if qualified { emu.link_library(name) } else { 0 };
+            let base = if allow_maps {
+                emu.link_library(path)
+            } else {
+                0
+            };
             if base == 0 {
                 Err(STATUS_DLL_NOT_FOUND)
             } else {
@@ -383,14 +513,20 @@ fn load_library(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> 
     let flags = if extended { call.arg_u32(emu, 2)? } else { 0 };
     let name = strings::read_text_checked(emu, name_ptr, wide);
     log_api!(emu, "filename={name:?} file={file:#x} flags={flags:#x}");
-    if flags != 0 {
+    if flags & !(SEARCH_FLAGS | LOAD_WITH_ALTERED_SEARCH_PATH) != 0 {
         return Ok(ApiExit::Unsupported);
     }
-    let base = if name_ptr == 0 || file != 0 {
+    let search = if flags == 0 {
+        emu.dll_search_flags
+    } else {
+        flags
+    };
+    let conflicting_flags = flags & LOAD_WITH_ALTERED_SEARCH_PATH != 0 && flags & SEARCH_FLAGS != 0;
+    let base = if name_ptr == 0 || file != 0 || conflicting_flags {
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     } else if let Some(name) = name {
-        let Some(result) = load_named(emu, &name) else {
+        let Some(result) = load_named(emu, &name, search) else {
             return Ok(ApiExit::Stopped);
         };
         result.unwrap_or_else(|status| {
@@ -411,6 +547,22 @@ fn load_library(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> 
 
 pub(crate) fn free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let module = call.arg(emu, 0)?;
+    release(emu, module)
+}
+
+pub(crate) fn free_and_exit(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let module = call.arg(emu, 0)?;
+    let code = call.arg_u32(emu, 1)?;
+    match release(emu, module)? {
+        ApiExit::Return(_) => Ok(ApiExit::resume(
+            Some(code as u64),
+            Continuation::ExitThread(code),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn release(emu: &mut Emu, module: u64) -> ApiResult {
     log_api!(emu, "module={module:#x}");
     if let Some(released) = emu.release_guest_dll(module) {
         if emu.api_stopped() || emu.process_terminated {
@@ -422,17 +574,18 @@ pub(crate) fn free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         return Ok(ApiExit::Return(u64::from(released)));
     }
     let indexed = emu.export_indexes.get_by_base(module);
-    if indexed.is_some_and(|index| {
-        matches!(
-            index.normalized_name.as_str(),
-            "ntdll" | "kernel32" | "kernelbase"
-        )
-    }) {
-        // Windows pins its base system DLLs for the lifetime of the process.
+    if (module != 0 && module == emu.base)
+        || indexed.is_some_and(|index| {
+            matches!(
+                index.normalized_name.as_str(),
+                "ntdll" | "kernel32" | "kernelbase"
+            )
+        })
+    {
+        // The main executable and the base system DLLs stay mapped until process exit.
         Ok(ApiExit::Return(1))
     } else if module != 0
-        && (module == emu.base
-            || indexed.is_some()
+        && (indexed.is_some()
             || emu
                 .maps
                 .allocation_at(module)

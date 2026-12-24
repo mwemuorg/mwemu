@@ -28,6 +28,11 @@ contracts! {
         swprintf => signature!(Cdecl, Generic, 2; Pointer(buffer), WideString(format)),
         snprintf | _snprintf | sprintf_s | _sprintf_p => signature!(Cdecl, Generic, 3; Pointer(buffer), Pointer(capacity), AnsiString(format)),
         _snprintf_s => signature!(Cdecl, Generic, 4; Pointer(buffer), Pointer(capacity), Pointer(max_count), AnsiString(format)),
+        _makepath_s => signature!(Cdecl, Generic, 6; Pointer(path), Pointer(capacity), AnsiString(drive), AnsiString(directory), AnsiString(name), AnsiString(extension)),
+        _wmakepath_s => signature!(Cdecl, Generic, 6; Pointer(path), Pointer(capacity), WideString(drive), WideString(directory), WideString(name), WideString(extension)),
+        _splitpath_s => signature!(Cdecl, Generic, 9; AnsiString(path), Pointer(drive), Pointer(drive_size), Pointer(directory), Pointer(directory_size), Pointer(name), Pointer(name_size), Pointer(extension), Pointer(extension_size)),
+        _wsplitpath_s => signature!(Cdecl, Generic, 9; WideString(path), Pointer(drive), Pointer(drive_size), Pointer(directory), Pointer(directory_size), Pointer(name), Pointer(name_size), Pointer(extension), Pointer(extension_size)),
+        memcpy_s => signature!(Cdecl, Generic, 4; Pointer(destination), Pointer(capacity), Pointer(source), Pointer(count)),
         sscanf | sscanf_s => signature!(Cdecl, Generic, 2; AnsiString(input), AnsiString(format)),
         _sscanf_s_l => signature!(Cdecl, Generic, 3; AnsiString(input), AnsiString(format), Pointer(locale)),
         vsprintf => signature!(Cdecl, Generic, 3; Pointer(buffer), AnsiString(format), Pointer(arguments)),
@@ -50,14 +55,16 @@ contracts! {
         | __p__wenviron | __pxcptinfoptrs | __stdio_common_vfprintf | __wgetmainargs
         | _aligned_free | _aligned_malloc | _amsg_exit | _atof_l | _atoi64 | _beginthread
         | _beginthreadex | _c_exit | _cexit | _close | _configthreadlocale
-        | _configure_narrow_argv | _configure_wide_argv | _controlfp_s | _crt_atexit | _endthread
+        | _configure_narrow_argv | _configure_wide_argv | _controlfp | _controlfp_s | _crt_atexit | _endthread
         | _endthreadex | _errno | _execute_onexit_table | _exit | _fgetchar | _filelength
         | _filelengthi64 | _fileno | _fpreset | _fseeki64 | _fsopen | _ftelli64 | _ftol | _ftol2
         | _ftol2_sse | _get_errno | _get_initial_narrow_environment
-        | _get_initial_wide_environment | _get_invalid_parameter_handler | _get_osfhandle
-        | _get_thread_local_invalid_parameter_handler | _initialize_narrow_environment
+        | _get_initial_wide_environment | _get_invalid_parameter_handler | _get_narrow_winmain_command_line
+        | _get_osfhandle
+        | _get_thread_local_invalid_parameter_handler | _get_wide_winmain_command_line
+        | _initialize_narrow_environment
         | _initialize_onexit_table | _initialize_wide_environment | _initterm | _initterm_e
-        | _itoa | _itow | _mbstowcs_l | _msize | _onexit | _open | _putch | _putenv | _putenv_s
+        | _ismbblead | _itoa | _itow | _mbstowcs_l | _msize | _onexit | _open | _putch | _putenv | _putenv_s
         | _query_new_mode | _read | _register_onexit_function | _seh_filter_exe | _set_errno
         | _strcmpi | _strdup | _stricmp | _strlwr | _strlwr_s | _strnicmp | _strupr | _strupr_s
         | _time32 | _time64 | _wcsdup | _wcsicmp | _wcslwr | _wcslwr_s | _wcsnicmp | _wcstombs_l

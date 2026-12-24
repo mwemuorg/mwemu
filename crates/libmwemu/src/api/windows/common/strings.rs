@@ -1,10 +1,14 @@
 use std::cmp;
 use std::iter::repeat_n;
 
+use super::heap;
+use super::memory::{pointer_size, read_pointer};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::catalog::windows_exports;
+use crate::winapi::environment_store::Encoding;
+use crate::winapi::policy;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 
@@ -90,7 +94,7 @@ fn char_prev(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) -> Api
     Ok(ApiExit::Return(previous))
 }
 
-fn dbcs_lead_byte(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+pub(crate) fn dbcs_lead_byte(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
     let code_page = if extended {
         call.arg_u32(emu, 0)?
     } else {
@@ -304,16 +308,21 @@ pub(crate) fn read_text(emu: &Emu, address: u64, wide: bool) -> String {
     }
 }
 
+pub(crate) fn decode_wide(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 pub(crate) fn read_text_checked(emu: &Emu, address: u64, wide: bool) -> Option<String> {
     let bytes = string_bytes(emu, address, wide, None)?;
     if wide {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|word| u16::from_le_bytes([word[0], word[1]]))
-            .collect();
-        Some(String::from_utf16_lossy(&units))
+        Some(decode_wide(&bytes))
     } else {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
@@ -360,6 +369,16 @@ pub(crate) fn write_text(
     0
 }
 
+fn calendar_number(selector: u64, calendar: u32) -> Option<u32> {
+    const TWO_DIGIT_YEAR_MAX: u32 = 2029;
+    match selector {
+        CAL_ICALINTVALUE => Some(calendar),
+        CAL_IYEAROFFSETRANGE => Some(1),
+        CAL_ITWODIGITYEARMAX => Some(TWO_DIGIT_YEAR_MAX),
+        _ => None,
+    }
+}
+
 fn calendar_text(kind: u64) -> Option<&'static str> {
     let locale_kind = match kind {
         CAL_SCALNAME => return Some("Gregorian Calendar"),
@@ -382,9 +401,58 @@ fn calendar_text(kind: u64) -> Option<&'static str> {
     locale_info_value(locale_kind)
 }
 
+pub(crate) fn enumerate_calendar(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    library: &str,
+    api: &str,
+    wide: bool,
+) -> ApiResult {
+    let callback = call.arg(emu, 0)?;
+    let locale = call.arg_u32(emu, 1)?;
+    let calendar = call.arg_u32(emu, 2)?;
+    let kind = call.arg_u32(emu, 3)? as u64;
+    log_api!(
+        emu,
+        "callback={callback:#x} locale={locale:#x} calendar={calendar} type={kind:#x}"
+    );
+    if callback == 0
+        || (!matches!(locale as u64, LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT)
+            && locale != EN_US_LOCALE)
+        || !matches!(calendar, CAL_GREGORIAN | CAL_GREGORIAN_US | u32::MAX)
+    {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let selector = kind & !(CAL_NOUSEROVERRIDE | CAL_USE_CP_ACP);
+    let number;
+    let text = if let Some(value) = calendar_number(selector, calendar) {
+        number = value.to_string();
+        number.as_str()
+    } else if let Some(text) = calendar_text(selector) {
+        text
+    } else {
+        return Ok(ApiExit::Unsupported);
+    };
+    let bytes = Encoding::from_wide(wide).terminated(&text.encode_utf16().collect::<Vec<_>>());
+    let Some(address) = heap::heap_allocate(emu, 0, bytes.len() as u64) else {
+        emu.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return Ok(ApiExit::Return(0));
+    };
+    let result = if !emu.maps.write_bytes(address, &bytes) {
+        emu.set_last_error(ERROR_NOACCESS);
+        ApiExit::Return(0)
+    } else if policy::invoke_callback(emu, library, api, callback, [address]).is_some() {
+        ApiExit::Return(1)
+    } else {
+        ApiExit::Stopped
+    };
+    heap::heap_free(emu, 0, address);
+    Ok(result)
+}
+
 pub(crate) fn calendar_info(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     // Like the existing locale handlers, model a fixed en-US profile.
-    const TWO_DIGIT_YEAR_MAX: u32 = 2029;
     let locale = call.arg_u32(emu, 0)?;
     let calendar = call.arg_u32(emu, 1)?;
     let kind = call.arg_u32(emu, 2)? as u64;
@@ -393,12 +461,7 @@ pub(crate) fn calendar_info(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiR
     let value = call.arg(emu, 5)?;
     let selector = kind
         & !(CAL_NOUSEROVERRIDE | CAL_RETURN_NUMBER | CAL_RETURN_GENITIVE_NAMES | CAL_USE_CP_ACP);
-    let numeric = match selector {
-        CAL_ICALINTVALUE => Some(calendar),
-        CAL_IYEAROFFSETRANGE => Some(1),
-        CAL_ITWODIGITYEARMAX => Some(TWO_DIGIT_YEAR_MAX),
-        _ => None,
-    };
+    let numeric = calendar_number(selector, calendar);
     let result = if !matches!(locale as u64, LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT)
         && locale != EN_US_LOCALE
         || !matches!(calendar, CAL_GREGORIAN | CAL_GREGORIAN_US)
@@ -588,13 +651,26 @@ pub(crate) fn write_string(emu: &mut Emu, address: u64, text: &str, wide: bool) 
     }
 }
 
-/// The integer/string subset of wsprintf. Unlike wvsprintf, its trailing
-/// arguments are passed directly by the caller, not through a va_list pointer.
 pub(crate) fn wsprintf(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    format_user_string(emu, call, wide, None)
+}
+
+pub(crate) fn wvsprintf(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let list = call.arg(emu, 2)?;
+    format_user_string(emu, call, wide, Some(list))
+}
+
+fn format_user_string(emu: &mut Emu, call: WindowsAbi, wide: bool, list: Option<u64>) -> ApiResult {
     const BUFFER_CHARACTERS: i32 = 1024;
+    let invalid_address = |emu: &mut Emu| {
+        emu.set_last_error(ERROR_NOACCESS);
+        Ok(ApiExit::Return(0))
+    };
     let destination = call.arg(emu, 0)?;
-    let format = read_text(emu, call.arg(emu, 1)?, wide);
-    let mut position = 2;
+    let Some(format) = read_text_checked(emu, call.arg(emu, 1)?, wide) else {
+        return invalid_address(emu);
+    };
+    let mut position = 0;
     let mut characters = format.chars().peekable();
     let mut result = String::new();
     while let Some(character) = characters.next() {
@@ -627,7 +703,15 @@ pub(crate) fn wsprintf(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult
         let Some(specifier) = characters.next() else {
             break;
         };
-        let argument = call.arg(emu, position)?;
+        let argument = if let Some(base) = list {
+            let slot = base.checked_add(position as u64 * pointer_size(emu));
+            let Some(value) = slot.and_then(|addr| read_pointer(emu, addr)) else {
+                return invalid_address(emu);
+            };
+            value
+        } else {
+            call.arg(emu, position + 2)?
+        };
         position += 1;
         let text_wide = match modifier {
             Some('h') => false,
@@ -641,7 +725,10 @@ pub(crate) fn wsprintf(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult
             }
         };
         let mut field = match specifier {
-            's' | 'S' => read_text(emu, argument, text_wide),
+            's' | 'S' => match read_text_checked(emu, argument, text_wide) {
+                Some(text) => text,
+                None => return invalid_address(emu),
+            },
             'c' | 'C' => char::from_u32(if text_wide {
                 argument as u16 as u32
             } else {

@@ -1,5 +1,6 @@
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::input;
+use crate::winapi::libraries::user32::display_profile;
 use crate::winapi::libraries::user32::input_state;
 use crate::winapi::libraries::user32::user_objects;
 use crate::winapi::libraries::user32::user_objects::IMAGE_CURSOR;
@@ -15,6 +16,7 @@ windows_exports! {
         SetCursor => SetCursor(),
         ShowCursor => ShowCursor(),
         GetKeyboardLayout => GetKeyboardLayout(),
+        GetKeyboardLayoutList => display_profile::keyboard_layout_list(),
         GetKeyboardType => GetKeyboardType(),
         BlockInput => BlockInput(),
         GetCaretBlinkTime => GetCaretBlinkTime(),
@@ -33,8 +35,8 @@ windows_exports! {
         MapVirtualKeyW => input::map_virtual_key(false),
         MapVirtualKeyExA => input::map_virtual_key(true),
         MapVirtualKeyExW => input::map_virtual_key(true),
-        LoadCursorA => user_objects::load_image(Some(IMAGE_CURSOR)),
-        LoadCursorW => user_objects::load_image(Some(IMAGE_CURSOR)),
+        LoadCursorA => user_objects::load_image(Some(IMAGE_CURSOR), false),
+        LoadCursorW => user_objects::load_image(Some(IMAGE_CURSOR), true),
     } unsupported {
         "ActivateKeyboardLayout",
         "AttachThreadInput",
@@ -65,7 +67,6 @@ windows_exports! {
         "GetInputState",
         "GetKeyNameTextA",
         "GetKeyNameTextW",
-        "GetKeyboardLayoutList",
         "GetKeyboardLayoutNameA",
         "GetKeyboardLayoutNameW",
         "GetLastInputInfo",

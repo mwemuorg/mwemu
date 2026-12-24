@@ -6,6 +6,10 @@ pub(crate) mod activation;
 pub use activation::{CoCreateInstance, CoGetInstanceFromFile, CoGetInstanceFromIStorage};
 
 pub(crate) mod identifiers;
+mod interface;
+pub(crate) mod stream;
+pub(crate) use stream::GlobalStream;
+pub(crate) mod task_allocator;
 pub use identifiers::{
     CoCreateGuid, CoFileTimeNow, CoGetCurrentProcess, IsEqualGUID, ProgIDFromCLSID, StringFromGUID2,
 };

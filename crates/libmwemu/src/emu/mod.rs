@@ -1,27 +1,59 @@
-use self::execution::{assert_aarch64_arch, assert_x86_arch};
-use crate::debug::crashlog::GuestException;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::time::Instant;
+
+use iced_x86::{Formatter as _, Instruction, IntelFormatter};
+use rand::{RngCore as _, SeedableRng as _};
 use rand_chacha::ChaCha12Rng;
-use std::collections::BTreeMap;
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    fs::File,
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicU32},
-    time::Instant,
-};
+use rs_header::elf::elf32::Elf32;
+use rs_header::elf::elf64::Elf64;
+use rs_header::pe::pe32::PE32;
+use rs_header::pe::pe64::PE64;
 
-use iced_x86::Formatter as _;
-
+use self::execution::{assert_aarch64_arch, assert_x86_arch};
+use crate::api::banzai::Banzai;
 use crate::api::macos::libsystem::FtsState;
+use crate::api::unix::ApiState;
+use crate::api::windows::export_index::ExportIndexRegistry;
+use crate::api::windows::policy::ApiPolicy;
+use crate::arch::OperatingSystem;
+use crate::config::Config;
+use crate::debug::breakpoint::Breakpoints;
+use crate::debug::crashlog::GuestException;
+use crate::debug::definitions::{Definition, StoredContext};
+use crate::emu::decoded_instruction::DecodedInstruction;
+use crate::emu::disassemble::InstructionCache;
+use crate::emu::object_handle::file_handle::FileSystem;
+use crate::emu::object_handle::{ChildProcess, HandleManagement};
+use crate::hooks::Hooks;
 use crate::kernel::KernelEnv;
+use crate::loaders::macho::macho64::Macho64;
+use crate::maps::Maps;
+use crate::maps::heap_allocation::O1Heap;
+use crate::syscall::linux::files::LinuxFiles;
 use crate::syscall::windows::syscall64::wnf::WnfSubscriptions;
+use crate::threading::context::ThreadContext;
+use crate::threading::global_locks::GlobalLocks;
 use crate::threading::process::ProcessTable;
+use crate::utils::colors::Colors;
+use crate::winapi::common::crt_environment::CrtEnvironment;
+use crate::winapi::common::crt_stdio::CrtIoState;
 use crate::winapi::common::crypto_state::CryptoStore;
 use crate::winapi::common::fls::FlsCleanup;
-use crate::winapi::common::handles::ConsoleCursor;
+use crate::winapi::common::handles::ConsoleState;
+use crate::winapi::common::ipc::IpcState;
 use crate::winapi::common::process::Priorities;
+use crate::winapi::common::winsock::sockets::SocketState;
+use crate::winapi::environment_store::Environment;
 use crate::winapi::libraries::kernel32::atoms::AtomTables;
+use crate::winapi::libraries::ole32::runtime::{Apartment, GlobalStream};
 use crate::winapi::profile_store::ProfileStore;
+use crate::winapi::registry_store::Registry;
+use crate::winapi::window_table::{TimerTable, WindowTable};
+use crate::windows::structures::{MemoryOperation, TEB, TEB64};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LastOp {
@@ -43,41 +75,6 @@ impl LastOp {
 }
 
 pub use crate::emu::loaders::{MappedPe64, PeLoadInfo, PeLoadOptions};
-
-use rs_header::elf::{elf32::Elf32, elf64::Elf64};
-use rs_header::pe::{pe32::PE32, pe64::PE64};
-
-use crate::api::unix::ApiState;
-use crate::api::windows::export_index::ExportIndexRegistry;
-use crate::api::windows::policy::ApiPolicy;
-use crate::emu::decoded_instruction::DecodedInstruction;
-use crate::emu::disassemble::InstructionCache;
-use crate::emu::object_handle::HandleManagement;
-use crate::emu::object_handle::file_handle::FileSystem;
-use crate::maps::heap_allocation::O1Heap;
-use crate::syscall::linux::files::LinuxFiles;
-use crate::winapi::common::crt_environment::CrtEnvironment;
-use crate::winapi::common::crt_stdio::CrtIoState;
-use crate::winapi::common::ipc::IpcState;
-use crate::winapi::common::winsock::sockets::SocketState;
-use crate::winapi::environment_store::Environment;
-use crate::winapi::libraries::ole32::runtime::Apartment;
-use crate::winapi::registry_store::Registry;
-use crate::winapi::window_table::{TimerTable, WindowTable};
-use crate::{
-    api::banzai::Banzai,
-    arch::OperatingSystem,
-    config::Config,
-    debug::breakpoint::Breakpoints,
-    debug::definitions::{Definition, StoredContext},
-    hooks::Hooks,
-    loaders::macho::macho64::Macho64,
-    maps::Maps,
-    threading::context::ThreadContext,
-    threading::global_locks::GlobalLocks,
-    utils::colors::Colors,
-    windows::structures::{MemoryOperation, TEB, TEB64},
-};
 
 /// One resolved call recorded while `cfg.trace_calls` is on (see
 /// `engine/instructions/call.rs`). Only calls whose target resolves to a
@@ -103,13 +100,13 @@ pub const API_CALL_LOG_CAP: usize = 20_000;
 /// decoded value into the right `DecodedInstruction` variant.
 pub(crate) struct InstructionState {
     pub(crate) instruction: Option<DecodedInstruction>,
-    pub(crate) formatter: iced_x86::IntelFormatter,
+    pub(crate) formatter: IntelFormatter,
     pub(crate) instruction_cache: InstructionCache<DecodedInstruction>,
 }
 
 impl Default for InstructionState {
     fn default() -> Self {
-        let mut formatter = iced_x86::IntelFormatter::new();
+        let mut formatter = IntelFormatter::new();
         formatter.options_mut().set_digit_separator("");
         formatter.options_mut().set_first_operand_char_index(6);
         Self {
@@ -197,27 +194,36 @@ pub struct Emu {
     pub(crate) crt_io: CrtIoState,
     pub(crate) sockets: SocketState,
     pub(crate) oem_file_names: bool,
+    pub(crate) dll_search_flags: u32,
+    pub(crate) dll_directory: Option<String>,
+    pub(crate) heap_terminate_on_corruption: bool,
     pub(crate) process_error_mode: u32,
+    pub(crate) wer_flags: Option<u32>,
     pub(crate) console_host_process: u64,
     pub(crate) raise_on_invalid_handle_close: bool,
     pub(crate) windows_file_system: Option<FileSystem>,
+    pub(crate) windows_child: Option<Box<ChildProcess>>,
     pub(crate) process_execute_flags: Option<u32>,
     pub(crate) ipc: IpcState,
     pub(crate) priorities: Priorities,
     pub(crate) last_luid: u64,
     pub(crate) atom_tables: AtomTables,
     pub(crate) profiles: ProfileStore,
-    pub(crate) console_cursor: ConsoleCursor,
+    pub(crate) console_state: ConsoleState,
     pub(crate) windows_tls_slots: Vec<bool>,
     pub(crate) windows_fls_slots: Vec<Option<u64>>,
     pub(crate) fls_cleanup: FlsCleanup,
     pub(crate) veh_registration_ids: Vec<u32>,
-    pub(crate) last_veh_id: u32,
+    pub(crate) continue_handlers: Vec<(u32, u64)>,
+    pub(crate) last_vectored_id: u32,
     pub(crate) app_user_model_id: Vec<u16>,
     pub(crate) registry: Registry,
     pub(crate) crypto: CryptoStore,
     pub(crate) runtime_function_tables: Vec<RuntimeFunctionTable>,
     pub(crate) com_apartments: BTreeMap<u64, Apartment>,
+    pub(crate) movable_locks: BTreeMap<u64, u8>,
+    pub(crate) com_streams: BTreeMap<u64, GlobalStream>,
+    pub(crate) task_allocator_refs: u32,
     pub(crate) keyboard_state: BTreeMap<u64, Vec<u8>>,
     pub(crate) guest_windows: WindowTable,
     pub(crate) user_timers: TimerTable,
@@ -334,7 +340,6 @@ impl Emu {
     /// Re-seed the emulator's random source so `rdrand`/`rdseed` return the
     /// same sequence on every run. Also records the seed in `cfg.seed`.
     pub fn set_seed(&mut self, seed: u64) {
-        use rand::SeedableRng as _;
         self.cfg.seed = Some(seed);
         self.rng_seed = Some(seed);
         self.rng = ChaCha12Rng::seed_from_u64(seed);
@@ -353,7 +358,6 @@ impl Emu {
 
     /// Next 64-bit value from the emulator's random source.
     pub fn random_u64(&mut self) -> u64 {
-        use rand::RngCore as _;
         self.rng.next_u64()
     }
 
@@ -422,7 +426,7 @@ impl Emu {
         clippy::unreachable,
         reason = "The typed accessor requires a decoded instruction of the named ISA"
     )]
-    pub fn x86_instruction(&self) -> Option<iced_x86::Instruction> {
+    pub fn x86_instruction(&self) -> Option<Instruction> {
         match &self.instruction_state.instruction {
             Some(DecodedInstruction::X86(ins)) => Some(*ins),
             Some(DecodedInstruction::AArch64(_)) => {
@@ -434,7 +438,7 @@ impl Emu {
 
     /// Set the current x86 instruction.
     #[inline]
-    pub fn set_x86_instruction(&mut self, ins: Option<iced_x86::Instruction>) {
+    pub fn set_x86_instruction(&mut self, ins: Option<Instruction>) {
         self.instruction_state.instruction = ins.map(DecodedInstruction::X86);
     }
 
@@ -462,7 +466,7 @@ impl Emu {
 
     /// Get the x86 formatter (panics on aarch64).
     #[inline]
-    pub fn x86_formatter(&mut self) -> &mut iced_x86::IntelFormatter {
+    pub fn x86_formatter(&mut self) -> &mut IntelFormatter {
         assert_x86_arch(self, "x86_formatter");
         &mut self.instruction_state.formatter
     }
@@ -507,10 +511,9 @@ impl Emu {
 
     /// Format an x86 instruction to a string using the Intel formatter.
     #[inline]
-    pub fn x86_format_instruction(&mut self, ins: &iced_x86::Instruction) -> String {
+    pub fn x86_format_instruction(&mut self, ins: &Instruction) -> String {
         assert_x86_arch(self, "x86_format_instruction");
         let mut output = String::new();
-        use iced_x86::Formatter as _;
         self.instruction_state.formatter.format(ins, &mut output);
         output
     }

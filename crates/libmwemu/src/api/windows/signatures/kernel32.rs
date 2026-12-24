@@ -3,6 +3,7 @@ use super::{CallingConvention, Contract, KernelBase, Layout, Parameter, ReturnTy
 contracts! {
     Kernel32 prototypes {
         WinExec => signature!(Stdcall, WinExec, 2; AnsiString(command_line), Dword(show_command)),
+        DebugSetProcessKillOnExit => signature!(Stdcall, Win32Bool, 1; Dword(kill_on_exit)),
         DeviceIoControl => signature!(Stdcall, Win32Bool, 8; Pointer(h_device), Dword(dw_io_control_code), Pointer(lp_in_buffer), Dword(n_in_buffer_size), Pointer(lp_out_buffer), Dword(n_out_buffer_size), Pointer(lp_bytes_returned), Pointer(lp_overlapped)),
         UnregisterTraceGuids => KernelBase::UnregisterTraceGuids.contract(),
         SetThreadAffinityMask => signature!(Stdcall, Generic, 2; Pointer(thread), Pointer(affinity_mask)),
@@ -14,6 +15,10 @@ contracts! {
         TryAcquireSRWLockShared => signature!(Stdcall, Generic, 1; Pointer(srw_lock)),
         TryAcquireSRWLockExclusive => signature!(Stdcall, Generic, 1; Pointer(srw_lock)),
         SleepEx => KernelBase::SleepEx.contract(),
+        LockFileEx => signature!(Stdcall, Win32Bool, 6; Pointer(file), Dword(flags), Dword(reserved), Dword(length_low), Dword(length_high), Pointer(overlapped)),
+        UnlockFileEx => signature!(Stdcall, Win32Bool, 5; Pointer(file), Dword(reserved), Dword(length_low), Dword(length_high), Pointer(overlapped)),
+        SwitchToThread => signature!(Stdcall, Win32Bool, 0),
+        timeBeginPeriod | timeEndPeriod => signature!(Stdcall, TimerStatus, 1; Dword(period)),
         Sleep => signature!(Stdcall, Void, 1; Dword(milliseconds)),
         ReleaseSRWLockShared => signature!(Stdcall, Void, 1; Pointer(srw_lock)),
         ReleaseSRWLockExclusive => signature!(Stdcall, Void, 1; Pointer(srw_lock)),
@@ -107,6 +112,7 @@ contracts! {
         FlsFree => signature!(Stdcall, Generic, 1; Dword(dw_fls_index)),
         FlushProcessWriteBuffers => signature!(Stdcall, Void, 0; ),
         FormatApplicationUserModelId => signature!(Stdcall, Win32Status, 4; WideString(package_family_name), WideString(package_relative_application_id), Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
+        FreeLibraryAndExitThread => signature!(Stdcall, Void, 2; Pointer(module), Dword(exit_code)),
         FreeLibraryWhenCallbackReturns => signature!(Stdcall, Void, 2; Pointer(pci), Pointer(mod)),
         GetApplicationUserModelId => signature!(Stdcall, Win32Status, 3; Pointer(h_process), Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
         GetCurrentApplicationUserModelId => signature!(Stdcall, Win32Status, 2; Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
@@ -118,8 +124,11 @@ contracts! {
         GetCurrentProcessorNumberEx => signature!(Stdcall, Void, 1; Pointer(proc_number)),
         GetCurrentThreadStackLimits => signature!(Stdcall, Void, 2; Pointer(low_limit), Pointer(high_limit)),
         GetIoRingInfo => signature!(Stdcall, Hresult, 2; Pointer(io_ring), Pointer(info)),
+        EnumCalendarInfoA | EnumCalendarInfoW => signature!(Stdcall, Win32Bool, 4; Pointer(callback), Dword(locale), Dword(calendar), Dword(kind)),
+        IsValidLocale => signature!(Stdcall, Win32Bool, 2; Dword(locale), Dword(flags)),
         GetLocaleInfoA | GetLocaleInfoW => signature!(Stdcall, Generic, 4; Dword(locale), Dword(lc_type), Pointer(lp_lc_data), Dword(cch_data)),
         GetLocaleInfoEx => signature!(Stdcall, Generic, 4; WideString(lp_locale_name), Dword(lc_type), Pointer(lp_lc_data), Dword(cch_data)),
+        GetLogicalProcessorInformation => signature!(Stdcall, Win32Bool, 2; Pointer(buffer), Pointer(returned_length)),
         GetLogicalProcessorInformationEx => signature!(Stdcall, Generic, 3; Dword(relationship_type), Pointer(buffer), Pointer(returned_length)),
         GetMachineTypeAttributes => signature!(Stdcall, Hresult, 2; Word(machine), Pointer(machine_type_attributes)),
         GetNumaNodeProcessorMask2 => signature!(Stdcall, Generic, 4; Word(node_number), Pointer(processor_masks), Word(processor_mask_count), Pointer(required_mask_count)),
@@ -181,7 +190,12 @@ contracts! {
         RtlCaptureStackBackTrace => signature!(Stdcall, Generic, 4; Dword(frames_to_skip), Dword(frames_to_capture), Pointer(back_trace), Pointer(back_trace_hash)),
         RtlLookupFunctionEntry => signature!(Stdcall, Generic, 3; Pointer(control_pc), Pointer(image_base), Pointer(history_table)),
         RtlVirtualUnwind => signature!(Stdcall, Generic, 8; Dword(handler_type), Pointer(image_base), Pointer(control_pc), Pointer(function_entry), Pointer(context_record), Pointer(handler_data), Pointer(establisher_frame), Pointer(context_pointers)),
-        SetDefaultDllDirectories => signature!(Stdcall, Generic, 1; Dword(directory_flags)),
+        SetDllDirectoryA => signature!(Stdcall, Win32Bool, 1; AnsiString(path)),
+        SetDllDirectoryW => signature!(Stdcall, Win32Bool, 1; WideString(path)),
+        GetDllDirectoryA => signature!(Stdcall, Generic, 2; Dword(capacity), Pointer(buffer)),
+        GetDllDirectoryW => signature!(Stdcall, Generic, 2; Dword(capacity), Pointer(buffer)),
+        GetProcessVersion => signature!(Stdcall, Generic, 1; Dword(process_id)),
+        SetDefaultDllDirectories => signature!(Stdcall, Win32Bool, 1; Dword(directory_flags)),
         SetLocaleInfoW => signature!(Stdcall, Generic, 3; Dword(locale), Dword(lc_type), WideString(lp_lc_data)),
         SetProcessDefaultCpuSetMasks => signature!(Stdcall, Generic, 3; Pointer(process), Pointer(cpu_set_masks), Word(cpu_set_mask_count)),
         SetProcessDefaultCpuSets => signature!(Stdcall, Generic, 3; Pointer(process), Pointer(cpu_set_ids), Dword(cpu_set_id_count)),
@@ -189,9 +203,22 @@ contracts! {
         SetProcessDynamicEnforcedCetCompatibleRanges => signature!(Stdcall, Generic, 3; Pointer(process), Word(number_of_ranges), Pointer(ranges)),
         SetProcessMitigationPolicy => signature!(Stdcall, Generic, 3; Dword(mitigation_policy), Pointer(lp_buffer), Pointer(dw_length)),
         SetProtectedPolicy => signature!(Stdcall, Generic, 3; Pointer(policy_guid), Pointer(policy_value), Pointer(old_policy_value)),
+        AllocConsole | FreeConsole => signature!(Stdcall, Win32Bool, 0),
+        AttachConsole => signature!(Stdcall, Win32Bool, 1; Dword(process_id)),
+        IsThreadAFiber => signature!(Stdcall, Generic, 0),
+        VerifyVersionInfoA | VerifyVersionInfoW => signature!(Stdcall, Win32Bool, 3, words = 4; Pointer(version), Dword(type_mask), Qword(conditions)),
+        GetConsoleWindow => signature!(Stdcall, Handle, 0),
+        GetConsoleProcessList => signature!(Stdcall, Generic, 2; Pointer(process_list), Dword(capacity)),
+        GetProcessPriorityBoost => signature!(Stdcall, Win32Bool, 2; Pointer(process), Pointer(disabled)),
+        SetProcessPriorityBoost => signature!(Stdcall, Win32Bool, 2; Pointer(process), Dword(disable)),
+        SetConsoleCtrlHandler => signature!(Stdcall, Win32Bool, 2; Pointer(handler), Dword(add)),
+        SetConsoleCP | SetConsoleOutputCP => signature!(Stdcall, Win32Bool, 1; Dword(code_page)),
+        WerGetFlags => signature!(Stdcall, Hresult, 2; Pointer(process), Pointer(flags)),
+        WerSetFlags => signature!(Stdcall, Hresult, 1; Dword(flags)),
         SetThreadDescription => signature!(Stdcall, Hresult, 2; Pointer(h_thread), WideString(lp_thread_description)),
         SetThreadSelectedCpuSetMasks => signature!(Stdcall, Generic, 3; Pointer(thread), Pointer(cpu_set_masks), Word(cpu_set_mask_count)),
         SetThreadSelectedCpuSets => signature!(Stdcall, Generic, 3; Pointer(thread), Pointer(cpu_set_ids), Dword(cpu_set_id_count)),
+        SetThreadExecutionState => signature!(Stdcall, Generic, 1; Dword(flags)),
         SetThreadStackGuarantee => signature!(Stdcall, Generic, 1; Pointer(stack_size_in_bytes)),
         SetThreadToken => signature!(Stdcall, Generic, 2; Pointer(thread), Pointer(token)),
         SetThreadpoolThreadMaximum => signature!(Stdcall, Void, 2; Pointer(ptpp), Dword(cthrd_most)),
@@ -228,7 +255,7 @@ contracts! {
         | GetThreadPriority | GetTimeZoneInformation | GetVersionExA | GetVersionExW
         | GlobalAddAtomA | GlobalAddAtomW | GlobalDeleteAtom | GlobalFindAtomA | GlobalFindAtomW
         | GlobalFlags | GlobalFree | GlobalHandle | GlobalLock | GlobalMemoryStatusEx
-        | GlobalSize | GlobalUnlock | HeapDestroy | InitializeCriticalSection
+        | GlobalSize | GlobalUnlock | GlobalUnWire | GlobalWire | HeapDestroy | InitializeCriticalSection
         | InterlockedDecrement | InterlockedIncrement | IsBadCodePtr | IsDBCSLeadByte
         | IsProcessorFeaturePresent | IsValidCodePage | IsValidLocaleName | LeaveCriticalSection
         | LoadLibraryA | LoadLibraryW | LocalFree | LocalHandle | LocalLock | LocalSize

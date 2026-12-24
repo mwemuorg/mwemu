@@ -553,6 +553,43 @@ fn named_imports_in_headers_bind_with_aligned_image_offsets() {
 }
 
 #[test]
+fn unavailable_bound_imports_use_the_original_lookup_thunk() {
+    let (mut pe32, mut raw32) = pe32_imports(ImportTable::Separate);
+    let (mut pe64, mut raw64) = pe64_imports(ImportTable::Separate);
+    let mut mock = Mock {
+        available: false,
+        ..Mock::new()
+    };
+    let iat = section_offset(IAT_RVA);
+    let lookup = section_offset(LOOKUP_RVA);
+    let name = pe32.opt.size_of_headers.min(pe64.opt.size_of_headers) - 16;
+    for raw in [&mut raw32, &mut raw64] {
+        put(raw, name as usize, b"\0\0BoundCall\0");
+    }
+    put(&mut raw32, lookup, &name.to_le_bytes());
+    put(&mut raw64, lookup, &(name as u64).to_le_bytes());
+    put(&mut raw32, iat, &0x6600_1234u32.to_le_bytes());
+    put(&mut raw64, iat, &0x7ff0_6600_1234u64.to_le_bytes());
+    pe32.image_import_descriptor[0].time_date_stamp = 1;
+    pe64.image_import_descriptor[0].time_date_stamp = u32::MAX;
+    let base = pe32.opt.image_base;
+    pe32.iat_binding(&raw32, &mut mock, base);
+    pe64.iat_binding(&raw64, &mut mock, HIGH_LOAD_BASE64);
+    let thunk32 = u32::from_le_bytes(mock.read(base as u64 + IAT_RVA as u64));
+    let thunk64 = u64::from_le_bytes(mock.read(HIGH_LOAD_BASE64 + IAT_RVA as u64));
+    assert_eq!(thunk32, name);
+    assert_eq!(thunk64, name as u64);
+    assert_eq!(
+        pe32.import_addr_to_dll_and_name(thunk32),
+        "ordinal.dll!BoundCall"
+    );
+    assert_eq!(
+        pe64.import_addr_to_dll_and_name(thunk64),
+        "ordinal.dll!BoundCall"
+    );
+}
+
+#[test]
 fn unavailable_dlls_cannot_claim_each_others_ordinal() {
     let (mut pe32, raw32) = pe32_imports(ImportTable::InPlace);
     let (mut pe64, raw64) = pe64_imports(ImportTable::InPlace);

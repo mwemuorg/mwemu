@@ -29,6 +29,8 @@ windows_exports! {
         ToUnicodeEx => input_text::keyboard_text(true, true),
         wsprintfA => strings::wsprintf(false),
         wsprintfW => strings::wsprintf(true),
+        wvsprintfA => strings::wvsprintf(false),
+        wvsprintfW => strings::wvsprintf(true),
         LoadStringA => resources::load_string(false),
         LoadStringW => resources::load_string(true),
     } unsupported {
@@ -44,7 +46,5 @@ windows_exports! {
         "WINNLSEnableIME",
         "WINNLSGetEnableStatus",
         "WINNLSGetIMEHotkey",
-        "wvsprintfA",
-        "wvsprintfW",
     }
 }

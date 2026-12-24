@@ -1,5 +1,5 @@
-use super::CLR_INVALID;
 use super::objects::GraphicObject;
+use super::{BITS_PER_PIXEL, CLR_INVALID, region_bounds};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
@@ -27,7 +27,6 @@ const DESKTOPHORZRES: u32 = 118;
 
 const VIRTUAL_WIDTH: i32 = 1920;
 const VIRTUAL_HEIGHT: i32 = 1080;
-const BITS_PER_PIXEL: u32 = 32;
 const DT_RASDISPLAY: u32 = 1;
 const NULLREGION: u32 = 1;
 const SIMPLEREGION: u32 = 2;
@@ -48,7 +47,7 @@ pub fn GetDeviceCaps(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
             VERTSIZE => 285,
             HORZRES | DESKTOPHORZRES => VIRTUAL_WIDTH as u32,
             VERTRES | DESKTOPVERTRES => VIRTUAL_HEIGHT as u32,
-            BITSPIXEL | COLORRES => BITS_PER_PIXEL,
+            BITSPIXEL | COLORRES => BITS_PER_PIXEL as u32,
             PLANES | ASPECTX | ASPECTY | ASPECTXY => 1,
             NUMBRUSHES | NUMPENS | NUMCOLORS => u32::MAX,
             LOGPIXELSX | LOGPIXELSY => 96,
@@ -101,7 +100,7 @@ fn region_type(rect: [i32; 4]) -> u32 {
     }
 }
 
-fn clip_box(emu: &mut Emu, dc: u64) -> Option<[i32; 4]> {
+pub(super) fn clip_box(emu: &mut Emu, dc: u64) -> Option<[i32; 4]> {
     let dc_state = emu.handle_management.dc(dc)?;
     let clip = dc_state.colors.clip;
     let bounds = if dc_state.memory {
@@ -137,10 +136,7 @@ pub fn SelectClipRgn(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         let clip = if region == 0 {
             None
         } else {
-            let GraphicObject::Region(rect) = emu.handle_management.graphic(region)?.object else {
-                return None;
-            };
-            Some(rect)
+            Some(region_bounds(emu, region)?)
         };
         emu.handle_management.dc(dc)?.colors.clip = clip;
         clip_box(emu, dc).map(region_type)

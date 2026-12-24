@@ -32,6 +32,12 @@ use crate::windows::structures::{
     ACTIVE_PROCESSOR_MASK, PROCESSORS, Structure, SystemInfo, TEB, TEB64,
 };
 
+mod child;
+mod execution;
+
+pub(crate) use child::{prepare_child, shell_execute};
+pub(crate) use execution::run_child;
+
 const DEFAULT_PROCESS_ID: u64 = 0x123;
 const PROCESS_COOKIE: u32 = 0x0123_4567;
 const BASE_PRIORITY_NORMAL: u64 = 8;
@@ -49,6 +55,33 @@ pub(crate) fn current_process_id(emu: &Emu) -> u64 {
         .and_then(|address| read_pointer(emu, address))
         .filter(|pid| *pid != 0)
         .unwrap_or(DEFAULT_PROCESS_ID)
+}
+
+pub(crate) fn get_process_version(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let pid = call.arg_u32(emu, 0)?;
+    if pid != 0 && pid as u64 != current_process_id(emu) {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let version = if let Some(pe) = &emu.pe32 {
+        (
+            pe.opt.major_subsystem_version,
+            pe.opt.minor_subsystem_version,
+        )
+    } else if let Some(pe) = &emu.pe64 {
+        (
+            pe.opt.major_subsystem_version,
+            pe.opt.minor_subsystem_version,
+        )
+    } else {
+        emu.set_last_error(ERROR_BAD_EXE_FORMAT);
+        return Ok(ApiExit::Return(0));
+    };
+    let (major, minor) = version;
+    log_api!(emu, "pid={pid} subsystem_version={major}.{minor}");
+    Ok(ApiExit::Return(
+        ((major as u64) << u16::BITS) | minor as u64,
+    ))
 }
 
 pub(crate) fn GetCurrentProcessId(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
@@ -337,6 +370,30 @@ pub(crate) fn dispatch_nt(service: NtApi, emu: &mut Emu, call: WindowsAbi) -> bo
     true
 }
 
+fn wer_get_flags(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [process, output] = call.args(emu)?;
+    log_api!(emu, "process={process:#x} flags_out={output:#x}");
+    let result = if !query_current_process(emu, process) || output == 0 {
+        HRESULT_E_INVALID_ARG
+    } else if let Some(flags) = emu.wer_flags {
+        if emu.maps.write_dword(output, flags) {
+            S_OK
+        } else {
+            E_POINTER
+        }
+    } else {
+        HRESULT_NOT_FOUND
+    };
+    Ok(ApiExit::Return(result))
+}
+
+fn wer_set_flags(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
+    log_api!(emu, "flags={flags:#x}");
+    emu.wer_flags = Some(flags);
+    Ok(ApiExit::Return(S_OK))
+}
+
 fn GetErrorMode(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let mode = emu.process_error_mode;
     Ok(ApiExit::Return(u64::from(mode)))
@@ -451,7 +508,9 @@ fn OpenProcess(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 
 fn GetProcessId(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let handle = call.arg(emu, 0)?;
-    let id = if query_current_process(emu, handle) {
+    let id = if let Some(child) = emu.handle_management.child_for_handle(handle, false) {
+        child.pid as u64
+    } else if query_current_process(emu, handle) {
         current_process_id(emu)
     } else {
         emu.set_last_error(ERROR_INVALID_HANDLE);
@@ -463,7 +522,9 @@ fn GetProcessId(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 
 fn GetProcessIdOfThread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let handle = call.arg(emu, 0)?;
-    let id = if threads::thread_index(emu, handle).is_some() {
+    let id = if let Some(child) = emu.handle_management.child_for_handle(handle, true) {
+        child.pid as u64
+    } else if threads::thread_index(emu, handle).is_some() {
         current_process_id(emu)
     } else {
         emu.set_last_error(ERROR_INVALID_HANDLE);
@@ -476,7 +537,9 @@ fn GetProcessIdOfThread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 pub(crate) fn exit_code(emu: &mut Emu, call: WindowsAbi, thread: bool) -> ApiResult {
     let handle = call.arg(emu, 0)?;
     let output = call.arg(emu, 1)?;
-    let code = if thread {
+    let code = if let Some(child) = emu.handle_management.child_for_handle(handle, thread) {
+        Some(child.exit_code.map_or(STATUS_PENDING, u64::from))
+    } else if thread {
         threads::thread_index(emu, handle)
             .map(|index| emu.threads[index].exit_value.unwrap_or(STATUS_PENDING))
     } else {
@@ -716,7 +779,8 @@ fn query_thread(
 pub(crate) fn process_image(emu: &mut Emu, call: WindowsAbi, codec: Encoding) -> ApiResult {
     let [handle, flags, out, size] = call.args(emu)?;
     let result = (|| {
-        if !query_current_process(emu, handle) {
+        let child = emu.handle_management.child_for_handle(handle, false);
+        if child.is_none() && !query_current_process(emu, handle) {
             return Err(ERROR_INVALID_HANDLE);
         }
         if let Some(access) = emu.handle_management.process_access(handle)
@@ -730,7 +794,10 @@ pub(crate) fn process_image(emu: &mut Emu, call: WindowsAbi, codec: Encoding) ->
         {
             return Err(ERROR_ACCESS_DENIED);
         }
-        let path = modules::main_module_path(emu);
+        let path = child.map_or_else(
+            || modules::main_module_path(emu),
+            |child| child.image.clone(),
+        );
         let path = match flags as u32 {
             0 => path,
             PROCESS_NAME_NATIVE => path
@@ -766,15 +833,62 @@ pub(crate) fn process_image(emu: &mut Emu, call: WindowsAbi, codec: Encoding) ->
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Priorities {
     class: u32,
+    boost_disabled: bool,
     threads: BTreeMap<u64, i32>,
 }
 impl Default for Priorities {
     fn default() -> Self {
         Self {
             class: NORMAL_PRIORITY_CLASS,
+            boost_disabled: false,
             threads: Default::default(),
         }
     }
+}
+
+fn check_priority_access(emu: &Emu, handle: u64, set: bool) -> Result<(), u64> {
+    if !query_current_process(emu, handle) {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    if let Some(rights) = emu.handle_management.process_access(handle) {
+        let allowed = if set {
+            PROCESS_SET_INFORMATION | GENERIC_WRITE
+        } else {
+            PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | GENERIC_READ
+        };
+        if rights & (allowed | GENERIC_ALL | MAXIMUM_ALLOWED) == 0 {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+    }
+    Ok(())
+}
+
+fn process_priority_boost(emu: &mut Emu, call: WindowsAbi, set: bool) -> ApiResult {
+    let [handle, value] = call.args(emu)?;
+    let result = check_priority_access(emu, handle, set).and_then(|()| {
+        if set {
+            emu.priorities.boost_disabled = value as u32 != 0;
+        } else if value == 0
+            || !emu
+                .maps
+                .validate_write_range(value, size_of::<u32>() as u64)
+            || !emu
+                .maps
+                .write_dword(value, emu.priorities.boost_disabled as u32)
+        {
+            return Err(ERROR_NOACCESS);
+        }
+        Ok(())
+    });
+    if set {
+        log_api!(emu, "process={handle:#x} disable={}", value as u32 != 0);
+    } else {
+        log_api!(emu, "process={handle:#x} disabled_out={value:#x}");
+    }
+    if let Err(error) = result {
+        emu.set_last_error(error);
+    }
+    Ok(ApiExit::Return(result.is_ok().into()))
 }
 
 fn thread_priority(emu: &mut Emu, call: WindowsAbi, thread: bool, set: bool) -> ApiResult {
@@ -800,19 +914,7 @@ fn thread_priority(emu: &mut Emu, call: WindowsAbi, thread: bool, set: bool) -> 
                 ))
             }
         } else {
-            if !query_current_process(emu, handle) {
-                return Err(ERROR_INVALID_HANDLE);
-            }
-            if let Some(rights) = emu.handle_management.process_access(handle) {
-                let allowed = if set {
-                    PROCESS_SET_INFORMATION | GENERIC_WRITE
-                } else {
-                    PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | GENERIC_READ
-                };
-                if rights & (allowed | GENERIC_ALL | MAXIMUM_ALLOWED) == 0 {
-                    return Err(ERROR_ACCESS_DENIED);
-                }
-            }
+            check_priority_access(emu, handle, set)?;
             if set {
                 if !matches!(
                     value as u32,
@@ -869,6 +971,10 @@ pub(crate) enum PlatformQuery {
     Debugger,
 }
 
+pub(crate) fn is_wow64(emu: &Emu) -> bool {
+    !emu.cfg.arch.is_64bits()
+}
+
 pub(crate) fn query_platform(emu: &mut Emu, call: WindowsAbi, query: PlatformQuery) -> ApiResult {
     let machines = query == PlatformQuery::Machines;
     let handle = call.arg(emu, 0)?;
@@ -902,7 +1008,7 @@ pub(crate) fn query_platform(emu: &mut Emu, call: WindowsAbi, query: PlatformQue
         {
             return Err(ERROR_ACCESS_DENIED);
         }
-        let wow64 = !emu.cfg.arch.is_64bits();
+        let wow64 = is_wow64(emu);
         if machines {
             if output == 0
                 || !emu.maps.validate_write_range(output, 2)
@@ -953,13 +1059,22 @@ pub(crate) fn terminate(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let handle = call.arg(emu, 0)?;
     let exit_code = call.arg_u32(emu, 1)?;
     log_api!(emu, "process={handle:#x} exit_code={exit_code}");
-    if !query_current_process(emu, handle) {
+    let child = emu
+        .handle_management
+        .child_for_handle(handle, false)
+        .map(|child| child.pid);
+    if child.is_none() && !query_current_process(emu, handle) {
         emu.set_last_error(ERROR_INVALID_HANDLE);
     } else if emu
         .handle_management
         .process_access(handle)
         .is_some_and(|rights| rights & (PROCESS_TERMINATE | GENERIC_ALL | MAXIMUM_ALLOWED) == 0)
     {
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+    } else if let Some(pid) = child {
+        if emu.handle_management.terminate_child(pid, exit_code) {
+            return Ok(ApiExit::Return(1));
+        }
         emu.set_last_error(ERROR_ACCESS_DENIED);
     } else {
         return Ok(ApiExit::resume(
@@ -1037,13 +1152,7 @@ fn query_process_masks(emu: &mut Emu, call: WindowsAbi, affinity: bool) -> ApiRe
 
 pub(crate) fn startup_info(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let address = call.arg(emu, 0)?;
-    const STARTUPINFO32_SIZE: usize = 68;
-    const STARTUPINFO64_SIZE: usize = 104;
-    let bytes = if emu.cfg.is_x64() {
-        STARTUPINFO64_SIZE
-    } else {
-        STARTUPINFO32_SIZE
-    };
+    let bytes = child::startup_size(emu);
     log_api!(emu, "startup_info={address:#x}");
     if address == 0 || !emu.maps.validate_write_range(address, bytes as u64) {
         return Ok(ApiExit::bad_address(emu));
@@ -1079,6 +1188,14 @@ fn being_debugged(emu: &Emu) -> bool {
         })
         .unwrap_or(0)
         != 0
+}
+
+pub(crate) fn debug_set_process_kill_on_exit(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let kill_on_exit = call.arg_u32(emu, 0)? != 0;
+    log_api!(emu, "kill_on_exit={kill_on_exit}");
+    // There is no debug object attached to the calling guest thread.
+    emu.set_last_error(ERROR_INVALID_HANDLE);
+    Ok(ApiExit::Return(0))
 }
 
 pub(crate) fn debugger_present(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
@@ -1256,6 +1373,10 @@ pub(crate) fn deliver_exception(emu: &mut Emu, code: u32, flags: u32, informatio
 
 windows_exports! {
     Kernel32, EXPORTS, {
+        CreateProcessA => child::create(false),
+        CreateProcessW => child::create(true),
+        WerGetFlags => wer_get_flags(),
+        WerSetFlags => wer_set_flags(),
         GetErrorMode => GetErrorMode() trace("", true),
         SetErrorMode => SetErrorMode() trace("mode", true),
         GetThreadErrorMode => GetThreadErrorMode() trace("", true),
@@ -1286,6 +1407,8 @@ windows_exports! {
         IsWow64Process => query_platform(PlatformQuery::Wow64),
         IsWow64Process2 => query_platform(PlatformQuery::Machines),
         CheckRemoteDebuggerPresent => query_platform(PlatformQuery::Debugger),
+        GetProcessPriorityBoost => process_priority_boost(false),
+        SetProcessPriorityBoost => process_priority_boost(true),
         GetPriorityClass => thread_priority(false, false),
         GetThreadPriority => thread_priority(true, false),
         SetPriorityClass => thread_priority(false, true),

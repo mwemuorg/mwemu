@@ -16,6 +16,7 @@ pub mod utils;
 
 // Internal modules — not part of the public API.
 pub(crate) mod api;
+pub(crate) mod clr;
 pub(crate) mod engine;
 pub(crate) mod exception;
 pub(crate) mod loaders;

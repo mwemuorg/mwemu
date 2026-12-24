@@ -176,8 +176,35 @@ fn msvcrt_synthetic_exports_dispatch_instead_of_executing_the_ret_slot() {
 }
 
 #[test]
+fn msvcrt_mapped_exports_use_the_same_model_as_synthetic_imports() {
+    for section in ["msvcrt.text", "msvcrtfothk"] {
+        for via_import in [false, true] {
+            let mut emu = build_native_emu("msvcrt.dll", section, "strlen");
+            let input = CALLER_IP + 0x100;
+            emu.maps.write_bytes(input, b"example\0");
+            emu.regs_mut().rcx = input;
+            emu.regs_mut().rip = CALLER_IP;
+            let target = if via_import {
+                let thunk = 0xdead_beef;
+                let mut pe = PE64::parse("synthetic.dll", LOADER64).expect("valid PE fixture");
+                pe.iat_names.insert(thunk, "msvcrt.dll!strlen".to_string());
+                emu.pe64 = Some(pe);
+                thunk
+            } else {
+                NATIVE_MAP_BASE
+            };
+            emu.regs_mut().rax = target;
+            assert!(emu.step());
+            assert_eq!(emu.regs().rax, 7);
+            assert_eq!(emu.regs().rsp, STACK_TOP);
+            assert_eq!(emu.regs().rip, CALLER_IP + 2);
+        }
+    }
+}
+
+#[test]
 fn msvcrt_native_executes_text_section_bytes() {
-    let mut emu = build_native_emu("msvcrt.dll", "msvcrt.text", "_initterm");
+    let mut emu = build_native_emu("msvcrt.dll", "msvcrt.text", "__future_init");
 
     let calls: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
     let calls_for_hook = Rc::clone(&calls);
@@ -194,7 +221,7 @@ fn msvcrt_native_executes_text_section_bytes() {
     assert_eq!(emu.regs().rip, NATIVE_MAP_BASE);
     assert_eq!(emu.regs().rsp, STACK_TOP - 8);
     assert_eq!(emu.maps.get_addr_name(NATIVE_MAP_BASE), Some("msvcrt.text"),);
-    assert_eq!(emu.api_addr_to_name(NATIVE_MAP_BASE), "_initterm");
+    assert_eq!(emu.api_addr_to_name(NATIVE_MAP_BASE), "__future_init");
     assert_eq!(
         calls.borrow().as_slice(),
         &[NATIVE_MAP_BASE],
@@ -208,7 +235,7 @@ fn msvcrt_native_executes_text_section_bytes() {
 
 #[test]
 fn msvcrt_native_executes_fothk_section_bytes() {
-    let mut emu = build_native_emu("msvcrt.dll", "msvcrtfothk", "_initterm");
+    let mut emu = build_native_emu("msvcrt.dll", "msvcrtfothk", "__future_init");
 
     emu.regs_mut().rax = NATIVE_MAP_BASE;
     emu.regs_mut().rip = CALLER_IP;
@@ -237,12 +264,12 @@ fn msvcrt_native_unlisted_export_executes_without_fallback_stub() {
 
 #[test]
 fn msvcrt_native_resolved_iat_thunk_executes_natively() {
-    let mut emu = build_native_emu("msvcrt.dll", "msvcrt.text", "_initterm");
+    let mut emu = build_native_emu("msvcrt.dll", "msvcrt.text", "__future_init");
 
     let mut pe = PE64::parse("synthetic.dll", LOADER64).expect("valid PE fixture");
     let thunk: u64 = 0x0000_DEAD_BEEF;
     pe.iat_names
-        .insert(thunk, "msvcrt.dll!_initterm".to_string());
+        .insert(thunk, "msvcrt.dll!__future_init".to_string());
     emu.pe64 = Some(pe);
 
     emu.regs_mut().rax = thunk;

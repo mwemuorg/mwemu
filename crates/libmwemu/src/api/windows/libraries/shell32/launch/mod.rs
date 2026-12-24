@@ -1,4 +1,5 @@
 use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::{process, security};
 
 mod dll_can_unload_now;
 pub(crate) use dll_can_unload_now::DllCanUnloadNow;
@@ -16,6 +17,10 @@ pub use command_line::CommandLineToArgvW;
 
 windows_exports! {
     Shell32, EXPORTS, {
+        ShellExecuteEx => process::shell_execute(false),
+        ShellExecuteExA => process::shell_execute(false),
+        ShellExecuteExW => process::shell_execute(true),
+        IsUserAnAdmin => security::is_user_an_admin(),
         CommandLineToArgvW => CommandLineToArgvW(),
         DllGetActivationFactory => DllGetActivationFactory(),
         GetCurrentProcessExplicitAppUserModelID => GetCurrentProcessExplicitAppUserModelID(),
@@ -43,7 +48,6 @@ windows_exports! {
         "FindExecutableW",
         "IsDesktopExplorerProcess",
         "IsProcessAnExplorer",
-        "IsUserAnAdmin",
         "LaunchMSHelp_RunDLLW",
         "OpenAs_RunDLL",
         "OpenAs_RunDLLA",
@@ -86,9 +90,6 @@ windows_exports! {
         "ShellExec_RunDLL",
         "ShellExec_RunDLLA",
         "ShellExec_RunDLLW",
-        "ShellExecuteEx",
-        "ShellExecuteExA",
-        "ShellExecuteExW",
         "ShellHookProc",
         "WOWShellExecute",
         "WaitForExplorerRestartW",

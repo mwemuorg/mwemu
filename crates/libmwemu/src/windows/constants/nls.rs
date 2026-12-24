@@ -13,6 +13,9 @@ pub const CP_UTF7: u64 = 65000;
 pub const CP_UTF8: u64 = 65001;
 
 pub const EN_US_LOCALE: u32 = 0x0409;
+
+pub const LCID_INSTALLED: u32 = 1;
+pub const LCID_SUPPORTED: u32 = 2;
 pub const LOCALE_SYSTEM_DEFAULT: u64 = 0x0800;
 pub const LOCALE_USER_DEFAULT: u64 = 0x400;
 
@@ -122,6 +125,7 @@ pub const LOCALE_RETURN_NUMBER: u64 = 0x20000000;
 
 pub const LCMAP_LOWERCASE: u32 = 0x0000_0100;
 pub const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+pub const LCMAP_LINGUISTIC_CASING: u32 = 0x0100_0000;
 
 // Calendar identifiers, flags and information selectors.
 pub const CAL_GREGORIAN: u32 = 0x00000001;
@@ -216,6 +220,8 @@ pub const IBM_437_HIGH: [u16; 128] = [
 
 pub const MUI_LANGUAGE_ID: u32 = 0x4;
 pub const MUI_LANGUAGE_NAME: u32 = 0x8;
+pub const MUI_MERGE_SYSTEM_FALLBACK: u32 = 0x10;
+pub const MUI_MERGE_USER_FALLBACK: u32 = 0x20;
 
 pub const FIND_STARTSWITH: u32 = 0x100000;
 
@@ -232,6 +238,7 @@ pub const CT_CTYPE2: u32 = 0x0002;
 pub const CT_CTYPE3: u32 = 0x0004;
 
 pub const NORM_IGNORECASE: u32 = 0x0001;
+pub const SORT_STRINGSORT: u32 = 0x1000;
 
 pub const C1_UPPER: u16 = 0x0001;
 pub const C1_LOWER: u16 = 0x0002;

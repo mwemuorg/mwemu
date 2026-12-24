@@ -123,7 +123,9 @@ impl Emu {
     /// PE images use allocation granularity; other library buffers retain the
     /// page-aligned generic allocator. The caller maps the chosen range.
     pub(super) fn alloc_pe_image(&self, size: u64, bottom: u64, top: u64) -> Option<u64> {
-        if size > self.maps.max_alloc_size {
+        // This is a virtual reservation. map_image charges each backed region to the guest budget.
+        const MAX_PE_IMAGE_SIZE: u64 = 1 << 31;
+        if size == 0 || size > MAX_PE_IMAGE_SIZE {
             return None;
         }
         self.maps
@@ -187,6 +189,14 @@ impl Emu {
             ImageRole::from_main_image(main_image),
             force_base,
         )?)
+    }
+
+    pub(super) fn map_main_pe32(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<MappedPe32, MwemuError> {
+        Ok(self.map_pe32_bytes(filename, bytes.to_vec(), ImageRole::Main, 0)?)
     }
 
     fn map_pe32_bytes(
@@ -460,11 +470,30 @@ impl Emu {
         main_image: bool,
         force_base: u64,
     ) -> Result<PeLoadInfo, MwemuError> {
+        let mapped = self.map_pe64_image(filename, main_image, force_base)?;
+        self.bind_pe64_image(filename, main_image, mapped)
+    }
+
+    pub(super) fn load_main_pe64(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<PeLoadInfo, MwemuError> {
+        let mapped = self.map_pe64_bytes(filename, bytes.to_vec(), ImageRole::Main, 0)?;
+        self.bind_pe64_image(filename, true, mapped)
+    }
+
+    fn bind_pe64_image(
+        &mut self,
+        filename: &str,
+        main_image: bool,
+        mapped: MappedPe64,
+    ) -> Result<PeLoadInfo, MwemuError> {
         let MappedPe64 {
             base,
             mut image,
             raw,
-        } = self.map_pe64_image(filename, main_image, force_base)?;
+        } = mapped;
         if main_image {
             self.set_pe_entry_point(base, image.opt.address_of_entry_point);
             if self.maps.get_map_by_name("peb").is_some() {

@@ -6,6 +6,7 @@ use crate::winapi::libraries::advapi32::account_queries;
 
 windows_exports! {
     Advapi32, EXPORTS, {
+        CheckTokenMembership => security::check_token_membership(),
         AdjustTokenPrivileges => advapi32::AdjustTokenPrivileges(),
         LookupPrivilegeValueW => account_queries::privilege(Encoding::Wide, true),
         GetTokenInformation => advapi32::GetTokenInformation(),
@@ -28,7 +29,6 @@ windows_exports! {
         "BuildImpersonateExplicitAccessWithNameW",
         "BuildImpersonateTrusteeA",
         "BuildImpersonateTrusteeW",
-        "CheckTokenMembership",
         "ComputeAccessTokenFromCodeAuthzLevel",
         "CreateProcessAsUserA",
         "CreateProcessAsUserW",

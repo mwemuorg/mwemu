@@ -21,13 +21,13 @@ use crate::serialization::emu::SerializableEmu;
 use crate::threading::context::{SignalStack, WindowsThreadState};
 use crate::winapi::common::crt_environment::CrtEnvironment;
 use crate::winapi::common::crypto_state::CryptoStore;
-use crate::winapi::common::handles::ConsoleCursor;
+use crate::winapi::common::handles::ConsoleState;
 use crate::winapi::common::ipc::IpcState;
 use crate::winapi::common::process::Priorities;
 use crate::winapi::common::winsock::sockets::SocketState;
 use crate::winapi::environment_store::Environment;
 use crate::winapi::libraries::kernel32::atoms::AtomTables;
-use crate::winapi::libraries::ole32::runtime::Apartment;
+use crate::winapi::libraries::ole32::runtime::{Apartment, GlobalStream};
 use crate::winapi::profile_store::ProfileStore;
 use crate::winapi::registry_store::Registry;
 use crate::winapi::window_table::{TimerTable, WindowTable};
@@ -150,14 +150,21 @@ pub(crate) struct NativeSnapshotUnstable {
     unix_memory_fault: Option<MemoryFault>,
     sockets: SocketState,
     oem_file_names: bool,
+    dll_search_flags: u32,
+    dll_directory: Option<String>,
+    heap_terminate_on_corruption: bool,
     app_user_model_id: Vec<u16>,
     registry: Registry,
     guest_windows: WindowTable,
     com_apartments: BTreeMap<u64, Apartment>,
+    movable_locks: BTreeMap<u64, u8>,
+    com_streams: BTreeMap<u64, GlobalStream>,
+    task_allocator_refs: u32,
     keyboard_state: BTreeMap<u64, Vec<u8>>,
     environment: Option<Environment>,
     crt_environments: [CrtEnvironment; 2],
     process_error_mode: u32,
+    wer_flags: Option<u32>,
     console_host_process: u64,
     raise_on_invalid_handle_close: bool,
     process_execute_flags: Option<u32>,
@@ -165,7 +172,8 @@ pub(crate) struct NativeSnapshotUnstable {
     tls_slots: Vec<bool>,
     fls_slots: Vec<Option<u64>>,
     veh_registration_ids: Vec<u32>,
-    last_veh_id: u32,
+    continue_handlers: Vec<(u32, u64)>,
+    last_vectored_id: u32,
     priorities: Priorities,
     last_luid: u64,
     atom_tables: AtomTables,
@@ -181,7 +189,7 @@ pub(crate) struct NativeSnapshotUnstable {
     user_timers: TimerTable,
     wnf_subscriptions: WnfSubscriptions,
     gdi_cookie: u64,
-    console_cursor: ConsoleCursor,
+    console_state: ConsoleState,
 }
 
 impl From<&Emu> for NativeSnapshotUnstable {
@@ -214,14 +222,21 @@ impl From<&Emu> for NativeSnapshotUnstable {
             unix_memory_fault: emu.unix_api.memory_fault.clone(),
             sockets: emu.sockets.clone(),
             oem_file_names: emu.oem_file_names,
+            dll_search_flags: emu.dll_search_flags,
+            dll_directory: emu.dll_directory.clone(),
+            heap_terminate_on_corruption: emu.heap_terminate_on_corruption,
             app_user_model_id: emu.app_user_model_id.clone(),
             registry: emu.registry.clone(),
             guest_windows: emu.guest_windows.clone(),
             com_apartments: emu.com_apartments.clone(),
+            movable_locks: emu.movable_locks.clone(),
+            com_streams: emu.com_streams.clone(),
+            task_allocator_refs: emu.task_allocator_refs,
             keyboard_state: emu.keyboard_state.clone(),
             environment: emu.environment.clone(),
             crt_environments: emu.crt_environments.clone(),
             process_error_mode: emu.process_error_mode,
+            wer_flags: emu.wer_flags,
             console_host_process: emu.console_host_process,
             raise_on_invalid_handle_close: emu.raise_on_invalid_handle_close,
             process_execute_flags: emu.process_execute_flags,
@@ -229,7 +244,8 @@ impl From<&Emu> for NativeSnapshotUnstable {
             tls_slots: emu.windows_tls_slots.clone(),
             fls_slots: emu.windows_fls_slots.clone(),
             veh_registration_ids: emu.veh_registration_ids.clone(),
-            last_veh_id: emu.last_veh_id,
+            continue_handlers: emu.continue_handlers.clone(),
+            last_vectored_id: emu.last_vectored_id,
             priorities: emu.priorities.clone(),
             last_luid: emu.last_luid,
             atom_tables: emu.atom_tables.clone(),
@@ -255,7 +271,7 @@ impl From<&Emu> for NativeSnapshotUnstable {
             user_timers: emu.user_timers.clone(),
             wnf_subscriptions: emu.wnf_subscriptions.clone(),
             gdi_cookie: emu.gdi_cookie,
-            console_cursor: emu.console_cursor,
+            console_state: emu.console_state.clone(),
         }
     }
 }
@@ -287,14 +303,21 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.unix_api.memory_fault = snapshot.unix_memory_fault;
         emu.sockets = snapshot.sockets;
         emu.oem_file_names = snapshot.oem_file_names;
+        emu.dll_search_flags = snapshot.dll_search_flags;
+        emu.dll_directory = snapshot.dll_directory;
+        emu.heap_terminate_on_corruption = snapshot.heap_terminate_on_corruption;
         emu.app_user_model_id = snapshot.app_user_model_id;
         emu.registry = snapshot.registry;
         emu.guest_windows = snapshot.guest_windows;
         emu.com_apartments = snapshot.com_apartments;
+        emu.movable_locks = snapshot.movable_locks;
+        emu.com_streams = snapshot.com_streams;
+        emu.task_allocator_refs = snapshot.task_allocator_refs;
         emu.keyboard_state = snapshot.keyboard_state;
         emu.environment = snapshot.environment;
         emu.crt_environments = snapshot.crt_environments;
         emu.process_error_mode = snapshot.process_error_mode;
+        emu.wer_flags = snapshot.wer_flags;
         emu.console_host_process = snapshot.console_host_process;
         emu.raise_on_invalid_handle_close = snapshot.raise_on_invalid_handle_close;
         emu.process_execute_flags = snapshot.process_execute_flags;
@@ -302,7 +325,8 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.windows_tls_slots = snapshot.tls_slots;
         emu.windows_fls_slots = snapshot.fls_slots;
         emu.veh_registration_ids = snapshot.veh_registration_ids;
-        emu.last_veh_id = snapshot.last_veh_id;
+        emu.continue_handlers = snapshot.continue_handlers;
+        emu.last_vectored_id = snapshot.last_vectored_id;
         emu.priorities = snapshot.priorities;
         emu.last_luid = snapshot.last_luid;
         emu.atom_tables = snapshot.atom_tables;
@@ -324,7 +348,7 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.user_timers = snapshot.user_timers;
         emu.wnf_subscriptions = snapshot.wnf_subscriptions;
         emu.gdi_cookie = snapshot.gdi_cookie;
-        emu.console_cursor = snapshot.console_cursor;
+        emu.console_state = snapshot.console_state;
         Ok(emu)
     }
 }

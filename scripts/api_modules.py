@@ -112,6 +112,7 @@ def handler_issues(path, text):
                 ("unix.rs", "unsupported"),
                 ("windows/common/wait/pending.rs", "wake_address"),
                 ("windows/common/wait/pending.rs", "poll"),
+                ("windows/common/wait/pending.rs", "resume_dialog"),
                 ("macos/libsystem.rs", "end_process"),
             }:
                 continue

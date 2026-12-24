@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::api::windows::policy::{ApiDisposition, ApiStopReason};
 use crate::emu::Emu;
 use crate::emu32;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers;
+use crate::winapi::policy::{ApiDisposition, ApiStopReason};
 use crate::winapi::winapi32;
 use crate::windows::constants::errors::{
     STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION, STATUS_INTEGER_DIVIDE_BY_ZERO,
@@ -279,6 +279,36 @@ fn seh32_continue_search_calls_next_registration_with_same_records() {
     step_until(&mut emu, CODE);
     assert_eq!(emu.regs().get_esp(), esp);
     assert_eq!(emu.eh_ctx(), 0);
+}
+
+#[test]
+fn seh32_continuation_can_change_the_resume_address() {
+    // The SEH handler accepts the exception. The continue handler returns
+    // EXCEPTION_CONTINUE_SEARCH after updating the saved EIP.
+    let mut emu = emulator(&[0x31, 0xc0, 0xc3]);
+    emu.maps
+        .write_bytes(NEXT_HANDLER, &[0x31, 0xc0, 0xc2, 4, 0]);
+    let id = helpers::call_winapi_export(
+        &mut emu,
+        "kernel32.dll",
+        "AddVectoredContinueHandler",
+        &[0, NEXT_HANDLER],
+    );
+    assert_ne!(id, 0);
+    emu.set_pc(CODE);
+    emu.regs_mut().rax = 0;
+    let esp = emu.sp();
+    dispatch(&mut emu);
+    step_until(&mut emu, NEXT_HANDLER);
+    let pointers = argument(&emu, 1);
+    let record = dword(&emu, pointers);
+    let context = dword(&emu, pointers + 4);
+    assert_eq!(dword(&emu, record), STATUS_ACCESS_VIOLATION);
+    assert_eq!(dword(&emu, context + CONTEXT_EIP), CODE);
+    let resume = CODE + 2;
+    emu.maps.write_dword(context + CONTEXT_EIP, resume as u32);
+    step_until(&mut emu, resume);
+    assert_eq!((emu.sp(), emu.seh(), emu.eh_ctx()), (esp, REGISTRATION, 0));
 }
 
 #[test]
@@ -728,7 +758,6 @@ fn xlat_fault_uses_the_wrapped_table_index() {
 
 #[test]
 fn seh4_search_validates_cookies_and_uses_the_compilers_filter_frame() {
-    use crate::api::windows::winapi32;
     const TABLE: u64 = REGISTRATION + 0x200;
     const COOKIE: u64 = REGISTRATION + 0x300;
     const CHECK: u64 = CODE + 0x300;

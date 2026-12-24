@@ -34,7 +34,9 @@ impl PE64 {
             let name = descriptor.name.clone();
             let lookup = descriptor.name_table;
             let slots = descriptor.address_table;
-            self.bind_imports(raw, loader, base_addr, &name, lookup, slots, &mut cache);
+            self.bind_imports(
+                raw, loader, base_addr, &name, lookup, slots, false, &mut cache,
+            );
         }
     }
 
@@ -54,7 +56,10 @@ impl PE64 {
             } else {
                 descriptor.original_first_thunk
             };
-            self.bind_imports(raw, loader, base_addr, &name, lookup, slots, &mut cache);
+            let bound = descriptor.time_date_stamp != 0 && lookup != slots;
+            self.bind_imports(
+                raw, loader, base_addr, &name, lookup, slots, bound, &mut cache,
+            );
         }
     }
 
@@ -66,6 +71,7 @@ impl PE64 {
         module: &str,
         mut lookup: u32,
         mut slot: u32,
+        bound: bool,
         cache: &mut HashMap<String, u64>,
     ) {
         if module.is_empty() || lookup == 0 || slot == 0 {
@@ -142,6 +148,12 @@ impl PE64 {
                 loader.write_qword(address, resolved);
                 self.iat_names.insert(resolved, format!("{module}!{name}"));
             } else {
+                // A bound IAT may still point into a different system's DLL.
+                // Keep the guest slot and the unresolved import key in sync.
+                if bound && !loader.write_qword(address, thunk) {
+                    log::warn!("could not restore the import thunk for {module}!{name}");
+                    continue;
+                }
                 record_unresolved_import(&mut self.iat_names, thunk, module, &name);
                 unresolved += 1;
                 if !is_api_set_contract(module) {

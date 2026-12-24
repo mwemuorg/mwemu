@@ -55,7 +55,16 @@ pub fn raise64(emu: &mut emu::Emu, code: u32, flags: u32, params: &[u64]) -> boo
     emu.maps.write_qword(block, record);
     emu.maps.write_qword(block + 8, context);
 
-    let resumed = call_handlers(emu, &handlers, block);
+    let mut resumed = call_handlers(emu, &handlers, block) == Some(true);
+    if resumed && !emu.continue_handlers.is_empty() {
+        let callbacks: Vec<_> = emu
+            .continue_handlers
+            .iter()
+            .map(|&(_, handler)| handler)
+            .collect();
+        // A continue callback may stop its chain, but cannot undo the accepted exception.
+        resumed = call_handlers(emu, &callbacks, block).is_some();
+    }
     if resumed {
         let mut ctx = Context64::new(&saved);
         ctx.load(context, &mut emu.maps);
@@ -68,22 +77,22 @@ pub fn raise64(emu: &mut emu::Emu, code: u32, flags: u32, params: &[u64]) -> boo
     resumed
 }
 
-/// Call each VEH with the EXCEPTION_POINTERS until one continues execution.
-fn call_handlers(emu: &mut emu::Emu, handlers: &[u64], pointers: u64) -> bool {
+/// A failed guest call is distinct from reaching the end of the list.
+fn call_handlers(emu: &mut emu::Emu, handlers: &[u64], pointers: u64) -> Option<bool> {
     for &handler in handlers {
         match emu.call64(handler, &[pointers]) {
             Ok(disposition) => {
                 if disposition as u32 == EXCEPTION_CONTINUE_EXECUTION32 {
-                    return true;
+                    return Some(true);
                 }
             }
             Err(e) => {
-                log::warn!("VEH 0x{:x} failed: {}", handler, e.message);
-                return false;
+                log::warn!("vectored handler {handler:#x} failed: {}", e.message);
+                return None;
             }
         }
     }
-    false
+    Some(false)
 }
 
 /// EXCEPTION_RECORD64: code, flags, nested record, address, parameter count

@@ -1,5 +1,5 @@
 use crate::winapi::catalog::windows_exports;
-use crate::winapi::libraries::ole32::runtime::identifiers;
+use crate::winapi::libraries::ole32::runtime::{identifiers, task_allocator};
 
 mod id_list;
 pub use id_list::{
@@ -14,6 +14,7 @@ windows_exports! {
         ILGetNext => ILGetNext(),
         ILGetSize => ILGetSize(),
         ILRemoveLastID => ILRemoveLastID(),
+        SHGetMalloc => task_allocator::get(true),
         SHAlloc => SHAlloc(),
         ILClone => id_list::clone_list(false),
         ILCloneFirst => id_list::clone_list(true),

@@ -1,22 +1,26 @@
-use crate::api::windows::libraries::advapi32;
+use crate::exception::handlers::Vectored;
 use crate::syscall::windows::syscall64::query_system_information;
 use crate::winapi::catalog::windows_exports;
+use crate::winapi::common::nt_status;
 use crate::winapi::common::ntdll;
+use crate::winapi::common::security::{access_mask, acl};
 use crate::winapi::common::threads;
-use crate::winapi::libraries::advapi32::access_mask;
-use crate::winapi::libraries::advapi32::acl;
-use crate::winapi::libraries::kernel32::file_time::nt_performance;
+use crate::winapi::libraries::kernel32::file_time::{nt_performance, win_performance};
 
 windows_exports! {
     Ntdll, EXPORTS, {
         NtManageHotPatch => ntdll::manage_hot_patch(),
-        RtlMapGenericMask => advapi32::MapGenericMask(),
+        RtlMapGenericMask => access_mask::map_generic_mask(),
         RtlAreAllAccessesGranted => access_mask::granted(true),
         RtlAreAnyAccessesGranted => access_mask::granted(false),
         NtGetContextThread => threads::nt_get_context_thread(),
         RtlExitUserThread => threads::exit_thread(),
         NtGetTickCount => ntdll::native_tick(),
         NtQueryPerformanceCounter => nt_performance(),
+        RtlQueryPerformanceCounter => win_performance(false),
+        RtlNtStatusToDosError => nt_status::to_win32(),
+        RtlNtStatusToDosErrorNoTeb => nt_status::to_win32_no_teb(),
+        RtlGetLastNtStatus => nt_status::last_status(),
         RtlGetVersion => ntdll::version_info(true, true),
         RtlExitUserProcess => threads::terminate_process(),
         RtlSetUnhandledExceptionFilter => ntdll::set_exception_filter(),
@@ -25,10 +29,10 @@ windows_exports! {
         RestoreLastError => ntdll::restore_last_error(),
         RtlEncodePointer => ntdll::pointer_round_trip(),
         RtlDecodePointer => ntdll::pointer_round_trip(),
-        RtlVectoredExceptionHandler => threads::vectored(true),
-        RtlCreateAcl => acl::create_api(acl::ReturnType::NtStatus),
-        RtlQueryInformationAcl => acl::query_api(acl::ReturnType::NtStatus),
-        RtlGetAce => acl::ace_api(acl::ReturnType::NtStatus),
+        RtlVectoredExceptionHandler => threads::add_vectored(Vectored::Exception),
+        RtlCreateAcl => acl::initialize_acl(acl::ReturnType::NtStatus),
+        RtlQueryInformationAcl => acl::query_acl_information(acl::ReturnType::NtStatus),
+        RtlGetAce => acl::get_ace_by_index(acl::ReturnType::NtStatus),
         NtQuerySystemInformation => query_system_information(),
         RtlDecompressBuffer => ntdll::RtlDecompressBuffer(),
         VerSetConditionMask => ntdll::version_condition_mask(),

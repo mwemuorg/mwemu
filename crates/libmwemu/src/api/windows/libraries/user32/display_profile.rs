@@ -5,10 +5,12 @@ use super::window_state::{SCREEN_HEIGHT, SCREEN_WIDTH, WORK_HEIGHT};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::common::{memory::read_array, strings, trace};
+use crate::winapi::common::memory::{read_array, write_pointer};
+use crate::winapi::common::{strings, trace};
 use crate::winapi::policy;
-use crate::windows::constants::controls::DESKTOP_WINDOW;
+use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::ERROR_NOACCESS;
+use crate::windows::constants::system::*;
 
 const MONITOR: u64 = 0x0001_0001;
 const MONITOR_DEFAULTTONULL: u32 = 0;
@@ -18,11 +20,6 @@ const MONITORINFOF_PRIMARY: u32 = 1;
 const MONITORINFO_BYTES: u32 = 40;
 const CCHDEVICENAME: u32 = 32;
 const SPI_GETWORKAREA: u32 = 0x30;
-const WS_BORDER: u32 = 0x0080_0000;
-const WS_DLGFRAME: u32 = 0x0040_0000;
-const WS_THICKFRAME: u32 = 0x0004_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x200;
-const WS_EX_WINDOWEDGE: u32 = 0x100;
 const CAPTION_HEIGHT: i32 = 23;
 const MENU_HEIGHT: i32 = 19;
 
@@ -96,10 +93,7 @@ pub(crate) fn monitor_info(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiRe
     Ok(ApiExit::Return(ok.into()))
 }
 
-pub(crate) fn adjust(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
-    let [rect, style, menu] = call.args(emu)?;
-    let extra = if extended { call.arg_u32(emu, 3)? } else { 0 };
-    let style = style as u32;
+pub(super) fn insets(style: u32, extra: u32, menu: bool) -> [i32; 2] {
     let frame = if style & WS_THICKFRAME != 0 {
         8
     } else if style & WS_DLGFRAME != 0 {
@@ -116,7 +110,15 @@ pub(crate) fn adjust(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResu
         } else {
             0
         }
-        + if menu != 0 { MENU_HEIGHT } else { 0 };
+        + if menu { MENU_HEIGHT } else { 0 };
+    [border, top]
+}
+
+pub(crate) fn adjust(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
+    let [rect, style, menu] = call.args(emu)?;
+    let extra = if extended { call.arg_u32(emu, 3)? } else { 0 };
+    let style = style as u32;
+    let [border, top] = insets(style, extra, menu != 0);
     let ok = read_array::<16>(emu, rect)
         .filter(|_| rect != 0)
         .is_some_and(|raw| {
@@ -232,8 +234,22 @@ pub fn GetKeyboardType(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(value))
 }
 
+const US_KEYBOARD_LAYOUT: u64 = 0x0409_0409;
+
+pub(crate) fn keyboard_layout_list(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let count = call.arg_i32(emu, 0)?;
+    let layouts = call.arg(emu, 1)?;
+    log_api!(emu, "capacity={count} layouts={layouts:#x}");
+    // The guest desktop has one input locale. Windows also accepts a null array for a count query.
+    if layouts != 0 && count != 0 && (count < 0 || !write_pointer(emu, layouts, US_KEYBOARD_LAYOUT))
+    {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
+    }
+    Ok(ApiExit::Return(1))
+}
+
 pub fn GetKeyboardLayout(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
-    const US_KEYBOARD_LAYOUT: u64 = 0x0409_0409;
     let thread = call.arg_u32(emu, 0)?;
     log_api!(emu, "thread={thread} layout={US_KEYBOARD_LAYOUT:#x}");
     Ok(ApiExit::Return(US_KEYBOARD_LAYOUT))
@@ -345,25 +361,37 @@ pub fn GetSystemMetrics(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(result))
 }
 
+pub(super) const WINDOW_BACKGROUND: u32 = 0xff_ffff;
+
 pub fn GetSysColor(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
-    let index = call.arg_i32(emu, 0)?;
-    const COLOR_SCROLLBAR: i32 = 0;
-    const COLOR_BACKGROUND: i32 = 1;
-    const COLOR_ACTIVECAPTION: i32 = 2;
-    const COLOR_MENU: i32 = 4;
-    const COLOR_WINDOW: i32 = 5;
-    const COLOR_WINDOWTEXT: i32 = 8;
-    const COLOR_BTNFACE: i32 = 15;
+    let index = call.arg_u32(emu, 0)?;
     let color = match index {
-        COLOR_SCROLLBAR | COLOR_MENU | COLOR_BTNFACE => 0xd4d0c8,
+        COLOR_SCROLLBAR | COLOR_MENU | COLOR_BTNFACE | COLOR_MENUBAR => 0xd4d0c8,
         COLOR_BACKGROUND => 0x004e98,
         COLOR_ACTIVECAPTION => 0x0a246a,
-        COLOR_WINDOW => 0xffffff,
-        COLOR_WINDOWTEXT => 0,
-        _ => {
-            return Ok(ApiExit::Unsupported);
-        }
+        COLOR_INACTIVECAPTION => 0xdbcdbf,
+        COLOR_WINDOW | COLOR_HIGHLIGHTTEXT | COLOR_BTNHIGHLIGHT => WINDOW_BACKGROUND,
+        COLOR_WINDOWFRAME => 0x646464,
+        COLOR_MENUTEXT
+        | COLOR_WINDOWTEXT
+        | COLOR_CAPTIONTEXT
+        | COLOR_BTNTEXT
+        | COLOR_INACTIVECAPTIONTEXT
+        | COLOR_INFOTEXT => 0,
+        COLOR_ACTIVEBORDER => 0xb4b4b4,
+        COLOR_INACTIVEBORDER => 0xfcf7f4,
+        COLOR_APPWORKSPACE => 0xababab,
+        COLOR_HIGHLIGHT | COLOR_MENUHILIGHT => 0xd77800,
+        COLOR_BTNSHADOW => 0xa0a0a0,
+        COLOR_GRAYTEXT => 0x6d6d6d,
+        COLOR_3DDKSHADOW => 0x696969,
+        COLOR_3DLIGHT => 0xe3e3e3,
+        COLOR_INFOBK => 0xe1ffff,
+        COLOR_HOTLIGHT => 0xcc6600,
+        COLOR_GRADIENTACTIVECAPTION => 0xead1b9,
+        COLOR_GRADIENTINACTIVECAPTION => 0xf2e4d7,
+        _ => 0,
     };
     log_api!(emu, "index={index} color={color:#x}");
-    Ok(ApiExit::Return(color))
+    Ok(ApiExit::Return(color as u64))
 }

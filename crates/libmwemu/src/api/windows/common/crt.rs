@@ -9,14 +9,29 @@ use crate::threading::context::CrtThreadState;
 use crate::winapi::catalog::Library;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::buffers;
+use crate::winapi::common::crt_stdio::scan;
 use crate::winapi::common::memory::{pointer_size, read_array, read_pointer, write_pointer};
-use crate::winapi::common::threads;
+use crate::winapi::common::{strings, threads};
+use crate::winapi::environment_store::Encoding;
 use crate::winapi::libraries::msvcrt::strings::{StringOp, string_operation};
 use crate::windows::constants::crt::*;
 use crate::windows::constants::errors::ERROR_NOT_ENOUGH_MEMORY;
 
 const X87_PRECISION_SHIFT: u16 = 8;
 const X87_PRECISION_MASK: u16 = 0b11 << X87_PRECISION_SHIFT;
+const X87_PRECISIONS: [(u32, u16); 3] = [(_PC_24, 0), (_PC_53, 2), (_PC_64, 3)];
+const X87_ROUNDING_SHIFT: u32 = 10;
+const SSE_ROUNDING_SHIFT: u32 = 13;
+const SSE_EXCEPTION_SHIFT: u32 = 7;
+// Hardware exception masks in bit order, shared by x87 and MXCSR.
+const EXCEPTIONS: [u32; 6] = [
+    _EM_INVALID,
+    _EM_DENORMAL,
+    _EM_ZERODIVIDE,
+    _EM_OVERFLOW,
+    _EM_UNDERFLOW,
+    _EM_INEXACT,
+];
 
 const CRT_ALIGNMENT: u64 = 16;
 
@@ -89,6 +104,176 @@ pub(crate) fn copy(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         return Ok(ApiExit::Return(dest));
     }
     Ok(ApiExit::bad_address(emu))
+}
+
+fn path_parts(path: &[u16]) -> [&[u16]; 4] {
+    let drive_end = if path.get(1) == Some(&(b':' as u16)) {
+        2
+    } else {
+        0
+    };
+    let (drive, rest) = path.split_at(drive_end);
+    let name_start = rest
+        .iter()
+        .rposition(|&ch| ch == b'/' as u16 || ch == b'\\' as u16)
+        .map_or(0, |pos| pos + 1);
+    let (directory, file) = rest.split_at(name_start);
+    let dot = file
+        .iter()
+        .rposition(|&ch| ch == b'.' as u16)
+        .unwrap_or(file.len());
+    let (stem, extension) = file.split_at(dot);
+    [drive, directory, stem, extension]
+}
+
+fn split_path(emu: &mut Emu, call: WindowsAbi, encoding: Encoding, runtime: Runtime) -> ApiResult {
+    let [
+        path,
+        drive,
+        drive_len,
+        dir,
+        dir_len,
+        name,
+        name_len,
+        ext,
+        ext_len,
+    ] = call.args(emu)?;
+    let outputs = [
+        (drive, drive_len),
+        (dir, dir_len),
+        (name, name_len),
+        (ext, ext_len),
+    ];
+    let invalid = path == 0
+        || outputs
+            .iter()
+            .any(|&(address, len)| (address == 0) != (len == 0));
+    let units = if invalid {
+        Vec::new()
+    } else {
+        let Ok(units) = encoding.read(emu, path) else {
+            return Ok(ApiExit::bad_address(emu));
+        };
+        units
+    };
+    log_api!(
+        emu,
+        "path={:?} drive={drive:#x} directory={dir:#x} name={name:#x} extension={ext:#x}",
+        String::from_utf16_lossy(&units)
+    );
+    let parts = path_parts(&units);
+    let error = if invalid {
+        EINVAL
+    } else if outputs
+        .iter()
+        .zip(parts)
+        .any(|(&(addr, len), part)| addr != 0 && len <= part.len() as u64)
+    {
+        ERANGE
+    } else {
+        0
+    };
+    for ((address, len), part) in outputs.into_iter().zip(parts) {
+        if address == 0 || len == 0 {
+            continue;
+        }
+        let mut bytes = if error == 0 {
+            encoding.encode(part)
+        } else {
+            Vec::new()
+        };
+        bytes.resize(bytes.len() + encoding.width(), 0);
+        if !emu.maps.write_bytes(address, &bytes) {
+            return Ok(ApiExit::bad_address(emu));
+        }
+    }
+    if error != 0 && !record_errno(emu, runtime, error) {
+        return Ok(ApiExit::after_exception(emu));
+    }
+    Ok(ApiExit::Return(error as u64))
+}
+
+fn make_path(emu: &mut Emu, call: WindowsAbi, encoding: Encoding, runtime: Runtime) -> ApiResult {
+    let [output, capacity, drive, dir, name, ext] = call.args(emu)?;
+    log_api!(
+        emu,
+        "output={output:#x} capacity={capacity} drive={drive:#x} directory={dir:#x} name={name:#x} extension={ext:#x}"
+    );
+    if output == 0 || capacity == 0 {
+        if !record_errno(emu, runtime, EINVAL) {
+            return Ok(ApiExit::after_exception(emu));
+        }
+        return Ok(ApiExit::Return(EINVAL as u64));
+    }
+    let read = |address| {
+        if address == 0 {
+            Ok(Vec::new())
+        } else {
+            encoding.read(emu, address)
+        }
+    };
+    let [Ok(drive), Ok(dir), Ok(name), Ok(ext)] = [drive, dir, name, ext].map(read) else {
+        return Ok(ApiExit::bad_address(emu));
+    };
+    let mut path = Vec::new();
+    if let Some(&letter) = drive.first() {
+        path.extend([letter, b':' as u16]);
+    }
+    path.extend_from_slice(&dir);
+    if dir
+        .last()
+        .is_some_and(|&ch| ch != b'/' as u16 && ch != b'\\' as u16)
+    {
+        path.push(b'\\' as u16);
+    }
+    path.extend(name);
+    if ext.first().is_some_and(|&ch| ch != b'.' as u16) {
+        path.push(b'.' as u16);
+    }
+    path.extend(ext);
+    if path.len() as u64 >= capacity {
+        if !emu.maps.fill_range(output, 0, encoding.width()) {
+            return Ok(ApiExit::bad_address(emu));
+        }
+        if !record_errno(emu, runtime, ERANGE) {
+            return Ok(ApiExit::after_exception(emu));
+        }
+        return Ok(ApiExit::Return(ERANGE as u64));
+    }
+    path.push(0);
+    if !emu.maps.write_bytes(output, &encoding.encode(&path)) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    Ok(ApiExit::Return(0))
+}
+
+fn secure_copy(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
+    let [dest, capacity, source, count] = call.args(emu)?;
+    log_api!(
+        emu,
+        "destination={dest:#x} capacity={capacity} source={source:#x} count={count}"
+    );
+    if count == 0 {
+        return Ok(ApiExit::Return(0));
+    }
+    if dest == 0 || source == 0 || count > capacity {
+        let error = if dest == 0 || source == 0 {
+            EINVAL
+        } else {
+            ERANGE
+        };
+        if dest != 0 && capacity != 0 && !emu.maps.fill_range(dest, 0, capacity as usize) {
+            return Ok(ApiExit::bad_address(emu));
+        }
+        if !record_errno(emu, runtime, error) {
+            return Ok(ApiExit::after_exception(emu));
+        }
+        return Ok(ApiExit::Return(error as u64));
+    }
+    if !emu.maps.copy_range(dest, source, count as usize) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    Ok(ApiExit::Return(0))
 }
 
 pub(crate) fn fill(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -355,24 +540,77 @@ fn arm64_fpreset(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Void)
 }
 
-fn controlfp_s(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
-    let [output, value, mask] = call.args(emu)?;
-    log_api!(emu, "current={output:#x} value={value:#x} mask={mask:#x}");
-    if emu.cfg.arch == Arch::X86 && output == 0 && mask as u32 == _MCW_PC {
-        let precision = match (value as u32) & _MCW_PC {
-            _PC_24 => Some(0),
-            _PC_53 => Some(2),
-            _PC_64 => Some(3),
-            _ => None,
-        };
-        if let Some(precision) = precision {
-            let word = emu.fpu().get_ctrl();
-            emu.fpu_mut()
-                .set_ctrl((word & !X87_PRECISION_MASK) | (precision << X87_PRECISION_SHIFT));
-            return Ok(ApiExit::Return(0));
+fn fp_masks(word: u32, shift: u32, rounding: u32, value: u32, mask: u32) -> (u32, u32) {
+    let mut updated = word;
+    let mut result = 0;
+    for (bit, flag) in EXCEPTIONS.into_iter().enumerate() {
+        let hardware = 1 << (shift + bit as u32);
+        if mask & flag != 0 && flag != _EM_DENORMAL {
+            updated = if value & flag != 0 {
+                updated | hardware
+            } else {
+                updated & !hardware
+            };
+        }
+        if updated & hardware != 0 {
+            result |= flag;
         }
     }
-    Ok(ApiExit::Unsupported)
+    let distance = rounding - _MCW_RC.trailing_zeros();
+    let rounding_mask = (mask & _MCW_RC) << distance;
+    updated = (updated & !rounding_mask) | ((value << distance) & rounding_mask);
+    (updated, result | ((updated >> distance) & _MCW_RC))
+}
+
+fn controlfp(emu: &mut Emu, call: WindowsAbi, secure: bool) -> ApiResult {
+    let output = if secure { call.arg(emu, 0)? } else { 0 };
+    let value = call.arg_u32(emu, usize::from(secure))?;
+    let mask = call.arg_u32(emu, usize::from(secure) + 1)?;
+    log_api!(emu, "current={output:#x} value={value:#x} mask={mask:#x}");
+    let x86 = emu.cfg.arch == Arch::X86;
+    if emu.cfg.arch.is_aarch64() || mask & !(_MCW_PC | _MCW_RC | _MCW_EM) != 0 {
+        return Ok(ApiExit::Unsupported);
+    }
+    if output != 0
+        && !emu
+            .maps
+            .validate_write_range(output, size_of::<u32>() as u64)
+    {
+        return Ok(ApiExit::Return(EINVAL as u64));
+    }
+    let (mxcsr, mut result) = fp_masks(
+        emu.fpu().mxcsr,
+        SSE_EXCEPTION_SHIFT,
+        SSE_ROUNDING_SHIFT,
+        value,
+        mask,
+    );
+    if x86 {
+        let ctrl = emu.fpu().get_ctrl();
+        let (word, x87) = fp_masks(ctrl as u32, 0, X87_ROUNDING_SHIFT, value, mask);
+        if result != x87 {
+            result |= _EM_AMBIGUOUS;
+        }
+        let current = (ctrl & X87_PRECISION_MASK) >> X87_PRECISION_SHIFT;
+        let Some(&(precision, _)) = X87_PRECISIONS.iter().find(|&&(_, bits)| bits == current)
+        else {
+            return Ok(ApiExit::Unsupported);
+        };
+        let precision = (precision & !mask) | (value & mask & _MCW_PC);
+        let Some(&(_, bits)) = X87_PRECISIONS.iter().find(|&&(mode, _)| mode == precision) else {
+            return Ok(ApiExit::Unsupported);
+        };
+        emu.fpu_mut()
+            .set_ctrl((word as u16 & !X87_PRECISION_MASK) | (bits << X87_PRECISION_SHIFT));
+        result |= precision | x87;
+    } else if secure && mask & _MCW_PC != 0 {
+        return Ok(ApiExit::Return(EINVAL as u64));
+    }
+    emu.fpu_mut().mxcsr = mxcsr;
+    if output != 0 {
+        emu.maps.write_dword(output, result);
+    }
+    Ok(ApiExit::Return(if secure { 0 } else { result as u64 }))
 }
 
 fn begin_thread(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, extended: bool) -> ApiResult {
@@ -425,15 +663,16 @@ fn end_thread(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
 
 fn set_app_type(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
     let value = call.arg_i32(emu, 0)?;
-    if let Some(cell) = storage(
-        emu,
-        match runtime {
-            Runtime::Msvcrt => "msvcrt_app_type",
-            Runtime::Ucrt => "ucrt_app_type",
-        },
-        4,
-    ) {
-        emu.maps.write_dword(cell, value as u32);
+    let name = match runtime {
+        Runtime::Msvcrt => "msvcrt_app_type",
+        Runtime::Ucrt => "ucrt_app_type",
+    };
+    log_api!(emu, "app_type={value}");
+    let Some(cell) = storage(emu, name, size_of::<i32>() as u64) else {
+        return Ok(ApiExit::Unsupported);
+    };
+    if !emu.maps.write_dword(cell, value as u32) {
+        return Ok(ApiExit::bad_address(emu));
     }
     Ok(ApiExit::Void)
 }
@@ -556,8 +795,15 @@ windows_exports! {
 
 windows_exports! {
     Msvcrt, SETTINGS, |library| {
+        sscanf => scan::sscanf(),
+        memcpy_s => secure_copy(Runtime::from(library)),
+        _splitpath_s => split_path(Encoding::Ansi, Runtime::from(library)),
+        _wsplitpath_s => split_path(Encoding::Wide, Runtime::from(library)),
+        _makepath_s => make_path(Encoding::Ansi, Runtime::from(library)),
+        _wmakepath_s => make_path(Encoding::Wide, Runtime::from(library)),
         _configthreadlocale => configure_thread_locale(Runtime::from(library)),
-        _controlfp_s => controlfp_s(),
+        _controlfp => controlfp(false),
+        _controlfp_s => controlfp(true),
         _errno => errno(Runtime::from(library)),
         _get_errno => get_errno(Runtime::from(library)),
         _set_errno => set_errno(Runtime::from(library)),
@@ -567,6 +813,7 @@ windows_exports! {
         _endthread => end_thread(false),
         _beginthreadex => begin_thread(Runtime::from(library), true),
         _endthreadex => end_thread(true),
+        _ismbblead => strings::dbcs_lead_byte(false),
         _set_app_type => set_app_type(Runtime::from(library)),
         __set_app_type => set_app_type(Runtime::from(library)),
         __p__commode => setting(Setting::CommitMode, Access::Address, Runtime::from(library)),
@@ -607,9 +854,7 @@ windows_exports! {
         "_set_new_handler",
         "set_terminate",
         "set_unexpected",
-        "_controlfp",
         "swprintf",
-        "sscanf",
         "sscanf_s",
         "_sscanf_s_l",
         "_snprintf_s",

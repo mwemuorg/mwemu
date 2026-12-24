@@ -1,8 +1,8 @@
 use std::collections::LinkedList;
 use std::hash::{Hash, Hasher};
-use std::ops;
 use std::path::{Path, PathBuf};
 use std::string::FromUtf16Error;
+use std::{fmt, ops};
 
 const UNC_PREFIX: &str = "\\\\?\\";
 
@@ -84,11 +84,6 @@ impl WindowsPath {
             path.folders.push_back(current_folder.to_ascii_lowercase());
         }
 
-        // If absolute path with no folders, ensure root is represented
-        if path.drive.is_some() && path.folders.is_empty() {
-            path.folders.push_back(String::new()); // Represent root as empty folder
-        }
-
         path
     }
 
@@ -122,23 +117,12 @@ impl WindowsPath {
             path.push_str(":\\");
         }
 
-        let mut first = true;
-        for folder in &self.folders {
-            if !first || (self.is_absolute() && folder.is_empty()) {
+        for (index, folder) in self.folders.iter().enumerate() {
+            if index != 0 {
                 path.push('\\');
             }
-            first = false;
-
-            if !folder.is_empty() {
-                path.push_str(folder);
-            }
+            path.push_str(folder);
         }
-
-        // Handle root path (drive:\)
-        if self.is_absolute() && path.len() == 2 {
-            path.push('\\');
-        }
-
         path
     }
 
@@ -266,8 +250,8 @@ impl Default for WindowsPath {
     }
 }
 
-impl std::fmt::Display for WindowsPath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for WindowsPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_windows_string())
     }
 }

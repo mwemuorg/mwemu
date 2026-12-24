@@ -1,11 +1,13 @@
 use std::array;
 
+use serde::{Deserialize, Serialize};
+
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Rect {
     left: i32,
     top: i32,
@@ -25,6 +27,34 @@ impl Rect {
         }
     }
 
+    pub(super) fn coords(self) -> [i32; 4] {
+        [self.left, self.top, self.right, self.bottom]
+    }
+
+    pub(super) fn offset(self, dx: i32, dy: i32) -> Self {
+        Self::new(
+            self.left.wrapping_add(dx),
+            self.top.wrapping_add(dy),
+            self.right.wrapping_add(dx),
+            self.bottom.wrapping_add(dy),
+        )
+    }
+
+    pub(super) fn without(self, other: Self) -> impl Iterator<Item = Self> {
+        let cut = self.intersection(other);
+        let pieces = if cut.empty() {
+            [self, Self::default(), Self::default(), Self::default()]
+        } else {
+            [
+                Self::new(self.left, self.top, self.right, cut.top),
+                Self::new(self.left, cut.bottom, self.right, self.bottom),
+                Self::new(self.left, cut.top, cut.left, cut.bottom),
+                Self::new(cut.right, cut.top, self.right, cut.bottom),
+            ]
+        };
+        pieces.into_iter().filter(|r| !r.empty())
+    }
+
     pub(super) fn read(emu: &Emu, addr: u64) -> Option<Self> {
         if addr == 0 {
             return None;
@@ -36,7 +66,7 @@ impl Rect {
     }
 
     pub(super) fn write(self, emu: &mut Emu, addr: u64) -> bool {
-        let bytes = [self.left, self.top, self.right, self.bottom].map(i32::to_le_bytes);
+        let bytes = self.coords().map(i32::to_le_bytes);
         let bytes = bytes.as_flattened();
         addr != 0
             && emu.maps.validate_write_range(addr, bytes.len() as u64)
@@ -71,28 +101,8 @@ impl Rect {
         }
     }
 
-    pub(crate) fn subtract(mut self, b: Self) -> Self {
-        let cut = self.intersection(b);
-        if self.empty() || cut == self {
-            return Self::default();
-        }
-        if cut.empty() {
-            return self;
-        }
-        if cut.top == self.top && cut.bottom == self.bottom {
-            if cut.left == self.left {
-                self.left = cut.right;
-            } else if cut.right == self.right {
-                self.right = cut.left;
-            }
-        } else if cut.left == self.left && cut.right == self.right {
-            if cut.top == self.top {
-                self.top = cut.bottom;
-            } else if cut.bottom == self.bottom {
-                self.bottom = cut.top;
-            }
-        }
-        self
+    pub(crate) fn subtract(self, other: Self) -> Self {
+        self.without(other).fold(Self::default(), Self::union)
     }
 }
 
@@ -155,14 +165,14 @@ pub(crate) fn adjust(emu: &mut Emu, call: WindowsAbi, inflate: bool) -> ApiResul
     let dx = call.arg_i32(emu, 1)?;
     let dy = call.arg_i32(emu, 2)?;
     let ok = Rect::read(emu, addr).is_some_and(|mut r| {
-        r.left = r
-            .left
-            .wrapping_add(if inflate { dx.wrapping_neg() } else { dx });
-        r.top = r
-            .top
-            .wrapping_add(if inflate { dy.wrapping_neg() } else { dy });
-        r.right = r.right.wrapping_add(dx);
-        r.bottom = r.bottom.wrapping_add(dy);
+        if inflate {
+            r.left = r.left.wrapping_sub(dx);
+            r.top = r.top.wrapping_sub(dy);
+            r.right = r.right.wrapping_add(dx);
+            r.bottom = r.bottom.wrapping_add(dy);
+        } else {
+            r = r.offset(dx, dy);
+        }
         r.write(emu, addr)
     });
     log_api!(emu, "rect={addr:#x} dx={dx} dy={dy}");

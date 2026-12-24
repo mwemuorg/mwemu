@@ -1,4 +1,3 @@
-use rand_chacha::ChaCha12Rng;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal};
 use std::iter;
@@ -7,37 +6,43 @@ use std::sync::{Arc, Once};
 use std::time::Instant;
 
 use fast_log::appender::{Command, FastLogRecord, RecordFormat};
+use rand::SeedableRng as _;
+use rand_chacha::ChaCha12Rng;
 
 use crate::api::abi::unix::SYSTEM_V_STACK_ALIGNMENT;
+use crate::api::banzai::Banzai;
 use crate::api::unix::ApiState;
 use crate::api::windows::export_index::ExportIndexRegistry;
 use crate::api::windows::policy::ApiPolicy;
 use crate::arch::aarch64::regs::RegsAarch64;
 use crate::arch::{Arch, OperatingSystem};
+use crate::config::Config;
+use crate::debug::breakpoint::Breakpoints;
 use crate::emu::object_handle::{HandleManagement, HeapHandle};
 use crate::emu::winver::CORE_DLLS;
 use crate::emu::{Emu, InstructionState, LastOp};
 use crate::err::MwemuError;
+use crate::hooks::Hooks;
+use crate::maps::Maps;
 use crate::maps::heap_allocation::O1Heap;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE, align_up};
 use crate::syscall::linux::GUEST_ID;
 use crate::syscall::linux::constants::elf::*;
 use crate::syscall::windows::{index_syscall_names, syscall64};
-use crate::threading::context::ArchThreadState;
+use crate::threading::context::{ArchThreadState, ThreadContext};
+use crate::threading::global_locks::GlobalLocks;
 use crate::threading::process::ProcessTable;
+use crate::utils::colors::Colors;
 use crate::winapi::common::crt_stdio::CrtIoState;
 use crate::winapi::common::winsock::sockets::SocketState;
+use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::memory::{
-    DEFAULT_STACK_RESERVE, HEAP_CREATE_ENABLE_EXECUTE, PROCESS_HEAP_BASE64, USER32_ADDRESS_LIMIT,
+    DEFAULT_STACK_RESERVE, HEAP_CREATE_ENABLE_EXECUTE, USER32_ADDRESS_LIMIT,
 };
+use crate::windows::kuser_shared;
 use crate::windows::peb::{peb32, peb64};
-use crate::windows::structures::{Structure, TEB};
-use crate::{
-    api::banzai::Banzai, config::Config, debug::breakpoint::Breakpoints, hooks::Hooks, maps::Maps,
-    threading::context::ThreadContext, threading::global_locks::GlobalLocks, utils::colors::Colors,
-    winapi::winapi32, winapi::winapi64, windows::kuser_shared, windows::structures,
-};
+use crate::windows::structures::{self, Structure, TEB};
 
 const LEGACY_HEAP_SIZE: u64 = 0x3d_0900;
 const DEFAULT_HEAP_ARENA_SIZE: usize = 4 * 1024 * 1024;
@@ -99,22 +104,28 @@ impl Emu {
             crt_io: CrtIoState::default(),
             sockets: SocketState::default(),
             oem_file_names: false,
+            dll_search_flags: 0,
+            dll_directory: None,
+            heap_terminate_on_corruption: false,
             process_error_mode: 0,
+            wer_flags: None,
             console_host_process: 0,
             raise_on_invalid_handle_close: false,
             process_execute_flags: None,
             windows_file_system: None,
+            windows_child: None,
             ipc: Default::default(),
             priorities: Default::default(),
             last_luid: 0x10000,
             atom_tables: Default::default(),
             profiles: Default::default(),
-            console_cursor: Default::default(),
+            console_state: Default::default(),
             windows_tls_slots: Vec::new(),
             windows_fls_slots: Vec::new(),
             fls_cleanup: Default::default(),
             veh_registration_ids: Vec::new(),
-            last_veh_id: 0,
+            continue_handlers: Vec::new(),
+            last_vectored_id: 0,
             app_user_model_id: Vec::new(),
             registry: Default::default(),
             crypto: Default::default(),
@@ -124,6 +135,9 @@ impl Emu {
             wnf_subscriptions: Default::default(),
             gdi_cookie: 0,
             com_apartments: Default::default(),
+            movable_locks: Default::default(),
+            com_streams: Default::default(),
+            task_allocator_refs: 0,
             keyboard_state: Default::default(),
             environment: None,
             crt_environments: Default::default(),
@@ -173,10 +187,7 @@ impl Emu {
             api_call_log: VecDeque::new(),
             base: 0,
             heap_addr: 0,
-            rng: {
-                use rand::SeedableRng as _;
-                ChaCha12Rng::from_os_rng()
-            },
+            rng: ChaCha12Rng::from_os_rng(),
             rng_seed: None,
             threads: vec![ThreadContext::new(0x1000, arch)],
             current_thread_id: 0,
@@ -1511,6 +1522,7 @@ impl Emu {
 
         // Update exe_name from the real EXE basename before PEB init writes it.
         peb64::refresh_exe_name_from_filename(self);
+        self.init_process_heap64()?;
         peb64::init_peb(self)?;
         self.check_guest_memory_limit()?;
         kuser_shared::init_kuser_shared_data(self)?;
@@ -1562,8 +1574,15 @@ impl Emu {
         let ntdll_base = self.maps.get_mem("ntdll.pe").get_base();
         peb64::update_peb_image_base(self, ntdll_base);
 
+        Ok(())
+    }
+
+    fn init_process_heap64(&mut self) -> Result<(), MwemuError> {
         let heap_sz = LEGACY_HEAP_SIZE;
-        self.heap_addr = PROCESS_HEAP_BASE64;
+        self.heap_addr = self
+            .maps
+            .alloc(heap_sz)
+            .ok_or_else(|| MwemuError::new("cannot place the process heap"))?;
         let heap_map = self
             .maps
             .create_map(".heap", self.heap_addr, heap_sz, Permission::READ_WRITE)

@@ -117,9 +117,9 @@ pub fn resolve_api_addr_to_name(emu: &mut emu::Emu, addr: u64) -> String {
 }
 
 pub fn resolve_api_name(emu: &mut emu::Emu, name: &str) -> u64 {
-    let addr = emu.export_indexes.resolve_name_global(name);
-    if addr != 0 {
-        return addr;
+    // A PEB rescan after an unresolved forwarder can return its export string as code.
+    if !emu.export_indexes.is_empty() {
+        return emu.export_indexes.resolve_name_global(name);
     }
     let mut flink = peb32::Flink::new(emu);
     flink.load(emu);

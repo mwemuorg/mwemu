@@ -21,6 +21,20 @@ pub(crate) fn is_native_section(section_name: &str) -> bool {
     NATIVE_SECTIONS.contains(&section_name)
 }
 
+// Only fall back to executing the mapped CRT when no handler owns the export.
+// Private calls within guest CRT code need not have export names.
+pub(crate) fn use_native(emu: &Emu, section: &str, address: u64) -> bool {
+    if !is_native_section(section) {
+        return false;
+    }
+    let crt = Library::Msvcrt;
+    emu.export_indexes
+        .resolve_address_module(crt.name(), address)
+        .and_then(|name| crt.resolve(name, emu.cfg.arch))
+        .and_then(|export| export.layout())
+        .is_none()
+}
+
 pub(crate) fn log_native_call(emu: &mut Emu, addr: u64) {
     let library = Library::Msvcrt.name();
     let Some(fn_name) = emu.export_indexes.resolve_address_module(library, addr) else {

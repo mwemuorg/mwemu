@@ -3,6 +3,7 @@ use std::io;
 use std::sync::{Arc, atomic};
 
 use iced_x86::Instruction;
+use rand::SeedableRng as _;
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 
@@ -378,22 +379,28 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
             crt_io: CrtIoState::default(),
             sockets: SocketState::default(),
             oem_file_names: false,
+            dll_search_flags: 0,
+            dll_directory: None,
+            heap_terminate_on_corruption: false,
             process_error_mode: 0,
+            wer_flags: None,
             console_host_process: 0,
             raise_on_invalid_handle_close: false,
             process_execute_flags: None,
             windows_file_system: None,
+            windows_child: None,
             ipc: Default::default(),
             priorities: Default::default(),
             last_luid: 0x10000,
             atom_tables: Default::default(),
             profiles: Default::default(),
-            console_cursor: Default::default(),
+            console_state: Default::default(),
             windows_tls_slots: Vec::new(),
             windows_fls_slots: Vec::new(),
             fls_cleanup: Default::default(),
             veh_registration_ids: Vec::new(),
-            last_veh_id: 0,
+            continue_handlers: Vec::new(),
+            last_vectored_id: 0,
             app_user_model_id: Vec::new(),
             registry: Default::default(),
             crypto: Default::default(),
@@ -403,6 +410,9 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
             wnf_subscriptions: Default::default(),
             gdi_cookie: 0,
             com_apartments: Default::default(),
+            movable_locks: Default::default(),
+            com_streams: Default::default(),
+            task_allocator_refs: 0,
             keyboard_state: Default::default(),
             environment: None,
             crt_environments: Default::default(),
@@ -412,10 +422,7 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
             ldr_init_done: false,
             force_reload,
             run_until_ret,
-            rng: {
-                use rand::SeedableRng as _;
-                ChaCha12Rng::from_os_rng()
-            },
+            rng: ChaCha12Rng::from_os_rng(),
             rng_seed: None,
             // Platform & loaded binary
             os,

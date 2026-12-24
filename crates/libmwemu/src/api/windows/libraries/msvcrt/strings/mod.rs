@@ -20,4 +20,4 @@ pub(crate) mod integer;
 
 pub(crate) mod tokens;
 
-pub(crate) use units::{StrCmpCA, StringOp, string_operation};
+pub(crate) use units::{StringOp, compare_canonical, string_operation};

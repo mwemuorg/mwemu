@@ -1,5 +1,5 @@
 use std::hint::cold_path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
@@ -11,7 +11,6 @@ use crate::regs64;
 use crate::utils::helpers::{OP_KIND_BIT_WIDTH, unlikely};
 use crate::winapi::common::process;
 use crate::windows::constants::exceptions::WOW64_USER_CODE_SELECTOR;
-use crate::windows::constants::nls::*;
 use crate::windows::structures::{self, MemoryOperation, TEB, TEB64};
 
 impl Emu {
@@ -140,23 +139,6 @@ impl Emu {
                     // TODO  linux TCB
                     0
                 }
-                0x2c => {
-                    if self.cfg.verbose >= 1 {
-                        log::trace!("Reading local ");
-                    }
-                    let locale = self.alloc("locale", 100, Permission::READ_WRITE);
-                    self.maps.write_dword(locale, EN_US_LOCALE);
-                    //TODO: return a table of locales
-                    /*
-                    13071 0x41026e: mov   eax,[edx+eax*4]
-                    =>r edx
-                        edx: 0xc8 200 (locale)
-                    =>r eax
-                        eax: 0x409 1033
-                    */
-
-                    locale
-                }
                 _ => {
                     let address = self.windows_teb()?.checked_add(mem_addr)?;
                     return match self.get_operand_sz(ins, noperand) {
@@ -267,10 +249,6 @@ impl Emu {
 
         if derref {
             let sz = (ins.memory_size().size() * 8) as u32;
-            /*if self.cfg.verbose >= 3 {
-                log::debug!("  Dereferencing: mem_addr=0x{:x}, size={} bits", mem_addr, sz);
-            }*/
-
             if unlikely(self.kernel_guard) {
                 let rip = self.pc();
                 self.kernel_guard_access(rip, mem_addr, sz / 8, false);
@@ -430,9 +408,6 @@ impl Emu {
 
             value
         } else {
-            /*if self.cfg.verbose >= 3 {
-                log::debug!("  Not dereferencing, returning mem_addr=0x{:x}", mem_addr);
-            }*/
             Some(mem_addr)
         }
     }
@@ -627,213 +602,8 @@ impl Emu {
 
                 let value2 = self.call_memory_write_hook(mem_addr, sz, value as u128) as u64;
 
-                // Stores into executable memory are logged by `Maps` and applied
-                // to the instruction cache by the run loop (self-modifying code).
-                match sz {
-                    64 => {
-                        if unlikely(!self.maps.write_qword(mem_addr, value2)) {
-                            if self.try_grow_stack(mem_addr)
-                                && self.maps.write_qword(mem_addr, value2)
-                            {
-                                // grew + retry succeeded
-                            } else {
-                                return if self.cfg.skip_unimplemented {
-                                    let map_name = format!("banzai_{:x}", mem_addr);
-                                    let map = match self.maps.create_map(
-                                        &map_name,
-                                        mem_addr,
-                                        100,
-                                        Permission::READ_WRITE_EXECUTE,
-                                    ) {
-                                        Ok(m) => m,
-                                        Err(_) => {
-                                            log::error!(
-                                                "cannot create banzai map at 0x{:x}",
-                                                mem_addr
-                                            );
-                                            return false;
-                                        }
-                                    };
-                                    map.write_qword(mem_addr, value2);
-                                    true
-                                } else {
-                                    log::trace!(
-                                        "/!\\ exception dereferencing bad address. 0x{:x}",
-                                        mem_addr
-                                    );
-                                    self.memory_exception(
-                                        ExceptionType::BadAddressDereferencing,
-                                        mem_addr,
-                                        (sz / u8::BITS) as usize,
-                                        MemoryAccess::Write,
-                                    );
-                                    if self.cfg.soft_exception_recovery && self.process_terminated {
-                                        self.process_terminated = false;
-                                        self.is_running.store(1, Ordering::Relaxed);
-                                    }
-                                    false
-                                };
-                            }
-                        }
-                    }
-                    32 => {
-                        if unlikely(!self.maps.write_dword(mem_addr, to32!(value2))) {
-                            if self.try_grow_stack(mem_addr)
-                                && self.maps.write_dword(mem_addr, to32!(value2))
-                            {
-                                // grew + retry succeeded
-                            } else {
-                                return if self.cfg.skip_unimplemented {
-                                    let map_name = format!("banzai_{:x}", mem_addr);
-                                    let map = match self.maps.create_map(
-                                        &map_name,
-                                        mem_addr,
-                                        100,
-                                        Permission::READ_WRITE_EXECUTE,
-                                    ) {
-                                        Ok(m) => m,
-                                        Err(_) => {
-                                            log::error!(
-                                                "cannot create banzai map at 0x{:x}",
-                                                mem_addr
-                                            );
-                                            return false;
-                                        }
-                                    };
-                                    map.write_dword(mem_addr, to32!(value2));
-                                    true
-                                } else {
-                                    log::trace!(
-                                        "/!\\ exception dereferencing bad address. 0x{:x}",
-                                        mem_addr
-                                    );
-                                    self.memory_exception(
-                                        ExceptionType::BadAddressDereferencing,
-                                        mem_addr,
-                                        (sz / u8::BITS) as usize,
-                                        MemoryAccess::Write,
-                                    );
-                                    if self.cfg.soft_exception_recovery && self.process_terminated {
-                                        self.process_terminated = false;
-                                        self.is_running.store(1, Ordering::Relaxed);
-                                    }
-                                    false
-                                };
-                            }
-                        }
-                    }
-                    16 => {
-                        if unlikely(!self.maps.write_word(mem_addr, value2 as u16)) {
-                            if self.try_grow_stack(mem_addr)
-                                && self.maps.write_word(mem_addr, value2 as u16)
-                            {
-                                // grew + retry succeeded
-                            } else {
-                                return if self.cfg.skip_unimplemented {
-                                    let map_name = format!("banzai_{:x}", mem_addr);
-                                    let map = match self.maps.create_map(
-                                        &map_name,
-                                        mem_addr,
-                                        100,
-                                        Permission::READ_WRITE_EXECUTE,
-                                    ) {
-                                        Ok(m) => m,
-                                        Err(_) => {
-                                            log::error!(
-                                                "cannot create banzai map at 0x{:x}",
-                                                mem_addr
-                                            );
-                                            return false;
-                                        }
-                                    };
-                                    map.write_word(mem_addr, value2 as u16);
-                                    true
-                                } else {
-                                    log::trace!(
-                                        "/!\\ exception dereferencing bad address. 0x{:x}",
-                                        mem_addr
-                                    );
-                                    self.memory_exception(
-                                        ExceptionType::BadAddressDereferencing,
-                                        mem_addr,
-                                        (sz / u8::BITS) as usize,
-                                        MemoryAccess::Write,
-                                    );
-                                    if self.cfg.soft_exception_recovery && self.process_terminated {
-                                        self.process_terminated = false;
-                                        self.is_running.store(1, Ordering::Relaxed);
-                                    }
-                                    false
-                                };
-                            }
-                        }
-                    }
-                    // the last one have to be 8
-                    _ => {
-                        if unlikely(!self.maps.write_byte(mem_addr, value2 as u8)) {
-                            if self.try_grow_stack(mem_addr)
-                                && self.maps.write_byte(mem_addr, value2 as u8)
-                            {
-                                // grew + retry succeeded
-                            } else {
-                                static FIRST_BYTE_OOB: AtomicBool = AtomicBool::new(false);
-                                if (0x412000..=0x420000).contains(&mem_addr)
-                                    && !FIRST_BYTE_OOB.swap(true, Ordering::Relaxed)
-                                {
-                                    log::trace!(
-                                        "DEBUG first OOB byte write at 0x{:x} from rip=0x{:x} pos={} rcx=0x{:x} rdi=0x{:x} rsi=0x{:x}",
-                                        mem_addr,
-                                        self.regs().rip,
-                                        self.pos,
-                                        self.regs().rcx,
-                                        self.regs().rdi,
-                                        self.regs().rsi,
-                                    );
-                                }
-                                return if self.cfg.skip_unimplemented {
-                                    let map_name = format!("banzai_{:x}", mem_addr);
-                                    let map = match self.maps.create_map(
-                                        &map_name,
-                                        mem_addr,
-                                        100,
-                                        Permission::READ_WRITE_EXECUTE,
-                                    ) {
-                                        Ok(m) => m,
-                                        Err(_) => {
-                                            log::error!(
-                                                "cannot create banzai map at 0x{:x}",
-                                                mem_addr
-                                            );
-                                            return false;
-                                        }
-                                    };
-                                    map.write_byte(mem_addr, value2 as u8);
-                                    true
-                                } else {
-                                    log::trace!(
-                                        "/!\\ exception dereferencing bad address. 0x{:x}",
-                                        mem_addr
-                                    );
-                                    self.memory_exception(
-                                        ExceptionType::BadAddressDereferencing,
-                                        mem_addr,
-                                        (sz / u8::BITS) as usize,
-                                        MemoryAccess::Write,
-                                    );
-                                    if self.cfg.soft_exception_recovery && self.process_terminated {
-                                        self.process_terminated = false;
-                                        self.is_running.store(1, Ordering::Relaxed);
-                                    }
-                                    false
-                                };
-                            }
-                        }
-                    }
-                }
-
-                if self.cfg.trace_mem {
-                    let name = self.maps.get_addr_name(mem_addr).unwrap_or("not mapped");
-                    let old_value = match sz {
+                let old_value = if self.cfg.trace_mem {
+                    match sz {
                         64 => self.maps.read_qword(mem_addr).unwrap_or(0),
                         32 => self.maps.read_dword(mem_addr).unwrap_or(0) as u64,
                         16 => self.maps.read_word(mem_addr).unwrap_or(0) as u64,
@@ -842,7 +612,52 @@ impl Emu {
                             log::warn!("operand: unexpected size {} in memory trace", sz);
                             0
                         }
-                    };
+                    }
+                } else {
+                    0
+                };
+                let written = match sz {
+                    64 => self.write_with_stack_growth(mem_addr, value2),
+                    32 => self.write_with_stack_growth(mem_addr, value2 as u32),
+                    16 => self.write_with_stack_growth(mem_addr, value2 as u16),
+                    _ => self.write_with_stack_growth(mem_addr, value2 as u8),
+                };
+                if unlikely(!written) {
+                    if self.cfg.skip_unimplemented {
+                        const FALLBACK_MAP_SIZE: u64 = 100;
+                        let map_name = format!("banzai_{mem_addr:x}");
+                        let Ok(map) = self.maps.create_map(
+                            &map_name,
+                            mem_addr,
+                            FALLBACK_MAP_SIZE,
+                            Permission::READ_WRITE_EXECUTE,
+                        ) else {
+                            log::error!("cannot create banzai map at {mem_addr:#x}");
+                            return false;
+                        };
+                        match sz {
+                            64 => map.write_qword(mem_addr, value2),
+                            32 => map.write_dword(mem_addr, value2 as u32),
+                            16 => map.write_word(mem_addr, value2 as u16),
+                            _ => map.write_byte(mem_addr, value2 as u8),
+                        }
+                        return true;
+                    }
+                    self.memory_exception(
+                        ExceptionType::BadAddressDereferencing,
+                        mem_addr,
+                        (sz / u8::BITS) as usize,
+                        MemoryAccess::Write,
+                    );
+                    if self.cfg.soft_exception_recovery && self.process_terminated {
+                        self.process_terminated = false;
+                        self.is_running.store(1, Ordering::Relaxed);
+                    }
+                    return false;
+                }
+
+                if self.cfg.trace_mem {
+                    let name = self.maps.get_addr_name(mem_addr).unwrap_or("not mapped");
                     let memory_operation = MemoryOperation {
                         pos: self.pos,
                         rip: self.regs().rip,
@@ -875,15 +690,24 @@ impl Emu {
     }
 
     fn vector_memory_address(&self, ins: &Instruction, operand: u32, write: bool) -> Option<u64> {
-        let offset = ins.virtual_address(operand, 0, |reg, _, _| Some(self.regs().get_reg(reg)))?;
+        self.vector_lane_address(ins, operand, write, 0, ins.memory_size().size())
+    }
+
+    pub(crate) fn vector_lane_address(
+        &self,
+        ins: &Instruction,
+        operand: u32,
+        write: bool,
+        displacement: usize,
+        size: usize,
+    ) -> Option<u64> {
+        let base = ins.virtual_address(operand, 0, |reg, _, _| Some(self.regs().get_reg(reg)))?;
+        let offset = base.wrapping_add(displacement as u64);
         let segment = ins.memory_segment();
         if self.linux_i386_tls_segment(segment) {
-            self.current_thread().linux_tls32.address(
-                segment,
-                offset as u32,
-                ins.memory_size().size(),
-                write,
-            )
+            self.current_thread()
+                .linux_tls32
+                .address(segment, offset as u32, size, write)
         } else {
             Some(offset)
         }

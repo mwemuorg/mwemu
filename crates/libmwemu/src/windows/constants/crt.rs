@@ -33,6 +33,21 @@ pub const RAND_MAX: u32 = 0x7fff;
 pub const _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS: u64 = 1 << 2;
 pub const _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING: u64 = 1 << 5;
 
+pub const _EM_INEXACT: u32 = 0x0000_0001;
+pub const _EM_UNDERFLOW: u32 = 0x0000_0002;
+pub const _EM_OVERFLOW: u32 = 0x0000_0004;
+pub const _EM_ZERODIVIDE: u32 = 0x0000_0008;
+pub const _EM_INVALID: u32 = 0x0000_0010;
+pub const _EM_DENORMAL: u32 = 0x0008_0000;
+pub const _EM_AMBIGUOUS: u32 = 0x8000_0000;
+pub const _MCW_EM: u32 = 0x0008_001f;
+
+pub const _MCW_RC: u32 = 0x0000_0300;
+pub const _RC_NEAR: u32 = 0;
+pub const _RC_DOWN: u32 = 0x0000_0100;
+pub const _RC_UP: u32 = 0x0000_0200;
+pub const _RC_CHOP: u32 = 0x0000_0300;
+
 pub const _MCW_PC: u32 = 0x0003_0000;
 pub const _PC_64: u32 = 0x0000_0000;
 pub const _PC_53: u32 = 0x0001_0000;

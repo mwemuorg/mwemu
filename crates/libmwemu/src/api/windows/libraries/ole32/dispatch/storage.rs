@@ -1,22 +1,22 @@
 use crate::winapi::catalog::windows_exports;
-use crate::winapi::libraries::ole32::runtime::CoGetInstanceFromIStorage;
+use crate::winapi::libraries::ole32::runtime::{CoGetInstanceFromIStorage, stream};
 use crate::winapi::libraries::oleaut32::variant;
 
 windows_exports! {
     Ole32, EXPORTS, {
         CoGetInstanceFromIStorage => CoGetInstanceFromIStorage(),
+        CreateStreamOnHGlobal => stream::create(),
+        GetHGlobalFromStream => stream::get_handle(),
         PropVariantClear => variant::clear_api(),
         PropVariantCopy => variant::copy(false, false, false),
     } unsupported {
         "CoGetInterfaceAndReleaseStream",
         "CreateILockBytesOnHGlobal",
-        "CreateStreamOnHGlobal",
         "FmtIdToPropStgName",
         "FreePropVariantArray",
         "GetConvertStg",
         "GetDocumentBitStg",
         "GetHGlobalFromILockBytes",
-        "GetHGlobalFromStream",
         "OleConvertIStorageToOLESTREAM",
         "OleConvertOLESTREAMToIStorage",
         "OleConvertOLESTREAMToIStorage2",

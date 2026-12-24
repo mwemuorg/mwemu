@@ -24,4 +24,5 @@ pub const DOS_TIME_MINUTE_MASK: u16 = 0x3f;
 pub const DOS_TIME_SECOND_MASK: u16 = 0x1f;
 pub const DOS_TIME_TICKS: u64 = 2 * FILETIME_TICKS_PER_SECOND;
 
+pub const TIMERR_NOERROR: u64 = 0;
 pub const TIMERR_NOCANDO: u64 = 97;

@@ -10,7 +10,7 @@ use crate::api::abi::windows::{CallingConvention::Stdcall, WindowsAbi, WindowsAb
 use crate::api::dispatch::ApiResult;
 use crate::arch::Arch;
 use crate::emu::Emu;
-use crate::winapi::common::{crt, nt_api::NtApi, trace};
+use crate::winapi::common::{crt, modules, nt_api::NtApi, trace};
 use crate::winapi::signatures::{Layout, fallback_convention};
 use crate::winapi::{libraries, policy};
 
@@ -31,6 +31,7 @@ macro_rules! libraries {
                 match name.trim_end_matches(".dll") {
                     $($name => Some(Self::$id),)*
                     $($target => Some(Self::$alias),)*
+                    name if modules::is_core_com_contract(name) => Some(Self::Combase),
                     name if crt::is_universal_library(name) => Some(Self::Ucrt),
                     _ => None,
                 }
@@ -52,6 +53,7 @@ libraries! {
         Kernel32 => "kernel32",
         KernelBase => "kernelbase",
         Libgcc => "libgcc_s_dw2-1",
+        Mfc42u => "mfc42u",
         Msvcrt => "msvcrt",
         Ntdll => "ntdll",
         Ole32 => "ole32",
@@ -70,6 +72,7 @@ libraries! {
     }
     aliases {
         BcryptPrimitives => "bcryptprimitives",
+        Combase => "combase",
         CryptBase => "cryptbase",
         Mscoree => "mscoree",
         Ntoskrnl => "ntoskrnl",
@@ -291,6 +294,14 @@ impl Library {
         };
         if let Some(api) = catalog.get(self, name) {
             return Some(api);
+        }
+        // UCRT exports _o_ wrappers for the same C entry points.
+        if self == Self::Ucrt
+            && let Some(target) = name.strip_prefix("_o_")
+        {
+            return catalog
+                .get(self, target)
+                .filter(|api| matches!(api.binding, Binding::Model(_)));
         }
         if !matches!(self, Self::Kernel32 | Self::KernelBase | Self::Ntdll) {
             return None;

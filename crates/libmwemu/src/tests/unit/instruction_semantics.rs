@@ -308,6 +308,53 @@ fn implicit_and_non_temporal_stores_apply_write_hooks() {
 }
 
 #[test]
+fn masked_vector_moves_access_only_lanes_with_the_sign_bit_set() {
+    // VEX encodes the mask in register 1, data in register 0 and the address in (E)DI.
+    for (is64, wide, (load, store, lane, w)) in iproduct!(
+        [false, true],
+        [false, true],
+        [
+            (0x8c, 0x8e, 4, 0),    // VPMASKMOVD
+            (0x8c, 0x8e, 8, 0x80), // VPMASKMOVQ
+            (0x2c, 0x2e, 4, 0),    // VMASKMOVPS
+            (0x2d, 0x2f, 8, 0),    // VMASKMOVPD
+        ]
+    ) {
+        let vex = if wide { 0x75 } else { 0x71 } | w;
+        let mut emu = prepare(
+            is64,
+            &[0xc4, 0xe2, vex, load, 0x07, 0xc4, 0xe2, vex, store, 0x07],
+        );
+        let mut mask = [0x7f; 32];
+        mask[lane - 1] = 0x80;
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM1, U256::from_little_endian(&mask));
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM0, U256::from_little_endian(&[0x5a; 32]));
+        let address = DATA + PAGE - lane as u64;
+        emu.regs_mut().rdi = address;
+        emu.maps.write_bytes(address, &[0xab; 8][..lane]);
+        assert!(emu.step());
+        let bytes = emu.regs().get_ymm_reg(Register::YMM0).to_little_endian();
+        assert_eq!(&bytes[..lane], &[0xab; 8][..lane]);
+        assert!(bytes[lane..].iter().all(|&b| b == 0));
+        emu.regs_mut().rdi = DATA;
+        emu.maps.write_bytes(DATA, &[0x55; 32]);
+        let length = if wide { 32 } else { 16 };
+        mask[length - 1] = 0x80;
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM1, U256::from_little_endian(&mask));
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM0, U256::from_little_endian(&[0x42; 32]));
+        assert!(emu.step());
+        let mut expected = [0x55; 32];
+        expected[..lane].fill(0x42);
+        expected[length - lane..length].fill(0x42);
+        assert_eq!(emu.maps.read_bytes(DATA, 32).as_ref(), expected);
+    }
+}
+
+#[test]
 fn ymm_hook_observes_and_replaces_both_halves_before_store() {
     let mut emu = prepare(true, &[0xc5, 0xfe, 0x7f, 0x07]);
     let input: Vec<_> = (0..32).collect();

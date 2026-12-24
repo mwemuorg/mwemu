@@ -563,9 +563,6 @@ fn builtin_recipe(library: &str, name: &str, mode: ApiMode, route: ApiRoute) -> 
             "ntdll" | "kernel32" | "kernelbase" | "advapi32",
             "EtwEventUnregister" | "EventUnregister",
         ) => (1, 2, ReturnType::Win32Status),
-        ("kernel32" | "kernelbase" | "winmm", "timeBeginPeriod" | "timeEndPeriod") => {
-            (1, 1, ReturnType::TimerStatus)
-        }
         ("ole32", "CoMarshalInterface" | "CoGetMarshalSizeMax") => (6, 6, ReturnType::Hresult),
         ("ole32", "OleConvertOLESTREAMToIStorageEx") => (7, 7, ReturnType::Hresult),
         ("ole32", "OleConvertOLESTREAMToIStorageEx2") => (10, 10, ReturnType::Hresult),
@@ -580,13 +577,10 @@ fn builtin_recipe(library: &str, name: &str, mode: ApiMode, route: ApiRoute) -> 
             "UnregisterApplicationRecoveryCallback" | "UnregisterApplicationRestart",
         ) => (0, 0, ReturnType::Hresult),
         ("kernel32" | "kernelbase", "PowerCreateRequest") => (1, 1, ReturnType::Handle),
-        ("kernel32" | "kernelbase", "ApplicationRecoveryInProgress" | "WerSetFlags") => {
-            (1, 1, ReturnType::Hresult)
-        }
+        ("kernel32" | "kernelbase", "ApplicationRecoveryInProgress") => (1, 1, ReturnType::Hresult),
         (
             "kernel32" | "kernelbase",
-            "DebugSetProcessKillOnExit"
-            | "DeleteTimerQueue"
+            "DeleteTimerQueue"
             | "GetFirmwareType"
             | "GetSystemPowerStatus"
             | "GlobalUnWire"
@@ -658,8 +652,7 @@ fn builtin_recipe(library: &str, name: &str, mode: ApiMode, route: ApiRoute) -> 
         }
         (
             "kernel32" | "kernelbase",
-            "EnumCalendarInfoA"
-            | "EnumCalendarInfoExA"
+            "EnumCalendarInfoExA"
             | "EnumLanguageGroupLocalesA"
             | "SetCalendarInfoA"
             | "SetInformationJobObject",
@@ -677,7 +670,6 @@ fn builtin_recipe(library: &str, name: &str, mode: ApiMode, route: ApiRoute) -> 
         ("kernel32" | "kernelbase", "GetTapePosition") => (5, 5, ReturnType::Win32Status),
         ("kernel32" | "kernelbase", "SetTimerQueueTimer") => (6, 6, ReturnType::Handle),
         ("kernel32" | "kernelbase", "SetTapePosition") => (6, 6, ReturnType::Win32Status),
-        ("kernel32" | "kernelbase", "LockFileEx") => (6, 6, ReturnType::Win32Bool),
         ("ole32", "OleConvertIStorageToOLESTREAMEx") => (7, 7, ReturnType::Hresult),
         (
             "oleaut32",
@@ -757,7 +749,7 @@ fn builtin_recipe(library: &str, name: &str, mode: ApiMode, route: ApiRoute) -> 
             | "VarTokenizeFormatString",
         ) => (7, 7, ReturnType::Hresult),
         ("oleaut32", "DispCallFunc" | "OleLoadPictureEx") => (8, 8, ReturnType::Hresult),
-        ("shell32", "SHGetInstanceExplorer" | "SHGetMalloc" | "SHQueryUserNotificationState") => {
+        ("shell32", "SHGetInstanceExplorer" | "SHQueryUserNotificationState") => {
             (1, 1, ReturnType::Hresult)
         }
         (
@@ -1067,7 +1059,6 @@ fn kernel_contract(name: &str) -> Option<(u32, u32, ReturnType)> {
         | "ParseURLA"
         | "ParseURLW"
         | "ResizePseudoConsole"
-        | "WerGetFlags"
         | "WerRegisterAdditionalProcess"
         | "WerRegisterCustomMetadata"
         | "WerRegisterExcludedMemoryBlock"
@@ -1117,7 +1108,6 @@ fn kernel_contract(name: &str) -> Option<(u32, u32, ReturnType)> {
         | "GetConsoleScreenBufferInfo"
         | "GetConsoleScreenBufferInfoEx"
         | "GetProcessHandleCount"
-        | "GetProcessPriorityBoost"
         | "GetThreadPriorityBoost"
         | "PurgeComm"
         | "SetCommMask"
@@ -1125,7 +1115,6 @@ fn kernel_contract(name: &str) -> Option<(u32, u32, ReturnType)> {
         | "SetCommTimeouts"
         | "SetConsoleCursorPosition"
         | "SetConsoleScreenBufferInfoEx"
-        | "SetProcessPriorityBoost"
         | "SetThreadPriorityBoost" => (2, 2, ReturnType::Win32Bool),
         "ClearCommError"
         | "GetCurrentConsoleFont"

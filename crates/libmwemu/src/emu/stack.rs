@@ -1,7 +1,29 @@
+use crate::maps::scalar::LittleEndianScalar;
 use crate::utils::bits::low_bits_u64;
 use crate::{emu::Emu, windows::structures::MemoryOperation};
 
 impl Emu {
+    /// A Windows stack guard rejects the first store. Report a fault only if growth and retry fail.
+    #[inline]
+    pub(super) fn write_with_stack_growth<T: LittleEndianScalar>(
+        &mut self,
+        address: u64,
+        value: T,
+    ) -> bool {
+        if self.maps.try_write_scalar(address, value) {
+            return true;
+        }
+        if self.try_grow_stack(address) && self.maps.try_write_scalar(address, value) {
+            log::debug!(
+                "Retried {} write at {address:#x} after stack growth",
+                T::KIND.label()
+            );
+            return true;
+        }
+        self.maps.report_write_failure(address, T::SIZE, T::KIND);
+        false
+    }
+
     pub(crate) fn stack_address(&self, address: u64) -> u64 {
         if self.cfg.arch.is_64bits() {
             address
@@ -62,17 +84,10 @@ impl Emu {
             );
         }
 
-        self.set_sp(new_sp);
-
-        if self.maps.write_word(new_sp, value) {
+        if self.write_with_stack_growth(new_sp, value) {
+            self.set_sp(new_sp);
             return true;
         }
-        // Auto-grow the stack on a fresh push that lands in a yet-uncommitted
-        // page (Windows would have hit a PAGE_GUARD fault and committed it).
-        if self.try_grow_stack(new_sp) && self.maps.write_word(new_sp, value) {
-            return true;
-        }
-        log::trace!("/!\\ pushing in non mapped mem 0x{:x}", new_sp);
         false
     }
 
@@ -112,13 +127,10 @@ impl Emu {
         }
 
         let esp = (self.regs().get_esp() as u32).wrapping_sub(size_of::<u32>() as u32) as u64;
-        if self.maps.write_dword(esp, value)
-            || (self.try_grow_stack(esp) && self.maps.write_dword(esp, value))
-        {
+        if self.write_with_stack_growth(esp, value) {
             self.regs_mut().set_esp(esp);
             return true;
         }
-        log::trace!("/!\\ pushing in non mapped mem 0x{esp:x}");
         false
     }
 
@@ -159,17 +171,10 @@ impl Emu {
         }
 
         let new_sp = sp.wrapping_sub(8);
-        self.set_sp(new_sp);
-
-        if self.maps.write_qword(new_sp, value) {
+        if self.write_with_stack_growth(new_sp, value) {
+            self.set_sp(new_sp);
             return true;
         }
-        // Auto-grow the stack on a fresh push that lands in a yet-uncommitted
-        // page (Windows would have hit a PAGE_GUARD fault and committed it).
-        if self.try_grow_stack(new_sp) && self.maps.write_qword(new_sp, value) {
-            return true;
-        }
-        log::trace!("/!\\ pushing in non mapped mem 0x{:x}", new_sp);
         false
     }
 

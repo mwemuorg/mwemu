@@ -9,9 +9,14 @@
 use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
 
 use crate::arch::{Arch, OperatingSystem};
+use crate::clr::clr_header;
 use crate::emu::Emu;
 use crate::err::MwemuError;
-use crate::winapi::winapi64;
+use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::winapi::common::crt_arguments::init_command_cells;
+use crate::winapi::winapi64::kernel32::load_library;
+use crate::windows::constants::memory::CFG_DEFAULT_BASE;
 use crate::windows::constants::process::DLL_PROCESS_ATTACH;
 
 use super::format::{FormatLoader, LoadInput, apply_entry_point_override, set_windows_maps_folder};
@@ -32,7 +37,7 @@ impl FormatLoader for Pe32 {
         let options = input.pe_options;
         emu.init_windows_environment(options.clear_registers, options.clear_flags)?;
         // Claim the image before the PEB, loader lists and command line choose addresses.
-        let mapped = emu.map_pe32_image(input.path, true, 0)?;
+        let mapped = emu.map_main_pe32(input.path, input.bytes)?;
         emu.init_win32_process_maps()?;
         emu.check_guest_memory_limit()?;
         let base = emu.bind_pe32_image(input.path, true, mapped)?.base as u32;
@@ -49,8 +54,10 @@ impl FormatLoader for Pe32 {
                 image.opt.size_of_stack_commit as u64,
             )
         };
+        let supplied_stack = emu.maps.exists_mapname("stack");
         emu.init_pe_stack32(reserve, commit)?;
         let ep = emu.regs().rip;
+        init_command_cells(emu)?;
         emu.run_tls_callbacks(base as u64)?;
 
         if !is_dll {
@@ -60,9 +67,31 @@ impl FormatLoader for Pe32 {
                 .ok_or_else(|| MwemuError::new("missing PEB at x86 process entry"))?
                 .get_base();
             emu.regs_mut().set_ebx(peb);
+            if !supplied_stack {
+                emu.install_pe32_entry_return()?;
+            }
         }
         emu.regs_mut().rip = pe32_entry_point(emu, base, ep);
         apply_entry_point_override(emu);
+        Ok(())
+    }
+}
+
+impl Emu {
+    pub(crate) fn install_pe32_entry_return(&mut self) -> Result<(), MwemuError> {
+        // The guest may use its caller's address to locate the system DLL.
+        // Model the return to the startup thunk without depending on its build-specific code.
+        let target = self
+            .export_indexes
+            .resolve_name_in_module("kernel32", "BaseThreadInitThunk");
+        if target == 0 || !self.maps.is_mapped(target) {
+            return Ok(());
+        }
+        let slot = self.sp();
+        if !self.maps.write_dword(slot, target as u32) {
+            return Err(MwemuError::new("cannot initialize the PE32 entry frame"));
+        }
+        self.current_thread_mut().windows.entry_return = Some((slot, target));
         Ok(())
     }
 }
@@ -153,7 +182,7 @@ impl FormatLoader for Pe64X64 {
 
         let options = input.pe_options;
         emu.init_win32(options.clear_registers, options.clear_flags)?;
-        let base = emu.load_pe64(input.path, true, 0)?.base;
+        let base = emu.load_main_pe64(input.path, input.bytes)?.base;
         let ep = emu.regs().rip;
 
         let is_dll = emu
@@ -166,6 +195,8 @@ impl FormatLoader for Pe64X64 {
         // the loader init a real Windows process gets.
         if emu.cfg.emulate_winapi {
             emu.bootstrap_loader_init(ep)?;
+        } else {
+            init_command_cells(emu)?;
         }
         emu.run_tls_callbacks(base)?;
 
@@ -181,21 +212,54 @@ impl FormatLoader for Pe64X64 {
                 emu.regs().rip,
             );
         } else {
-            // msvcrt's DllMain normally initialises _wcmdln and _acmdln
-            // by calling GetCommandLine{W,A}. mwemu does not execute
-            // DllMain for system DLLs, so populate these data exports
-            // here so CRT startup code that reads them finds a valid
-            // command line.
-            emu.init_msvcrt_cmdln_globals();
             if is_dll {
                 // Use the same return sentinel as PE32 after TLS callbacks have finished.
                 emu.prepare_call64(ep, &[base, DLL_PROCESS_ATTACH as u64, 0], base)?;
+            } else if ep == base
+                && emu.cfg.entry_point == CFG_DEFAULT_BASE
+                && !emu.cfg.emulate_winapi
+                && clr_header(emu).is_some()
+            {
+                emu.install_managed_entry64()?;
             } else {
                 emu.regs_mut().rip = ep;
             }
         }
 
         apply_entry_point_override(emu);
+        Ok(())
+    }
+}
+
+impl Emu {
+    // A managed PE32+ executable may omit both the native entry point and the
+    // mscoree import. Enter through the usual API hook when the guest runs.
+    pub(crate) fn install_managed_entry64(&mut self) -> Result<(), MwemuError> {
+        const LIBRARY: &str = "mscoree.dll";
+        const ENTRY: &str = "_CorExeMain";
+        const JMP_RIP_INDIRECT: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
+
+        if self.export_indexes.get_by_name(LIBRARY).is_none() {
+            load_library(self, LIBRARY);
+            self.check_guest_memory_limit()?;
+        }
+        let target = self.export_indexes.resolve_name_in_module(LIBRARY, ENTRY);
+        if target == 0 || !self.maps.is_mapped(target) {
+            return Err(MwemuError::new("cannot resolve mscoree!_CorExeMain"));
+        }
+
+        let address = self
+            .maps
+            .alloc(PAGE_SIZE)
+            .ok_or_else(|| MwemuError::new("cannot allocate managed entry point"))?;
+        let thunk = self
+            .maps
+            .create_map("clr_entry", address, PAGE_SIZE, Permission::READ_EXECUTE)
+            .map_err(|error| MwemuError::new(&error))?;
+        let code = [JMP_RIP_INDIRECT.as_slice(), &target.to_le_bytes()].concat();
+        thunk.memcpy(&code, code.len());
+        self.prepare_call64(address, &[], self.base)?;
+        self.current_thread_mut().windows_start_address = Some(address);
         Ok(())
     }
 }
@@ -215,8 +279,9 @@ impl FormatLoader for Pe64Arm64 {
         set_windows_maps_folder(emu, "aarch64");
 
         emu.init_win32(false, false)?;
-        let base = emu.load_pe64(input.path, true, 0)?.base;
+        let base = emu.load_main_pe64(input.path, input.bytes)?.base;
         let ep = emu.pc();
+        init_command_cells(emu)?;
 
         // A DLL starts in DllMain, which the OS calls with the module handle,
         // the attach reason and a reserved pointer.
@@ -234,52 +299,5 @@ impl FormatLoader for Pe64Arm64 {
         emu.set_pc(ep);
         apply_entry_point_override(emu);
         Ok(())
-    }
-}
-
-impl Emu {
-    /// Populate msvcrt's `_wcmdln`/`_acmdln` data exports with the emulated
-    /// command line.
-    fn init_msvcrt_cmdln_globals(&mut self) {
-        let wcmdln_addr =
-            winapi64::kernel32::resolve_api_name_in_module(self, "msvcrt.dll", "_wcmdln");
-        let acmdln_addr =
-            winapi64::kernel32::resolve_api_name_in_module(self, "msvcrt.dll", "_acmdln");
-
-        if wcmdln_addr == 0 && acmdln_addr == 0 {
-            return;
-        }
-
-        let exe_name = self.cfg.exe_name.clone();
-
-        if wcmdln_addr != 0 {
-            let Some(buf) = self.heap_mut().and_then(|heap| heap.allocate(2048)) else {
-                log::error!("cannot allocate _wcmdln buffer");
-                return;
-            };
-            self.maps.write_wide_string(buf, &exe_name);
-            self.maps.write_qword(wcmdln_addr, buf);
-            log::trace!(
-                "msvcrt!_wcmdln at 0x{:x} → 0x{:x} (L\"{}\")",
-                wcmdln_addr,
-                buf,
-                exe_name
-            );
-        }
-
-        if acmdln_addr != 0 {
-            let Some(buf) = self.heap_mut().and_then(|heap| heap.allocate(1024)) else {
-                log::error!("cannot allocate _acmdln buffer");
-                return;
-            };
-            self.maps.write_string(buf, &exe_name);
-            self.maps.write_qword(acmdln_addr, buf);
-            log::trace!(
-                "msvcrt!_acmdln at 0x{:x} → 0x{:x} (\"{}\")",
-                acmdln_addr,
-                buf,
-                exe_name
-            );
-        }
     }
 }

@@ -196,10 +196,61 @@ fn rtl_dispatch_exception_returns_to_the_api_caller_after_the_guest_handler_retu
 }
 
 #[test]
+fn rtl_dispatch_exception_preserves_the_callers_records_through_continuation() {
+    let (mut emu, record, context, _) = dispatch_fixture(UNW_FLAG_EHANDLER, BODY);
+    let caller_sp = emu.sp();
+    // xor eax,eax; ret. SEH accepts the exception, VCH lets the chain run to completion.
+    for address in [HANDLER, CONTINUATION] {
+        emu.maps.write_bytes(address, &[0x31, 0xc0, 0xc3]);
+    }
+    ntdll_call(
+        &mut emu,
+        "RtlAddVectoredContinueHandler",
+        &[0, CONTINUATION],
+    );
+    assert_ne!(emu.regs().rax, 0);
+    ntdll_call(&mut emu, "RtlDispatchException", &[record, context]);
+    assert_eq!(emu.pc(), HANDLER);
+    for _ in 0..4 {
+        if emu.pc() == CONTINUATION {
+            break;
+        }
+        assert!(emu.step());
+    }
+    assert_eq!(emu.pc(), CONTINUATION);
+    let pointers = emu.regs().rcx;
+    assert_eq!(emu.maps.read_qword(pointers), Some(record));
+    assert_eq!(emu.maps.read_qword(pointers + 8), Some(context));
+    emu.maps
+        .write_qword(context + Context64::RIP_OFFSET, OUTER_PC);
+    for _ in 0..4 {
+        if emu.eh_ctx() == 0 {
+            break;
+        }
+        assert!(emu.step());
+    }
+    assert_eq!(
+        (emu.pc(), emu.sp(), emu.regs().rax),
+        (CALLER_PC, caller_sp, 1)
+    );
+    assert_eq!(
+        emu.maps.read_qword(context + Context64::RIP_OFFSET),
+        Some(OUTER_PC)
+    );
+    assert_eq!(emu.eh_ctx(), 0);
+}
+
+#[test]
 fn rtl_dispatch_exception_returns_false_for_a_termination_handler_or_a_leaf() {
     for (flags, fault_pc) in [(UNW_FLAG_UHANDLER, BODY), (UNW_FLAG_EHANDLER, OUTER_PC)] {
         let (mut emu, record, context, fault_sp) = dispatch_fixture(flags, fault_pc);
         let caller_sp = emu.sp();
+        ntdll_call(
+            &mut emu,
+            "RtlAddVectoredContinueHandler",
+            &[0, CONTINUATION],
+        );
+        assert_ne!(emu.regs().rax, 0);
         emu.regs_mut().rax = 1;
         ntdll_call(&mut emu, "RtlDispatchException", &[record, context]);
 
