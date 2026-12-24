@@ -81,6 +81,16 @@ impl Script {
         u64::from_str_radix(digits.strip_suffix('h').unwrap_or(digits), 16).ok()
     }
 
+    /// The operand parser indexes the text between the brackets.
+    fn memory_operand(operand: &str, line: usize) -> Result<&str, String> {
+        match (operand.find('['), operand.rfind(']')) {
+            (Some(open), Some(close)) if open < close => Ok(operand),
+            _ => Err(format!(
+                "line {line}: expected a memory operand like dword ptr [eax + 4]"
+            )),
+        }
+    }
+
     pub fn run(&mut self, emu: &mut Emu) -> Result<(), String> {
         let previous = emu.running_script;
         emu.running_script = true;
@@ -302,8 +312,8 @@ impl Script {
                         .collect::<Vec<_>>()
                         .join(" ");
 
-                    let addr: u64 = emu.memory_operand_to_address(&ins);
-                    let value = match emu.memory_read(&ins) {
+                    let ins = Self::memory_operand(&ins, i)?;
+                    let value = match emu.memory_read(ins) {
                         Some(v) => v,
                         None => {
                             return Err(format!("line {i}: bad address."));
@@ -327,8 +337,9 @@ impl Script {
                         .join(" ");
 
                     let value = self.address(args[1], emu, i)?;
+                    let ins = Self::memory_operand(&ins, i)?;
 
-                    if !emu.memory_write(&ins, value) {
+                    if !emu.memory_write(ins, value) {
                         return Err(format!("line {i}: cannot write on `{}`", args[1]));
                     }
                 }
@@ -755,7 +766,7 @@ impl Script {
                         Some(v) => v,
                         None => {
                             log::trace!("string not found");
-                            return Ok(());
+                            continue;
                         }
                     };
 
@@ -1021,5 +1032,311 @@ impl Script {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Script;
+    use crate::arch::{Arch, OperatingSystem};
+    use crate::emu::Emu;
+    use crate::maps::mem64::Permission;
+
+    const STACK_TOP: u64 = 0x9000;
+
+    fn script(lines: &str) -> Script {
+        Script {
+            code: lines.lines().map(str::to_owned).collect(),
+            ..Script::new()
+        }
+    }
+
+    fn guest(arch: Arch) -> Emu {
+        let mut emu = Emu::new(arch);
+        emu.set_os(OperatingSystem::Linux);
+        emu.maps
+            .create_map("stack", 0x8000, 0x2000, Permission::READ_WRITE)
+            .expect("stack map");
+        emu.set_sp(STACK_TOP);
+        emu.running_script = false;
+        emu
+    }
+
+    #[test]
+    fn numbers_accept_decimal_and_prefixed_hexadecimal() {
+        let script = Script::new();
+        for (text, int, hex) in [
+            ("0x10", Some(16), Some(16)),
+            ("0X1f", Some(31), Some(31)),
+            ("16", Some(16), Some(0x16)),
+            ("1f", None, Some(0x1f)),
+            ("1fh", None, Some(0x1f)),
+            ("0x1Fh", None, Some(0x1f)),
+            ("ffffffffffffffff", None, Some(u64::MAX)),
+            ("0x10000000000000000", None, None),
+            ("-1", None, None),
+            ("0x", None, None),
+            ("h", None, None),
+            ("", None, None),
+            ("zz", None, None),
+        ] {
+            assert_eq!(script.to_int(text), int, "to_int({text:?})");
+            assert_eq!(script.to_hex(text), hex, "to_hex({text:?})");
+        }
+    }
+
+    #[test]
+    fn operands_resolve_numbers_registers_and_the_last_result() {
+        let mut emu = guest(Arch::X86_64);
+        emu.regs_mut().rbx = 0x1122_3344_5566_7788;
+        let mut script = Script::new();
+        script.result = 0x42;
+        for (operand, value) in [
+            ("result", 0x42),
+            ("0x20", 0x20),
+            ("0X20", 0x20),
+            ("20", 20),
+            ("rbx", 0x1122_3344_5566_7788),
+            ("ebx", 0x5566_7788),
+            ("bl", 0x88),
+        ] {
+            assert_eq!(script.address(operand, &emu, 1), Ok(value), "{operand}");
+        }
+        for operand in ["", "0x", "0xzz", "-1", "x0", "Result", "20h"] {
+            let error = script.address(operand, &emu, 4).expect_err(operand);
+            assert_eq!(
+                error,
+                format!("line 4: invalid address or register {operand}")
+            );
+            assert_eq!(script.resolve(operand, 4, &mut emu), 0);
+        }
+
+        let mut emu = guest(Arch::Aarch64);
+        emu.regs_aarch64_mut().x[3] = 0x77;
+        assert_eq!(script.address("x3", &emu, 1), Ok(0x77));
+        assert!(script.address("rbx", &emu, 1).is_err());
+    }
+
+    #[test]
+    fn conditions_skip_the_block_until_endif() {
+        for (operator, left, right, taken) in [
+            ("==", 5, 5, true),
+            ("==", 5, 6, false),
+            ("!=", 5, 6, true),
+            ("!=", 5, 5, false),
+            (">", 6, 5, true),
+            (">", 5, 5, false),
+            ("<", 5, 6, true),
+            ("<", 5, 5, false),
+            (">=", 5, 5, true),
+            (">=", 4, 5, false),
+            ("<=", 5, 5, true),
+            ("<=", 6, 5, false),
+        ] {
+            let mut emu = guest(Arch::X86_64);
+            // A skipped block is not parsed, so its invalid command is harmless.
+            let invalid = if taken { "; taken" } else { "bogus" };
+            let lines = format!(
+                "set {left}\n  ; comment\n\nif result {operator} {right}\nrc rax 1\n{invalid}\nendif\nrc rbx 2\n"
+            );
+            script(&lines).run(&mut emu).expect(operator);
+            let case = format!("{left} {operator} {right}");
+            assert_eq!(emu.regs().rax, u64::from(taken), "{case}");
+            assert_eq!(emu.regs().rbx, 2, "{case}");
+        }
+    }
+
+    #[test]
+    fn loop_repeats_the_body_result_times() {
+        for count in [0, 1, 3] {
+            let mut emu = guest(Arch::X86_64);
+            let mut looped = script(&format!("set {count}\nloop\npush result\nendloop\n"));
+            looped.run(&mut emu).expect("loop");
+            // The body always runs once, like a do-while.
+            let passes = count.max(1);
+            assert_eq!(emu.sp(), STACK_TOP - 8 * passes, "count {count}");
+            assert_eq!(emu.maps.read_qword(emu.sp()), Some(count.min(1)));
+            assert_eq!(emu.maps.read_qword(STACK_TOP - 8), Some(count));
+        }
+    }
+
+    #[test]
+    fn push_and_pop_use_the_guest_word_size() {
+        for (arch, width) in [(Arch::X86, 4), (Arch::X86_64, 8), (Arch::Aarch64, 8)] {
+            let mut emu = guest(arch);
+            let mut stack = script("push 0x1122334455667788\npush 7\npop\n");
+            stack.run(&mut emu).expect("push and pop");
+            assert_eq!(stack.result, 7, "{arch:?}");
+            assert_eq!(emu.sp(), STACK_TOP - width, "{arch:?}");
+            let pushed = if width == 4 {
+                0x5566_7788
+            } else {
+                0x1122_3344_5566_7788
+            };
+            let mut pop = script("pop\n");
+            pop.run(&mut emu).expect("pop");
+            assert_eq!(pop.result, pushed, "{arch:?}");
+            assert_eq!(emu.sp(), STACK_TOP, "{arch:?}");
+        }
+    }
+
+    #[test]
+    fn commands_update_the_debugger_state() {
+        let mut emu = guest(Arch::X86_64);
+        let mut state = script(
+            "rc rax 0x1234\nr rax\nba 0x1000\nbmr 0x2000\nbmw 0x3000\nbi 5\nbcmp\nsv 3\n\
+             tr rax\ntr rbx\npc 0x4000\nfz\nfs\n",
+        );
+        state.run(&mut emu).expect("state commands");
+        assert_eq!(state.result, 0x1234);
+        assert_eq!(emu.regs().rax, 0x1234);
+        assert!(emu.bp.is_bp(0x1000));
+        assert!(emu.bp.is_bp_mem_read(0x2000));
+        assert!(emu.bp.is_bp_mem_write_addr(0x3000));
+        assert!(emu.bp.is_bp_instruction(5));
+        assert_eq!(emu.exp, 5);
+        assert!(emu.break_on_next_cmp);
+        assert_eq!(emu.cfg.verbose, 3);
+        assert!(emu.cfg.trace_reg);
+        assert_eq!(emu.cfg.reg_names, ["rax", "rbx"]);
+        assert_eq!(emu.pc(), 0x4000);
+        assert!(emu.flag_zf() && emu.flag_sf());
+        assert!(!emu.process_terminated);
+        assert!(!emu.running_script);
+
+        // `q` ends the script, so the register write after it never runs.
+        script("fz\nbc\ntrc\nq\nrc rax 9\n")
+            .run(&mut emu)
+            .expect("quit");
+        assert!(!emu.flag_zf() && emu.flag_sf());
+        assert!(!emu.bp.is_bp(0x1000) && !emu.bp.is_bp_instruction(5));
+        assert!(!emu.cfg.trace_reg && emu.cfg.reg_names.is_empty());
+        assert!(emu.process_terminated);
+        assert_eq!(emu.regs().rax, 0x1234);
+
+        script("fc\n").run(&mut emu).expect("clear flags");
+        assert!(!emu.flag_sf());
+    }
+
+    #[test]
+    fn aarch64_commands_use_its_registers_and_flags() {
+        let mut emu = guest(Arch::Aarch64);
+        let mut state = script("rc x5 0x55\nr x5\nrc nope 1\nr nope\nfz\nfs\npc 0x4000\n");
+        state.run(&mut emu).expect("aarch64 commands");
+        assert_eq!(state.result, 0x55);
+        let regs = emu.regs_aarch64();
+        assert_eq!(regs.x[5], 0x55);
+        assert_eq!(regs.pc, 0x4000);
+        assert!(regs.nzcv.z && regs.nzcv.n && !regs.nzcv.c && !regs.nzcv.v);
+
+        script("fc\n").run(&mut emu).expect("clear flags");
+        let nzcv = &emu.regs_aarch64().nzcv;
+        assert!(!nzcv.z && !nzcv.n);
+    }
+
+    #[test]
+    fn a_failed_search_does_not_end_the_script() {
+        let mut emu = guest(Arch::X86_64);
+        let mut search = script(
+            "mca data 0x20000 0x10\nmwb 0x20004 68 69 00\nss data absent\nss missing hi\n\
+             sb data ff ee\nsba 68 69 00\nrc rax result\n",
+        );
+        search.run(&mut emu).expect("search commands");
+        assert_eq!(emu.regs().rax, 0x20004);
+    }
+
+    #[test]
+    fn malformed_commands_report_their_line_and_stop_the_script() {
+        for command in [
+            "bogus",
+            "p",
+            "mr",
+            "mr eax",
+            "mr dword ptr ]eax[",
+            "mr dword ptr [0x999999]",
+            "mw 1",
+            "mw nope dword ptr [0x8000]",
+            "mw 1 eax",
+            "mw 1 dword ptr [0x999999]",
+            "ba",
+            "ba nope",
+            "bmr",
+            "bmw",
+            "bi",
+            "bi zz",
+            "sv",
+            "sv zz",
+            "tr",
+            "mc data",
+            "mca data 0x20000",
+            "mc data zz",
+            "ml data",
+            "mn",
+            "mn 0x999999",
+            "md",
+            "mrd 0x8000",
+            "mrd 0x8000 zz",
+            "mrq 0x8000",
+            "mrq 0x8000 zz",
+            "mds",
+            "mdw",
+            "mdd 0x8000 8",
+            "mdd 0x8000 zz out.bin",
+            "mdd 0x8000 0 out.bin",
+            "mdda",
+            "pc",
+            "pc nope",
+            "eip",
+            "rip",
+            "push",
+            "push nope",
+            "pop 1",
+            "md5",
+            "md5 missing",
+            "ss data",
+            "sb data",
+            "sba",
+            "ll",
+            "ms",
+            "d 0x8000",
+            "d 0x8000 zz",
+            "iat",
+            "iatx",
+            "iatd",
+            "dt PEB",
+            "if result ==",
+            "if result ~ 1",
+            "if nope == 1",
+            "set",
+            "set nope",
+            "call",
+            "call nope",
+        ] {
+            let mut emu = guest(Arch::X86_64);
+            let lines = format!("; header\nrc rax 1\n{command}\nrc rax 2\n");
+            let error = script(&lines).run(&mut emu).expect_err(command);
+            assert!(error.starts_with("line 3: "), "{command}: {error}");
+            assert_eq!(emu.regs().rax, 1, "{command}");
+            assert!(!emu.running_script, "{command}");
+            assert_eq!(emu.sp(), STACK_TOP, "{command}");
+        }
+    }
+
+    #[test]
+    fn stack_commands_fail_without_usable_stack_memory() {
+        for arch in [Arch::X86, Arch::X86_64] {
+            for (command, mapped) in [("push 1", true), ("pop", false)] {
+                let mut emu = Emu::new(arch);
+                if mapped {
+                    emu.maps
+                        .create_map("stack", 0x6000, 0x1000, Permission::READ)
+                        .expect("read-only stack");
+                }
+                emu.set_sp(0x7000);
+                let error = script(command).run(&mut emu).expect_err(command);
+                assert!(error.starts_with("line 1: "), "{command}: {error}");
+                assert_eq!(emu.sp(), 0x7000, "{arch:?} {command}");
+            }
+        }
     }
 }

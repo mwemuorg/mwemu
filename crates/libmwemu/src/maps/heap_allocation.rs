@@ -683,8 +683,10 @@ impl O1Heap {
             .as_ref()
             .map(|p| p.borrow().size as usize)
             .unwrap_or(0);
+        // Only a free successor can be absorbed. A used one contributes no space.
         let next_size = next_rc
             .as_ref()
+            .filter(|_| next_free)
             .map(|n| n.borrow().size as usize)
             .unwrap_or(0);
 
@@ -1031,5 +1033,232 @@ mod tests {
         let mut c = h.clone();
         let fill = |x: &mut O1Heap| std::iter::from_fn(|| x.allocate(256)).count();
         assert_eq!(fill(&mut c), fill(&mut h));
+    }
+
+    const BASE: u64 = 0x1000;
+    const CAPACITY: usize = 0x10000;
+
+    #[test]
+    fn reallocate_backward_never_absorbs_a_used_successor() {
+        let mut h = new_heap();
+        let a = h.allocate(0x100).expect("alloc A");
+        let b = h.allocate(0x100).expect("alloc B");
+        let c = h.allocate(0x200).expect("alloc C");
+        h.free(a);
+        // A and B hold 0x200 together. The request fits only by counting C too.
+        let r = h.reallocate(b, 0x400).expect("realloc");
+        assert!(!overlaps(r.new_addr, 0x400, c, 0x200));
+        assert_eq!(h.allocation_size(c), Some(0x200));
+        assert_eq!(h.diagnostics.allocated, 0x400 + 0x200);
+    }
+
+    #[test]
+    fn free_merges_both_neighbors() {
+        let mut h = new_heap();
+        let a = h.allocate(0x1000).expect("alloc A");
+        let b = h.allocate(0x1000).expect("alloc B");
+        let c = h.allocate(0x1000).expect("alloc C");
+        assert_eq!((b, c), (a + 0x1000, a + 0x2000));
+        h.free(a);
+        h.free(c);
+        h.free(b);
+        assert_eq!(h.diagnostics.allocated, 0);
+        // Only one fragment spanning the whole arena can serve this request.
+        assert_eq!(h.allocate(CAPACITY), Some(BASE));
+    }
+
+    #[test]
+    fn free_merges_with_the_left_neighbor() {
+        let mut h = new_heap();
+        let a = h.allocate(0x400).expect("alloc A");
+        let b = h.allocate(0x400).expect("alloc B");
+        // Fill the rest of the arena so the request below fits only in A+B.
+        let tail: Vec<u64> = std::iter::from_fn(|| h.allocate(0x800)).collect();
+        assert_eq!(h.diagnostics.allocated, CAPACITY);
+        h.free(a);
+        h.free(b);
+        assert_eq!(h.allocate(0x800), Some(a));
+        assert!(tail.iter().all(|block| h.check_fragment_exists(*block)));
+    }
+
+    #[test]
+    fn requested_size_follows_each_block() {
+        let mut h = new_heap();
+        let a = h.allocate(0x123).expect("alloc A");
+        let b = h.allocate(0x4000).expect("alloc B");
+        assert_eq!(h.requested_size(a), Some(0x123));
+        assert_eq!(h.requested_size(b), Some(0x4000));
+        assert_eq!(h.allocation_size(a), Some(0x200));
+
+        let moved = h.reallocate(a, 0x300).expect("realloc A");
+        assert_eq!(h.requested_size(moved.new_addr), Some(0x300));
+
+        h.free(moved.new_addr);
+        h.free(moved.new_addr);
+        assert_eq!(h.requested_size(moved.new_addr), None);
+        assert_eq!(h.requested_size(b), Some(0x4000));
+        assert_eq!(h.diagnostics.allocated, 0x4000);
+    }
+
+    #[test]
+    fn record_request_ignores_dead_addresses() {
+        let mut h = new_heap();
+        let a = h.allocate(0x100).expect("alloc A");
+        let b = h.allocate(0x100).expect("alloc B");
+        h.record_request(a, 0x80);
+        assert_eq!(h.requested_size(a), Some(0x80));
+
+        h.free(b);
+        for dead in [b, a + 8, BASE - 0x10, BASE + CAPACITY as u64] {
+            h.record_request(dead, 0x50);
+            assert_eq!(h.requested_size(dead), None, "{dead:#x}");
+        }
+    }
+
+    #[test]
+    fn external_blocks_stay_outside_the_arena() {
+        let mut h = new_heap();
+        let inside = h.allocate(0x100).expect("alloc");
+        assert!(!h.is_external(inside));
+        assert!(!h.is_external(BASE + CAPACITY as u64 - 1));
+        assert_eq!(h.external_blocks().count(), 0);
+
+        for outside in [BASE - 1, BASE + CAPACITY as u64] {
+            assert!(h.is_external(outside));
+            h.record_external(outside, 0x500);
+            assert_eq!(h.requested_size(outside), Some(0x500));
+            assert_eq!(h.external_blocks().collect::<Vec<_>>(), [outside]);
+
+            // The arena allocator does not own the block, so free leaves it alone.
+            h.free(outside);
+            assert_eq!(h.requested_size(outside), Some(0x500));
+            assert_eq!(h.diagnostics.allocated, 0x100);
+            assert!(h.reallocate(outside, 0x600).is_none());
+
+            h.forget_external(outside);
+            assert_eq!(h.requested_size(outside), None);
+            assert_eq!(h.external_blocks().count(), 0);
+        }
+        assert!(h.check_fragment_exists(inside));
+    }
+
+    #[test]
+    fn full_heap_refuses_requests_until_a_block_is_freed() {
+        let mut h = new_heap();
+        let blocks: Vec<u64> = std::iter::from_fn(|| h.allocate(0x1000)).collect();
+        assert_eq!(blocks.len(), CAPACITY / 0x1000);
+        assert_eq!(h.diagnostics.allocated, CAPACITY);
+
+        assert!(h.allocate(1).is_none());
+        assert!(h.reallocate(blocks[0], 0x1001).is_none());
+        assert_eq!(h.diagnostics.allocated, CAPACITY);
+        // The counter records requests larger than the arena, not exhaustion.
+        assert_eq!(h.diagnostics.oom_count, 0);
+        assert_eq!(h.requested_size(blocks[0]), Some(0x1000));
+
+        h.free(blocks[3]);
+        assert_eq!(h.allocate(0x1000), Some(blocks[3]));
+        for block in &blocks {
+            h.free(*block);
+        }
+        assert_eq!(h.allocate(CAPACITY), Some(BASE));
+    }
+
+    /// splitmix64, so the sequence is the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, limit: usize) -> usize {
+            (self.next() % limit as u64) as usize
+        }
+    }
+
+    /// Check the heap against the list of blocks the test believes are live.
+    fn assert_matches_model(h: &O1Heap, live: &[(u64, usize)], step: usize) {
+        let mut allocated = 0;
+        for (i, &(addr, requested)) in live.iter().enumerate() {
+            assert!(h.check_fragment_exists(addr), "step {step}: {addr:#x} lost");
+            assert_eq!(h.requested_size(addr), Some(requested), "step {step}");
+            let size = h.allocation_size(addr).expect("live fragment size");
+            assert!(size.is_power_of_two() && size >= requested, "step {step}");
+            assert!(addr >= BASE && addr + size as u64 <= BASE + CAPACITY as u64);
+            for &(other, _) in &live[i + 1..] {
+                let other_size = h.allocation_size(other).expect("live fragment size");
+                assert!(
+                    !overlaps(addr, size, other, other_size),
+                    "step {step}: {addr:#x} overlaps {other:#x}"
+                );
+            }
+            allocated += size;
+        }
+        assert_eq!(h.diagnostics.allocated, allocated, "step {step}");
+    }
+
+    #[test]
+    fn random_operations_keep_blocks_disjoint_and_survive_a_snapshot() {
+        for seed in [0x1234_5678, 0xdead_beef, 7] {
+            let mut h = new_heap();
+            let mut rng = Rng(seed);
+            let mut live: Vec<(u64, usize)> = Vec::new();
+            let mut moved = 0;
+
+            for step in 0..300 {
+                let size = 1 + rng.below(0x2000);
+                match rng.below(10) {
+                    0..=4 => {
+                        if let Some(addr) = h.allocate(size) {
+                            live.push((addr, size));
+                        }
+                    }
+                    5..=7 if !live.is_empty() => {
+                        let (addr, _) = live.swap_remove(rng.below(live.len()));
+                        h.free(addr);
+                        assert!(!h.check_fragment_exists(addr), "step {step}");
+                    }
+                    _ if !live.is_empty() => {
+                        let index = rng.below(live.len());
+                        let old = live[index].0;
+                        // A failed reallocation leaves the old block untouched.
+                        if let Some(result) = h.reallocate(old, size) {
+                            moved += usize::from(result.new_addr != old);
+                            live[index] = (result.new_addr, size);
+                        }
+                    }
+                    _ => {}
+                }
+                assert_matches_model(&h, &live, step);
+            }
+            assert!(!live.is_empty() && moved > 0, "seed {seed:#x} is too tame");
+
+            let mut restored = O1Heap::from_snapshot(&h.snapshot());
+            assert_eq!(restored.base(), h.base());
+            assert_eq!(restored.diagnostics.capacity, h.diagnostics.capacity);
+            assert_eq!(restored.diagnostics.oom_count, h.diagnostics.oom_count);
+            assert_matches_model(&restored, &live, 300);
+            for offset in (0..CAPACITY as u64).step_by(0x100) {
+                assert_eq!(
+                    restored.allocation_size(BASE + offset),
+                    h.allocation_size(BASE + offset),
+                    "offset {offset:#x}"
+                );
+            }
+
+            // Both heaps must coalesce back into a single arena-sized fragment.
+            for heap in [&mut h, &mut restored] {
+                for &(addr, _) in &live {
+                    heap.free(addr);
+                }
+                assert_eq!(heap.diagnostics.allocated, 0);
+                assert_eq!(heap.allocate(CAPACITY), Some(BASE));
+            }
+        }
     }
 }

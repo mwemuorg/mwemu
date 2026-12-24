@@ -8,7 +8,7 @@ use gdbstub::target::ext::base::singlethread::SingleThreadBase;
 
 use super::GdbServer;
 use super::target::MwemuTarget64;
-use crate::arch::Arch;
+use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::{emu_aarch64, emu32, emu64};
@@ -204,6 +204,55 @@ fn console_settings_survive_client_disconnects() -> Result<(), Box<dyn Error>> {
                 .is_err()
         );
         assert_eq!(emu.cfg.console_enabled, enabled);
+    }
+    Ok(())
+}
+
+/// Send a packet that the server answers with only an acknowledgement.
+fn notify(stream: &mut TcpStream, payload: &str) -> io::Result<()> {
+    let checksum = payload.bytes().fold(0u8, u8::wrapping_add);
+    write!(stream, "${payload}#{checksum:02x}")?;
+    let mut byte = [0];
+    stream.read_exact(&mut byte)?;
+    assert_eq!(byte[0], b'+');
+    Ok(())
+}
+
+#[test]
+fn remote_step_continue_and_kill_drive_the_guest() -> Result<(), Box<dyn Error>> {
+    for arch in [Arch::X86, Arch::X86_64, Arch::Aarch64] {
+        let (nop, width): (&[u8], u64) = if arch == Arch::Aarch64 {
+            (&[0x1f, 0x20, 0x03, 0xd5], 4)
+        } else {
+            (&[0x90], 1)
+        };
+        let mut emu = emulator(arch)?;
+        emu.set_os(OperatingSystem::Linux);
+        assert!(emu.maps.write_bytes(0x2000, &nop.repeat(16 / nop.len())));
+        emu.set_pc(0x2000);
+        let breakpoint = 0x2000 + 3 * width;
+
+        let (mut client, server) = connection_pair()?;
+        let peer = thread::spawn(move || -> io::Result<()> {
+            let stopped = |reply: String| reply.starts_with("T05") || reply == "S05";
+            assert!(stopped(request(&mut client, "s")?));
+            assert!(stopped(request(&mut client, "s")?));
+            let insert = format!("Z0,{breakpoint:x},{width}");
+            assert_eq!(request(&mut client, &insert)?, "OK");
+            assert!(stopped(request(&mut client, "c")?));
+            // Continuing from the breakpoint must not report it a second time.
+            let remove = format!("z0,{breakpoint:x},{width}");
+            assert_eq!(request(&mut client, &remove)?, "OK");
+            assert!(stopped(request(&mut client, "s")?));
+            notify(&mut client, "k")
+        });
+        let result = GdbServer::new(0, arch).serve_connection(&mut emu, server);
+        peer.join()
+            .map_err(|_| io::Error::other("GDB test client failed"))??;
+        result?;
+        assert_eq!(emu.pc(), breakpoint + width, "{arch:?}");
+        assert!(!emu.bp.is_bp(breakpoint));
+        assert!(emu.cfg.console_enabled);
     }
     Ok(())
 }

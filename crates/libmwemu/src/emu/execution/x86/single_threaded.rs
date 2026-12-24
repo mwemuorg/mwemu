@@ -108,7 +108,6 @@ impl Emu {
         } else {
             engine::emulate_instruction(self, &ins, sz, true)
         };
-        //tracing::trace_instruction(self, self.pos);
         self.last_instruction_size = sz;
         if self.execution_stopped() {
             return false;

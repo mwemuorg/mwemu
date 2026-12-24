@@ -12,7 +12,6 @@ pub mod definitions;
 pub mod gdb;
 pub mod radare2;
 pub mod script;
-pub mod tracing;
 
 /// Keep the console and scripts in sync, including the original script aliases.
 fn display_structure(name: &str, addr: u64, maps: &Maps) {
