@@ -94,8 +94,8 @@ jobs:
             target: x86_64-pc-windows-msvc
             cache-key: test-windows-x86_64-pc-windows-msvc
             rustflags: -C target-cpu=x86-64
-          # aarch64-apple-darwin moved to its own job (test-macos) so runner
-          # timeouts don't put a red cross on the commit.
+          # aarch64-apple-darwin runs from ci-macos.yaml. A hosted macOS runner
+          # that never arrives must not fail this workflow.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -179,39 +179,6 @@ jobs:
 
       - name: Check MSRV compiles
         run: cargo check --locked --target x86_64-unknown-linux-gnu
-
-  test-macos:
-    name: Test (aarch64-apple-darwin)
-    needs: fmt
-    runs-on: macos-latest
-    timeout-minutes: 90
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.95.0
-          targets: aarch64-apple-darwin
-
-      - name: Restore Rust cache
-        id: rust-cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-macos-aarch64-apple-darwin
-          add-rust-environment-hash-key: true
-          cache-on-failure: true
-          cache-workspace-crates: true
-
-      - name: Report Rust cache status
-        run: echo "cache-hit=${{ steps.rust-cache.outputs.cache-hit }}"
-
-      - name: Test asset preparation
-        run: python scripts/test_sync_assets.py
-
-      - name: Run offline tests
-        run: cargo test --locked --target aarch64-apple-darwin
 
   # Fuzz smoke test disabled in CI — run locally with `make test_fuzz`.
   # fuzz-smoke:
