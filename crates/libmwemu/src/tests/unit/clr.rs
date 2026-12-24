@@ -1024,6 +1024,7 @@ fn managed_path_combine_preserves_windows_path_text() {
     ];
     let image = io_main(false, &code);
     for args in [
+        r"C:\tmp 🦀.txt C:\tmp\🦀.txt",
         r"C:\dir child C:\dir\child",
         r"C:\dir\ child C:\dir\child",
         r"C:/dir/ ../child C:/dir/../child",

@@ -14,10 +14,12 @@ use crate::tests::helpers::{
     self, WINAPI_MODULE_BASE, call_winapi_export as call, prepare_winapi as prepare,
     roundtrip_snapshot,
 };
+use crate::winapi::catalog::{Kernel32, KernelBase};
 use crate::winapi::common::file_names::read_path;
 use crate::winapi::common::memory::{pointer_size, read_pointer};
 use crate::winapi::policy::{ApiDisposition, ApiStopReason};
 use crate::windows::constants::errors::*;
+use crate::windows::constants::files::MAX_PATH;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
 use crate::windows::peb::{peb32, peb64};
@@ -639,7 +641,22 @@ fn load_library_finds_a_guest_file_without_nt_hooks() {
         let load = |emu: &mut Emu| call(emu, "kernel32.dll", "LoadLibraryA", &[name]);
         assert_eq!(load(&mut emu), base);
         assert_eq!(emu.guest_dll_base(library), Some(base));
+        let out = name + 512;
+        let length = call(
+            &mut emu,
+            "kernel32.dll",
+            "GetModuleFileNameW",
+            &[base, out, MAX_PATH as u64],
+        );
+        let expected = format!(r"C:\{library}");
+        assert_eq!(length, expected.len() as u64);
+        assert_eq!(emu.maps.read_wide_string(out), expected);
+        emu.maps.write_string(name, r"\\?\C:\PLUGIN.PROBE.DLL");
+        assert_eq!(load(&mut emu), base);
         assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
+        assert_eq!(emu.guest_dll_base(library), Some(base));
+        assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
+        emu.maps.write_string(name, library);
         assert!(emu.guest_dll_base(library).is_none());
         fs::write(&path, b"incomplete image").unwrap();
         assert_eq!(load(&mut emu), 0);
@@ -838,6 +855,50 @@ fn dll_search_defaults_are_persistent_and_load_library_ex_can_override_them() {
             call(&mut emu, "kernelbase.dll", "LoadLibraryExA", &[data, 0, 0]),
             0
         );
+    }
+}
+
+#[test]
+fn qualified_system_dll_paths_respect_the_guest_directories_and_architecture() {
+    for is64 in [false, true] {
+        let (mut emu, data, _) = guest_dll_caller(is64);
+        emu.cfg.set_windows_directory(r"D:\GuestOS\");
+        emu.cfg.set_system_directory(r"D:\GuestOS\Bin\");
+        let load = |emu: &mut Emu, path: &str| {
+            emu.maps.write_wide_string(data, path);
+            helpers::call_winapi(emu, Kernel32::LoadLibraryW, &[data])
+        };
+        let base = load(&mut emu, r"D:\GuestOS\Bin\ws2_32.dll");
+        assert_ne!(base, 0);
+        assert_eq!(load(&mut emu, r"\\?\D:\guestos\bin\WS2_32.DLL"), base);
+        emu.maps.write_string(data, r"D:/GuestOS/Bin/ws2_32.dll");
+        assert_eq!(
+            helpers::call_winapi(&mut emu, KernelBase::LoadLibraryA, &[data]),
+            base
+        );
+        let wow = load(&mut emu, r"D:\GuestOS\SysWOW64\ws2_32.dll");
+        if is64 {
+            assert_eq!(wow, 0);
+            assert_eq!(emu.get_last_error(), ERROR_BAD_EXE_FORMAT);
+        } else {
+            assert_eq!(wow, base);
+        }
+        for other in [
+            r"\\?\D:\plugins\ws2_32.dll",
+            r"D:\GuestOS\Bin.old\ws2_32.dll",
+            r"D:\GuestOS\SysWOW64\missing.dll",
+        ] {
+            assert_eq!(load(&mut emu, other), 0);
+            assert_eq!(emu.get_last_error(), ERROR_MOD_NOT_FOUND);
+        }
+        let length = helpers::call_winapi(
+            &mut emu,
+            Kernel32::GetModuleFileNameW,
+            &[base, data, MAX_PATH as u64],
+        );
+        let expected = r"D:\GuestOS\Bin\ws2_32.dll";
+        assert_eq!(emu.maps.read_wide_string(data), expected);
+        assert_eq!(length, expected.len() as u64);
     }
 }
 

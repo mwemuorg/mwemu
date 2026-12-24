@@ -153,12 +153,18 @@ impl Source {
     }
 }
 
+enum TimerFilter {
+    Exclude,
+    All,
+    Dispatchable,
+}
+
 struct MessageFilter {
     window: u64,
     thread_only: bool,
     minimum: u64,
     maximum: u64,
-    include_timers: bool,
+    timers: TimerFilter,
     include_paint: bool,
 }
 
@@ -168,8 +174,13 @@ impl MessageFilter {
         thread_only: false,
         minimum: 0,
         maximum: 0,
-        include_timers: true,
+        timers: TimerFilter::All,
         include_paint: true,
+    };
+
+    const DIALOG: Self = Self {
+        timers: TimerFilter::Dispatchable,
+        ..Self::ALL
     };
 
     fn accepts_window(&self, windows: &WindowTable, hwnd: u64) -> bool {
@@ -179,7 +190,7 @@ impl MessageFilter {
     }
 
     fn accepts_id(&self, id: u32) -> bool {
-        if id == WM_TIMER && !self.include_timers {
+        if id == WM_TIMER && matches!(self.timers, TimerFilter::Exclude) {
             return false;
         }
         id == WM_QUIT
@@ -248,9 +259,11 @@ fn materialize_timer(
         return None;
     }
     let windows = &emu.guest_windows;
-    let ((hwnd, id), timer) = emu
-        .user_timers
-        .next(thread, |hwnd| filter.accepts_window(windows, hwnd))?;
+    let ((hwnd, id), timer) = emu.user_timers.next(thread, |hwnd, timer| {
+        filter.accepts_window(windows, hwnd)
+            && (!matches!(filter.timers, TimerFilter::Dispatchable)
+                || timer.can_dispatch(hwnd, windows))
+    })?;
     let now = emu.tick as u64;
     if timer.deadline > now {
         let deadline = usize::try_from(timer.deadline).ok()?;
@@ -286,22 +299,22 @@ fn materialize_timer(
     Some((index, m))
 }
 
-pub(super) fn has_input(emu: &Emu, thread: u64) -> bool {
+pub(super) fn has_dialog_input(emu: &Emu, thread: u64) -> bool {
     emu.guest_windows
         .user
         .messages
         .get(&thread)
         .is_some_and(|queue| !queue.is_empty())
-        || MessageFilter::ALL.paint_window(emu, thread).is_some()
+        || MessageFilter::DIALOG.paint_window(emu, thread).is_some()
         || emu
             .user_timers
-            .deadline(thread)
+            .dialog_deadline(thread, &emu.guest_windows)
             .is_some_and(|due| due <= emu.tick as u64)
 }
 
 pub(super) fn next_dialog_message(emu: &mut Emu) -> Option<PostedMessage> {
     let thread = emu.current_thread().id;
-    let (source, message) = MessageFilter::ALL.next(emu, thread, None)?;
+    let (source, message) = MessageFilter::DIALOG.next(emu, thread, None)?;
     // The outer message pump must still see the quit code.
     if message.id == WM_QUIT {
         return Some(message);
@@ -347,7 +360,11 @@ pub(crate) fn receive(emu: &mut Emu, call: WindowsAbi, peek: bool) -> ApiResult 
             minimum,
             maximum,
             include_paint: flags >> 16 == 0 || ((flags >> 16) & QS_PAINT) != 0,
-            include_timers: flags >> 16 == 0 || ((flags >> 16) & QS_TIMER) != 0,
+            timers: if flags >> 16 == 0 || ((flags >> 16) & QS_TIMER) != 0 {
+                TimerFilter::All
+            } else {
+                TimerFilter::Exclude
+            },
         };
         let wait_until = peek.then_some(emu.tick as u64);
         if let Some((source, m)) = filter.next(emu, thread, wait_until) {
@@ -611,10 +628,10 @@ fn character_format(
         effects |= CFE_BOLD;
     }
     let mut buffer = [0; CHAR_FORMAT_2W as usize];
-    for (field, value) in
-        buffer
-            .chunks_exact_mut(4)
-            .zip([size, MASK, effects, DEFAULT_HEIGHT_TWIPS])
+    let (fields, _) = buffer.as_chunks_mut::<4>();
+    for (field, value) in fields
+        .iter_mut()
+        .zip([size, MASK, effects, DEFAULT_HEIGHT_TWIPS])
     {
         field.copy_from_slice(&value.to_le_bytes());
     }

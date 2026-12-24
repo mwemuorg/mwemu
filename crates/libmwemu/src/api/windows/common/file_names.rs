@@ -57,6 +57,25 @@ fn volume(path: &[u16]) -> &[u16] {
     }
 }
 
+// Extended drive paths share a DLL identity with the ordinary DOS spelling.
+// Keep UNC and device namespaces distinct.
+pub(crate) fn drive_path(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\")
+        && let [drive, b':', b'\\', ..] = rest.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return rest;
+    }
+    path
+}
+
+pub(crate) fn wow64_directory(emu: &Emu) -> String {
+    format!(
+        r"{}\SysWOW64",
+        emu.cfg.windows_directory.trim_end_matches(['\\', '/'])
+    )
+}
+
 pub(crate) fn absolute_text(emu: &Emu, path: &str) -> Result<String, u64> {
     let units = absolute_path(&emu.cfg.cwd_path, path.encode_utf16().collect())?;
     String::from_utf16(&units).map_err(|_| ERROR_INVALID_PARAMETER)

@@ -180,7 +180,7 @@ impl PendingWait {
 
     fn next_deadline(&self, emu: &Emu, owner: u64) -> Option<u64> {
         if matches!(self.action, Action::Dialog { .. }) {
-            return emu.user_timers.deadline(owner);
+            return emu.user_timers.dialog_deadline(owner, &emu.guest_windows);
         }
         let mut next = self.end;
         for target in &self.targets {

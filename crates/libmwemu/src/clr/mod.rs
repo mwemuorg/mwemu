@@ -144,6 +144,13 @@ fn method_body(emu: &Emu, end: u64, rva: u32) -> CliResult<Body> {
     })
 }
 
+fn utf16_units(bytes: &[u8]) -> CliResult<Vec<u16>> {
+    let (pairs, []) = bytes.as_chunks::<2>() else {
+        return Err("invalid managed UTF-16 length");
+    };
+    Ok(pairs.iter().copied().map(u16::from_le_bytes).collect())
+}
+
 fn preview_strings(emu: &mut Emu, streams: &Streams<'_>) {
     const PREVIEW_BYTES: usize = 65536;
     const PREVIEW_STRINGS: usize = 50;
@@ -166,13 +173,9 @@ fn preview_strings(emu: &mut Emu, streams: &Streams<'_>) {
         let Some((_, utf16)) = data.split_last() else {
             break;
         };
-        if !utf16.len().is_multiple_of(2) {
+        let Ok(units) = utf16_units(utf16) else {
             break;
-        }
-        let units: Vec<_> = utf16
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
-            .collect();
+        };
         log_red!(emu, "#US {:?}", String::from_utf16_lossy(&units));
         heap = tail;
     }

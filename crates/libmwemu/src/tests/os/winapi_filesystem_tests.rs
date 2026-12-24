@@ -16,6 +16,7 @@ use crate::threading::scheduler::ThreadScheduler;
 use crate::winapi::common::guest_files::{self, GuestFileRead};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::common::strings::{self, encode_text};
+use crate::winapi::common::wait;
 use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
 use crate::winapi::{helper, registry_store};
 use crate::windows::constants::controls::{
@@ -4818,6 +4819,33 @@ fn dialog_proc_args(emu: &Emu) -> (u64, u32) {
 }
 
 #[test]
+fn a_thread_timer_without_a_callback_cannot_keep_a_modal_dialog_running() {
+    helpers::run_with_timeout(helpers::TEST_BUDGET, || {
+        for is64 in [false, true] {
+            let (mut emu, base, data) = prepare_modal_dialog(is64);
+            emu.set_api_mode(ApiMode::Strict);
+            let timer = call(&mut emu, "user32.dll", "SetTimer", &[0, 0, 100, 0]);
+            assert_ne!(timer, 0);
+            let start = emu.tick;
+            let invoke =
+                |emu: &mut Emu| helpers::invoke_winapi_export(emu, "user32.dll", "DialogBoxParamW");
+            helpers::with_winapi_args(
+                &mut emu,
+                invoke,
+                &[base, RESOURCE_NAME_ID, 0, DIALOG_PROC, data],
+            );
+            // With no worker to wake the dialog, use the normal strict idle stop.
+            assert_eq!(emu.tick, start);
+            assert_eq!(
+                emu.api_policy.last_outcome.as_ref().unwrap().disposition,
+                ApiDisposition::Stopped(ApiStopReason::StrictPolicy)
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[test]
 fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
     const DLL: &str = "user32.dll";
     const WM_INITDIALOG: u32 = 0x110;
@@ -4861,6 +4889,9 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
         assert_ne!(owner, 0);
         args[2] = owner;
         assert_eq!(call(&mut emu, DLL, "EndDialog", &[owner, 42]), 0);
+        if timer {
+            assert_ne!(call(&mut emu, DLL, "SetTimer", &[0, 0, 100, 0]), 0);
+        }
         let result = if is64 { 0x1_0000_0042 } else { 42 };
         emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
             if pc != DIALOG_PROC {
@@ -4869,15 +4900,7 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
             let (hwnd, message) = dialog_proc_args(emu);
             assert!(!emu.guest_windows.get(owner).unwrap().enabled);
             if timer && message == WM_INITDIALOG {
-                assert_ne!(
-                    call(
-                        emu,
-                        DLL,
-                        "SetTimer",
-                        &[hwnd, 1, USER_TIMER_MINIMUM as u64, 0]
-                    ),
-                    0
-                );
+                assert_ne!(call(emu, DLL, "SetTimer", &[hwnd, 1, 250, 0]), 0);
             } else {
                 assert_eq!(message, if timer { WM_TIMER } else { WM_INITDIALOG });
                 assert_eq!(call(emu, DLL, "EndDialog", &[hwnd, result]), 1);
@@ -4886,7 +4909,11 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
             emu.regs_mut().rax = 0;
             true
         });
+        let start = emu.tick;
         assert_eq!(call(&mut emu, DLL, api, &args), result);
+        if timer {
+            assert_eq!(emu.tick - start, 250);
+        }
         assert_eq!(emu.guest_windows.enumerate(0), [owner]);
         assert!(emu.guest_windows.get(owner).unwrap().enabled);
         assert!(emu.guest_windows.user.modal_results.is_empty());
@@ -4928,6 +4955,7 @@ fn modal_dialog_waits_for_a_worker_and_delivers_messages_on_the_owner_thread() {
             emu.regs_mut().rax = 1;
             true
         });
+        assert_ne!(call(&mut emu, "user32.dll", "SetTimer", &[0, 0, 100, 0]), 0);
         let sp = emu.sp();
         let api = if wide {
             "DialogBoxParamW"
@@ -4942,6 +4970,10 @@ fn modal_dialog_waits_for_a_worker_and_delivers_messages_on_the_owner_thread() {
         );
         let hwnd = emu.guest_windows.active(thread);
         assert_ne!(hwnd, owner);
+        assert!(!emu.current_thread().is_runnable(emu.tick));
+        assert_eq!(wait::next_deadline(&emu), None);
+        emu.advance_to_guest_tick(emu.tick + 100);
+        wait::poll(&mut emu);
         assert!(!emu.current_thread().is_runnable(emu.tick));
         assert!(ThreadScheduler::schedule_next_thread(&mut emu));
         for message in [WM_APP, WM_APP + 1] {

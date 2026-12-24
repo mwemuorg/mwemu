@@ -13,6 +13,7 @@ use super::{
 use crate::clr::metadata::Member;
 use crate::clr::{
     CliResult, ELEMENT_TYPE_I4 as INT, ELEMENT_TYPE_I8 as LONG, ELEMENT_TYPE_VOID as VOID,
+    utf16_units,
 };
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
@@ -58,14 +59,7 @@ impl Drop for Runtime<'_, '_> {
 }
 
 pub(super) fn utf16(raw: &[u8]) -> CliResult<String> {
-    if !raw.len().is_multiple_of(2) {
-        return Err("invalid managed UTF-16 length");
-    }
-    let units: Vec<_> = raw
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
-        .collect();
-    String::from_utf16(&units).map_err(|_| "invalid managed UTF-16 text")
+    String::from_utf16(&utf16_units(raw)?).map_err(|_| "invalid managed UTF-16 text")
 }
 
 // GetTempPath does not check whether the directory exists or is writable.

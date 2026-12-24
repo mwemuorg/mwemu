@@ -9,6 +9,7 @@ use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::winapi::common::file_names;
 use crate::winapi::policy::invoke_callback;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
@@ -33,17 +34,22 @@ struct GuestImageLayout {
 
 impl Emu {
     pub(crate) fn guest_dll_base(&self, path: &str) -> Option<u64> {
-        let key = path.replace('/', "\\").to_ascii_lowercase();
+        let key = path.replace('/', "\\");
+        let key = file_names::drive_path(&key);
         let qualified = key.contains('\\') || key.contains(':');
         let name = normalize_module_name(path);
         self.guest_dlls.iter().find_map(|(&base, dll)| {
             (if qualified {
-                dll.path == key
+                file_names::drive_path(&dll.path).eq_ignore_ascii_case(key)
             } else {
                 dll.name == name
             })
             .then_some(base)
         })
+    }
+
+    pub(crate) fn guest_dll_path(&self, base: u64) -> Option<&str> {
+        self.guest_dlls.get(&base).map(|dll| dll.path.as_str())
     }
 
     pub(crate) fn retain_guest_dll(&mut self, path: &str) -> Option<u64> {
@@ -108,7 +114,7 @@ impl Emu {
         self.guest_dlls.insert(
             base,
             GuestDll {
-                path: path.replace('/', "\\").to_ascii_lowercase(),
+                path: path.replace('/', "\\"),
                 name,
                 span,
                 entry,

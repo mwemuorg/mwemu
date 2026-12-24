@@ -882,10 +882,7 @@ fn directory_path(emu: &mut Emu, call: WindowsAbi, wide: bool, directory: Direct
                 emu.set_last_error(ERROR_BAD_ARGUMENTS);
                 return Ok(ApiExit::Return(0));
             }
-            format!(
-                r"{}\SysWOW64",
-                emu.cfg.windows_directory.trim_end_matches('\\')
-            )
+            file_names::wow64_directory(emu)
         }
         Directory::Temporary2 if emu.cfg.user_name.eq_ignore_ascii_case("SYSTEM") => {
             let key: Vec<_> = "SystemTemp".encode_utf16().collect();

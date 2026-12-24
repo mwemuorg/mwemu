@@ -3,7 +3,9 @@ use std::iter;
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::windows::Continuation;
+use crate::arch::Arch;
 use crate::emu::Emu;
+use crate::emu::loaders::pe_stub_exports::get_stub_exports;
 use crate::maps::virtual_memory::MemoryKind;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::guest_files::{self, GuestFileRead};
@@ -14,7 +16,6 @@ use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use crate::windows::constants::process::*;
-use crate::windows::constants::system::SYSTEM_DIRECTORY;
 use crate::windows::peb::{peb32, peb64};
 
 fn starts_with_ignore_ascii_case(name: &str, prefix: &str) -> bool {
@@ -213,14 +214,22 @@ fn get_module_handle(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool
     }))
 }
 
+fn system_dll_path(emu: &Emu, name: &str) -> String {
+    let dir = emu.cfg.system_directory.trim_end_matches(['\\', '/']);
+    format!(r"{dir}\{name}")
+}
+
 /// Guest path of a loaded module; NULL identifies the main image.
 pub fn module_path(emu: &Emu, handle: u64) -> Option<String> {
     if handle == 0 || handle == emu.base {
         return Some(main_module_path(emu));
     }
-    emu.export_indexes
-        .get_by_base(handle)
-        .map(|module| format!("{SYSTEM_DIRECTORY}\\{}", module.module_name))
+    if let Some(path) = emu.guest_dll_path(handle) {
+        return Some(path.to_owned());
+    }
+    let module = emu.export_indexes.get_by_base(handle)?;
+    let name = normalize_library_name(&module.module_name, true)?;
+    Some(system_dll_path(emu, &name))
 }
 
 pub fn main_module_path(emu: &Emu) -> String {
@@ -410,12 +419,7 @@ fn load_named(emu: &mut Emu, name: &str, flags: u32) -> Option<Result<u64, u64>>
         if let Some(base) = emu.retain_guest_dll(&path) {
             return Some(Ok(base));
         }
-        let system_path = path
-            .rsplit_once('\\')
-            .is_some_and(|(dir, _)| dir.eq_ignore_ascii_case(SYSTEM_DIRECTORY));
-        // An explicit DLL location is authoritative. A missing file outside
-        // System32 must not resolve to a maps DLL just because its name matches.
-        return load_path(emu, &path, system_path);
+        return load_path(emu, &path);
     }
     if let Some(base) = emu
         .retain_guest_dll(name)
@@ -432,7 +436,7 @@ fn load_named(emu: &mut Emu, name: &str, flags: u32) -> Option<Result<u64, u64>>
     if dirs & LOAD_LIBRARY_SEARCH_APPLICATION_DIR != 0
         && let Some((dir, _)) = main_module_path(emu).rsplit_once('\\')
     {
-        let result = load_path(emu, &format!("{dir}\\{dll}"), false)?;
+        let result = load_path(emu, &format!("{dir}\\{dll}"))?;
         if result != Err(STATUS_DLL_NOT_FOUND) {
             return Some(result);
         }
@@ -443,7 +447,7 @@ fn load_named(emu: &mut Emu, name: &str, flags: u32) -> Option<Result<u64, u64>>
         let Ok(path) = file_names::absolute_text(emu, &format!("{dir}\\{dll}")) else {
             return Some(Err(STATUS_INVALID_PARAMETER));
         };
-        let result = load_path(emu, &path, false)?;
+        let result = load_path(emu, &path)?;
         if result != Err(STATUS_DLL_NOT_FOUND) {
             return Some(result);
         }
@@ -457,17 +461,44 @@ fn load_named(emu: &mut Emu, name: &str, flags: u32) -> Option<Result<u64, u64>>
             return Some(Err(STATUS_DLL_NOT_FOUND));
         }
         return match file_names::absolute_text(emu, &dll) {
-            Ok(path) => load_path(emu, &path, false),
+            Ok(path) => load_path(emu, &path),
             Err(_) => Some(Err(STATUS_INVALID_PARAMETER)),
         };
     }
     if dirs & LOAD_LIBRARY_SEARCH_SYSTEM32 != 0 {
-        return load_path(emu, &format!("{SYSTEM_DIRECTORY}\\{dll}"), true);
+        return load_path(emu, &system_dll_path(emu, &dll));
     }
     Some(Err(STATUS_DLL_NOT_FOUND))
 }
 
-fn load_path(emu: &mut Emu, path: &str, allow_maps: bool) -> Option<Result<u64, u64>> {
+// Guest files and hooks take precedence. Only a system directory can supply
+// a missing image from the emulator's DLL maps.
+fn mapped_system_dll(emu: &mut Emu, path: &str) -> Result<u64, u64> {
+    let (dir, name) = path.rsplit_once('\\').ok_or(STATUS_DLL_NOT_FOUND)?;
+    let dir = file_names::drive_path(dir);
+    let system = emu.cfg.system_directory.trim_end_matches(['\\', '/']);
+    if dir.eq_ignore_ascii_case(&file_names::wow64_directory(emu)) {
+        if emu.cfg.arch != Arch::X86 {
+            // SysWOW64 contains x86 images. Never substitute a native 64-bit DLL.
+            let known = get_stub_exports(name, Arch::X86).is_some()
+                || find_loaded_module(emu, name).is_some();
+            return Err(if known {
+                STATUS_INVALID_IMAGE_FORMAT
+            } else {
+                STATUS_DLL_NOT_FOUND
+            });
+        }
+    } else if !dir.eq_ignore_ascii_case(system) {
+        return Err(STATUS_DLL_NOT_FOUND);
+    }
+
+    match emu.link_library(name) {
+        0 => Err(STATUS_DLL_NOT_FOUND),
+        base => Ok(base),
+    }
+}
+
+fn load_path(emu: &mut Emu, path: &str) -> Option<Result<u64, u64>> {
     let result = match guest_files::read_image_file(emu, path, FILE_SHARE_READ | FILE_SHARE_DELETE)
     {
         GuestFileRead::File(bytes) => emu.load_guest_dll(path, bytes).map_err(|error| {
@@ -480,18 +511,7 @@ fn load_path(emu: &mut Emu, path: &str, allow_maps: bool) -> Option<Result<u64, 
                 _ => STATUS_INVALID_IMAGE_FORMAT,
             }
         }),
-        GuestFileRead::NotIntercepted => {
-            let base = if allow_maps {
-                emu.link_library(path)
-            } else {
-                0
-            };
-            if base == 0 {
-                Err(STATUS_DLL_NOT_FOUND)
-            } else {
-                Ok(base)
-            }
-        }
+        GuestFileRead::NotIntercepted => mapped_system_dll(emu, path),
         GuestFileRead::Failed(status) => Err(match status {
             STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND | STATUS_NO_SUCH_FILE => {
                 STATUS_DLL_NOT_FOUND

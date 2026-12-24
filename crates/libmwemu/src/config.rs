@@ -225,7 +225,7 @@ impl Config {
         self.arch.is_aarch64()
     }
 
-    /// Returns true when the configured architecture is 32-bit x86.
+    /// Returns true for both 32-bit and 64-bit x86 guests.
     #[inline(always)]
     pub fn is_x86(&self) -> bool {
         self.arch.is_x86()

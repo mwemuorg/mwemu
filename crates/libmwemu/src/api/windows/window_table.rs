@@ -514,6 +514,20 @@ pub(crate) struct UserTimer {
     pub callback: u64,
 }
 
+impl UserTimer {
+    // A modal loop dispatches messages itself. Only a callback or a guest
+    // window procedure can act on its periodic WM_TIMER notifications.
+    pub fn can_dispatch(&self, hwnd: u64, windows: &WindowTable) -> bool {
+        self.callback != 0
+            || windows.get(hwnd).is_some_and(|window| {
+                window.window_procedure.is_some()
+                    || window
+                        .dialog
+                        .is_some_and(|dialog| dialog.procedure.is_some())
+            })
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct TimerTable {
     pub(crate) period_requests: BTreeMap<u32, u32>,
@@ -546,22 +560,24 @@ impl TimerTable {
         self.timers.remove(&(hwnd, id)).is_some()
     }
 
-    pub fn deadline(&self, thread: u64) -> Option<u64> {
+    pub fn dialog_deadline(&self, thread: u64, windows: &WindowTable) -> Option<u64> {
         self.timers
-            .values()
-            .filter(|timer| timer.thread == thread)
-            .map(|timer| timer.deadline)
+            .iter()
+            .filter(|((hwnd, _), timer)| {
+                timer.thread == thread && timer.can_dispatch(*hwnd, windows)
+            })
+            .map(|(_, timer)| timer.deadline)
             .min()
     }
 
     pub fn next(
         &mut self,
         thread: u64,
-        accepts: impl Fn(u64) -> bool,
+        accepts: impl Fn(u64, &UserTimer) -> bool,
     ) -> Option<((u64, u64), &mut UserTimer)> {
         self.timers
             .iter_mut()
-            .filter(|((hwnd, _), timer)| timer.thread == thread && accepts(*hwnd))
+            .filter(|((hwnd, _), timer)| timer.thread == thread && accepts(*hwnd, timer))
             .min_by_key(|(_, timer)| timer.deadline)
             .map(|(key, timer)| (*key, timer))
     }

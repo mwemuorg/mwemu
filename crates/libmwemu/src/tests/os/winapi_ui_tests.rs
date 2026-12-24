@@ -3296,8 +3296,12 @@ fn edit_limits_and_backgrounds_respect_the_control_class_across_ansi_and_unicode
             emu.maps.write_dword(data + size as u64, u32::MAX);
             let mask =
                 helpers::call_winapi(&mut emu, export, &[first, EM_GETCHARFORMAT as u64, 0, data]);
-            assert_ne!(mask, 0);
+            const DEFAULT_HEIGHT_TWIPS: u32 = 200;
+            assert_eq!(mask, (CFM_SIZE | CFM_COLOR | CFM_BOLD) as u64);
+            assert_eq!(emu.maps.read_dword(data), Some(size));
             assert_eq!(emu.maps.read_dword(data + 4), Some(mask as u32));
+            assert_eq!(emu.maps.read_dword(data + 8), Some(CFE_AUTOCOLOR));
+            assert_eq!(emu.maps.read_dword(data + 12), Some(DEFAULT_HEIGHT_TWIPS));
             assert_eq!(emu.maps.read_dword(data + size as u64), Some(u32::MAX));
         }
         emu.maps.write_dword(data, 92);
