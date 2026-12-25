@@ -26,8 +26,9 @@ use crate::windows::constants::crypto::{
 };
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::{
-    FILE_BOTH_DIRECTORY_INFORMATION, FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL, FILE_DEVICE_CONSOLE,
-    FILE_DEVICE_DISK, FILE_DEVICE_IS_MOUNTED, FILE_DIRECTORY_FILE, FILE_DISALLOW_EXCLUSIVE,
+    FILE_ATTRIBUTE_NORMAL, FILE_BOTH_DIRECTORY_INFORMATION,
+    FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL, FILE_DEVICE_CONSOLE, FILE_DEVICE_DISK,
+    FILE_DEVICE_IS_MOUNTED, FILE_DIRECTORY_FILE, FILE_DISALLOW_EXCLUSIVE,
     FILE_FS_DEVICE_INFORMATION, FILE_LIST_DIRECTORY, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
     FILE_OPENED, FILE_POSITION_INFORMATION, FILE_READ_DATA, FILE_SHARE_READ,
     FILE_SYNCHRONOUS_IO_NONALERT, FILE_TRAVERSE, FILE_WRITE_DATA, SL_RESTART_SCAN,
@@ -3223,6 +3224,25 @@ fn native_file_calls_use_guest_paths_instead_of_searching_the_dll_cache_by_basen
             STATUS_SUCCESS
         );
     }
+
+    const TIMESTAMP: u64 = 0x01DA_0000_0000_0000;
+    const ATTRIBUTES_OFFSET: u64 = 32;
+    const BASIC_INFO_SIZE: u64 = 40;
+    native_name(&mut emu, descriptor, r"\??\C:\Windows\System32\other.dll");
+    assert!(emu.maps.write_qword(buffer + ATTRIBUTES_OFFSET, u64::MAX));
+    assert!(emu.maps.write_byte(buffer + BASIC_INFO_SIZE, u8::MAX));
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTQUERYATTRIBUTESFILE, &[attributes, buffer]),
+        STATUS_SUCCESS
+    );
+    for offset in (0..ATTRIBUTES_OFFSET).step_by(size_of::<u64>()) {
+        assert_eq!(emu.maps.read_qword(buffer + offset), Some(TIMESTAMP));
+    }
+    assert_eq!(
+        emu.maps.read_qword(buffer + ATTRIBUTES_OFFSET),
+        Some(FILE_ATTRIBUTE_NORMAL as u64)
+    );
+    assert_eq!(emu.maps.read_byte(buffer + BASIC_INFO_SIZE), Some(u8::MAX));
 }
 
 #[test]

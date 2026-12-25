@@ -46,14 +46,11 @@ pub(super) fn query_attributes(emu: &mut Emu, call: WindowsAbi) {
     // Real and virtual system DLLs expose the same stable FILE_BASIC_INFORMATION.
     const CACHED_TIME: u64 = 0x01DA_0000_0000_0000;
     const TIMESTAMPS: usize = 4;
-    const WORD: usize = size_of::<u64>();
-    let mut info = [0; (TIMESTAMPS + 1) * WORD];
-    for field in info[..TIMESTAMPS * WORD].chunks_exact_mut(WORD) {
-        field.copy_from_slice(&CACHED_TIME.to_le_bytes());
-    }
-    info[TIMESTAMPS * WORD..].copy_from_slice(&(FILE_ATTRIBUTE_NORMAL as u64).to_le_bytes());
+    let mut fields = [CACHED_TIME.to_le_bytes(); TIMESTAMPS + 1];
+    fields[TIMESTAMPS] = (FILE_ATTRIBUTE_NORMAL as u64).to_le_bytes();
+    let info = fields.as_flattened();
     let status = if emu.maps.validate_write_range(out, info.len() as u64)
-        && emu.maps.write_bytes(out, &info)
+        && emu.maps.write_bytes(out, info)
     {
         STATUS_SUCCESS
     } else {
