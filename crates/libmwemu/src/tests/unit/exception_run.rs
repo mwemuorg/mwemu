@@ -5,6 +5,7 @@ use crate::api::dispatch::ApiExit;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
 use crate::maps::mem64::Permission;
+use crate::threading::context::ThreadContext;
 use crate::winapi::catalog::Msvcrt;
 use crate::windows::constants::errors::{STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION};
 use crate::windows::constants::exceptions::*;
@@ -166,16 +167,20 @@ fn api_fault_transfers_to_the_handler_or_stops_without_a_return() {
 
 #[test]
 fn run_access_fault_reaches_veh_and_uef() {
-    for is_64 in [false, true] {
-        for use_veh in [false, true] {
-            let mut emu = faulting_emu(is_64);
-            if use_veh {
-                emu.set_veh(HANDLER);
-            } else {
-                emu.set_uef(HANDLER);
-            }
-            assert_handler_runs(&mut emu);
+    for (is_64, use_veh, scheduled) in iproduct!([false, true], [false, true], [false, true]) {
+        let mut emu = faulting_emu(is_64);
+        if scheduled {
+            emu.cfg.enable_threading = true;
+            let mut peer = ThreadContext::new(1, emu.cfg.arch);
+            peer.suspended = true;
+            emu.threads.push(peer);
         }
+        if use_veh {
+            emu.set_veh(HANDLER);
+        } else {
+            emu.set_uef(HANDLER);
+        }
+        assert_handler_runs(&mut emu);
     }
 }
 

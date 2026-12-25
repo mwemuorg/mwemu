@@ -561,6 +561,10 @@ fn core_com_forwarders_prefer_combase_over_legacy_ole32() {
             import_address(&mut emu, CONTRACT, "First"),
             SECOND_BASE + FIRST_RVA as u64
         );
+        assert_eq!(
+            import_address(&mut emu, "api-ms-win-core-winrt-l1-1-0.dll", "First"),
+            SECOND_BASE + FIRST_RVA as u64
+        );
     }
 }
 
@@ -620,6 +624,12 @@ fn synthetic_system_dll_exports_match_the_guest_architecture() -> io::Result<()>
             ("ntdll.dll", "RtlVirtualUnwind", is64),
             ("ntdll.dll", "RtlAddFunctionTable", is64),
             ("ntdll.dll", "RtlDeleteFunctionTable", is64),
+            ("ntdll.dll", "RtlInstallFunctionTableCallback", is64),
+            ("ntdll.dll", "RtlAddGrowableFunctionTable", is64),
+            ("ntdll.dll", "RtlGrowFunctionTable", is64),
+            ("ntdll.dll", "RtlDeleteGrowableFunctionTable", is64),
+            ("kernel32.dll", "RtlVirtualUnwind", is64),
+            ("kernel32.dll", "RtlInstallFunctionTableCallback", is64),
             ("kernel32.dll", "RtlAddFunctionTable", is64),
             ("kernel32.dll", "RtlDeleteFunctionTable", is64),
         ] {
@@ -908,7 +918,7 @@ fn unresolved_x86_forwarder_does_not_bind_the_iat_to_the_export_string() {
             },
         )],
     ));
-    assert_eq!(emu.resolve_api_name_in_module(MODULE, SYMBOL), 0);
+    assert_eq!(emu.export_indexes.resolve_name_in_module(MODULE, SYMBOL), 0);
     assert_eq!(emu.resolve_api_name(SYMBOL), 0);
     emu.export_indexes.register(module_index(
         "combase.dll",
@@ -920,6 +930,40 @@ fn unresolved_x86_forwarder_does_not_bind_the_iat_to_the_export_string() {
         emu.resolve_api_name_in_module(MODULE, SYMBOL),
         SECOND_BASE + FIRST_RVA as u64
     );
+}
+
+#[test]
+fn binding_a_com_forwarder_loads_its_provider_before_later_imports() {
+    for (is64, base) in GUEST_MODULES {
+        let (mut emu, _) = prepare_winapi(is64);
+        if is64 {
+            peb64::init_peb(&mut emu).unwrap();
+        } else {
+            peb32::init_peb(&mut emu).unwrap();
+        }
+        let maps = tempdir().unwrap();
+        emu.cfg.maps_folder = maps.path().display().to_string();
+        emu.cfg.winver = None;
+        emu.export_indexes.register(module_index(
+            "ole32.dll",
+            base,
+            EXPORT_BASE,
+            &[(
+                "CoCreateGuid",
+                ExportTarget::Forwarder {
+                    value: "api-ms-win-core-com-l1-1-0.CoCreateGuid".into(),
+                },
+            )],
+        ));
+        assert!(emu.export_indexes.get_by_name("combase").is_none());
+        let target = emu.resolve_api_name_in_module("ole32.dll", "CoCreateGuid");
+        assert_ne!(target, 0);
+        assert_eq!(
+            target,
+            emu.export_indexes
+                .resolve_name_in_module("combase", "CoCreateGuid")
+        );
+    }
 }
 
 #[test]

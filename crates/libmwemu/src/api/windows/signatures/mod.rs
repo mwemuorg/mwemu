@@ -124,7 +124,7 @@ pub(crate) use kernel32::Kernel32;
 pub(crate) use kernelbase::KernelBase;
 pub(crate) use msvcrt::Msvcrt;
 pub(crate) use ntdll::Ntdll;
-pub(crate) use ole32::Ole32;
+pub(crate) use ole32::{Combase, Ole32};
 pub(crate) use oleaut32::OleAut32;
 pub(crate) use shell32::Shell32;
 pub(crate) use shlwapi::Shlwapi;
@@ -133,9 +133,32 @@ pub(crate) use wininet::WinInet;
 pub(crate) use ws2_32::Ws2_32;
 
 contracts! {
+    Cabinet frames {
+        CreateDecompressor => Layout::stdcall(3),
+        Decompress => Layout::stdcall(6),
+        CloseDecompressor => Layout::stdcall(1),
+    }
+}
+
+contracts! {
+    Lz32 frames {
+        LZOpenFileA | LZOpenFileW => Layout::stdcall(3),
+        LZCopy => Layout::stdcall(2),
+        LZClose => Layout::stdcall(1),
+    }
+}
+
+contracts! {
     ComCtl32 frames {
         InitCommonControls => Layout::stdcall(0),
         InitCommonControlsEx => Layout::stdcall(1),
+        TaskDialog => Layout::stdcall(8),
+    }
+}
+
+contracts! {
+    DbgHelp frames {
+        ImageNtHeader => Layout::stdcall(1),
     }
 }
 
@@ -170,6 +193,12 @@ contracts! {
     Libgcc frames {
         __deregister_frame_info | __register_frame_info => Layout::CRT,
     }
+}
+
+contracts! {
+    Mscoree prototypes {
+        _CorDllMain => signature!(Stdcall, Win32Bool, 3; Pointer(module), Dword(reason), Pointer(reserved)),
+    } frames {}
 }
 
 contracts! {
@@ -228,11 +257,13 @@ pub(super) fn lookup(library: &str, name: &str) -> Option<Signature> {
     match library.trim_end_matches(".dll") {
         "advapi32" => Advapi32::lookup(name),
         "bcrypt" => Bcrypt::lookup(name),
+        "combase" => Combase::lookup(name),
         "crypt32" => Crypt32::lookup(name),
         "dnsapi" => DnsApi::lookup(name),
         "gdi32" => Gdi32::lookup(name),
         "kernel32" => Kernel32::lookup(name),
         "kernelbase" => KernelBase::lookup(name),
+        "mscoree" => Mscoree::lookup(name),
         "msvcrt" | "ucrtbase" => Msvcrt::lookup(name),
         "ole32" => Ole32::lookup(name),
         "oleaut32" => OleAut32::lookup(name),
@@ -279,7 +310,7 @@ impl Layout {
 // alone is not enough to determine the stack size or simulate a return.
 pub(crate) const fn fallback_convention(library: Library, name: &str) -> CallingConvention {
     match (library, name.as_bytes()) {
-        (Library::Msvcrt | Library::Ucrt | Library::Libgcc, _)
+        (Library::Msvcrt | Library::Msvcr110 | Library::Ucrt | Library::Libgcc, _)
         | (Library::Advapi32, b"TraceMessage")
         | (
             Library::Kernel32 | Library::KernelBase,

@@ -2,13 +2,16 @@ mod placement;
 
 use self::placement::{GuestImageBase, ImageRole};
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
-use goblin::pe::header::{SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
+use goblin::pe::header::{
+    DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
+};
 use goblin::pe::optional_header::{SIZEOF_STANDARD_FIELDS_32, SIZEOF_STANDARD_FIELDS_64};
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE};
 use std::fmt;
 use std::fs;
 
 use crate::api::windows::export_index::ModuleExportIndex;
+use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::image::ImageRegion;
@@ -80,6 +83,12 @@ pub(super) struct MappedPe32 {
     reflective: bool,
 }
 
+impl MappedPe32 {
+    pub(super) fn is_executable(&self) -> bool {
+        !self.reflective && !self.image.is_dll()
+    }
+}
+
 /// A relocated PE64 image whose imports can be bound after mapping dependencies.
 pub struct MappedPe64 {
     pub base: u64,
@@ -88,6 +97,17 @@ pub struct MappedPe64 {
 }
 
 impl Emu {
+    pub(crate) fn pe_nt_header(&self, base: u64) -> Option<u64> {
+        if self.maps.read_word(base)? != DOS_MAGIC {
+            return None;
+        }
+        let offset = self
+            .maps
+            .read_dword(base.checked_add(PE_POINTER_OFFSET as u64)?)?;
+        let header = base.checked_add(offset as u64)?;
+        (self.maps.read_dword(header)? == PE_MAGIC).then_some(header)
+    }
+
     fn read_pe_raw(filename: &str) -> Result<Vec<u8>, MwemuError> {
         fs::read(filename)
             .map_err(|error| MwemuError::new(&format!("cannot read PE file '{filename}': {error}")))
@@ -173,7 +193,23 @@ impl Emu {
         force_base: u32,
     ) -> Result<PeLoadInfo, MwemuError> {
         let mapped = self.map_pe32_image(filename, main_image, force_base)?;
-        self.bind_pe32_image(filename, main_image, mapped)
+        self.bind_pe32(
+            filename,
+            mapped,
+            ImageRole::from_main_image(main_image),
+            false,
+        )
+    }
+
+    pub(crate) fn load_system_pe32(
+        &mut self,
+        filename: &str,
+        dll: &str,
+    ) -> Result<PeLoadInfo, MwemuError> {
+        let mapped = self.map_pe32_image(filename, false, 0)?;
+        // A recursive import must find this mapping while its IAT is still being bound.
+        peb32::dynamic_link_module(mapped.base as u64, mapped.image.dos.e_lfanew, dll, self);
+        self.bind_pe32(filename, mapped, ImageRole::SystemLibrary, false)
     }
 
     pub(super) fn map_pe32_image(
@@ -199,6 +235,16 @@ impl Emu {
         Ok(self.map_pe32_bytes(filename, bytes.to_vec(), ImageRole::Main, 0)?)
     }
 
+    fn pe_region_name(&self, stem: &str, role: ImageRole) -> String {
+        // A host EXE and its companion DLL can share a stem. Keep their
+        // memory regions distinct without changing export lookup names.
+        if role == ImageRole::GuestDll && self.maps.exists_mapname(&format!("{stem}.pe")) {
+            format!("{stem}.dll")
+        } else {
+            stem.to_owned()
+        }
+    }
+
     fn map_pe32_bytes(
         &mut self,
         filename: &str,
@@ -206,7 +252,7 @@ impl Emu {
         role: ImageRole,
         force_base: u32,
     ) -> Result<MappedPe32, PeLoadError> {
-        let map_name = self.filename_to_mapname(filename);
+        let map_name = self.pe_region_name(&self.filename_to_mapname(filename), role);
         if !PE32::is_pe32(&raw) {
             return Err(MwemuError::new(&format!("'{filename}' is not a PE32 image")).into());
         }
@@ -258,15 +304,13 @@ impl Emu {
                 MwemuError::new(&format!("cannot map PE32 image '{filename}': {error}"))
             })?;
 
-        // A system DLL exposes its assigned base in mapped headers. Relocations
-        // still use the preferred base from the unmodified file.
-        if role == ImageRole::SystemLibrary
-            && !is_reflective
+        // ASLR updates the guest header. Relocation deltas still use the on-disk base.
+        if !is_reflective
             && pe32.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0
             && base != pe32.opt.image_base
         {
             let offset = pe32.dos.e_lfanew as u64 + IMAGE_BASE_OFFSET32;
-            self.update_dll_image_base(
+            self.update_mapped_image_base(
                 base as u64,
                 image_span,
                 &regions,
@@ -283,7 +327,7 @@ impl Emu {
         })
     }
 
-    fn update_dll_image_base(
+    fn update_mapped_image_base(
         &mut self,
         base: u64,
         span: u64,
@@ -297,28 +341,30 @@ impl Emu {
         if !fits || !self.maps.write_bytes(base + offset, value) {
             self.maps.unmap_range(base, span);
             return Err(MwemuError::new(
-                "DLL ImageBase lies outside the mapped header",
+                "PE ImageBase lies outside the mapped header",
             ));
         }
         Ok(())
     }
 
-    pub(super) fn bind_pe32_image(
+    pub(super) fn bind_main_pe32(
         &mut self,
         filename: &str,
-        main_image: bool,
         mapped: MappedPe32,
+        guest_startup: bool,
     ) -> Result<PeLoadInfo, MwemuError> {
-        self.bind_pe32(filename, main_image, mapped, false)
+        self.bind_pe32(filename, mapped, ImageRole::Main, guest_startup)
     }
 
     fn bind_pe32(
         &mut self,
         filename: &str,
-        main_image: bool,
         mapped: MappedPe32,
-        guest_dependency: bool,
+        role: ImageRole,
+        guest_startup: bool,
     ) -> Result<PeLoadInfo, MwemuError> {
+        let main_image = role == ImageRole::Main;
+        let guest_dependency = role == ImageRole::GuestDll;
         let MappedPe32 {
             base,
             image: mut pe32,
@@ -344,8 +390,9 @@ impl Emu {
             &pe32.opt.data_directory,
         );
 
-        // Reflective loaders resolve their own imports.
-        if !is_reflective
+        // The guest loader owns static imports and process TLS during SSDT startup.
+        if !guest_startup
+            && !is_reflective
             && (main_image || guest_dependency || self.cfg.emulate_winapi)
             && (!is_maps || self.cfg.emulate_winapi)
         {
@@ -357,23 +404,44 @@ impl Emu {
             header_offset: pe32.dos.e_lfanew,
         };
         if main_image {
-            peb32::create_ldr_entry(
-                self,
-                base,
-                self.pc() as u32,
-                &map_name,
-                0,
-                INITIAL_LDR_PREVIOUS_LINK,
-            )?;
-            let exe_name = self.cfg.exe_name.clone();
-            peb32::update_ldr_entry_base(&exe_name, base as u64, self);
-            self.initialize_pe32_tls(&pe32, &raw, base);
+            if !guest_startup {
+                peb32::create_ldr_entry(
+                    self,
+                    base,
+                    self.pc() as u32,
+                    &map_name,
+                    0,
+                    INITIAL_LDR_PREVIOUS_LINK,
+                )?;
+                let exe_name = self.cfg.exe_name.clone();
+                peb32::update_ldr_entry_base(&exe_name, base as u64, self);
+                self.initialize_pe32_tls(&pe32, &raw, base);
+            }
             self.process_execute_flags = None;
             self.pe32_flat_loaded = is_reflective;
             self.pe32 = Some(pe32);
             self.pe32_raw = Some(raw);
         }
         Ok(info)
+    }
+
+    /// Map a section for the x86 guest loader. It resolves imports and runs DLL initialization.
+    pub(crate) fn map_dll_pe32(&mut self, filename: &str) -> Result<(u64, u64), MwemuError> {
+        let mapped = self.map_pe32_image(filename, false, 0)?;
+        let base = mapped.base as u64;
+        let size = mapped.image.image_layout().mapped_size();
+        mapped
+            .image
+            .apply_relocations(&mapped.raw, self, mapped.base);
+        let name = self.filename_to_mapname(filename);
+        self.register_pe_exports(
+            &name,
+            base,
+            &mapped.raw,
+            mapped.image.image_layout(),
+            &mapped.image.opt.data_directory,
+        );
+        Ok((base, size))
     }
 
     /// Map and relocate a PE64 DLL without binding its imports.
@@ -432,24 +500,25 @@ impl Emu {
             .choose(self, filename, image_span, role)?
         };
         let map_name = self.filename_to_mapname(filename);
-        let regions = image_regions(&map_name, &raw, image.image_layout());
+        let region_name = self.pe_region_name(&map_name, role);
+        let regions = image_regions(&region_name, &raw, image.image_layout());
         self.maps
             .map_image(base, image_span, &regions)
             .map_err(|error| {
                 MwemuError::new(&format!("cannot map PE64 image '{filename}': {error}"))
             })?;
-        if role == ImageRole::SystemLibrary
-            && image.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0
-            && base != image.opt.image_base
-        {
-            let offset = image.dos.e_lfanew as u64 + IMAGE_BASE_OFFSET64;
-            self.update_dll_image_base(base, image_span, &regions, offset, &base.to_le_bytes())?;
-        }
         // LdrInitializeThunk applies the EXE's relocation directory when it starts the process.
         let guest_relocates = role == ImageRole::Main
             && !image.is_dll()
             && self.cfg.emulate_winapi
             && self.resolve_ntdll_export("LdrInitializeThunk") != 0;
+        if !guest_relocates
+            && image.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0
+            && base != image.opt.image_base
+        {
+            let offset = image.dos.e_lfanew as u64 + IMAGE_BASE_OFFSET64;
+            self.update_mapped_image_base(base, image_span, &regions, offset, &base.to_le_bytes())?;
+        }
         if !guest_relocates {
             image.apply_relocations(&raw, self, base);
         }
@@ -474,12 +543,55 @@ impl Emu {
         self.bind_pe64_image(filename, main_image, mapped)
     }
 
+    pub(super) fn load_any_cpu_pe64(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<(), MwemuError> {
+        let mapped = self.map_main_pe32(filename, bytes)?;
+        let base = mapped.base as u64;
+        let opt = &mapped.image.opt;
+        self.init_pe_stack64(
+            opt.size_of_stack_reserve as u64,
+            opt.size_of_stack_commit as u64,
+        )?;
+        self.set_pe_entry_point(base, 0);
+        peb64::update_peb_image_base(self, base);
+        self.install_managed_entry64()?;
+        let map_name = self.filename_to_mapname(filename);
+        peb64::create_ldr_entry(
+            self,
+            base,
+            self.pc(),
+            &map_name,
+            0,
+            INITIAL_LDR_PREVIOUS_LINK as u64,
+        )?;
+        let exe_name = self.cfg.exe_name.clone();
+        peb64::update_ldr_entry_base(&exe_name, base, self);
+        self.pe32 = Some(mapped.image);
+        self.pe32_raw = Some(mapped.raw);
+        Ok(())
+    }
+
     pub(super) fn load_main_pe64(
         &mut self,
         filename: &str,
         bytes: &[u8],
     ) -> Result<PeLoadInfo, MwemuError> {
         let mapped = self.map_pe64_bytes(filename, bytes.to_vec(), ImageRole::Main, 0)?;
+        if self.cfg.arch == Arch::X86_64 {
+            let image = &mapped.image;
+            let (reserve, commit) = if image.is_dll() {
+                (0, 0)
+            } else {
+                (
+                    image.opt.size_of_stack_reserve,
+                    image.opt.size_of_stack_commit,
+                )
+            };
+            self.init_pe_stack64(reserve, commit)?;
+        }
         self.bind_pe64_image(filename, true, mapped)
     }
 
@@ -531,7 +643,18 @@ impl Emu {
         Ok(info)
     }
 
-    pub(super) fn map_guest_pe(&mut self, name: &str, raw: Vec<u8>) -> Result<u64, PeLoadError> {
+    pub(super) fn map_guest_pe(
+        &mut self,
+        name: &str,
+        raw: Vec<u8>,
+        portable: bool,
+    ) -> Result<u64, PeLoadError> {
+        if portable {
+            // The PE32 import and entry thunks are x86 code. The running CLR
+            // reads the mapped metadata directly, including for managed EXEs.
+            let mapped = self.map_pe32_bytes(name, raw, ImageRole::GuestDll, 0)?;
+            return Ok(mapped.base as u64);
+        }
         if self.cfg.arch.is_64bits() {
             let MappedPe64 {
                 base,
@@ -543,7 +666,9 @@ impl Emu {
             Ok(base)
         } else {
             let mapped = self.map_pe32_bytes(name, raw, ImageRole::GuestDll, 0)?;
-            Ok(self.bind_pe32(name, false, mapped, true)?.base)
+            Ok(self
+                .bind_pe32(name, mapped, ImageRole::GuestDll, false)?
+                .base)
         }
     }
 

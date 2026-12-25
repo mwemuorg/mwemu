@@ -6,7 +6,7 @@ use iced_x86::Instruction;
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
     emu.show_instruction(color!("Green"), &DecodedInstruction::X86(*ins));
-    avx::binop_imm(emu, ins, |a, b, imm| {
+    avx::binop_imm_halves(emu, ins, 2, |a, b, imm| {
         let ga = if imm & 1 != 0 {
             (a >> 64) & 0xffff_ffff_ffff_ffff
         } else {

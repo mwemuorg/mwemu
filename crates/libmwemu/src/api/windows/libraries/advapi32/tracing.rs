@@ -19,6 +19,8 @@ windows_exports! {
         OpenEventLogW => event_log::open_log(true, false),
         RegisterEventSourceA => event_log::open_log(false, true),
         RegisterEventSourceW => event_log::open_log(true, true),
+        ReportEventA => event_log::report(false),
+        ReportEventW => event_log::report(true),
     } unsupported {
         "BackupEventLogA",
         "BackupEventLogW",
@@ -91,8 +93,6 @@ windows_exports! {
         "ReadEventLogA",
         "ReadEventLogW",
         "RemoveTraceCallback",
-        "ReportEventA",
-        "ReportEventW",
         "SaferRecordEventLogEntry",
         "SaferiRecordEventLogEntry",
         "SetTraceCallback",

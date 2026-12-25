@@ -9,7 +9,7 @@
 use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
 
 use crate::arch::{Arch, OperatingSystem};
-use crate::clr::clr_header;
+use crate::clr::{clr_header, supports_clr64};
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
@@ -27,9 +27,25 @@ pub(crate) struct Pe32;
 impl FormatLoader for Pe32 {
     fn load(&self, emu: &mut Emu, input: &LoadInput<'_>) -> Result<(), MwemuError> {
         log::trace!(
-            "PE32 x86 header detected (Machine=0x{:04x}).",
+            "PE32 header detected (Machine=0x{:04x}).",
             IMAGE_FILE_MACHINE_I386
         );
+        // The PE32 import thunk is x86 code. For AnyCPU on a 64-bit guest
+        // enter the CLR through the same x64 thunk as a managed PE32+ EXE.
+        if emu.cfg.arch == Arch::X86_64
+            && !emu.cfg.emulate_winapi
+            && emu.cfg.entry_point == CFG_DEFAULT_BASE
+            && supports_clr64(input.bytes)
+        {
+            log::trace!("Starting AnyCPU executable on the x64 CLR.");
+            emu.os = OperatingSystem::Windows;
+            set_windows_maps_folder(emu, "x86_64");
+            let options = input.pe_options;
+            emu.init_windows_environment(options.clear_registers, options.clear_flags)?;
+            emu.load_any_cpu_pe64(input.path, input.bytes)?;
+            init_command_cells(emu)?;
+            return emu.check_guest_memory_limit();
+        }
         emu.cfg.arch = Arch::X86;
         emu.os = OperatingSystem::Windows;
         set_windows_maps_folder(emu, "x86");
@@ -38,9 +54,11 @@ impl FormatLoader for Pe32 {
         emu.init_windows_environment(options.clear_registers, options.clear_flags)?;
         // Claim the image before the PEB, loader lists and command line choose addresses.
         let mapped = emu.map_main_pe32(input.path, input.bytes)?;
-        emu.init_win32_process_maps()?;
+        let bootstrap = emu.prepare_loader32(mapped.is_executable())?;
         emu.check_guest_memory_limit()?;
-        let base = emu.bind_pe32_image(input.path, true, mapped)?.base as u32;
+        let base = emu
+            .bind_main_pe32(input.path, mapped, bootstrap.is_some())?
+            .base as u32;
         let image = emu
             .pe32
             .as_ref()
@@ -58,7 +76,9 @@ impl FormatLoader for Pe32 {
         emu.init_pe_stack32(reserve, commit)?;
         let ep = emu.regs().rip;
         init_command_cells(emu)?;
-        emu.run_tls_callbacks(base as u64)?;
+        if bootstrap.is_none() {
+            emu.run_tls_callbacks(base as u64)?;
+        }
 
         if !is_dll {
             let peb = emu
@@ -67,12 +87,18 @@ impl FormatLoader for Pe32 {
                 .ok_or_else(|| MwemuError::new("missing PEB at x86 process entry"))?
                 .get_base();
             emu.regs_mut().set_ebx(peb);
-            if !supplied_stack {
+            if !supplied_stack && bootstrap.is_none() {
                 emu.install_pe32_entry_return()?;
             }
         }
         emu.regs_mut().rip = pe32_entry_point(emu, base, ep);
         apply_entry_point_override(emu);
+        if let Some(thunk) = bootstrap {
+            emu.bootstrap_loader_init32(thunk)?;
+            if !supplied_stack {
+                emu.install_pe32_entry_return()?;
+            }
+        }
         Ok(())
     }
 }
@@ -181,7 +207,7 @@ impl FormatLoader for Pe64X64 {
         set_windows_maps_folder(emu, "x86_64");
 
         let options = input.pe_options;
-        emu.init_win32(options.clear_registers, options.clear_flags)?;
+        emu.init_windows_environment(options.clear_registers, options.clear_flags)?;
         let base = emu.load_main_pe64(input.path, input.bytes)?.base;
         let ep = emu.regs().rip;
 
@@ -200,30 +226,20 @@ impl FormatLoader for Pe64X64 {
         }
         emu.run_tls_callbacks(base)?;
 
-        // If LdrInitializeThunk bailed via NtTerminateProcess, do not
-        // continue with the EXE entry point: ntdll's loader state is
-        // partially initialised and any further execution will crash
-        // somewhere unrelated. Leave RIP at the syscall site so the
-        // operator sees the actual termination point.
         if emu.process_terminated {
-            log::error!(
-                "ntdll!LdrInitializeThunk terminated the process during init. \
-                 Skipping EXE entry. Last rip=0x{:x}",
-                emu.regs().rip,
-            );
+            return Ok(());
+        }
+        if is_dll {
+            // Use the same return sentinel as PE32 after TLS callbacks have finished.
+            emu.prepare_call64(ep, &[base, DLL_PROCESS_ATTACH as u64, 0], base)?;
+        } else if ep == base
+            && emu.cfg.entry_point == CFG_DEFAULT_BASE
+            && !emu.cfg.emulate_winapi
+            && clr_header(emu).is_some()
+        {
+            emu.install_managed_entry64()?;
         } else {
-            if is_dll {
-                // Use the same return sentinel as PE32 after TLS callbacks have finished.
-                emu.prepare_call64(ep, &[base, DLL_PROCESS_ATTACH as u64, 0], base)?;
-            } else if ep == base
-                && emu.cfg.entry_point == CFG_DEFAULT_BASE
-                && !emu.cfg.emulate_winapi
-                && clr_header(emu).is_some()
-            {
-                emu.install_managed_entry64()?;
-            } else {
-                emu.regs_mut().rip = ep;
-            }
+            emu.regs_mut().rip = ep;
         }
 
         apply_entry_point_override(emu);
@@ -283,20 +299,16 @@ impl FormatLoader for Pe64Arm64 {
         let ep = emu.pc();
         init_command_cells(emu)?;
 
-        // A DLL starts in DllMain, which the OS calls with the module handle,
-        // the attach reason and a reserved pointer.
-        match emu.pe64.as_ref().map(|pe64| pe64.is_dll()) {
-            Some(true) => {
-                let regs = emu.regs_aarch64_mut();
-                regs.x[0] = base; // hinstDLL
-                regs.x[1] = DLL_PROCESS_ATTACH as u64;
-                regs.x[2] = 0; // lpvReserved
-            }
-            None => log::error!("No Pe64 found inside self"),
-            Some(false) => {}
+        let image = emu
+            .pe64
+            .as_ref()
+            .ok_or_else(|| MwemuError::new("missing ARM64 process image"))?;
+        if image.is_dll() {
+            // The image base is the return sentinel on all three Windows ABIs.
+            emu.prepare_aarch64_call(ep, &[base, DLL_PROCESS_ATTACH as u64, 0], base);
+        } else {
+            emu.set_pc(ep);
         }
-
-        emu.set_pc(ep);
         apply_entry_point_override(emu);
         Ok(())
     }

@@ -1,3 +1,5 @@
+pub const SE_ERR_NOASSOC: u64 = 31;
+
 pub const CSIDL_DESKTOP: u32 = 0x0000;
 pub const CSIDL_INTERNET: u32 = 0x0001;
 pub const CSIDL_PROGRAMS: u32 = 0x0002;

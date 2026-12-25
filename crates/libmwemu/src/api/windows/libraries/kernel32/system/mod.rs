@@ -3,7 +3,8 @@ pub(crate) use code_pages::{GetACP, GetOEMCP};
 
 mod processor_groups;
 pub(crate) use processor_groups::{
-    GetActiveProcessorGroupCount, GetMaximumProcessorGroupCount, logical_processors,
+    GetActiveProcessorGroupCount, GetMaximumProcessorGroupCount, GetNumaHighestNodeNumber,
+    logical_processors,
 };
 
 mod thread_ui_language;

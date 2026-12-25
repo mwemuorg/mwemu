@@ -54,10 +54,14 @@ pub(crate) use peb_ldr_data64::PebLdrData64;
 pub(crate) use peb64::Peb64;
 pub(crate) use rtl_user_process_parameters32::RtlUserProcessParameters32;
 pub(crate) use rtl_user_process_parameters64::RtlUserProcessParameters64;
-pub(crate) use system_info::{ACTIVE_PROCESSOR_MASK, PROCESSORS, SystemInfo};
+pub(crate) use system_info::{
+    ACTIVE_PROCESSOR_MASK, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_INTEL, PROCESSORS,
+    SystemInfo, processor_topology,
+};
 pub(crate) use system_time::SystemTime;
 pub(crate) use teb::TEB;
 pub(crate) use teb64::TEB64;
+pub(crate) use unicode_string::UnicodeString;
 pub(crate) use unicode_string64::UnicodeString64;
 pub(crate) use vs_fixedfileinfo::VS_FIXEDFILEINFO;
 pub(crate) use vs_versioninfo::VS_VERSIONINFO;

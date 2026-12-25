@@ -8,8 +8,8 @@ use crate::maps::mem64::Permission;
 use crate::winapi::common::modules::main_module_path;
 use crate::winapi::winapi64::kernel32::resolve_forwarded_export_string_depth;
 use crate::windows::peb::{
-    ENTRY_POINT_RVA_OFFSET, EXPORT_DIRECTORY_OFFSET64, LDR_NAME_RESERVE, LdrNames, link_ldr_hash,
-    named_export, unlink_dynamic_entry,
+    ENTRY_POINT_RVA_OFFSET, EXPORT_DIRECTORY_OFFSET64, LDR_NAME_RESERVE, LdrNames, append_ldr_node,
+    link_ldr_hash, named_export, unlink_dynamic_entry,
 };
 use crate::windows::structures::{
     ImageExportDirectory, LdrDataTableEntry64, ListEntry64, OrdinalTable, Peb64, PebLdrData64,
@@ -350,10 +350,6 @@ pub(crate) fn link_dynamic_entry(
         .maps
         .read_qword(sentinel_mem + ListEntry64::BLINK_OFFSET)
         .unwrap_or(sentinel_mem);
-    let last_init = emu
-        .maps
-        .read_qword(sentinel_init + ListEntry64::BLINK_OFFSET)
-        .unwrap_or(sentinel_init);
 
     // Derive the real DLL entry point from the PE optional header.
     let entry_point = if base > 0 {
@@ -377,15 +373,20 @@ pub(crate) fn link_dynamic_entry(
     // New entry: Flink = sentinel (end of list), Blink = current tail.
     let space_addr = create_ldr_entry(emu, base, entry_point, libname, sentinel_load, last_load)?;
 
+    if let Err(error) = append_ldr_node(
+        emu,
+        sentinel_init,
+        space_addr + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
+    ) {
+        unlink_dynamic_entry(emu, space_addr);
+        return Err(error);
+    }
+
     // Patch the old tail to point forward to the new entry.
     emu.maps.write_qword(last_load, space_addr);
     emu.maps.write_qword(
         last_mem,
         space_addr + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET,
-    );
-    emu.maps.write_qword(
-        last_init,
-        space_addr + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
     );
 
     // Patch sentinel.Blink to the new entry (it is now the new tail).
@@ -394,10 +395,6 @@ pub(crate) fn link_dynamic_entry(
     emu.maps.write_qword(
         sentinel_mem + ListEntry64::BLINK_OFFSET,
         space_addr + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET,
-    );
-    emu.maps.write_qword(
-        sentinel_init + ListEntry64::BLINK_OFFSET,
-        space_addr + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
     );
 
     Ok(space_addr)
@@ -434,6 +431,7 @@ pub fn create_ldr_entry(
     } else {
         (space_addr, 0)
     };
+    let image_name = names.image_basename(emu, base);
     let mem = emu
         .maps
         .create_map(&lib, space_addr, sz, Permission::READ_WRITE)
@@ -448,10 +446,6 @@ pub fn create_ldr_entry(
             next_flink + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET;
         ldr.in_memory_order_links.blink =
             prev_flink + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET;
-        ldr.in_initialization_order_links.flink =
-            next_flink + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
-        ldr.in_initialization_order_links.blink =
-            prev_flink + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
     } else {
         ldr.in_load_order_links.flink = space_addr;
         ldr.in_load_order_links.blink = space_addr;
@@ -459,10 +453,6 @@ pub fn create_ldr_entry(
             space_addr + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET;
         ldr.in_memory_order_links.blink =
             space_addr + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET;
-        ldr.in_initialization_order_links.flink =
-            space_addr + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
-        ldr.in_initialization_order_links.blink =
-            space_addr + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
     }
     let hash_links_addr = space_addr + LdrDataTableEntry64::HASH_LINKS_OFFSET;
     ldr.hash_links.flink = hash_links_addr;
@@ -475,7 +465,8 @@ pub fn create_ldr_entry(
     ldr.full_dll_name.buffer = space_addr + LdrDataTableEntry64::size();
     ldr.base_dll_name.length = names.base_capacity - 2;
     ldr.base_dll_name.maximum_length = names.base_capacity;
-    ldr.base_dll_name.buffer = ldr.full_dll_name.buffer + u64::from(names.full_capacity);
+    ldr.base_dll_name.buffer =
+        image_name.unwrap_or(ldr.full_dll_name.buffer + names.basename_offset() as u64);
     // LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED
     // | LDRP_LOAD_NOTIFICATIONS_SENT — tells the real ntdll loader that
     // this module is fully loaded and doesn't need re-processing.
@@ -483,7 +474,6 @@ pub fn create_ldr_entry(
     ldr.load_count = u16::MAX;
     ldr.tls_index = 0;
     mem.write_wide_string(ldr.full_dll_name.buffer, &names.full);
-    mem.write_wide_string(ldr.base_dll_name.buffer, libname);
     ldr.save(space_addr, &mut emu.maps)?;
     if next_flink != 0
         && let Err(error) = link_ldr_hash(emu, space_addr, libname)
@@ -584,14 +574,13 @@ pub fn fix_exe_module_name(emu: &mut emu::Emu) {
         map.get_base()
     } else {
         let name = emu.maps.unique_map_name("exe_ldr_name");
-        emu.maps.map(&name, total, Permission::READ_WRITE)
+        let Some(map) = emu.maps.alloc_rw_pages(&name, total) else {
+            return;
+        };
+        map.get_base()
     };
-    if buf == 0 {
-        return;
-    }
-    let base_buf = buf + u64::from(names.full_capacity);
+    let base_buf = buf + names.basename_offset() as u64;
     emu.maps.write_wide_string(buf, &names.full);
-    emu.maps.write_wide_string(base_buf, names.base);
 
     for (offset, buffer, capacity) in [
         (

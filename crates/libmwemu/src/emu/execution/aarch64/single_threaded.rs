@@ -63,6 +63,11 @@ impl Emu {
                 if self.scheduler_active() {
                     return self.run_multi_threaded_aarch64_with_visits(end_addr, looped);
                 }
+                if self.callback_needs_scheduler() {
+                    self.run_callback_peers(|emu, owner| {
+                        emu.run_scheduled_aarch64(None, &mut looped, Some(owner))
+                    })?;
+                }
                 // No other thread can run here (a forked child, or a host-driven
                 // callback), so a thread parked on a lock or join is deadlocked.
                 if self.threads[self.current_thread_id].is_waiting_on_sync() {
@@ -302,6 +307,9 @@ impl Emu {
                         return Ok(self.pc());
                     }
 
+                    if self.callback_needs_scheduler() {
+                        break;
+                    }
                     if self.force_break {
                         self.force_break = false;
                         break;

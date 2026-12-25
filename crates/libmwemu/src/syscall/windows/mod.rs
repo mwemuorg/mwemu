@@ -7,6 +7,7 @@ use crate::emu::Emu;
 pub mod ntapi;
 pub mod syscall32;
 pub mod syscall64;
+mod win32k;
 
 const X86_PROLOGUE: &[u8] = &[0xb8]; // mov eax, service number
 const X64_PROLOGUE: &[u8] = &[0x4c, 0x8b, 0xd1, 0xb8]; // mov r10, rcx; mov eax, number

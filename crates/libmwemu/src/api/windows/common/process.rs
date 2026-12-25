@@ -8,6 +8,7 @@ use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult, Handler};
 use crate::api::dispatch_api;
 use crate::api::windows::Continuation;
+use crate::config::DepPolicy;
 use crate::emu::Emu;
 use crate::exception::types::{ExceptionRecord, ExceptionType, MemoryAccess};
 use crate::exception::{handlers, raise};
@@ -16,7 +17,7 @@ use crate::winapi::common::memory::{
     pointer_size, read_guest_bytes, read_pointer, writable_pointer, write_pointer,
 };
 use crate::winapi::common::nt_api::NtApi;
-use crate::winapi::common::{handles, modules, threads, trace};
+use crate::winapi::common::{handles, modules, strings, threads, trace};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy;
 use crate::windows::constants::errors::*;
@@ -31,12 +32,15 @@ use crate::windows::kuser_shared::PROCESSOR_FEATURES;
 use crate::windows::structures::{
     ACTIVE_PROCESSOR_MASK, PROCESSORS, Structure, SystemInfo, TEB, TEB64,
 };
+use crate::windows::time::{filetime_ticks, guest_file_time, performance_count};
 
+mod attributes;
 mod child;
 mod execution;
+mod job;
 
-pub(crate) use child::{prepare_child, shell_execute};
-pub(crate) use execution::run_child;
+pub(crate) use child::{prepare_child, shell_execute, shell_open};
+pub(crate) use execution::{run_child, run_detached_children};
 
 const DEFAULT_PROCESS_ID: u64 = 0x123;
 const PROCESS_COOKIE: u32 = 0x0123_4567;
@@ -168,6 +172,7 @@ fn query_process(
             extended_size
         }
         PROCESS_INFORMATION_CLASS_PROCESS_BASIC_INFORMATION => basic_size,
+        PROCESS_MITIGATION_POLICY => 2 * size_of::<u32>(),
         PROCESS_INFORMATION_CLASS_PROCESS_DEBUG_PORT
         | PROCESS_INFORMATION_CLASS_PROCESS_WOW64_INFORMATION
         | PROCESS_INFORMATION_CLASS_PROCESS_DEBUG_OBJECT_HANDLE
@@ -240,6 +245,18 @@ fn query_process(
         }
         PROCESS_CONSOLE_HOST_PROCESS => {
             output.copy_from_slice(&emu.console_host_process.to_le_bytes()[..width])
+        }
+        PROCESS_MITIGATION_POLICY => {
+            let Some(policy) = emu.maps.read_dword(buffer) else {
+                return STATUS_ACCESS_VIOLATION;
+            };
+            // The guest can generate code and has no per-process syscall filter.
+            match policy {
+                PROCESS_DYNAMIC_CODE_POLICY | PROCESS_SYSTEM_CALL_FILTER_POLICY => {
+                    output[..size_of::<u32>()].copy_from_slice(&policy.to_le_bytes());
+                }
+                _ => return STATUS_NOT_IMPLEMENTED,
+            }
         }
         PROCESS_INFORMATION_CLASS_PROCESS_DEBUG_OBJECT_HANDLE => status = STATUS_PORT_NOT_SET,
         _ => {}
@@ -368,6 +385,34 @@ pub(crate) fn dispatch_nt(service: NtApi, emu: &mut Emu, call: WindowsAbi) -> bo
         _ => return false,
     }
     true
+}
+
+// WER records registrations in the process. Executing a reporter would require
+// a separate service outside the guest process.
+fn wer_runtime_module(emu: &mut Emu, call: WindowsAbi, register: bool) -> ApiResult {
+    let [path, context] = call.args(emu)?;
+    let Some(name) = strings::read_text_checked(emu, path, true).filter(|s| !s.is_empty()) else {
+        return Ok(ApiExit::Return(HRESULT_E_INVALID_ARG));
+    };
+    log_api!(emu, "module={name:?} context={context:#x}");
+    let status = if register {
+        if emu.wer_modules.len() >= WER_MAX_REGISTERED_RUNTIME_EXCEPTION_MODULES {
+            HRESULT_INSUFFICIENT_BUFFER
+        } else {
+            emu.wer_modules.push((name, context));
+            S_OK
+        }
+    } else if let Some(i) = emu
+        .wer_modules
+        .iter()
+        .position(|(module, data)| *data == context && module.eq_ignore_ascii_case(&name))
+    {
+        emu.wer_modules.remove(i);
+        S_OK
+    } else {
+        HRESULT_NOT_FOUND
+    };
+    Ok(ApiExit::Return(status))
 }
 
 fn wer_get_flags(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -534,6 +579,59 @@ fn GetProcessIdOfThread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(id))
 }
 
+// Charge guest instructions to user mode. Waiting advances the wall clock
+// only, and API hooks do not execute guest kernel instructions.
+fn process_user_ticks(emu: &Emu) -> u64 {
+    filetime_ticks(Emu::instruction_duration(emu.pos))
+}
+
+fn can_query_process(emu: &Emu, handle: u64) -> bool {
+    const QUERY: u32 = PROCESS_QUERY_INFORMATION
+        | PROCESS_QUERY_LIMITED_INFORMATION
+        | GENERIC_ALL
+        | GENERIC_READ
+        | MAXIMUM_ALLOWED;
+    emu.handle_management
+        .process_access(handle)
+        .is_none_or(|access| access & QUERY != 0)
+}
+
+fn process_times(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, created, exited, kernel, user] = call.args(emu)?;
+    log_api!(
+        emu,
+        "process={handle:#x} created={created:#x} exited={exited:#x} kernel={kernel:#x} user={user:#x}"
+    );
+    let times = if let Some(child) = emu.handle_management.child_for_handle(handle, false) {
+        [child.created_at, child.exited_at, 0, child.user_ticks]
+    } else if query_current_process(emu, handle) {
+        let start = emu.windows_child.as_ref().map_or_else(
+            || guest_file_time(emu).saturating_sub(performance_count(emu)),
+            |child| child.created_at,
+        );
+        [start, 0, 0, process_user_ticks(emu)]
+    } else {
+        emu.set_last_error(ERROR_INVALID_HANDLE);
+        return Ok(ApiExit::Return(0));
+    };
+    if !can_query_process(emu, handle) {
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+        return Ok(ApiExit::Return(0));
+    }
+    let outputs = [created, exited, kernel, user];
+    if outputs
+        .iter()
+        .any(|&p| p == 0 || !emu.maps.validate_write_range(p, size_of::<u64>() as u64))
+    {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
+    }
+    for (address, value) in outputs.into_iter().zip(times) {
+        emu.maps.write_qword(address, value);
+    }
+    Ok(ApiExit::Return(1))
+}
+
 pub(crate) fn exit_code(emu: &mut Emu, call: WindowsAbi, thread: bool) -> ApiResult {
     let handle = call.arg(emu, 0)?;
     let output = call.arg(emu, 1)?;
@@ -566,17 +664,23 @@ const PERMANENT_DEP: u32 = MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMA
 const PERMANENT_DEP_WITHOUT_ATL: u32 = PERMANENT_DEP | MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION;
 
 fn execute_flags(emu: &Emu) -> u32 {
-    if emu.cfg.arch.is_64bits()
-        || emu
-            .pe32
-            .as_ref()
-            .is_some_and(|pe| pe.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT != 0)
-    {
-        PERMANENT_DEP_WITHOUT_ATL
-    } else {
-        emu.process_execute_flags
-            .unwrap_or(MEM_EXECUTE_OPTION_ENABLE)
+    if emu.cfg.arch.is_64bits() {
+        return PERMANENT_DEP_WITHOUT_ATL;
     }
+    let initial = match emu.cfg.dep_policy {
+        DepPolicy::AlwaysOff => return MEM_EXECUTE_OPTION_ENABLE | MEM_EXECUTE_OPTION_PERMANENT,
+        DepPolicy::AlwaysOn => return PERMANENT_DEP_WITHOUT_ATL,
+        DepPolicy::OptIn => MEM_EXECUTE_OPTION_ENABLE,
+        DepPolicy::OptOut => MEM_EXECUTE_OPTION_DISABLE,
+    };
+    if emu
+        .pe32
+        .as_ref()
+        .is_some_and(|pe| pe.opt.dll_characteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT != 0)
+    {
+        return PERMANENT_DEP_WITHOUT_ATL;
+    }
+    emu.process_execute_flags.unwrap_or(initial)
 }
 
 pub(crate) fn dep_enabled(emu: &Emu) -> bool {
@@ -620,8 +724,8 @@ fn set_execute_flags(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(status))
 }
 
-fn GetSystemDEPPolicy(_emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
-    Ok(ApiExit::Return(u64::from(DEP_OPT_IN)))
+fn GetSystemDEPPolicy(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    Ok(ApiExit::Return(emu.cfg.dep_policy as u64))
 }
 
 fn set_dep_policy(emu: &mut Emu, flags: u32) -> Result<(), u64> {
@@ -1043,13 +1147,13 @@ pub(crate) fn query_platform(emu: &mut Emu, call: WindowsAbi, query: PlatformQue
     Ok(ApiExit::Return(u64::from(result.is_ok())))
 }
 
-pub(crate) fn current_package_path(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
-    let [length, path] = call.args(emu)?;
-    log_api!(emu, "path_length={length:#x} path={path:#x}");
+pub(crate) fn current_package_identity(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [length, buffer] = call.args(emu)?;
+    log_api!(emu, "buffer_length={length:#x} buffer={buffer:#x}");
     let result = match emu.maps.read_dword(length) {
         _ if length == 0 => ERROR_INVALID_PARAMETER,
         None => ERROR_NOACCESS,
-        Some(n) if n != 0 && path == 0 => ERROR_INVALID_PARAMETER,
+        Some(n) if n != 0 && buffer == 0 => ERROR_INVALID_PARAMETER,
         Some(_) => APPMODEL_ERROR_NO_PACKAGE,
     };
     Ok(ApiExit::Return(result))
@@ -1072,7 +1176,10 @@ pub(crate) fn terminate(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     {
         emu.set_last_error(ERROR_ACCESS_DENIED);
     } else if let Some(pid) = child {
-        if emu.handle_management.terminate_child(pid, exit_code) {
+        if emu
+            .handle_management
+            .terminate_child(pid, exit_code, guest_file_time(emu), 0)
+        {
             return Ok(ApiExit::Return(1));
         }
         emu.set_last_error(ERROR_ACCESS_DENIED);
@@ -1099,20 +1206,8 @@ pub(crate) fn processor_feature(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(u64::from(present)))
 }
 
-fn query_process_masks(emu: &mut Emu, call: WindowsAbi, affinity: bool) -> ApiResult {
-    let process = call.arg(emu, 0)?;
-    let output = call.arg(emu, 1)?;
-
-    let system = if affinity { call.arg(emu, 2)? } else { 0 };
-    if affinity {
-        log_api!(
-            emu,
-            "process={process:#x} process_mask={output:#x} system_mask={system:#x}"
-        );
-    } else {
-        log_api!(emu, "process={process:#x} critical={output:#x}");
-    }
-    let result = if !query_current_process(emu, process) {
+fn check_process_query(emu: &Emu, process: u64) -> Result<(), u64> {
+    if !query_current_process(emu, process) {
         Err(ERROR_INVALID_HANDLE)
     } else if emu
         .handle_management
@@ -1126,6 +1221,78 @@ fn query_process_masks(emu: &mut Emu, call: WindowsAbi, affinity: bool) -> ApiRe
         })
     {
         Err(ERROR_ACCESS_DENIED)
+    } else {
+        Ok(())
+    }
+}
+
+fn query_job(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [job, class, output, length, returned] = call.args(emu)?;
+    log_api!(
+        emu,
+        "job={job:#x} class={class} output={output:#x} length={length} return_length={returned:#x}"
+    );
+    if emu.handle_management.completions.jobs.contains_key(&job) {
+        return Ok(ApiExit::Unsupported);
+    }
+    emu.set_last_error(if job == 0 {
+        ERROR_ACCESS_DENIED
+    } else {
+        ERROR_INVALID_HANDLE
+    });
+    Ok(ApiExit::Return(0))
+}
+
+fn process_groups(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [process, count, groups] = call.args(emu)?;
+    log_api!(
+        emu,
+        "process={process:#x} count={count:#x} groups={groups:#x}"
+    );
+    let result = (|| {
+        check_process_query(emu, process)?;
+        let capacity = emu
+            .maps
+            .read_word(count)
+            .filter(|_| count != 0)
+            .ok_or(ERROR_NOACCESS)?;
+        if !emu
+            .maps
+            .validate_write_range(count, size_of::<u16>() as u64)
+        {
+            return Err(ERROR_NOACCESS);
+        }
+        if capacity == 0 {
+            emu.maps.write_word(count, 1);
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
+        if groups == 0 || !emu.maps.write_word(groups, 0) {
+            return Err(ERROR_NOACCESS);
+        }
+        emu.maps.write_word(count, 1);
+        Ok(())
+    })();
+    if let Err(error) = result {
+        emu.set_last_error(error);
+    }
+    Ok(ApiExit::Return(result.is_ok() as u64))
+}
+
+fn query_process_masks(emu: &mut Emu, call: WindowsAbi, affinity: bool) -> ApiResult {
+    let process = call.arg(emu, 0)?;
+    let output = call.arg(emu, 1)?;
+
+    let system = if affinity { call.arg(emu, 2)? } else { 0 };
+    if affinity {
+        log_api!(
+            emu,
+            "process={process:#x} process_mask={output:#x} system_mask={system:#x}"
+        );
+    } else {
+        log_api!(emu, "process={process:#x} critical={output:#x}");
+    }
+    let result = if let Err(error) = check_process_query(emu, process) {
+        Err(error)
     } else if affinity
         && writable_pointer(emu, output)
         && writable_pointer(emu, system)
@@ -1373,9 +1540,14 @@ pub(crate) fn deliver_exception(emu: &mut Emu, code: u32, flags: u32, informatio
 
 windows_exports! {
     Kernel32, EXPORTS, {
+        InitializeProcThreadAttributeList => attributes::initialize(),
+        UpdateProcThreadAttribute => attributes::update(),
+        DeleteProcThreadAttributeList => attributes::delete(),
         CreateProcessA => child::create(false),
         CreateProcessW => child::create(true),
         WerGetFlags => wer_get_flags(),
+        WerRegisterRuntimeExceptionModule => wer_runtime_module(true),
+        WerUnregisterRuntimeExceptionModule => wer_runtime_module(false),
         WerSetFlags => wer_set_flags(),
         GetErrorMode => GetErrorMode() trace("", true),
         SetErrorMode => SetErrorMode() trace("mode", true),
@@ -1384,6 +1556,7 @@ windows_exports! {
         OpenProcess => OpenProcess() trace("access inherit pid", true),
         GetProcessId => GetProcessId() trace("process", true),
         GetProcessIdOfThread => GetProcessIdOfThread() trace("thread", true),
+        GetProcessTimes => process_times(),
         GetExitCodeProcess => exit_code(false) trace("process code", true),
         GetExitCodeThread => exit_code(true) trace("thread code", true),
     }
@@ -1403,6 +1576,13 @@ windows_exports! {
         SetLastError => thread_error(true),
         RestoreLastError => thread_error(true),
         GetProcessAffinityMask => query_process_masks(true),
+        GetProcessGroupAffinity => process_groups(),
+        CreateJobObjectA => job::create(),
+        CreateJobObjectW => job::create(),
+        AssignProcessToJobObject => job::assign(),
+        SetInformationJobObject => job::configure(),
+        IsProcessInJob => job::membership(),
+        QueryInformationJobObject => query_job(),
         IsProcessCritical => query_process_masks(false),
         IsWow64Process => query_platform(PlatformQuery::Wow64),
         IsWow64Process2 => query_platform(PlatformQuery::Machines),

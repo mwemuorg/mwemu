@@ -663,6 +663,52 @@ fn explicit_sid_entries_build_local_acls_and_merge_without_mutating_the_original
 }
 
 #[test]
+fn waitable_null_dacl_requires_write_dac_and_an_explicit_descriptor() {
+    for is64 in [false, true] {
+        let sandbox = tempdir().unwrap();
+        let (mut emu, descriptor) = helpers::prepare_file_api(is64, sandbox.path());
+        let mutex = call(&mut emu, "kernel32.dll", "CreateMutexW", &[0, 0, 0]);
+        let limited = call(
+            &mut emu,
+            "kernel32.dll",
+            "CreateMutexExW",
+            &[0, 0, 0, SYNCHRONIZE as u64],
+        );
+        assert_ne!(mutex, 0);
+        assert_ne!(limited, 0);
+        let set = |emu: &mut Emu, handle| {
+            call(
+                emu,
+                "ntdll.dll",
+                "NtSetSecurityObject",
+                &[handle, DACL_SECURITY_INFORMATION as u64, descriptor],
+            )
+        };
+        assert_eq!(
+            call(
+                &mut emu,
+                "advapi32.dll",
+                "InitializeSecurityDescriptor",
+                &[descriptor, SECURITY_DESCRIPTOR_REVISION as u64]
+            ),
+            1
+        );
+        assert_eq!(set(&mut emu, mutex), STATUS_INVALID_SECURITY_DESCR);
+        assert_eq!(
+            call(
+                &mut emu,
+                "advapi32.dll",
+                "SetSecurityDescriptorDacl",
+                &[descriptor, 1, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(set(&mut emu, limited), STATUS_ACCESS_DENIED);
+        assert_eq!(set(&mut emu, mutex), STATUS_SUCCESS);
+    }
+}
+
+#[test]
 fn named_file_dacls_survive_the_input_buffer_and_report_guest_protection() {
     let sandbox = tempdir().unwrap();
     let dir = sandbox.path().join("c/acl");

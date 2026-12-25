@@ -202,6 +202,15 @@ impl WindowsAbi {
         size: usize,
     ) -> Result<u64, ArgumentError> {
         let frame = CallFrame::new(emu, self);
+        // For the first parameter the SIMD register is unambiguous. Later
+        // parameters require the number of preceding floating-point arguments.
+        if matches!(self, WinApi(_))
+            && emu.cfg.arch.is_aarch64()
+            && index == 0
+            && self != WinApi(Thiscall)
+        {
+            return Ok(emu.regs_aarch64().v[0] as u64);
+        }
         if !matches!(self, WinApi(_))
             || emu.cfg.arch.is_aarch64()
             || (self == WinApi(Thiscall) && index == 0)

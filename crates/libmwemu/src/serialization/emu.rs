@@ -169,8 +169,6 @@ impl<'a> From<&'a Emu> for SerializableEmu {
                 seh,
                 veh,
                 eh_ctx,
-                tls32,
-                tls64,
                 fs,
                 call_stack,
                 x86_trace,
@@ -192,8 +190,8 @@ impl<'a> From<&'a Emu> for SerializableEmu {
                     veh: veh.clone(),
                     uef: emu.current_thread().windows.top_level_filter,
                     eh_ctx: *eh_ctx,
-                    tls32: tls32.clone(),
-                    tls64: tls64.clone(),
+                    tls32: emu.current_thread().windows.tls32.clone(),
+                    tls64: emu.current_thread().windows.tls64.clone(),
                     fls: emu.current_thread().windows.fls.clone(),
                     fs: fs.clone(),
                     call_stack: call_stack.clone(),
@@ -384,6 +382,7 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
             heap_terminate_on_corruption: false,
             process_error_mode: 0,
             wer_flags: None,
+            wer_modules: Vec::new(),
             console_host_process: 0,
             raise_on_invalid_handle_close: false,
             process_execute_flags: None,
@@ -411,6 +410,7 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
             gdi_cookie: 0,
             com_apartments: Default::default(),
             movable_locks: Default::default(),
+            com_contexts: Default::default(),
             com_streams: Default::default(),
             task_allocator_refs: 0,
             keyboard_state: Default::default(),
@@ -484,7 +484,7 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
             // Win32 resource management
             handle_management: HandleManagement::new(), // TODO: not yet serialized
             section_handles: HashMap::new(),
-            file_section_names: HashMap::new(),
+            file_image_sections: HashMap::new(),
             file_handles: HashMap::new(),
             failed_dll_downloads: HashSet::new(),
             virtual_system32_dlls: HashSet::new(),
@@ -527,6 +527,8 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                     if emu.windows_fls_slots.len() < fls.len() {
                         emu.windows_fls_slots.resize(fls.len(), Some(0));
                     }
+                    thread.windows.tls32 = tls32;
+                    thread.windows.tls64 = tls64;
                     thread.windows.fls = fls;
                     thread.windows.top_level_filter = uef;
                     let snapshot = Box::new(X86TraceSnapshot {
@@ -544,8 +546,6 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                             seh: thread_seh,
                             veh: thread_veh,
                             eh_ctx: thread_eh_ctx,
-                            tls32: thread_tls32,
-                            tls64: thread_tls64,
                             fs: thread_fs,
                             call_stack: thread_call_stack,
                             x86_trace,
@@ -557,8 +557,6 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                             *thread_seh = seh;
                             *thread_veh = veh;
                             *thread_eh_ctx = eh_ctx;
-                            *thread_tls32 = tls32;
-                            *thread_tls64 = tls64;
                             *thread_fs = fs;
                             *thread_call_stack = call_stack;
                             *x86_trace = Some(snapshot);
@@ -572,8 +570,6 @@ impl<M: Into<Maps>> TryFrom<SerializableEmu<M>> for Emu {
                                 seh,
                                 veh,
                                 eh_ctx,
-                                tls32,
-                                tls64,
                                 fs,
                                 call_stack,
                                 x86_trace: Some(snapshot),

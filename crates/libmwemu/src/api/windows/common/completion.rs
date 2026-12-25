@@ -1,6 +1,6 @@
 //! Native I/O completion queues and one-shot wait packet associations.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,9 @@ use crate::emu::object_handle::NativeObject;
 use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::common::{memory, wait};
 use crate::windows::constants::errors::*;
+use crate::windows::constants::process::{
+    JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, JOB_OBJECT_MSG_EXIT_PROCESS, JOB_OBJECT_MSG_NEW_PROCESS,
+};
 
 pub(crate) mod win32;
 
@@ -32,12 +35,58 @@ struct Association {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Job {
+    pub(super) members: BTreeSet<u32>,
+    pub(super) port: Option<(u64, u64)>,
+    pub(super) kill_on_close: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct CompletionState {
+    pub(crate) jobs: BTreeMap<u64, Job>,
     queues: BTreeMap<u64, VecDeque<Record>>,
     pending: BTreeMap<u64, Association>,
 }
 
 impl CompletionState {
+    fn notify(&mut self, job: u64, message: u32, pid: u32) {
+        if let Some((port, key)) = self.jobs[&job].port
+            && let Some(queue) = self.queues.get_mut(&port)
+        {
+            queue.push_back(Record {
+                key,
+                context: pid as u64,
+                information: message as u64,
+                status: STATUS_SUCCESS as u32,
+                packet: None,
+            });
+        }
+    }
+
+    pub(super) fn child_added(&mut self, job: u64, pid: u32) {
+        self.notify(job, JOB_OBJECT_MSG_NEW_PROCESS, pid);
+    }
+
+    pub(crate) fn child_exited(&mut self, pid: u32) {
+        if let Some((id, last)) = self.jobs.iter_mut().find_map(|(&id, job)| {
+            job.members
+                .remove(&pid)
+                .then_some((id, job.members.is_empty()))
+        }) {
+            self.notify(id, JOB_OBJECT_MSG_EXIT_PROCESS, pid);
+            if last {
+                self.notify(id, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, 0);
+            }
+        }
+    }
+
+    pub(super) fn members(&self, port: u64) -> impl Iterator<Item = u32> + '_ {
+        self.jobs
+            .values()
+            .filter(move |job| job.port.is_some_and(|(handle, _)| handle == port))
+            .flat_map(|job| job.members.iter().copied())
+    }
+
     pub(crate) fn references(&self, id: u64) -> bool {
         self.pending.values().any(|entry| entry.target == id)
     }
@@ -50,7 +99,13 @@ impl CompletionState {
     }
 
     pub(crate) fn close(&mut self, handle: u64) -> Vec<u64> {
-        self.queues.remove(&handle);
+        if self.queues.remove(&handle).is_some() {
+            for job in self.jobs.values_mut() {
+                if job.port.is_some_and(|(port, _)| port == handle) {
+                    job.port = None;
+                }
+            }
+        }
         // Detach records already delivered to a port from the reusable handle value.
         for record in self.queues.values_mut().flatten() {
             if record.packet == Some(handle) {

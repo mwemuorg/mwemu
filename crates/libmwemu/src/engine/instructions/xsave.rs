@@ -3,7 +3,8 @@ use std::array;
 use iced_x86::{Instruction, Mnemonic, Register};
 
 use crate::arch::x86::{
-    XCR0_ENABLED_MASK, XSAVE_AREA_BYTES, XSAVE_AVX, XSAVE_AVX_OFFSET, XSAVE_SSE, XSAVE_X87,
+    XCR0_ENABLED_MASK, XSAVE_AREA_BYTES, XSAVE_AVX, XSAVE_AVX_OFFSET, XSAVE_HEADER_BYTES,
+    XSAVE_LEGACY_BYTES as HEADER, XSAVE_SSE, XSAVE_X87, XSAVE_XMM_OFFSET as XMM,
 };
 use crate::color;
 use crate::emu::{Emu, decoded_instruction::DecodedInstruction};
@@ -11,11 +12,9 @@ use crate::exception::types::ExceptionType;
 use crate::fpu::FPU;
 
 const ALIGNMENT: u64 = 64;
-const HEADER: u64 = 512;
-const HEADER_BYTES: usize = 64;
+const HEADER_BYTES: usize = XSAVE_HEADER_BYTES as usize;
 const MXCSR: u64 = 24;
 const MXCSR_MASK: u32 = 0xffff;
-const XMM: u64 = 160;
 const SLOT: usize = size_of::<u128>();
 const X87_REGISTERS: usize = 8;
 const X87_SLOTS: usize = 32;

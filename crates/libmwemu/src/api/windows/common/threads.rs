@@ -3,6 +3,9 @@
 use crate::api::abi::windows::{WindowsAbi, X64_SHADOW_SPACE};
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::api::windows::Continuation;
+use crate::arch::x86::{
+    XSAVE_AVX, XSAVE_AVX_BYTES, XSAVE_HEADER_BYTES, XSAVE_SSE, XSAVE_X87, XSAVE_XMM_OFFSET,
+};
 use crate::context::context32::Context32;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
@@ -21,9 +24,22 @@ use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_AL
 use crate::windows::constants::system::{
     INIT_ONCE_ASYNC, INIT_ONCE_CHECK_ONLY, INIT_ONCE_CTX_RESERVED_BITS, INIT_ONCE_INIT_FAILED,
 };
+use crate::windows::peb::init_activation_stack;
 use crate::windows::structures::{Structure, TEB, TEB64};
 
 const FIRST_THREAD_ID: u64 = 0x1000;
+
+pub(crate) fn open_thread_token(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [thread, _access, _as_self, _output] = call.args(emu)?;
+    // A thread without impersonation has no token of its own.
+    Ok(ApiExit::Return(
+        if resolve_thread_handle(emu, thread).is_some() {
+            STATUS_NO_TOKEN
+        } else {
+            STATUS_INVALID_HANDLE
+        },
+    ))
+}
 
 pub(super) fn resolve_thread_handle(emu: &Emu, handle: u64) -> Option<(u64, u32)> {
     if handle == NT_CURRENT_THREAD
@@ -51,7 +67,7 @@ fn finish(emu: &mut Emu, result: Result<u64, u64>, failure: u64) -> ApiResult {
 }
 
 fn stack_size(emu: &Emu, requested: u64, flags: u64) -> Option<u64> {
-    let reserve = if emu.cfg.is_x64() {
+    let reserve = if emu.cfg.arch.is_64bits() {
         emu.pe64.as_ref().map(|pe| pe.opt.size_of_stack_reserve)
     } else {
         emu.pe32
@@ -224,8 +240,10 @@ fn set_stack_guarantee(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         return Ok(ApiExit::Return(1));
     }
 
-    // CreateThread maps its entire reservation. The main stack can be only partly committed.
-    let reserve = if emu.current_thread().windows_start_address.is_some() {
+    // A PE stack can have a guard page and a small committed tail inside a much larger reservation.
+    let reserve = if let Some(allocation) = emu.maps.allocation_at(emu.sp()) {
+        Some(allocation.size)
+    } else if emu.current_thread().windows_start_address.is_some() {
         emu.maps
             .get_mem_by_addr(emu.sp())
             .map(|map| map.size() as u64)
@@ -304,11 +322,14 @@ fn allocate_teb(emu: &mut Emu, source: Option<u64>, size: u64) -> Result<(u64, O
     };
     // Keep the vector, template and TEB in one allocation with one lifetime.
     let tls = ImageTls::from_image(emu).filter(|tls| tls.initialized != 0 || tls.zero_fill != 0);
+    let needs_vector = tls.is_some() || emu.has_dll_tls();
     let allocation = if let Some(image) = &tls {
         size.checked_add(PAGE_SIZE)
             .and_then(|n| n.checked_add(image.initialized))
             .and_then(|n| n.checked_add(image.zero_fill))
             .ok_or(ERROR_NOT_ENOUGH_MEMORY)?
+    } else if needs_vector {
+        size.checked_add(PAGE_SIZE).ok_or(ERROR_NOT_ENOUGH_MEMORY)?
     } else {
         size
     };
@@ -328,7 +349,7 @@ fn allocate_teb(emu: &mut Emu, source: Option<u64>, size: u64) -> Result<(u64, O
     emu.maps
         .memset(base + slots, 0, TLS_MINIMUM_AVAILABLE * width as usize);
     memory::write_pointer(emu, base + expansion, 0);
-    Ok((base, tls.map(|_| vector)))
+    Ok((base, needs_vector.then_some(vector)))
 }
 
 fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Result<u64, u64> {
@@ -378,7 +399,7 @@ fn create_teb(emu: &mut Emu, id: u64, stack_base: u64, stack_size: u64) -> Resul
                 .write_dword(base + TEB::DEALLOCATION_STACK_OFFSET, stack_base as u32);
         (base, saved)
     };
-    if !saved {
+    if !saved || init_activation_stack(emu, base).is_err() {
         let _ = emu.maps.release_memory(base);
         return Err(ERROR_NOACCESS);
     }
@@ -409,18 +430,6 @@ pub(crate) fn create(
         + 1;
     let mut thread = ThreadContext::new(id, emu.cfg.arch);
     thread.windows_start_address = Some(start);
-    let regs = thread.regs_x86_mut();
-    regs.rip = start;
-    let word_size = memory::pointer_size(emu);
-    if emu.cfg.is_x64() {
-        regs.rsp = base + length - X64_SHADOW_SPACE - word_size;
-        regs.rcx = parameter;
-        emu.maps.write_qword(regs.rsp, RETURN_THREAD as u64);
-    } else {
-        regs.rsp = base + length - 2 * word_size;
-        emu.maps.write_dword(regs.rsp, RETURN_THREAD);
-        emu.maps.write_dword(regs.rsp + word_size, parameter as u32);
-    }
     thread.windows.suspend_count = u32::from(flags & CREATE_SUSPENDED != 0);
     thread.suspended = thread.windows.suspend_count != 0;
     thread.windows.teb = match create_teb(emu, id, base, length) {
@@ -430,10 +439,37 @@ pub(crate) fn create(
             return Err(error);
         }
     };
+    if emu.cfg.is_aarch64() {
+        let teb = thread.windows.teb;
+        let regs = thread.regs_aarch64_mut();
+        regs.pc = start;
+        regs.sp = base + length;
+        regs.x[0] = parameter;
+        regs.x[ARM64_TEB_REGISTER] = teb;
+        regs.x[30] = RETURN_THREAD as u64;
+    } else {
+        let regs = thread.regs_x86_mut();
+        regs.rip = start;
+        let word_size = memory::pointer_size(emu);
+        if emu.cfg.is_x64() {
+            regs.rsp = base + length - X64_SHADOW_SPACE - word_size;
+            regs.rcx = parameter;
+            emu.maps.write_qword(regs.rsp, RETURN_THREAD as u64);
+        } else {
+            regs.rsp = base + length - 2 * word_size;
+            emu.maps.write_dword(regs.rsp, RETURN_THREAD);
+            emu.maps.write_dword(regs.rsp + word_size, parameter as u32);
+        }
+    }
     if id_ptr != 0 && !emu.maps.write_dword(id_ptr, id as u32) {
         let _ = emu.maps.release_memory(base);
         let _ = emu.maps.release_memory(thread.windows.teb);
         return Err(ERROR_NOACCESS);
+    }
+    if let Err(error) = emu.initialize_thread_dll_tls(thread.windows.teb) {
+        let _ = emu.maps.release_memory(base);
+        let _ = emu.maps.release_memory(thread.windows.teb);
+        return Err(error);
     }
     let handle = emu
         .handle_management
@@ -455,28 +491,42 @@ pub(crate) fn create_thread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     finish(emu, result, 0)
 }
 
+fn update_suspend_count(count: &mut u32, suspend: bool) -> Result<u64, u64> {
+    let previous = *count;
+    if suspend && previous >= MAXIMUM_SUSPEND_COUNT {
+        return Err(ERROR_SIGNAL_REFUSED);
+    }
+    *count = if suspend {
+        previous + 1
+    } else {
+        previous.saturating_sub(1)
+    };
+    Ok(previous as u64)
+}
+
 fn change_suspend_count(emu: &mut Emu, call: WindowsAbi, suspend: bool) -> ApiResult {
     let handle = call.arg(emu, 0)?;
-    let result = thread_index(emu, handle)
-        .ok_or(ERROR_INVALID_HANDLE)
-        .and_then(|index| {
-            let thread = &mut emu.threads[index];
-            // Older snapshots and host callers can mark a thread suspended without a count.
-            let previous = thread
-                .windows
-                .suspend_count
-                .max(u32::from(thread.suspended));
-            if suspend && previous >= MAXIMUM_SUSPEND_COUNT {
-                return Err(ERROR_SIGNAL_REFUSED);
-            }
-            thread.windows.suspend_count = if suspend {
-                previous + 1
-            } else {
-                previous.saturating_sub(1)
-            };
-            thread.suspended = thread.windows.suspend_count != 0;
-            Ok(previous as u64)
-        });
+    let result = if let Some((tid, access)) = emu.handle_management.thread_handle(handle)
+        && let Some(child) = emu.handle_management.child_thread_mut(tid)
+    {
+        if access & (THREAD_SUSPEND_RESUME | GENERIC_ALL | MAXIMUM_ALLOWED) == 0 {
+            Err(ERROR_ACCESS_DENIED)
+        } else if child.exit_code.is_some() {
+            Err(ERROR_INVALID_HANDLE)
+        } else {
+            update_suspend_count(&mut child.suspend_count, suspend)
+        }
+    } else if let Some(index) = thread_index(emu, handle) {
+        let thread = &mut emu.threads[index];
+        // Older snapshots and host callers can mark a thread suspended without a count.
+        let count = &mut thread.windows.suspend_count;
+        *count = (*count).max(u32::from(thread.suspended));
+        let result = update_suspend_count(count, suspend);
+        thread.suspended = *count != 0;
+        result
+    } else {
+        Err(ERROR_INVALID_HANDLE)
+    };
     finish(emu, result, u32::MAX as u64)
 }
 
@@ -527,6 +577,9 @@ pub(crate) fn OpenThread(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 
 fn context(emu: &mut Emu, set: bool, handle: u64, address: u64) -> Result<u64, u64> {
     let index = thread_index(emu, handle).ok_or(ERROR_INVALID_HANDLE)?;
+    if emu.cfg.is_aarch64() {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
     let (flags_offset, size, supported) = if emu.cfg.is_x64() {
         (
             Context64::FLAGS_OFFSET,
@@ -681,6 +734,7 @@ pub(crate) fn terminate_process(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 
 pub(crate) fn exit_with_code(emu: &mut Emu, code: u32) {
     if fls::detach_current(emu, "ExitProcess") {
+        process::run_detached_children(emu);
         force_exit_process(emu, code);
     }
 }
@@ -696,6 +750,9 @@ pub(crate) fn force_exit_process(emu: &mut Emu, code: u32) {
 }
 
 pub(crate) fn capture_context(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    if emu.cfg.is_aarch64() {
+        return Ok(ApiExit::Unsupported);
+    }
     let out = call.arg(emu, 0)?;
     let is64 = emu.cfg.is_x64();
     let (size, offset, flags) = if is64 {
@@ -751,14 +808,12 @@ fn clear_tls_cell(emu: &mut Emu, slot: usize) {
         if thread.exit_value.is_some() {
             continue;
         }
-        if let ArchThreadState::X86 { tls32, tls64, .. } = &mut thread.arch {
-            if width == 8 {
-                if let Some(value) = tls64.get_mut(slot) {
-                    *value = 0;
-                }
-            } else if let Some(value) = tls32.get_mut(slot) {
+        if width == 8 {
+            if let Some(value) = thread.windows.tls64.get_mut(slot) {
                 *value = 0;
             }
+        } else if let Some(value) = thread.windows.tls32.get_mut(slot) {
+            *value = 0;
         }
         let Some(teb) = emu.windows_thread_teb(thread_index) else {
             continue;
@@ -947,6 +1002,79 @@ pub(crate) fn tls_operation(
     };
     log_api!(emu, "slot={index} result={result:#x}");
     Ok(ApiExit::Return(result))
+}
+
+fn xstate_area(emu: &Emu, context: u64, feature: u32) -> Option<(u64, u64)> {
+    let (flags, mask, size, fx) = if emu.cfg.arch.is_x64() {
+        (
+            Context64::FLAGS_OFFSET,
+            CONTEXT_XSTATE,
+            Context64::GUEST_SIZE,
+            Context64::FXSAVE_OFFSET,
+        )
+    } else if emu.cfg.is_aarch64() {
+        return None;
+    } else {
+        (
+            Context32::FLAGS_OFFSET,
+            WOW64_CONTEXT_XSTATE,
+            Context32::GUEST_SIZE,
+            Context32::INTEGER_CONTROL_SIZE,
+        )
+    };
+    if emu.maps.read_dword(context.checked_add(flags)?)? & mask != mask {
+        return None;
+    }
+    let extended = context.checked_add(size)?;
+    let legacy = context.checked_add(fx)?;
+    let (address, length) = match 1u64.checked_shl(feature)? {
+        XSAVE_X87 => (legacy, XSAVE_XMM_OFFSET),
+        XSAVE_SSE => (
+            legacy.checked_add(XSAVE_XMM_OFFSET)?,
+            16 * size_of::<u128>() as u64,
+        ),
+        XSAVE_AVX => {
+            // CONTEXT_EX starts with All, Legacy and XState chunks. Offsets are relative to CONTEXT_EX.
+            const CHUNK_SIZE: u64 = size_of::<[u32; 2]>() as u64;
+            let chunk = extended.checked_add(2 * CHUNK_SIZE)?;
+            let offset = emu.maps.read_dword(chunk)? as i32;
+            let length = emu
+                .maps
+                .read_dword(chunk.checked_add(size_of::<u32>() as u64)?)?;
+            if (offset as i64) < (3 * CHUNK_SIZE) as i64
+                || (length as u64) < XSAVE_HEADER_BYTES + XSAVE_AVX_BYTES
+            {
+                return None;
+            }
+            (
+                extended
+                    .checked_add(offset as u64)?
+                    .checked_add(XSAVE_HEADER_BYTES)?,
+                XSAVE_AVX_BYTES,
+            )
+        }
+        _ => return None,
+    };
+    emu.maps
+        .can_access_range(address, length as usize, Permission::READ)
+        .then_some((address, length))
+}
+
+pub(crate) fn locate_xstate_feature(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let context = call.arg(emu, 0)?;
+    let feature = call.arg_u32(emu, 1)?;
+    let output = call.arg(emu, 2)?;
+    log_api!(
+        emu,
+        "context={context:#x} feature={feature} length={output:#x}"
+    );
+    let Some((address, length)) = xstate_area(emu, context, feature) else {
+        return Ok(ApiExit::Return(0));
+    };
+    if output != 0 && !emu.maps.write_dword(output, length as u32) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    Ok(ApiExit::Return(address))
 }
 
 pub(crate) fn current_peb(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {

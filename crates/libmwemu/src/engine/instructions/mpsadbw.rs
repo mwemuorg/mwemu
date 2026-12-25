@@ -8,24 +8,22 @@ pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_st
 
     let dest = try_operand!(emu.get_operand_xmm_value_128(ins, 0, true));
     let src = try_operand!(emu.get_operand_xmm_value_128(ins, 1, true));
-    let imm = try_operand!(emu.get_operand_value(ins, 2, true)) as u32;
-    let src_off = ((imm >> 2) & 1) * 4;
-    let dst_off = (imm & 3) * 4;
-    let byte = |v: u128, i: u32| -> i32 {
-        if i < 16 {
-            ((v >> (i * 8)) & 0xff) as i32
-        } else {
-            0
+    let imm = try_operand!(emu.get_operand_value(ins, 2, true)) as u8;
+    emu.set_operand_xmm_value_128(ins, 0, sums(dest, src, imm))
+}
+
+pub(super) fn sums(left: u128, right: u128, control: u8) -> u128 {
+    let sliding = left.to_le_bytes();
+    let fixed = right.to_le_bytes();
+    let start = usize::from((control >> 2) & 1) * 4;
+    let block = usize::from(control & 3) * 4;
+    let mut result = 0;
+    for i in 0..8 {
+        let mut sum = 0u16;
+        for j in 0..4 {
+            sum += sliding[start + i + j].abs_diff(fixed[block + j]) as u16;
         }
-    };
-    let mut result = 0u128;
-    // Slide the four-byte destination window against a fixed source block.
-    for j in 0..8u32 {
-        let mut sum = 0u32;
-        for k in 0..4u32 {
-            sum += (byte(dest, dst_off + j + k) - byte(src, src_off + k)).unsigned_abs();
-        }
-        result |= (sum as u128) << (j * 16);
+        result |= (sum as u128) << (16 * i);
     }
-    emu.set_operand_xmm_value_128(ins, 0, result)
+    result
 }

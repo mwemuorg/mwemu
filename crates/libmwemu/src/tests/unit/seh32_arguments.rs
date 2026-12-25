@@ -1,9 +1,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+use rs_header::pe::pe32::PE32;
+
+use crate::config::DepPolicy;
 use crate::emu::Emu;
 use crate::emu32;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::tests::helpers;
 use crate::winapi::policy::{ApiDisposition, ApiStopReason};
 use crate::winapi::winapi32;
@@ -356,6 +361,31 @@ fn nested_disposition_marks_only_the_reported_search_range() {
     assert!(emu.step());
     assert_eq!(emu.pc(), CODE);
     assert_eq!(emu.eh_ctx(), 0);
+}
+
+#[test]
+fn x86_dep_respects_the_guest_policy_without_changing_page_permissions() {
+    for policy in [DepPolicy::OptIn, DepPolicy::AlwaysOn, DepPolicy::AlwaysOff] {
+        let mut emu = emulator(&[0xc3]);
+        emu.cfg.set_dep_policy(policy);
+        let mut image = PE32::parse("nx.exe", helpers::LOADER32).unwrap();
+        image.opt.dll_characteristics |= IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+        emu.pe32 = Some(image);
+        let entry = emu.maps.map("data", PAGE_SIZE, Permission::READ_WRITE);
+        assert!(emu.maps.write_byte(entry, 0x90));
+        emu.set_pc(entry);
+        if policy == DepPolicy::AlwaysOff {
+            assert!(emu.step());
+            assert_eq!(emu.pc(), entry + 1);
+        } else {
+            assert!(!emu.step());
+            assert_eq!(emu.pc(), HANDLER);
+            let record = argument(&emu, 1);
+            assert_eq!(dword(&emu, record + RECORD_ACCESS), EXCEPTION_EXECUTE_FAULT);
+            assert_eq!(dword(&emu, record + RECORD_FAULT_ADDRESS), entry);
+        }
+        assert!(!emu.maps.can_access_range(entry, 1, Permission::EXECUTE));
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ use crate::maps::mem64::Permission;
 
 const SCRATCH: u64 = 0x800000;
 
-fn run_code(code: &[u8]) -> Emu {
+fn prepare_code(code: &[u8]) -> Emu {
     let mut emu = emu64();
     emu.load_code_bytes(code).unwrap();
     // Scratch data region for the memory operands (created after load_code_bytes,
@@ -21,6 +21,11 @@ fn run_code(code: &[u8]) -> Emu {
     emu.maps
         .create_map("scratch", SCRATCH, 0x1000, Permission::READ_WRITE)
         .expect("scratch map");
+    emu
+}
+
+fn run_code(code: &[u8]) -> Emu {
+    let mut emu = prepare_code(code);
     emu.run(None).unwrap();
     emu
 }
@@ -262,4 +267,32 @@ fn movntps_store_128_bits() {
         0xBBBBBBBBBBBBBBBB,
         "movntps high qword should be the XMM high qword (LE store)"
     );
+}
+
+#[test]
+fn scalar_moves_merge_registers_but_clear_upper_bits_on_load() {
+    const DESTINATION: u128 = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
+    const SOURCE: u128 = 0xdead_beef_f00d_cafe_7ff0_1234_7f80_1234;
+    for (prefix, mask) in [(0xf3, u32::MAX as u128), (0xf2, u64::MAX as u128)] {
+        let code = [
+            prefix, 0x0f, 0x10, 0xc1, // movss/movsd xmm0, xmm1
+            prefix, 0x0f, 0x11, 0x00, // movss/movsd [rax], xmm0
+            prefix, 0x0f, 0x10, 0x10, // movss/movsd xmm2, [rax]
+            prefix, 0x0f, 0x11, 0xcb, // movss/movsd xmm3, xmm1 (store encoding)
+            0xf4,
+        ];
+        let mut emu = prepare_code(&code);
+        emu.regs_mut().rax = SCRATCH;
+        for register in ["xmm0", "xmm2", "xmm3"] {
+            emu.regs_mut().set_xmm_by_name(register, DESTINATION);
+        }
+        emu.regs_mut().set_xmm_by_name("xmm1", SOURCE);
+        assert!(emu.maps.write_qword(SCRATCH, u64::MAX));
+        emu.run(None).unwrap();
+        let merged = (DESTINATION & !mask) | (SOURCE & mask);
+        assert_eq!(emu.regs().get_xmm_by_name("xmm0"), merged);
+        assert_eq!(emu.regs().get_xmm_by_name("xmm3"), merged);
+        assert_eq!(emu.regs().get_xmm_by_name("xmm2"), SOURCE & mask);
+        assert_eq!(emu.maps.read_qword(SCRATCH), Some((!mask | SOURCE) as u64));
+    }
 }

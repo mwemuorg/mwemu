@@ -20,7 +20,8 @@ use crate::maps::{Maps, mem64::Permission};
 use crate::winapi::log_api;
 use crate::winapi::policy::{ApiStopReason, invalid_unwind};
 use crate::windows::constants::exceptions::{
-    CONTEXT_CONTROL, CONTEXT_INTEGER, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
+    CONTEXT_CONTROL, CONTEXT_FLOATING_POINT, CONTEXT_FULL, CONTEXT_INTEGER, UNW_FLAG_CHAININFO,
+    UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
 };
 
 const RSP: usize = 4;
@@ -394,7 +395,11 @@ pub(crate) fn capture_context(emu: &mut Emu, destination: u64, pc: u64) -> Frame
     Ok(())
 }
 
-pub(super) fn restore_context(emu: &mut Emu, source: u64) -> FrameResult<()> {
+pub(crate) fn restore_context(emu: &mut Emu, source: u64) -> FrameResult<()> {
+    restore_context_parts(emu, source, CONTEXT_FULL)
+}
+
+pub(crate) fn restore_context_parts(emu: &mut Emu, source: u64, parts: u32) -> FrameResult<()> {
     if !emu
         .maps
         .can_access_range(source, Context64::GUEST_SIZE as usize, Permission::READ)
@@ -403,27 +408,30 @@ pub(super) fn restore_context(emu: &mut Emu, source: u64) -> FrameResult<()> {
     }
     let mut regs = *emu.regs();
     let mut saved = Context64::new(&regs);
-    saved.load_selected(source, &emu.maps, CONTEXT_CONTROL | CONTEXT_INTEGER);
+    saved.load_selected(source, &emu.maps, parts);
     saved.sync(&mut regs);
-    for index in 0..REGISTER_COUNT {
-        let at = source + Context64::XMM0_OFFSET + index as u64 * XMM_SIZE;
-        let value = emu
+    if parts & CONTEXT_FLOATING_POINT == CONTEXT_FLOATING_POINT {
+        for index in 0..REGISTER_COUNT {
+            let at = source + Context64::XMM0_OFFSET + index as u64 * XMM_SIZE;
+            let value = emu
+                .maps
+                .read_128bits_le(at)
+                .ok_or(ApiStopReason::InvalidMemory)?;
+            regs.set_xmm_reg(Register::XMM0 + index as u32, value);
+        }
+        emu.fpu_mut().mxcsr = emu
             .maps
-            .read_128bits_le(at)
+            .read_dword(source + Context64::MXCSR_OFFSET)
             .ok_or(ApiStopReason::InvalidMemory)?;
-        regs.set_xmm_reg(Register::XMM0 + index as u32, value);
     }
-    let flags = emu
-        .maps
-        .read_dword(source + Context64::EFLAGS_OFFSET)
-        .ok_or(ApiStopReason::InvalidMemory)?;
-    let mxcsr = emu
-        .maps
-        .read_dword(source + Context64::MXCSR_OFFSET)
-        .ok_or(ApiStopReason::InvalidMemory)?;
     *emu.regs_mut() = regs;
-    emu.flags_overwrite_mut().load(flags);
-    emu.fpu_mut().mxcsr = mxcsr;
+    if parts & CONTEXT_CONTROL == CONTEXT_CONTROL {
+        let flags = emu
+            .maps
+            .read_dword(source + Context64::EFLAGS_OFFSET)
+            .ok_or(ApiStopReason::InvalidMemory)?;
+        emu.flags_overwrite_mut().load(flags);
+    }
     emu.force_reload = true;
     Ok(())
 }
@@ -449,9 +457,9 @@ struct StackStep {
     handler: u64,
 }
 
-fn walk_frame(emu: &Emu, context: u64, pc: u64, kind: u8) -> FrameResult<StackStep> {
+fn walk_frame(emu: &mut Emu, context: u64, pc: u64, kind: u8) -> FrameResult<StackStep> {
     let mut frame = Frame::read(&emu.maps, context, 0)?;
-    let (image, entry) = emu.runtime_function_entry(pc).unwrap_or_default();
+    let (image, entry) = emu.lookup_runtime_function(pc)?.unwrap_or_default();
     let handler = if entry == 0 {
         frame.establisher = frame.registers[RSP];
         frame.return_to_caller(&emu.maps, 0)?;

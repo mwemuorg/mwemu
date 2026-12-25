@@ -32,6 +32,7 @@ pub const SEC_NO_CHANGE: u32 = 0x0040_0000;
 pub const SEC_IMAGE: u32 = 0x0100_0000;
 pub const SEC_RESERVE: u32 = 0x0400_0000;
 pub const SEC_COMMIT: u32 = 0x0800_0000;
+pub const SEC_IMAGE_NO_EXECUTE: u32 = 0x1100_0000;
 
 pub const VIEW_SHARE: u32 = 1;
 pub const VIEW_UNMAP: u32 = 2;

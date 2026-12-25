@@ -5,16 +5,17 @@ use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 use serde_json::{from_str, to_string};
 
 use crate::api::abi::ArgumentFault;
-use crate::api::abi::windows::WindowsAbi::WinSyscall;
+use crate::api::abi::windows::WindowsAbi::{WinSyscall, WinSysenter};
 use crate::api::dispatch_api;
 use crate::arch::{Arch, OperatingSystem};
 use crate::clr::clr_header;
+use crate::context::context32::Context32;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::syscall::linux::constants::errors::ENOSYS;
 use crate::syscall::linux::constants::syscalls::*;
-use crate::syscall::windows::{index_syscall_names, syscall64};
+use crate::syscall::windows::{index_syscall_names, syscall32, syscall64};
 use crate::tests::helpers::{
     call_winapi, call_winapi_export as call, invoke_winapi_export, invoke_winapi_import_at,
     prepare_winapi, register_export_module, roundtrip_snapshot, setup, win32_maps_folder,
@@ -28,14 +29,22 @@ use crate::winapi::policy::{self, ApiDisposition, ApiMode, ApiPolicy, ApiRoute, 
 use crate::winapi::prologue::unwind_x86;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::errors::*;
+use crate::windows::constants::exceptions::{WOW64_CONTEXT_CONTROL, WOW64_CONTEXT_INTEGER};
 use crate::windows::constants::memory::{LIBS64_MIN, MEM_COMMIT, MEM_RESERVE};
-use crate::windows::constants::process::NT_CURRENT_PROCESS;
+use crate::windows::constants::process::{
+    NT_CURRENT_PROCESS, PROCESS_DYNAMIC_CODE_POLICY, PROCESS_MITIGATION_POLICY,
+    PROCESS_TLS_INFORMATION,
+};
 use crate::windows::constants::syscalls::{
     WIN64_NTACCESSCHECK, WIN64_NTAREMAPPEDFILESTHESAME, WIN64_NTCLOSE, WIN64_NTQUERYIOCOMPLETION,
 };
 use crate::windows::constants::system::{FALSE, TRUE};
-use crate::windows::structures::{Peb64, Structure, TEB64, UnicodeString64};
+use crate::windows::peb::peb32;
+use crate::windows::structures::{
+    Peb, Peb64, RtlUserProcessParameters32, Structure, TEB, TEB64, UnicodeString64,
+};
 use crate::{emu_aarch64, emu32, emu64};
+use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
 
 const CODE: u64 = 0x400000;
 const DATA: u64 = 0x500000;
@@ -1804,6 +1813,358 @@ fn service_names_come_from_guest_exports() {
 }
 
 #[test]
+fn wow64_loader_returns_to_the_process_entry_through_nt_continue() {
+    const SLOT: u64 = MODULE + 0x100;
+    const THUNK: u64 = MODULE + 0x200;
+    const ENTRY: u64 = CODE + 0x100;
+    let mut emu = emulator(false, "ntdll", "Wow64Transition");
+    emu.cfg.emulate_winapi = true;
+    emu.set_api_mode(ApiMode::Strict);
+    peb32::init_peb_teb_empty(&mut emu, true).unwrap();
+    emu.maps
+        .create_map("ntdll.pe", MODULE - PAGE_SIZE, PAGE_SIZE, Permission::READ)
+        .unwrap();
+    emu.syscall_name_by_real
+        .insert(UNKNOWN_SERVICE, "NtContinue".into());
+    // Push TestAlert and the loader-supplied CONTEXT, then call a local NtContinue
+    // stub through the exported WoW64 slot. Returning to UD2 would fail the test.
+    let mut code = vec![
+        0x6a, 1, 0xff, 0x74, 0x24, 0x08, 0xe8, 2, 0, 0, 0, 0x0f, 0x0b, 0xb8,
+    ];
+    code.extend_from_slice(&(UNKNOWN_SERVICE as u32).to_le_bytes());
+    code.extend_from_slice(&[0xff, 0x15]);
+    code.extend_from_slice(&(SLOT as u32).to_le_bytes());
+    code.extend_from_slice(&[0xc2, 8, 0]);
+    assert!(emu.maps.write_bytes(THUNK, &code));
+    emu.set_pc(ENTRY);
+    emu.regs_mut().set_eax(MARKER as u64);
+    let sp = emu.sp();
+    emu.bootstrap_loader_init32(THUNK).unwrap();
+    assert!(emu.ldr_init_done);
+    assert_eq!(
+        (emu.pc(), emu.sp(), emu.regs().get_eax()),
+        (ENTRY, sp, MARKER as u64)
+    );
+    let teb = emu.maps.get_mem("teb").get_base();
+    let peb = emu.maps.get_mem("peb").get_base();
+    assert_eq!(emu.maps.read_dword(peb + Peb::LDR_OFFSET), Some(0));
+    assert_eq!(emu.maps.read_dword(peb + Peb::PROCESS_HEAP_OFFSET), Some(0));
+    assert!(emu.maps.get_map_by_name("process_heap").is_none());
+    let transition = emu.maps.read_dword(SLOT).unwrap();
+    assert!(
+        emu.maps
+            .can_access_range(transition as u64, 1, Permission::READ_EXECUTE)
+    );
+    assert!(
+        !emu.maps
+            .can_access_range(transition as u64, 1, Permission::WRITE)
+    );
+    assert_eq!(
+        emu.maps.read_dword(teb + TEB::WOW32_RESERVED_OFFSET),
+        Some(transition)
+    );
+    assert_eq!(
+        emu.maps.read_dword(peb + Peb::WOW64_INFO_OFFSET),
+        Some(PAGE_SIZE as u32)
+    );
+    let block = emu.maps.get_mem("RtlUserProcessParameters32").get_base();
+    let params = RtlUserProcessParameters32::load(block, &emu.maps).unwrap();
+    assert_eq!(params.flags & 1, 1);
+    assert_eq!(params.length, params.maximum_length);
+    assert!(
+        emu.maps
+            .can_access_range(block, params.length as usize, Permission::READ)
+    );
+    let native = teb
+        .wrapping_add_signed(emu.maps.read_dword(teb + TEB::WOW_TEB_OFFSET).unwrap() as i32 as i64);
+    assert_eq!(native, emu.maps.get_mem("wow64_teb").get_base());
+    assert_eq!(
+        emu.maps.read_dword(native + TEB64::WOW_TEB_OFFSET),
+        Some((teb - native) as u32)
+    );
+    assert_eq!(
+        emu.maps
+            .read_qword(native + TEB64::PROCESS_ENVIRONMENT_BLOCK_OFFSET),
+        Some(emu.maps.get_mem("wow64_peb").get_base())
+    );
+    const WOW64_INFO_SLOT: u64 = 10;
+    assert_eq!(
+        emu.maps.read_qword(
+            native + TEB64::TLS_SLOTS_OFFSET + WOW64_INFO_SLOT * size_of::<u64>() as u64
+        ),
+        Some(peb + Peb::WOW64_INFO_OFFSET)
+    );
+    // ntdll moves Length bytes as a unit and rebases all four buffers.
+    let bytes = params.length as usize;
+    let copy = emu
+        .maps
+        .map("relocated_parameters", bytes as u64, Permission::READ_WRITE);
+    assert!(emu.maps.copy_range(copy, block, bytes));
+    assert!(
+        emu.maps
+            .write_dword(peb + Peb::PROCESS_PARAMETERS_OFFSET, copy as u32)
+    );
+    assert_eq!(peb32::current_parameters(&emu.maps), Some(copy));
+    for field in [
+        params.current_directory,
+        params.dll_path,
+        params.image_path_name,
+        params.command_line,
+    ] {
+        let offset = field.buffer as u64 - block;
+        assert!(offset + field.maximum_length as u64 <= bytes as u64);
+        assert_eq!(
+            emu.maps.read_wide_string(copy + offset),
+            emu.maps.read_wide_string(field.buffer as u64)
+        );
+    }
+}
+
+fn sysenter(emu: &mut Emu, number: u64, args: &[u32]) -> u32 {
+    let frame = emu.sp() - 0x80;
+    emu.regs_mut().set_edx(frame);
+    for (index, value) in args.iter().enumerate() {
+        // Return addresses for the transition thunk and the NT stub precede the arguments.
+        assert!(
+            emu.maps
+                .write_dword(frame + ((index + 2) * size_of::<u32>()) as u64, *value)
+        );
+    }
+    syscall32::dispatch_service(emu, number, WinSysenter);
+    assert!(
+        !emu.api_policy.stopped(),
+        "{:?}",
+        emu.api_policy.last_outcome
+    );
+    emu.regs().get_eax() as u32
+}
+
+fn native_x86(emu: &mut Emu, api: NtApi, args: &[u32]) -> u32 {
+    emu.syscall_name_by_real
+        .insert(UNKNOWN_SERVICE, api.name().into());
+    sysenter(emu, UNKNOWN_SERVICE, args)
+}
+
+#[test]
+fn wow64_loader_queries_use_32_bit_handles_and_output_layouts() {
+    const PROCESS: u32 = NT_CURRENT_PROCESS as u32;
+    const ARCHITECTURES: u32 = 230;
+    const PROCESS_FLAG: u32 = 1 << 19;
+    const DWORD: u64 = size_of::<u32>() as u64;
+    let mut emu = emulator(false, "ntdll", "unused_export");
+    emu.set_api_mode(ApiMode::Strict);
+    let output = DATA + 0x100;
+    let returned = DATA + 0x200;
+    const LOGICAL_PROCESSOR_GROUPS: u32 = 0x6b;
+    const RELATION_GROUP: u32 = 4;
+    const GROUP_SIZE: u32 = 76;
+    assert!(emu.maps.write_dword(DATA, RELATION_GROUP));
+    for (length, status) in [(3, STATUS_INFO_LENGTH_MISMATCH), (4, STATUS_SUCCESS)] {
+        let args = [
+            LOGICAL_PROCESSOR_GROUPS,
+            DATA as u32,
+            length,
+            output as u32,
+            GROUP_SIZE,
+            returned as u32,
+        ];
+        assert_eq!(
+            native_x86(&mut emu, NtApi::NtQuerySystemInformationEx, &args),
+            status as u32
+        );
+    }
+    assert_eq!(emu.maps.read_dword(returned), Some(GROUP_SIZE));
+    assert_eq!(emu.maps.read_dword(output + DWORD), Some(GROUP_SIZE));
+    assert_eq!(emu.maps.read_byte(output + 33), Some(4));
+    assert_eq!(emu.maps.read_dword(output + 72), Some(0b1111));
+
+    assert!(emu.maps.write_dword(DATA, PROCESS));
+    let query = |emu: &mut Emu, length| {
+        native_x86(
+            emu,
+            NtApi::NtQuerySystemInformationEx,
+            &[
+                ARCHITECTURES,
+                DATA as u32,
+                DWORD as u32,
+                output as u32,
+                length,
+                returned as u32,
+            ],
+        )
+    };
+    assert!(emu.maps.write_dword(output, MARKER));
+    assert_eq!(query(&mut emu, 8), STATUS_BUFFER_TOO_SMALL as u32);
+    assert_eq!(emu.maps.read_dword(output), Some(MARKER));
+    assert_eq!(emu.maps.read_dword(returned), Some(12));
+    assert_eq!(query(&mut emu, 12), STATUS_SUCCESS as u32);
+    assert_eq!(emu.maps.read_word(output), Some(IMAGE_FILE_MACHINE_AMD64));
+    assert_eq!(
+        emu.maps.read_dword(output + DWORD),
+        Some(IMAGE_FILE_MACHINE_I386 as u32 | PROCESS_FLAG | (1 << 17))
+    );
+    assert_eq!(emu.maps.read_dword(output + 2 * DWORD), Some(0));
+    assert!(emu.maps.write_dword(output, PROCESS_DYNAMIC_CODE_POLICY));
+    assert!(emu.maps.write_dword(output + 2 * DWORD, MARKER));
+    let args = [
+        PROCESS,
+        PROCESS_MITIGATION_POLICY as u32,
+        output as u32,
+        8,
+        returned as u32,
+    ];
+    assert_eq!(
+        native_x86(&mut emu, NtApi::NtQueryInformationProcess, &args),
+        STATUS_SUCCESS as u32
+    );
+    assert_eq!(
+        emu.maps.read_dword(output),
+        Some(PROCESS_DYNAMIC_CODE_POLICY)
+    );
+    assert_eq!(emu.maps.read_dword(output + DWORD), Some(0));
+    assert_eq!(emu.maps.read_dword(output + 2 * DWORD), Some(MARKER));
+    assert_eq!(emu.maps.read_dword(returned), Some(8));
+    assert!(emu.maps.write_dword(output, MARKER));
+    assert_eq!(
+        native_x86(&mut emu, NtApi::NtQueryInformationProcess, &args),
+        STATUS_NOT_IMPLEMENTED as u32
+    );
+    assert_eq!(emu.maps.read_dword(output), Some(MARKER));
+}
+
+#[test]
+fn wow64_loader_swaps_tls_without_overwriting_the_next_entry() {
+    const HEADER: u64 = 16;
+    const RECORD: u64 = 12;
+    const LENGTH: u64 = HEADER + RECORD;
+    const REPLACE_VECTOR: u32 = 1;
+    const THREAD_UPDATED: u32 = 2;
+    let mut emu = emulator(false, "ntdll", "unused_export");
+    emu.set_api_mode(ApiMode::Strict);
+    let teb = DATA + 0x400;
+    emu.current_thread_mut().windows.teb = teb;
+    let slot = teb + TEB::THREAD_LOCAL_STORAGE_POINTER_OFFSET;
+    let old = (DATA + 0x200) as u32;
+    let new = (DATA + 0x300) as u32;
+    let record = DATA + HEADER;
+    assert!(emu.maps.write_dword(slot, old));
+    assert!(emu.maps.write_dword(old as u64, MARKER));
+    for (offset, value) in [
+        (4, REPLACE_VECTOR),
+        (8, 1),
+        (12, 1),
+        (HEADER + 4, new),
+        (LENGTH, MARKER),
+    ] {
+        assert!(emu.maps.write_dword(DATA + offset, value));
+    }
+    let swap = |emu: &mut Emu, length| {
+        native_x86(
+            emu,
+            NtApi::NtSetInformationProcess,
+            &[
+                NT_CURRENT_PROCESS as u32,
+                PROCESS_TLS_INFORMATION,
+                DATA as u32,
+                length,
+            ],
+        )
+    };
+    assert_eq!(
+        swap(&mut emu, LENGTH as u32 - 1),
+        STATUS_INFO_LENGTH_MISMATCH as u32
+    );
+    assert_eq!(emu.maps.read_dword(slot), Some(old));
+    assert_eq!(swap(&mut emu, LENGTH as u32), STATUS_SUCCESS as u32);
+    assert_eq!(emu.maps.read_dword(slot), Some(new));
+    assert_eq!(emu.maps.read_dword(new as u64), Some(MARKER));
+    assert_eq!(emu.maps.read_dword(record), Some(THREAD_UPDATED));
+    assert_eq!(emu.maps.read_dword(record + 4), Some(old));
+    assert_eq!(
+        emu.maps.read_dword(record + 8),
+        Some(emu.current_thread().id as u32)
+    );
+    assert_eq!(emu.maps.read_dword(DATA + LENGTH), Some(MARKER));
+}
+
+#[test]
+fn wow64_loader_shares_the_native_gdi_table_and_uses_tagged_win32u_numbers() {
+    const GUI_SERVICE: u32 = 0x1000 | WIN64_NTCLOSE as u32;
+    const TAG: u32 = 4 << 16;
+    for (name, number) in [
+        ("NtGdiInit2", GUI_SERVICE),
+        ("NtUserGetThreadState", TAG | GUI_SERVICE),
+    ] {
+        let mut emu = emulator(false, "win32u", name);
+        emu.cfg.emulate_winapi = true;
+        emu.set_api_mode(ApiMode::Strict);
+        peb32::init_peb_teb_empty(&mut emu, true).unwrap();
+        let teb = emu.maps.get_mem("teb").get_base();
+        let peb = emu.maps.get_mem("peb").get_base();
+        peb32::init_wow64(&mut emu, teb, peb).unwrap();
+        let native_peb = emu.maps.get_mem("wow64_peb").get_base();
+        let entry = MODULE + 0x100;
+        assert!(emu.maps.write_byte(entry, 0xb8));
+        assert!(emu.maps.write_dword(entry + 1, number));
+        const THREAD_INFO: u32 = 14;
+        assert_ne!(sysenter(&mut emu, number as u64, &[THREAD_INFO]), 0);
+        if number == GUI_SERVICE {
+            let table = emu
+                .maps
+                .read_dword(peb + Peb::GDI_SHARED_HANDLE_TABLE_OFFSET)
+                .unwrap();
+            assert_ne!(table, 0);
+            assert_eq!(
+                emu.maps
+                    .read_qword(native_peb + Peb64::GDI_SHARED_HANDLE_TABLE_OFFSET),
+                Some(table as u64)
+            );
+            assert!(emu.maps.can_access_range(table as u64, 1, Permission::READ));
+            assert!(
+                !emu.maps
+                    .can_access_range(table as u64, 1, Permission::WRITE)
+            );
+        } else {
+            assert_ne!(
+                emu.maps.read_dword(teb + TEB::WIN32_THREAD_INFO_OFFSET),
+                Some(0)
+            );
+        }
+    }
+}
+
+#[test]
+fn sysenter_continue_resumes_the_saved_x86_context() {
+    const PARTS: u32 = WOW64_CONTEXT_INTEGER | WOW64_CONTEXT_CONTROL;
+    let mut emu = emulator(false, "ntdll", "unused_export");
+    emu.set_api_mode(ApiMode::Strict);
+    emu.syscall_name_by_real
+        .insert(UNKNOWN_SERVICE, "NtContinue".into());
+    // The syscall stub returns through RET 8 only on failure.
+    let mut code = vec![0xb8];
+    code.extend_from_slice(&(UNKNOWN_SERVICE as u32).to_le_bytes());
+    code.extend_from_slice(&[0xe8, 3, 0, 0, 0, 0xc2, 8, 0, 0x8b, 0xd4, 0x0f, 0x34, 0xc3]);
+    assert!(emu.maps.write_bytes(CODE, &code));
+    let entry = CODE + 0x100;
+    let stack = emu.sp();
+    emu.set_pc(entry);
+    emu.regs_mut().set_eax(MARKER as u64);
+    emu.regs_mut().set_ebx(DATA);
+    assert!(emu.maps.write_dword(DATA + Context32::FLAGS_OFFSET, PARTS));
+    Context32::new(emu.regs()).save_selected(DATA, &mut emu.maps, PARTS, 0x202);
+    emu.regs_mut().set_ebx(0);
+    assert_eq!(
+        emu.call32(CODE, &[0, 0]).unwrap(),
+        STATUS_ACCESS_VIOLATION as u32
+    );
+    assert_eq!(emu.call32(CODE, &[DATA as u32, 1]).unwrap(), MARKER);
+    assert_eq!(
+        (emu.pc(), emu.sp(), emu.regs().get_ebx()),
+        (entry, stack, DATA)
+    );
+}
+
+#[test]
 fn sysenter_simulation_returns_through_the_guest_stub() {
     let mut emu = emulator(false, "ntdll", "unused_export");
     emu.syscall_name_by_real
@@ -2611,9 +2972,32 @@ fn catalog_respects_machine_specific_bindings() {
         assert_eq!(modeled(Library::Ucrt, "_ftol"), arch == Arch::X86);
         assert_eq!(modeled(Library::Msvcrt, "_ftol"), arch != Arch::Aarch64);
         assert_eq!(modeled(Library::Ntdll, "RtlUnwind"), arch != Arch::Aarch64);
-        let lookup = Library::Ntdll
-            .resolve("RtlLookupFunctionEntry", arch)
-            .unwrap();
-        assert_eq!(lookup.layout().is_some(), arch == Arch::X86_64);
+        for name in [
+            "RtlLookupFunctionEntry",
+            "RtlVirtualUnwind",
+            "RtlAddFunctionTable",
+            "RtlDeleteFunctionTable",
+            "RtlInstallFunctionTableCallback",
+        ] {
+            for library in [Library::Ntdll, Library::Kernel32, Library::KernelBase] {
+                assert_eq!(
+                    modeled(library, name),
+                    arch.is_64bits(),
+                    "{}!{name} on {arch:?}",
+                    library.name()
+                );
+            }
+        }
+        for name in [
+            "RtlAddGrowableFunctionTable",
+            "RtlGrowFunctionTable",
+            "RtlDeleteGrowableFunctionTable",
+        ] {
+            assert_eq!(
+                modeled(Library::Ntdll, name),
+                arch.is_64bits(),
+                "{name} on {arch:?}"
+            );
+        }
     }
 }

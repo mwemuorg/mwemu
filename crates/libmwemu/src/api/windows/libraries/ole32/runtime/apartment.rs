@@ -2,11 +2,14 @@ use std::collections::btree_map::Entry;
 
 use serde::{Deserialize, Serialize};
 
+use super::context::{self, Owner};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::winapi::common::memory::{writable_pointer, write_pointer};
 use crate::windows::constants::errors::{
-    E_OUTOFMEMORY, HRESULT_E_INVALID_ARG, RPC_E_CALL_COMPLETE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    CO_E_NOTINITIALIZED, E_OUTOFMEMORY, E_POINTER, HRESULT_E_INVALID_ARG, RPC_E_CALL_COMPLETE,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -16,6 +19,9 @@ pub(crate) struct Apartment {
     ole_references: u32,
 }
 
+const RO_INIT_SINGLETHREADED: u32 = 0;
+const RO_INIT_MULTITHREADED: u32 = 1;
+const COINIT_MULTITHREADED: u32 = 0;
 const COINIT_APARTMENTTHREADED: u32 = 2;
 const COINIT_DISABLE_OLE1DDE: u32 = 4;
 const COINIT_SPEED_OVER_MEMORY: u32 = 8;
@@ -29,46 +35,98 @@ pub(crate) fn initialize(emu: &mut Emu, call: WindowsAbi, extended: bool, ole: b
     } else {
         COINIT_APARTMENTTHREADED
     };
-    let mode = flags & COINIT_APARTMENTTHREADED;
-    let thread = emu.current_thread().id;
     let status = if reserved != 0
         || flags & !(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY)
             != 0
     {
         HRESULT_E_INVALID_ARG
     } else {
-        match emu.com_apartments.entry(thread) {
-            Entry::Vacant(slot) => {
-                slot.insert(Apartment {
-                    mode,
-                    references: 1,
-                    ole_references: u32::from(ole),
-                });
-                S_OK
-            }
-            Entry::Occupied(mut slot) => {
-                let apartment = slot.get_mut();
-                if apartment.mode != mode {
-                    RPC_E_CHANGED_MODE
-                } else if let Some(n) = apartment.references.checked_add(1) {
-                    apartment.references = n;
-                    let first_ole = ole && apartment.ole_references == 0;
-                    if ole {
-                        apartment.ole_references += 1;
-                    }
-                    if first_ole { S_OK } else { S_FALSE }
-                } else {
-                    E_OUTOFMEMORY
-                }
-            }
-        }
+        enter(emu, flags & COINIT_APARTMENTTHREADED, ole)
     };
     log_api!(
         emu,
-        "reserved={reserved:#x} flags={flags:#x} thread={thread} status={status:#x}"
+        "reserved={reserved:#x} flags={flags:#x} thread={} status={status:#x}",
+        emu.current_thread().id
     );
-
     Ok(ApiExit::Return(status))
+}
+
+pub(crate) fn initialize_winrt(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let kind = call.arg_u32(emu, 0)?;
+    let status = match kind {
+        RO_INIT_SINGLETHREADED => enter(emu, COINIT_APARTMENTTHREADED, false),
+        RO_INIT_MULTITHREADED => enter(emu, COINIT_MULTITHREADED, false),
+        _ => HRESULT_E_INVALID_ARG,
+    };
+    log_api!(
+        emu,
+        "init_type={kind} thread={} status={status:#x}",
+        emu.current_thread().id
+    );
+    Ok(ApiExit::Return(status))
+}
+
+fn enter(emu: &mut Emu, mode: u32, ole: bool) -> u64 {
+    let thread = emu.current_thread().id;
+    match emu.com_apartments.entry(thread) {
+        Entry::Vacant(slot) => {
+            slot.insert(Apartment {
+                mode,
+                references: 1,
+                ole_references: u32::from(ole),
+            });
+            S_OK
+        }
+        Entry::Occupied(mut slot) => {
+            let apartment = slot.get_mut();
+            if apartment.mode != mode {
+                RPC_E_CHANGED_MODE
+            } else if let Some(n) = apartment.references.checked_add(1) {
+                apartment.references = n;
+                let first_ole = ole && apartment.ole_references == 0;
+                if ole {
+                    apartment.ole_references += 1;
+                }
+                if first_ole { S_OK } else { S_FALSE }
+            } else {
+                E_OUTOFMEMORY
+            }
+        }
+    }
+}
+
+pub(crate) fn context_token(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    let thread = emu.current_thread().id;
+    log_api!(emu, "token={output:#x} thread={thread}");
+    if output == 0 || !writable_pointer(emu, output) {
+        return Ok(ApiExit::Return(E_POINTER));
+    }
+    let owner = if emu
+        .com_apartments
+        .get(&thread)
+        .is_some_and(|apt| apt.mode == COINIT_APARTMENTTHREADED)
+    {
+        Owner::Sta(thread)
+    } else if has_mta(emu) {
+        // A thread without an explicit apartment can implicitly join the process MTA.
+        Owner::Mta
+    } else {
+        return Ok(ApiExit::Return(CO_E_NOTINITIALIZED));
+    };
+    let Some(token) = context::token(emu, owner) else {
+        return Ok(ApiExit::Return(E_OUTOFMEMORY));
+    };
+    if !write_pointer(emu, output, token) {
+        return Ok(ApiExit::Return(E_POINTER));
+    }
+    Ok(ApiExit::Return(S_OK))
+}
+
+fn has_mta(emu: &Emu) -> bool {
+    emu.com_apartments
+        .values()
+        .any(|apt| apt.mode == COINIT_MULTITHREADED)
 }
 
 pub(crate) fn uninitialize(emu: &mut Emu, _call: WindowsAbi, ole: bool) -> ApiResult {
@@ -80,7 +138,12 @@ pub(crate) fn uninitialize(emu: &mut Emu, _call: WindowsAbi, ole: bool) -> ApiRe
             slot.get_mut().ole_references -= 1;
         }
         if slot.get().references <= 1 {
-            slot.remove();
+            let apartment = slot.remove();
+            if apartment.mode == COINIT_APARTMENTTHREADED {
+                context::detach(emu, Owner::Sta(thread));
+            } else if !has_mta(emu) {
+                context::detach(emu, Owner::Mta);
+            }
         } else {
             slot.get_mut().references -= 1;
         }

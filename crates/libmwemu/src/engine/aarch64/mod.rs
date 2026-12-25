@@ -90,11 +90,20 @@ pub fn emulate_instruction(emu: &mut Emu, ins: &Instruction) -> bool {
         Opcode::EXTR => instructions::extr::execute(emu, ins),
         Opcode::RBIT => instructions::rbit::execute(emu, ins),
         Opcode::REV => instructions::rev::execute(emu, ins),
+        Opcode::REV16 | Opcode::REV32
+            if matches!(ins.operands[0], Operand::SIMDRegisterElements(..)) =>
+        {
+            instructions::simd::execute(emu, ins)
+        }
         Opcode::REV16 => instructions::rev16::execute(emu, ins),
         Opcode::REV32 => instructions::rev32::execute(emu, ins),
 
         // --- Loads ---
-        Opcode::LD1
+        Opcode::LD1R
+        | Opcode::LD2R
+        | Opcode::LD3R
+        | Opcode::LD4R
+        | Opcode::LD1
         | Opcode::ST1
         | Opcode::LD2
         | Opcode::ST2
@@ -222,9 +231,31 @@ pub fn emulate_instruction(emu: &mut Emu, ins: &Instruction) -> bool {
         Opcode::MOVI
         | Opcode::MVNI
         | Opcode::CMEQ
+        | Opcode::CMLT
+        | Opcode::CMLE
+        | Opcode::CMGT
+        | Opcode::CMGE
         | Opcode::CMHI
         | Opcode::CMHS
         | Opcode::UMAXP
+        | Opcode::UMINP
+        | Opcode::ADDP
+        | Opcode::CNT
+        | Opcode::UADDL
+        | Opcode::UADDL2
+        | Opcode::UADDW
+        | Opcode::UADDW2
+        | Opcode::UADDLV
+        | Opcode::ADDV
+        | Opcode::REV64
+        | Opcode::TBL
+        | Opcode::TBX
+        | Opcode::SLI
+        | Opcode::SRI
+        | Opcode::UMAX
+        | Opcode::UMIN
+        | Opcode::UMAXV
+        | Opcode::UMINV
         | Opcode::EXT
         | Opcode::BSL
         | Opcode::BIT
@@ -235,6 +266,8 @@ pub fn emulate_instruction(emu: &mut Emu, ins: &Instruction) -> bool {
         | Opcode::INS
         | Opcode::NOT
         | Opcode::USHR
+        | Opcode::SSHL
+        | Opcode::USHL
         | Opcode::SHL
         | Opcode::SHLL
         | Opcode::SHLL2
@@ -242,12 +275,25 @@ pub fn emulate_instruction(emu: &mut Emu, ins: &Instruction) -> bool {
         | Opcode::SSHLL2
         | Opcode::USHLL
         | Opcode::USHLL2
+        | Opcode::MUL
+        | Opcode::UMULL
+        | Opcode::UMULL2
+        | Opcode::UMLAL
+        | Opcode::UMLAL2
+        | Opcode::UZP1
+        | Opcode::UZP2
         | Opcode::ZIP1
         | Opcode::ZIP2
         | Opcode::ADDHN
         | Opcode::ADDHN2
         | Opcode::SHRN
         | Opcode::SHRN2
+        | Opcode::SQXTUN
+        | Opcode::SQXTUN2
+        | Opcode::SQXTN
+        | Opcode::SQXTN2
+        | Opcode::UQXTN
+        | Opcode::UQXTN2
         | Opcode::XTN
         | Opcode::XTN2 => instructions::simd::execute(emu, ins),
 

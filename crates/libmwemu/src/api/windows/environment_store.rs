@@ -9,7 +9,7 @@ use crate::maps::virtual_memory::{PAGE_SIZE, align_up};
 use crate::winapi::common::memory::{read_array, read_pointer, writable_pointer, write_pointer};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::{IBM_437_HIGH, WINDOWS_1252_HIGH};
-use crate::windows::peb::peb64;
+use crate::windows::peb::{peb32, peb64};
 use crate::windows::structures::{RtlUserProcessParameters32, RtlUserProcessParameters64};
 
 pub(crate) const PROFILE: &str = "C:\\Users\\User";
@@ -160,10 +160,8 @@ pub(crate) fn replace(emu: &mut Emu, environment: Environment) -> Result<(), u64
         peb64::current_parameters(&emu.maps)
             .and_then(|base| base.checked_add(RtlUserProcessParameters64::ENVIRONMENT_OFFSET))
     } else {
-        emu.maps
-            .get_map_by_name("RtlUserProcessParameters32")
-            .filter(|map| map.size() > RtlUserProcessParameters32::ENVIRONMENT_OFFSET as usize)
-            .map(|map| map.get_base() + RtlUserProcessParameters32::ENVIRONMENT_OFFSET)
+        peb32::current_parameters(&emu.maps)
+            .and_then(|base| base.checked_add(RtlUserProcessParameters32::ENVIRONMENT_OFFSET))
     };
     if let Some(slot) = slot {
         write_block(emu, slot, &environment.block(Encoding::Wide))?;

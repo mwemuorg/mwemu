@@ -15,13 +15,32 @@ use crate::windows::constants::errors::*;
 use crate::windows::constants::system::*;
 
 impl Emu {
-    /// Queue a guest button ID for the next message box that offers it.
+    /// Queue a guest button ID for the next message box or task dialog that offers it.
     /// Other dialogs keep their default button and leave the queue untouched.
     pub fn queue_message_box_response(&mut self, button: u64) {
         self.guest_windows
             .user
             .message_box_responses
             .push_back(button);
+    }
+
+    pub(crate) fn dialog_response(&mut self, buttons: &[u64], default: u64) -> u64 {
+        let responses = &mut self.guest_windows.user.message_box_responses;
+        if let Some(button) = responses.front().copied().filter(|id| buttons.contains(id)) {
+            responses.pop_front();
+            button
+        } else {
+            default
+        }
+    }
+
+    /// Request a click when a modal dialog offers this enabled, visible push button.
+    /// Both its control ID and caption must match the next queued request.
+    pub fn queue_dialog_button(&mut self, id: u16, caption: impl Into<String>) {
+        self.guest_windows
+            .user
+            .dialog_buttons
+            .push_back((id, caption.into()));
     }
 }
 
@@ -71,20 +90,16 @@ pub(crate) fn message_box(
         emu.set_last_error(ERROR_INVALID_PARAMETER);
         0
     } else {
-        let responses = &mut emu.guest_windows.user.message_box_responses;
-        if let Some(button) = responses.front().copied().filter(|id| buttons.contains(id)) {
-            responses.pop_front();
-            button
-        } else {
-            let default = (style & MB_DEFMASK) >> MB_DEFMASK.trailing_zeros();
-            buttons.get(default as usize).copied().unwrap_or(buttons[0])
-        }
+        let default = (style & MB_DEFMASK) >> MB_DEFMASK.trailing_zeros();
+        emu.dialog_response(
+            buttons,
+            buttons.get(default as usize).copied().unwrap_or(buttons[0]),
+        )
     };
     Ok(ApiExit::Return(button))
 }
 
 const DS_SETFONT: u32 = 0x40;
-const WM_INITDIALOG: u64 = 0x0110;
 const RT_DIALOG: u32 = 5;
 const MAX_TEMPLATE_BYTES: u32 = 1024 * 1024;
 
@@ -322,6 +337,11 @@ fn move_focus(emu: &mut Emu, hwnd: u64, target: u64, default_id: Option<u16>) {
     } else {
         default_id.map_or(0, |id| windows.control(hwnd, id as u32))
     };
+    highlight_button(windows, hwnd, highlight);
+    window_state::set_focus(emu, target);
+}
+
+fn highlight_button(windows: &mut WindowTable, hwnd: u64, highlight: u64) {
     for (handle, button) in windows.children_mut(hwnd).filter(|(_, w)| push_button(w)) {
         let kind = if handle == highlight {
             BS_DEFPUSHBUTTON
@@ -330,7 +350,6 @@ fn move_focus(emu: &mut Emu, hwnd: u64, target: u64, default_id: Option<u16>) {
         };
         button.style = (button.style & !BS_TYPEMASK) | kind;
     }
-    window_state::set_focus(emu, target);
 }
 
 pub(super) fn dialog_message(
@@ -350,7 +369,6 @@ pub(super) fn dialog_message(
     };
     // Nested messages share DWLP_MSGRESULT. DLGPROC returns only the handled flag.
     dialog.message_result = 0;
-    let default_id = dialog.default_id;
     if let Some(procedure) = dialog.procedure {
         let args = [hwnd, id as u64, wparam, lparam];
         let Some(handled) = policy::invoke_callback(emu, "user32", api, procedure, args) else {
@@ -363,12 +381,30 @@ pub(super) fn dialog_message(
             return ApiExit::Return(dialog.message_result);
         }
     }
+    // The guest may change the default button or destroy the dialog during DLGPROC.
+    let windows = &mut emu.guest_windows;
+    let Some(dialog) = windows.get_mut(hwnd).and_then(|w| w.dialog.as_mut()) else {
+        return ApiExit::Return(0);
+    };
+    let default_id = dialog.default_id;
     match id {
         DM_GETDEFID => {
-            let value = default_id.map_or(0, |id| (DC_HASDEFID as u64) << 16 | id as u64);
+            let value = default_id.map_or(0, |id| (DC_HASDEFID as u64) << u16::BITS | id as u64);
             return ApiExit::Return(value);
         }
-        DM_SETDEFID | DM_REPOSITION => return ApiExit::Unsupported,
+        DM_SETDEFID => {
+            let id = wparam as u16;
+            let target = windows.control(hwnd, id as u32);
+            if id != 0 && !windows.get(target).is_some_and(push_button) {
+                return ApiExit::Return(1);
+            }
+            if let Some(dialog) = windows.get_mut(hwnd).and_then(|w| w.dialog.as_mut()) {
+                dialog.default_id = (id != 0).then_some(id);
+            }
+            highlight_button(windows, hwnd, target);
+            return ApiExit::Return(1);
+        }
+        DM_REPOSITION => return ApiExit::Unsupported,
         WM_NEXTDLGCTL => {}
         _ => return ApiExit::Return(0),
     }
@@ -444,11 +480,23 @@ pub(crate) struct ModalDialog {
 }
 
 impl ModalDialog {
+    fn requested_button(&self, windows: &WindowTable) -> Option<(u16, u64)> {
+        let (id, caption) = windows.user.dialog_buttons.front()?;
+        let handle = windows.control(self.hwnd, *id as u32);
+        let control = windows.get(handle)?;
+        (control.enabled
+            && control.style & WS_VISIBLE != 0
+            && push_button(control)
+            && control.title == *caption)
+            .then_some((*id, handle))
+    }
+
     pub(crate) fn ready(&self, emu: &Emu, thread: u64) -> bool {
         !matches!(
             emu.guest_windows.user.modal_results.get(&self.hwnd),
             Some(None)
         ) || messages::has_dialog_input(emu, thread)
+            || self.requested_button(&emu.guest_windows).is_some()
     }
 
     fn pump(&self, emu: &mut Emu) -> ApiResult {
@@ -458,13 +506,20 @@ impl ModalDialog {
                 None => return Ok(ApiExit::Return(0)),
                 Some(None) => {}
             }
-            let Some(msg) = messages::next_dialog_message(emu) else {
-                return Ok(ApiExit::Void);
-            };
-            if msg.id == WM_QUIT {
-                return Ok(ApiExit::Return(1));
-            }
-            match timers::deliver(emu, &self.api, msg.hwnd, msg.id, msg.wparam, msg.lparam)? {
+            let (target, message, wparam, lparam) =
+                if let Some(msg) = messages::next_dialog_message(emu) {
+                    if msg.id == WM_QUIT {
+                        return Ok(ApiExit::Return(1));
+                    }
+                    (msg.hwnd, msg.id, msg.wparam, msg.lparam)
+                } else if let Some((id, handle)) = self.requested_button(&emu.guest_windows) {
+                    emu.guest_windows.user.dialog_buttons.pop_front();
+                    // BN_CLICKED is zero in the high word of wParam.
+                    (self.hwnd, WM_COMMAND, id as u64, handle)
+                } else {
+                    return Ok(ApiExit::Void);
+                };
+            match timers::deliver(emu, &self.api, target, message, wparam, lparam)? {
                 ApiExit::Return(_) | ApiExit::Void => {}
                 other => return Ok(other),
             }
@@ -595,7 +650,7 @@ pub(crate) fn create(
             "user32",
             api,
             procedure,
-            [hwnd, WM_INITDIALOG, focus, parameter],
+            [hwnd, WM_INITDIALOG as u64, focus, parameter],
         ) else {
             return Ok(ApiExit::Stopped);
         };

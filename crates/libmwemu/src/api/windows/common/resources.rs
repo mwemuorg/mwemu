@@ -597,9 +597,31 @@ fn free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(0))
 }
 
-pub(crate) fn load_string(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+pub(crate) fn string_entry(emu: &Emu, module: u64, id: u32) -> Result<(u64, u16), u64> {
     const STRINGS_PER_BLOCK: u32 = 16;
+    let (mut at, size) = numeric_payload(emu, module, RT_STRING, id / STRINGS_PER_BLOCK + 1)?;
+    let mut remaining = u64::from(size);
+    for index in 0..=id % STRINGS_PER_BLOCK {
+        if remaining < 2 {
+            return Err(ERROR_BAD_EXE_FORMAT);
+        }
+        let len = emu.maps.read_word(at).ok_or(ERROR_BAD_EXE_FORMAT)?;
+        let bytes = u64::from(len) * 2;
+        at += 2;
+        remaining -= 2;
+        if bytes > remaining {
+            return Err(ERROR_BAD_EXE_FORMAT);
+        }
+        if index == id % STRINGS_PER_BLOCK {
+            return Ok((at, len));
+        }
+        at += bytes;
+        remaining -= bytes;
+    }
+    Err(ERROR_BAD_EXE_FORMAT)
+}
 
+pub(crate) fn load_string(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     let module = call.arg(emu, 0)?;
     let id = call.arg_u32(emu, 1)? & u16::MAX as u32;
     let buffer = call.arg(emu, 2)?;
@@ -612,48 +634,29 @@ pub(crate) fn load_string(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiRes
         if buffer == 0 || capacity < 0 || capacity == 0 && !wide {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let (mut at, size) = numeric_payload(emu, module, RT_STRING, id / STRINGS_PER_BLOCK + 1)?;
-        let mut remaining = u64::from(size);
-        for index in 0..=id % STRINGS_PER_BLOCK {
-            if remaining < 2 {
-                return Err(ERROR_BAD_EXE_FORMAT);
+        let (at, len) = string_entry(emu, module, id)?;
+        if capacity == 0 {
+            if !writable_pointer(emu, buffer) || !write_pointer(emu, buffer, at) {
+                return Err(ERROR_NOACCESS);
             }
-            let len = emu.maps.read_word(at).ok_or(ERROR_BAD_EXE_FORMAT)?;
-            let bytes = u64::from(len) * 2;
-            at += 2;
-            remaining -= 2;
-            if bytes > remaining {
-                return Err(ERROR_BAD_EXE_FORMAT);
-            }
-            if index == id % STRINGS_PER_BLOCK {
-                if capacity == 0 {
-                    if !writable_pointer(emu, buffer) || !write_pointer(emu, buffer, at) {
-                        return Err(ERROR_NOACCESS);
-                    }
-                    return Ok(u64::from(len));
-                }
-                let encoding = if wide { Encoding::Wide } else { Encoding::Ansi };
-                let n = (capacity as u64 - 1).min(u64::from(len));
-                let raw =
-                    read_guest_bytes(emu, at, (n * 2) as usize).ok_or(ERROR_BAD_EXE_FORMAT)?;
-                let units: Vec<_> = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                    .collect();
-                let out = encoding.terminated(&units);
-                if !emu.maps.validate_write_range(buffer, out.len() as u64)
-                    || !emu.maps.write_bytes(buffer, &out)
-                {
-                    return Err(ERROR_NOACCESS);
-                }
-                return Ok((out.len() / encoding.width() - 1) as u64);
-            }
-            at += bytes;
-            remaining -= bytes;
+            return Ok(u64::from(len));
         }
-        Err(ERROR_BAD_EXE_FORMAT)
+        let encoding = if wide { Encoding::Wide } else { Encoding::Ansi };
+        let n = (capacity as u64 - 1).min(u64::from(len));
+        let raw = read_guest_bytes(emu, at, (n * 2) as usize).ok_or(ERROR_BAD_EXE_FORMAT)?;
+        let units: Vec<_> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let out = encoding.terminated(&units);
+        if !emu.maps.validate_write_range(buffer, out.len() as u64)
+            || !emu.maps.write_bytes(buffer, &out)
+        {
+            return Err(ERROR_NOACCESS);
+        }
+        Ok((out.len() / encoding.width() - 1) as u64)
     })();
     let result = result.unwrap_or_else(|e| {
         emu.set_last_error(e);

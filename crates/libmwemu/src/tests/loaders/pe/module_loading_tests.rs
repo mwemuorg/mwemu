@@ -1,23 +1,43 @@
 use std::collections::HashSet;
 use std::fs;
+use std::mem::offset_of;
 
+use goblin::pe::PE;
+use goblin::pe::data_directories::SIZEOF_DATA_DIRECTORY;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
-use goblin::pe::header::{Header, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
+use goblin::pe::header::{
+    COFF_MACHINE_X86, COFF_MACHINE_X86_64, DOS_MAGIC, Header, PE_MAGIC, PE_POINTER_OFFSET,
+    SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
+};
+use goblin::pe::optional_header::{
+    SIZEOF_STANDARD_FIELDS_32, SIZEOF_STANDARD_FIELDS_64, SIZEOF_WINDOWS_FIELDS_32,
+    SIZEOF_WINDOWS_FIELDS_64, StandardFields32,
+};
+use goblin::pe::section_table::IMAGE_SCN_MEM_WRITE;
 use goblin::pe::section_table::SIZEOF_SECTION_TABLE;
 use itertools::iproduct;
+use rs_header::pe::IMAGE_FILE_MACHINE_ARM64;
+use rs_header::pe::shared::{IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS};
 use tempfile::tempdir;
 
+use crate::arch::OperatingSystem;
 use crate::emu::Emu;
+use crate::emu::loaders::pe_stub_exports::get_stub_exports;
+use crate::emu_aarch64;
 use crate::maps::mem64::Permission;
-use crate::maps::virtual_memory::{Allocation, MemoryKind, PAGE_SIZE, PageState};
+use crate::maps::virtual_memory::{
+    ALLOCATION_GRANULARITY, Allocation, MemoryKind, PAGE_SIZE, PageState,
+};
 use crate::tests::helpers::{
     self, WINAPI_MODULE_BASE, call_winapi_export as call, prepare_winapi as prepare,
     roundtrip_snapshot,
 };
+use crate::winapi::catalog::{Kernel32, KernelBase};
 use crate::winapi::common::file_names::read_path;
-use crate::winapi::common::memory::{pointer_size, read_pointer};
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::policy::{ApiDisposition, ApiStopReason};
 use crate::windows::constants::errors::*;
+use crate::windows::constants::files::MAX_PATH;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::process::*;
 use crate::windows::peb::{peb32, peb64};
@@ -30,9 +50,7 @@ use std::path::Path;
 const MAX_LDR_ENTRIES: usize = 4096;
 const LDR64_LOAD_ORDER_LIST_OFFSET: u64 = 0x10;
 const LDR64_MEMORY_ORDER_LINKS_OFFSET: u64 = 0x10;
-const LDR64_INITIALIZATION_ORDER_LINKS_OFFSET: u64 = 0x20;
 const LDR32_MEMORY_ORDER_LINKS_OFFSET: u32 = 0x08;
-const LDR32_INITIALIZATION_ORDER_LINKS_OFFSET: u32 = 0x10;
 
 const CORE_MODULES: [&str; 4] = ["loader.exe", "ntdll.dll", "kernel32.dll", "kernelbase.dll"];
 
@@ -80,6 +98,7 @@ fn assert_x64_loader_order(emu: &Emu) {
     let mut current = ldr.in_load_order_module_list.flink;
     let mut visited = HashSet::new();
     let mut names = Vec::new();
+    let mut bases = Vec::new();
 
     while current != sentinel {
         assert!(current != 0, "x64 LDR list reached a null entry");
@@ -98,21 +117,9 @@ fn assert_x64_loader_order(emu: &Emu) {
             name
         );
         assert_eq!(
-            entry.in_initialization_order_links.flink,
-            entry.in_load_order_links.flink + LDR64_INITIALIZATION_ORDER_LINKS_OFFSET,
-            "x64 {} initialization-order Flink is inconsistent",
-            name
-        );
-        assert_eq!(
             entry.in_memory_order_links.blink,
             entry.in_load_order_links.blink + LDR64_MEMORY_ORDER_LINKS_OFFSET,
             "x64 {} memory-order Blink is inconsistent",
-            name
-        );
-        assert_eq!(
-            entry.in_initialization_order_links.blink,
-            entry.in_load_order_links.blink + LDR64_INITIALIZATION_ORDER_LINKS_OFFSET,
-            "x64 {} initialization-order Blink is inconsistent",
             name
         );
 
@@ -125,6 +132,7 @@ fn assert_x64_loader_order(emu: &Emu) {
             );
             assert_module_image(emu, &name, entry.dll_base);
         }
+        bases.push(entry.dll_base);
         names.push(name);
         current = entry.in_load_order_links.flink;
     }
@@ -135,6 +143,7 @@ fn assert_x64_loader_order(emu: &Emu) {
         names,
         CORE_MODULES
     );
+    assert_dll_init_order(emu, &bases[1..]);
 }
 
 fn assert_x86_loader_order(emu: &Emu) {
@@ -156,6 +165,7 @@ fn assert_x86_loader_order(emu: &Emu) {
     let mut current = ldr.in_load_order_module_list.flink as u64;
     let mut visited = HashSet::new();
     let mut names = Vec::new();
+    let mut bases = Vec::new();
     let mut last_entry = 0;
 
     loop {
@@ -182,21 +192,9 @@ fn assert_x86_loader_order(emu: &Emu) {
             name
         );
         assert_eq!(
-            entry.in_initialization_order_links.flink,
-            entry.in_load_order_links.flink + LDR32_INITIALIZATION_ORDER_LINKS_OFFSET,
-            "x86 {} initialization-order Flink is inconsistent",
-            name
-        );
-        assert_eq!(
             entry.in_memory_order_links.blink,
             entry.in_load_order_links.blink + LDR32_MEMORY_ORDER_LINKS_OFFSET,
             "x86 {} memory-order Blink is inconsistent",
-            name
-        );
-        assert_eq!(
-            entry.in_initialization_order_links.blink,
-            entry.in_load_order_links.blink + LDR32_INITIALIZATION_ORDER_LINKS_OFFSET,
-            "x86 {} initialization-order Blink is inconsistent",
             name
         );
 
@@ -209,6 +207,7 @@ fn assert_x86_loader_order(emu: &Emu) {
             );
             assert_module_image(emu, &name, entry.dll_base as u64);
         }
+        bases.push(u64::from(entry.dll_base));
         names.push(name);
         current = entry.in_load_order_links.flink as u64;
     }
@@ -224,6 +223,7 @@ fn assert_x86_loader_order(emu: &Emu) {
         names,
         CORE_MODULES
     );
+    assert_dll_init_order(emu, &bases[1..]);
 }
 
 #[cfg(feature = "asset-tests")]
@@ -545,13 +545,17 @@ fn guest_dll_image(is64: bool, preferred: u64, accept_attach: bool) -> Vec<u8> {
         .try_read_bytes(base, size)
         .unwrap()
         .into_owned();
-    let nt = u32::from_le_bytes(raw[0x3c..0x40].try_into().unwrap()) as usize;
+    let pointer = PE_POINTER_OFFSET as usize;
+    let nt = u32::from_le_bytes(raw[pointer..pointer + 4].try_into().unwrap()) as usize;
     let opt = nt + SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
-    raw[opt + 16..opt + 20].copy_from_slice(&GUEST_DLL_MAIN.to_le_bytes());
+    let entry = opt + offset_of!(StandardFields32, address_of_entry_point);
+    raw[entry..entry + 4].copy_from_slice(&GUEST_DLL_MAIN.to_le_bytes());
     if is64 {
-        raw[opt + 24..opt + 32].copy_from_slice(&preferred.to_le_bytes());
+        let base = opt + SIZEOF_STANDARD_FIELDS_64;
+        raw[base..base + 8].copy_from_slice(&preferred.to_le_bytes());
     } else {
-        raw[opt + 28..opt + 32].copy_from_slice(&(preferred as u32).to_le_bytes());
+        let base = opt + SIZEOF_STANDARD_FIELDS_32;
+        raw[base..base + 4].copy_from_slice(&(preferred as u32).to_le_bytes());
     }
 
     let answer = (template.export_indexes.resolve_name_by_base(base, "Answer") - base) as usize;
@@ -565,6 +569,175 @@ fn guest_dll_image(is64: bool, preferred: u64, accept_attach: bool) -> Vec<u8> {
     };
     raw[entry + 5..entry + 5 + ret.len()].copy_from_slice(ret);
     raw
+}
+
+#[test]
+fn synthetic_exports_keep_native_code_and_ordinals_in_name_order() {
+    const ARM64_RET: u32 = 0xd65f_03c0;
+    const X86_RET: u32 = 0xc3;
+    for (mut emu, machine, ret) in [
+        (emu32(), COFF_MACHINE_X86, X86_RET),
+        (emu64(), COFF_MACHINE_X86_64, X86_RET),
+        (emu_aarch64(), IMAGE_FILE_MACHINE_ARM64, ARM64_RET),
+    ] {
+        let exports = get_stub_exports("advapi32.dll", emu.cfg.arch).unwrap();
+        let base = if machine == COFF_MACHINE_X86 {
+            emu.create_stub_pe32("advapi32.dll", &exports) as u64
+        } else {
+            emu.create_stub_pe64("advapi32.dll", &exports)
+        };
+        let size = emu.maps.allocation_at(base).unwrap().size;
+        let data = emu.maps.try_read_bytes(base, size as usize).unwrap();
+        let pe = PE::parse(&data).unwrap();
+        assert_eq!(pe.header.coff_header.machine, machine);
+        let directory = pe.export_data.as_ref().unwrap();
+        assert!(
+            directory
+                .export_name_pointer_table
+                .iter()
+                .map(|&rva| emu.maps.read_string(base + rva as u64))
+                .is_sorted()
+        );
+        for (index, &name) in exports.iter().enumerate() {
+            let address = emu.export_indexes.resolve_name_by_base(base, name);
+            assert_eq!(emu.maps.read_dword(address), Some(ret), "{name}");
+            let entry = pe.exports.iter().find(|e| e.name == Some(name)).unwrap();
+            assert_eq!(address, base + entry.rva as u64, "{name}");
+            assert_eq!(entry.rva, PAGE_SIZE as usize + 4 * index);
+        }
+        if machine == IMAGE_FILE_MACHINE_ARM64 {
+            for name in [
+                "RegOpenKeyExA",
+                "RegOpenKeyExW",
+                "RegQueryValueExA",
+                "RegQueryValueExW",
+                "RegGetValueA",
+                "RegGetValueW",
+            ] {
+                assert!(exports.contains(&name), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn arm64_delay_load_can_resolve_ole_and_user_objects() {
+    let mut emu = emu_aarch64();
+    let sockets = get_stub_exports("ws2_32.dll", emu.cfg.arch).unwrap();
+    assert!(sockets.contains(&"WSAEnumProtocolsW"));
+    assert_eq!(
+        sockets
+            .iter()
+            .filter(|name| **name == "WSAEnumProtocolsW")
+            .count(),
+        1
+    );
+    let exports = get_stub_exports("shell32.dll", emu.cfg.arch).unwrap();
+    let shell = emu.create_stub_pe64("shell32.dll", &exports);
+    assert!(
+        emu.export_indexes
+            .resolve_name_by_base(shell, "SHGetMalloc")
+            > shell
+    );
+    peb64::init_peb(&mut emu).unwrap();
+    let contract = "api-ms-win-core-winrt-l1-1-0.dll";
+    let combase = emu.link_library(contract);
+    assert_ne!(combase, 0);
+    for name in ["RoInitialize", "RoUninitialize"] {
+        assert!(emu.export_indexes.resolve_name_by_base(combase, name) > combase);
+    }
+    let exports = get_stub_exports("ole32.dll", emu.cfg.arch).unwrap();
+    let ole = emu.create_stub_pe64("ole32.dll", &exports);
+    for name in ["OleInitialize", "OleUninitialize"] {
+        assert!(emu.export_indexes.resolve_name_by_base(ole, name) > ole);
+    }
+    let exports = get_stub_exports("user32.dll", emu.cfg.arch).unwrap();
+    let base = emu.create_stub_pe64("user32.dll", &exports);
+    for name in [
+        "LoadIconW",
+        "GetUserObjectInformationA",
+        "GetUserObjectInformationW",
+        "SetUserObjectInformationA",
+        "SetUserObjectInformationW",
+    ] {
+        assert!(
+            emu.export_indexes.resolve_name_by_base(base, name) > base,
+            "{name}"
+        );
+    }
+}
+
+fn arm64_guest_dll_image(base: u64) -> Vec<u8> {
+    const MOV_W0_TRUE: u32 = 0x5280_0020;
+    const MOV_W0_42: u32 = 0x5280_0540;
+    const RET: u32 = 0xd65f_03c0;
+
+    let mut image = guest_dll_image(true, base, true);
+    let pe = PE::parse(&image).unwrap();
+    let answer = pe.exports[0].rva;
+    let coff = pe.header.dos_header.pe_pointer as usize + SIZEOF_PE_MAGIC;
+    image[coff..coff + size_of::<u16>()].copy_from_slice(&IMAGE_FILE_MACHINE_ARM64.to_le_bytes());
+    for (offset, mov) in [(GUEST_DLL_MAIN as usize, MOV_W0_TRUE), (answer, MOV_W0_42)] {
+        let (instructions, _) = image[offset..].as_chunks_mut::<{ size_of::<u32>() }>();
+        for (slot, word) in instructions.iter_mut().zip([mov, RET]) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    image
+}
+
+#[test]
+fn arm64_dynamic_dll_calls_the_export_and_unloads_after_detach() {
+    const BLR_X1: u32 = 0xd63f_0020;
+    const NOP: u32 = 0xd503_201f;
+    const LIBRARY: &str = r"C:\app\probe.dll";
+    let mut emu = emu_aarch64();
+    emu.set_os(OperatingSystem::Windows);
+    emu.load_code_bytes(&[BLR_X1.to_le_bytes(), NOP.to_le_bytes()].concat())
+        .unwrap();
+    emu.init_stack_aarch64();
+    let caller = emu.pc();
+    let preferred = LIBS64_MIN + 0x0100_0000;
+    assert!(
+        emu.load_guest_dll(LIBRARY, guest_dll_image(true, preferred, true))
+            .is_err()
+    );
+    let base = emu
+        .load_guest_dll(LIBRARY, arm64_guest_dll_image(preferred))
+        .unwrap();
+    assert_eq!(emu.pc(), caller);
+    let target = emu.export_indexes.resolve_name_by_base(base, "Answer");
+    assert!(target >= LIBS64_MIN);
+    emu.regs_aarch64_mut().x[1] = target;
+    assert!(emu.step());
+    assert_eq!(emu.pc(), target);
+    emu.run(Some(caller + 4)).unwrap();
+    assert_eq!(emu.regs_aarch64().x[0], 42);
+    assert_eq!(emu.release_guest_dll(base), Some(true));
+    assert!(emu.guest_dll_base(LIBRARY).is_none());
+    assert!(emu.export_indexes.get_by_base(base).is_none());
+}
+
+#[cfg(feature = "asset-tests")]
+#[test]
+fn arm64_dll_attach_returns_to_the_image_base() {
+    helpers::fixture_maps_arm64();
+    let image = arm64_guest_dll_image(0x1_8000_0000);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("probe.dll");
+    fs::write(&path, image).unwrap();
+    let mut emu = emu_aarch64();
+    emu.cfg.max_instructions = Some(8);
+    emu.load_code(path.to_str().unwrap()).unwrap();
+    let base = emu.base;
+    assert_eq!(
+        &emu.regs_aarch64().x[..3],
+        &[base, DLL_PROCESS_ATTACH as u64, 0]
+    );
+    emu.run(Some(base)).unwrap();
+    assert_eq!(emu.pc(), base);
+    assert_eq!(emu.regs_aarch64().x[0], 1);
+    assert!(!emu.process_terminated);
 }
 
 fn guest_dll_caller(is64: bool) -> (Emu, u64, u64) {
@@ -590,22 +763,50 @@ fn guest_dll_caller(is64: bool) -> (Emu, u64, u64) {
 
 fn assert_ldr_bucket(emu: &Emu, bucket: u64, modules: &[u64]) {
     let width = pointer_size(emu);
-    let (links_offset, base_offset) = if emu.cfg.arch.is_64bits() {
-        (
-            structures::LdrDataTableEntry64::HASH_LINKS_OFFSET,
-            structures::LdrDataTableEntry64::DLL_BASE_OFFSET,
-        )
+    let links_offset = if emu.cfg.arch.is_64bits() {
+        structures::LdrDataTableEntry64::HASH_LINKS_OFFSET
     } else {
-        (
-            structures::LdrDataTableEntry::HASH_LINKS_OFFSET,
-            structures::LdrDataTableEntry::DLL_BASE_OFFSET,
-        )
+        structures::LdrDataTableEntry::HASH_LINKS_OFFSET
     };
     let table = emu
         .maps
         .get_map_by_name("ldr_hash_table")
         .expect("WinAPI loader table");
-    let head = table.get_base() + bucket * 2 * width;
+    assert_ldr_list(
+        emu,
+        table.get_base() + bucket * 2 * width,
+        links_offset,
+        modules,
+    );
+}
+
+fn assert_dll_init_order(emu: &Emu, modules: &[u64]) {
+    let (head_offset, links_offset) = if emu.cfg.arch.is_64bits() {
+        (
+            structures::PebLdrData64::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET,
+            structures::LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
+        )
+    } else {
+        (
+            structures::PebLdrData::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET,
+            structures::LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
+        )
+    };
+    assert_ldr_list(
+        emu,
+        emu.maps.get_mem("ldr").get_base() + head_offset,
+        links_offset,
+        modules,
+    );
+}
+
+fn assert_ldr_list(emu: &Emu, head: u64, links_offset: u64, modules: &[u64]) {
+    let width = pointer_size(emu);
+    let base_offset = if emu.cfg.arch.is_64bits() {
+        structures::LdrDataTableEntry64::DLL_BASE_OFFSET
+    } else {
+        structures::LdrDataTableEntry::DLL_BASE_OFFSET
+    };
     let mut prev = head;
     for &base in modules {
         let node = read_pointer(emu, prev).unwrap();
@@ -639,12 +840,255 @@ fn load_library_finds_a_guest_file_without_nt_hooks() {
         let load = |emu: &mut Emu| call(emu, "kernel32.dll", "LoadLibraryA", &[name]);
         assert_eq!(load(&mut emu), base);
         assert_eq!(emu.guest_dll_base(library), Some(base));
+        let out = name + 512;
+        let length = call(
+            &mut emu,
+            "kernel32.dll",
+            "GetModuleFileNameW",
+            &[base, out, MAX_PATH as u64],
+        );
+        let expected = format!(r"C:\{library}");
+        assert_eq!(length, expected.len() as u64);
+        assert_eq!(emu.maps.read_wide_string(out), expected);
+        emu.maps.write_string(name, r"\\?\C:\PLUGIN.PROBE.DLL");
+        assert_eq!(load(&mut emu), base);
         assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
+        assert_eq!(emu.guest_dll_base(library), Some(base));
+        assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
+        emu.maps.write_string(name, library);
         assert!(emu.guest_dll_base(library).is_none());
         fs::write(&path, b"incomplete image").unwrap();
         assert_eq!(load(&mut emu), 0);
         assert_eq!(emu.get_last_error(), ERROR_BAD_EXE_FORMAT);
         assert!(emu.guest_dll_base(library).is_none());
+    }
+}
+
+#[test]
+fn pc_to_file_header_reports_only_image_allocations() {
+    for is64 in [false, true] {
+        let (mut emu, output, base) = guest_dll_caller(is64);
+        emu.load_guest_dll(r"C:\runtime\plugin.dll", guest_dll_image(is64, base, true))
+            .unwrap();
+        let width = pointer_size(&emu);
+        for library in ["kernel32.dll", "ntdll.dll"] {
+            for (pc, expected) in [(base + GUEST_DLL_MAIN as u64, base), (output, 0), (0, 0)] {
+                emu.maps.write_dword(output + width, MARKER);
+                assert_eq!(
+                    call(&mut emu, library, "RtlPcToFileHeader", &[pc, output]),
+                    expected
+                );
+                assert_eq!(read_pointer(&emu, output), Some(expected));
+                assert_eq!(emu.maps.read_dword(output + width), Some(MARKER));
+            }
+        }
+        assert_eq!(emu.release_guest_dll(base), Some(true));
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "RtlPcToFileHeader",
+                &[base, output]
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn guest_dll_static_tls_preserves_the_main_image_and_initializes_each_thread() {
+    const DIRECTORY: usize = 0x2200;
+    const INDEX: usize = 0x2240;
+    const TEMPLATE: usize = 0x2250;
+    const INITIAL: u32 = 0x1234;
+    const ZERO_FILL: u32 = 4;
+    for is64 in [false, true] {
+        let (mut emu, data, base) = guest_dll_caller(is64);
+        let width = pointer_size(&emu) as usize;
+        let mut raw = guest_dll_image(is64, base, true);
+        let hdr = Header::parse(&raw).unwrap();
+        let opt = hdr.dos_header.pe_pointer as usize + SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
+        let (fields, tls_offset) = if is64 {
+            (
+                SIZEOF_STANDARD_FIELDS_64 + SIZEOF_WINDOWS_FIELDS_64,
+                structures::TEB64::THREAD_LOCAL_STORAGE_POINTER_OFFSET,
+            )
+        } else {
+            (
+                SIZEOF_STANDARD_FIELDS_32 + SIZEOF_WINDOWS_FIELDS_32,
+                structures::TEB::THREAD_LOCAL_STORAGE_POINTER_OFFSET,
+            )
+        };
+        let edata_end =
+            opt + hdr.coff_header.size_of_optional_header as usize + 2 * SIZEOF_SECTION_TABLE;
+        let entry = opt + fields + IMAGE_DIRECTORY_ENTRY_TLS * SIZEOF_DATA_DIRECTORY;
+        let size = 4 * width + 2 * size_of::<u32>();
+        raw[entry..entry + 4].copy_from_slice(&(DIRECTORY as u32).to_le_bytes());
+        raw[entry + 4..entry + 8].copy_from_slice(&(size as u32).to_le_bytes());
+        let flags = &mut raw[edata_end - 4..edata_end];
+        let current = u32::from_le_bytes(flags[..].try_into().unwrap());
+        flags.copy_from_slice(&(current | IMAGE_SCN_MEM_WRITE).to_le_bytes());
+        for (i, offset) in [TEMPLATE, TEMPLATE + size_of::<u32>(), INDEX]
+            .into_iter()
+            .enumerate()
+        {
+            let at = DIRECTORY + i * width;
+            raw[at..at + width].copy_from_slice(&(base + offset as u64).to_le_bytes()[..width]);
+        }
+        let fill = DIRECTORY + 4 * width;
+        raw[fill..fill + 4].copy_from_slice(&ZERO_FILL.to_le_bytes());
+        raw[TEMPLATE..TEMPLATE + 4].copy_from_slice(&INITIAL.to_le_bytes());
+        let parent = emu.windows_teb().unwrap() + tls_offset;
+        assert!(write_pointer(&mut emu, parent, data));
+        assert!(write_pointer(&mut emu, data, GUEST_CALLER));
+        let load = emu.load_guest_dll(r"C:\runtime\plugin.dll", raw).unwrap();
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::DisableThreadLibraryCalls, &[load]),
+            0
+        );
+        let index = emu.maps.read_dword(load + INDEX as u64).unwrap();
+        assert_ne!(index, 0);
+        let slot = index as u64 * width as u64;
+        let vector = read_pointer(&emu, parent).unwrap();
+        assert_eq!(read_pointer(&emu, vector), Some(GUEST_CALLER));
+        let block = read_pointer(&emu, vector + slot).unwrap();
+        assert_eq!(emu.maps.read_qword(block), Some(INITIAL as u64));
+        assert!(emu.maps.write_dword(block, 12));
+        let handle = helpers::call_winapi(
+            &mut emu,
+            Kernel32::CreateThread,
+            &[0, 0, GUEST_CALLER, 0, CREATE_SUSPENDED, 0],
+        );
+        assert_ne!(handle, 0);
+        let child = emu.windows_thread_teb(1).unwrap() + tls_offset;
+        let child_vector = read_pointer(&emu, child).unwrap();
+        let other = read_pointer(&emu, child_vector + slot).unwrap();
+        assert_ne!(other, block);
+        assert_eq!(emu.maps.read_qword(other), Some(INITIAL as u64));
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(emu.release_guest_dll(load), Some(true));
+        assert_eq!(read_pointer(&emu, vector + slot), Some(0));
+        assert_eq!(read_pointer(&emu, vector), Some(GUEST_CALLER));
+        assert!(!emu.maps.is_mapped(block));
+        assert!(!emu.maps.is_mapped(other));
+    }
+}
+
+fn plugin_importing_neighbor(is64: bool, base: u64) -> (Vec<u8>, u64) {
+    const DESCRIPTORS: usize = 0x2300;
+    const DESCRIPTOR_SIZE: usize = 5 * size_of::<u32>();
+    const LIBRARY: usize = 0x2340;
+    const SYMBOL: usize = 0x2360;
+    const LOOKUP: usize = 0x2380;
+    const IAT: usize = 0x23a0;
+    let mut image = guest_dll_image(is64, base, true);
+    let fields = if is64 {
+        SIZEOF_STANDARD_FIELDS_64 + SIZEOF_WINDOWS_FIELDS_64
+    } else {
+        SIZEOF_STANDARD_FIELDS_32 + SIZEOF_WINDOWS_FIELDS_32
+    };
+    let pe = Header::parse(&image).unwrap().dos_header.pe_pointer as usize;
+    let optional = pe + SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
+    let dir = optional + fields + IMAGE_DIRECTORY_ENTRY_IMPORT * SIZEOF_DATA_DIRECTORY;
+    let mut put = |offset: usize, n: usize| {
+        image[offset..offset + 4].copy_from_slice(&(n as u32).to_le_bytes());
+    };
+    put(dir, DESCRIPTORS);
+    put(dir + 4, DESCRIPTOR_SIZE * 2);
+    put(DESCRIPTORS, LOOKUP);
+    put(DESCRIPTORS + 3 * size_of::<u32>(), LIBRARY);
+    put(DESCRIPTORS + 4 * size_of::<u32>(), IAT);
+    put(LOOKUP, SYMBOL);
+    put(IAT, SYMBOL);
+    for (offset, text) in [
+        (LIBRARY, b"neighbor.dll\0".as_slice()),
+        (SYMBOL + size_of::<u16>(), b"Answer\0".as_slice()),
+    ] {
+        image[offset..offset + text.len()].copy_from_slice(text);
+    }
+    (image, base + IAT as u64)
+}
+
+#[test]
+fn pe32_imports_can_refer_to_the_library_being_bound() {
+    let (mut emu, _, base) = guest_dll_caller(false);
+    let dll = "neighbor.dll";
+    let (image, iat) = plugin_importing_neighbor(false, base);
+    let root = tempdir().unwrap();
+    fs::write(root.path().join(dll), image).unwrap();
+    emu.cfg.maps_folder = root.path().to_string_lossy().into_owned();
+    emu.cfg.emulate_winapi = true;
+    let iat_rva = iat - base;
+    let base = emu.link_library(dll);
+    assert_ne!(base, 0);
+    let iat = base + iat_rva;
+    let target = emu.export_indexes.resolve_name_by_base(base, "Answer");
+    assert!(target > base);
+    assert_eq!(read_pointer(&emu, iat), Some(target));
+    assert_eq!(peb32::get_module_base(dll, &mut emu), Some(base));
+    assert_eq!(emu.link_library(dll), base);
+}
+
+#[test]
+fn dll_load_directory_requires_a_qualified_path_and_is_scoped_to_one_load() {
+    let flags = (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) as u64;
+    for is64 in [false, true] {
+        let (mut emu, name, base) = guest_dll_caller(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let root = tempdir().unwrap();
+        let dir = root.path().join("C/runtime");
+        fs::create_dir_all(&dir).unwrap();
+        let (plugin, iat) = plugin_importing_neighbor(is64, base);
+        let neighbor = base + ALLOCATION_GRANULARITY;
+        fs::write(dir.join("plugin.dll"), plugin).unwrap();
+        fs::write(
+            dir.join("neighbor.dll"),
+            guest_dll_image(is64, neighbor, true),
+        )
+        .unwrap();
+        emu.init_file_system(Some(root.path())).unwrap();
+
+        let load = |emu: &mut Emu, path: &str| {
+            emu.maps.write_wide_string(name, path);
+            helpers::call_winapi(emu, Kernel32::LoadLibraryExW, &[name, 0, flags])
+        };
+        assert_eq!(load(&mut emu, r"C:\runtime\plugin.dll"), base);
+        assert_eq!(emu.guest_dll_base("neighbor.dll"), Some(neighbor));
+        let target = emu.export_indexes.resolve_name_by_base(neighbor, "Answer");
+        assert!(target > neighbor);
+        assert_eq!(read_pointer(&emu, iat), Some(target));
+        assert_ne!(
+            helpers::call_winapi(&mut emu, Kernel32::FreeLibrary, &[base]),
+            0
+        );
+        assert!(emu.guest_dll_base("neighbor.dll").is_none());
+
+        // A failed attach must release the reference to the imported DLL.
+        let (mut rejected, _) = plugin_importing_neighbor(is64, base);
+        rejected[GUEST_DLL_MAIN as usize + 1] = 0;
+        fs::write(dir.join("rejected.dll"), rejected).unwrap();
+        assert_eq!(load(&mut emu, r"C:\runtime\rejected.dll"), 0);
+        assert!(emu.guest_dll_base("neighbor.dll").is_none());
+        for path in [
+            "plugin.dll",
+            r"C:runtime\plugin.dll",
+            r"\runtime\plugin.dll",
+        ] {
+            assert_eq!(load(&mut emu, path), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::SetDefaultDllDirectories, &[flags]),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        emu.maps.write_wide_string(name, "plugin.dll");
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::LoadLibraryW, &[name]),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_MOD_NOT_FOUND);
+        assert!(!emu.api_stopped());
     }
 }
 
@@ -655,6 +1099,7 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
     for is64 in [false, true] {
         const DLL_CHARACTERISTICS_OFFSET: usize = 70;
         let (mut emu, data, preferred) = guest_dll_caller(is64);
+        assert_dll_init_order(&emu, &[]);
         emu.set_seed(1);
         let mut plugin = guest_dll_image(is64, preferred, true);
         let header = Header::parse(&plugin).unwrap();
@@ -667,7 +1112,16 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
         let path = r"C:\app\plugin.probe.dll";
         let base = emu.load_guest_dll(path, plugin).unwrap();
         assert_ne!(base, preferred);
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::DisableThreadLibraryCalls, &[base]),
+            1
+        );
+        assert_eq!(
+            helpers::call_winapi(&mut emu, Kernel32::DisableThreadLibraryCalls, &[base + 1]),
+            0
+        );
         assert_ldr_bucket(&emu, SHARED_BUCKET, &[base]);
+        assert_dll_init_order(&emu, &[base]);
         assert_eq!(emu.retain_guest_dll("PLUGIN.PROBE.DLL"), Some(base));
         let sibling = preferred;
         assert_eq!(
@@ -677,6 +1131,7 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
         );
         let mut emu = roundtrip_snapshot(&emu);
         assert_ldr_bucket(&emu, SHARED_BUCKET, &[base, sibling]);
+        assert_dll_init_order(&emu, &[base, sibling]);
         emu.maps.write_string(data, "Answer");
         let address = call(&mut emu, "kernel32.dll", "GetProcAddress", &[base, data]);
         assert!(address > base);
@@ -691,6 +1146,7 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
         assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
         assert!(emu.maps.is_mapped(address));
         assert_ldr_bucket(&emu, SHARED_BUCKET, &[base, sibling]);
+        assert_dll_init_order(&emu, &[base, sibling]);
         assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[base]), 1);
         assert!(!emu.maps.is_mapped(address));
         assert!(emu.export_indexes.get_by_base(base).is_none());
@@ -703,12 +1159,14 @@ fn guest_dll_exports_execute_and_unload_at_the_last_reference() {
         assert_eq!(find("plugin.probe.dll", &mut emu), None);
         assert_eq!(find("service.dll", &mut emu), Some(sibling));
         assert_ldr_bucket(&emu, SHARED_BUCKET, &[sibling]);
+        assert_dll_init_order(&emu, &[sibling]);
         assert_eq!(
             call(&mut emu, "kernel32.dll", "GetProcAddress", &[base, data]),
             0
         );
         assert_eq!(call(&mut emu, "kernel32.dll", "FreeLibrary", &[sibling]), 1);
         assert_ldr_bucket(&emu, SHARED_BUCKET, &[]);
+        assert_dll_init_order(&emu, &[]);
     }
 }
 
@@ -842,6 +1300,28 @@ fn dll_search_defaults_are_persistent_and_load_library_ex_can_override_them() {
 }
 
 #[test]
+fn image_nt_header_follows_the_dos_pointer_on_both_abis() {
+    const NT_OFFSET: u32 = 0x80;
+    for is64 in [false, true] {
+        let (mut emu, data, _) = guest_dll_caller(is64);
+        let header = data + NT_OFFSET as u64;
+        let lookup = |emu: &mut Emu, library| {
+            helpers::call_winapi_import(emu, library, "ImageNtHeader", &[data])
+        };
+        emu.maps.write_word(data, DOS_MAGIC);
+        emu.maps
+            .write_dword(data + PE_POINTER_OFFSET as u64, NT_OFFSET);
+        assert_eq!(lookup(&mut emu, "dbghelp.dll"), 0);
+        emu.maps.write_dword(header, PE_MAGIC);
+        assert_eq!(lookup(&mut emu, "dbghelp.dll"), header);
+        assert_eq!(lookup(&mut emu, "imagehlp.dll"), header);
+        emu.maps
+            .write_dword(data + PE_POINTER_OFFSET as u64, u32::MAX);
+        assert_eq!(lookup(&mut emu, "dbghelp.dll"), 0);
+    }
+}
+
+#[test]
 fn altered_search_path_respects_explicit_guest_paths_and_rejects_mixed_flags() {
     let altered = LOAD_WITH_ALTERED_SEARCH_PATH as u64;
     let mixed = altered | LOAD_LIBRARY_SEARCH_SYSTEM32 as u64;
@@ -874,28 +1354,58 @@ fn altered_search_path_respects_explicit_guest_paths_and_rejects_mixed_flags() {
 }
 
 #[test]
-fn every_spelling_of_a_system_directory_resolves_to_the_mapped_dll() {
-    for is64 in [false, true] {
+fn qualified_system_dll_paths_respect_the_guest_directories_and_architecture() {
+    for (is64, custom) in iproduct!([false, true], [false, true]) {
         let (mut emu, data, _) = guest_dll_caller(is64);
         emu.set_api_mode(ApiMode::Strict);
-        let mut load = |path: &str| {
-            emu.maps.write_wide_string(data, path);
-            let base = call(&mut emu, "kernel32.dll", "LoadLibraryW", &[data]);
-            (base, emu.get_last_error())
+        let (windows, system) = if custom {
+            emu.cfg.set_windows_directory(r"D:\GuestOS\");
+            emu.cfg.set_system_directory(r"D:\GuestOS\Bin\");
+            (r"D:\GuestOS", r"D:\GuestOS\Bin")
+        } else {
+            (r"C:\Windows", r"C:\Windows\System32")
         };
-        let (base, _) = load(r"C:\Windows\System32\ws2_32.dll");
+        let load = |emu: &mut Emu, path: &str| {
+            emu.maps.write_wide_string(data, path);
+            helpers::call_winapi(emu, Kernel32::LoadLibraryW, &[data])
+        };
+        let expected = format!(r"{system}\ws2_32.dll");
+        let base = load(&mut emu, &expected);
         assert_ne!(base, 0);
-        for path in [
-            r"C:\Windows\SysWOW64\ws2_32.dll",
-            r"c:\windows\syswow64\WS2_32.DLL",
-            r"\\?\C:\Windows\System32\ws2_32.dll",
-        ] {
-            assert_eq!(load(path).0, base, "{path}");
-        }
+        assert_eq!(load(&mut emu, r"C:\Windows\System32\ws2_32.dll"), base);
+        assert_eq!(load(&mut emu, &format!(r"\\?\{system}\WS2_32.DLL")), base);
+        emu.maps.write_string(data, &expected.replace('\\', "/"));
         assert_eq!(
-            load(r"C:\Windows\Temp\ws2_32.dll"),
-            (0, ERROR_MOD_NOT_FOUND)
+            helpers::call_winapi(&mut emu, KernelBase::LoadLibraryA, &[data]),
+            base
         );
+        for path in [
+            format!(r"{windows}\SysWOW64\ws2_32.dll"),
+            format!(r"\\?\{windows}\syswow64\WS2_32.DLL"),
+        ] {
+            let wow = load(&mut emu, &path);
+            if is64 {
+                assert_eq!(wow, 0, "{path}");
+                assert_eq!(emu.get_last_error(), ERROR_BAD_EXE_FORMAT);
+            } else {
+                assert_eq!(wow, base, "{path}");
+            }
+        }
+        for other in [
+            format!(r"\\?\{windows}\Temp\ws2_32.dll"),
+            format!(r"{system}.old\ws2_32.dll"),
+            format!(r"{windows}\SysWOW64\missing.dll"),
+        ] {
+            assert_eq!(load(&mut emu, &other), 0, "{other}");
+            assert_eq!(emu.get_last_error(), ERROR_MOD_NOT_FOUND);
+        }
+        let length = helpers::call_winapi(
+            &mut emu,
+            Kernel32::GetModuleFileNameW,
+            &[base, data, MAX_PATH as u64],
+        );
+        assert_eq!(emu.maps.read_wide_string(data), expected);
+        assert_eq!(length, expected.len() as u64);
     }
 }
 

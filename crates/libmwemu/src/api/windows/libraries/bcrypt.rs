@@ -46,30 +46,57 @@ pub fn BCryptGenRandom(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(status))
 }
 
-fn hash_algorithm(emu: &Emu, provider: u64) -> Result<(&'static str, u32), u64> {
-    match provider {
-        BCRYPT_MD5_ALG_HANDLE => return Ok(("MD5", CALG_MD5)),
-        BCRYPT_SHA1_ALG_HANDLE => return Ok(("SHA1", CALG_SHA1)),
-        BCRYPT_SHA256_ALG_HANDLE => return Ok(("SHA256", CALG_SHA_256)),
-        _ => {}
-    }
-    let uri = emu.crypto.name(provider);
-    if uri.starts_with("bcrypt-hmac://") {
-        return Err(STATUS_NOT_SUPPORTED);
-    }
-    match uri.strip_prefix("bcrypt://") {
-        Some("MD5") => Ok(("MD5", CALG_MD5)),
-        Some("SHA1") => Ok(("SHA1", CALG_SHA1)),
-        Some("SHA256") => Ok(("SHA256", CALG_SHA_256)),
-        Some(_) => Err(STATUS_NOT_SUPPORTED),
-        None => Err(STATUS_INVALID_HANDLE),
-    }
+struct HashAlgorithm {
+    name: &'static str,
+    id: u32,
+    hmac: bool,
 }
 
-fn create_hash(emu: &mut Emu, provider: u64) -> Result<u64, u64> {
-    let (name, alg_id) = hash_algorithm(emu, provider)?;
-    let handle = emu.crypto.open(format!("bcrypthash://{name}"));
-    emu.crypto.create_hash(handle, alg_id);
+fn hash_algorithm(emu: &Emu, provider: u64) -> Result<HashAlgorithm, u64> {
+    let (algorithm, hmac) = match provider {
+        BCRYPT_MD5_ALG_HANDLE => ("MD5", false),
+        BCRYPT_SHA1_ALG_HANDLE => ("SHA1", false),
+        BCRYPT_SHA256_ALG_HANDLE => ("SHA256", false),
+        BCRYPT_HMAC_SHA1_ALG_HANDLE => ("SHA1", true),
+        BCRYPT_HMAC_SHA256_ALG_HANDLE => ("SHA256", true),
+        _ => {
+            let uri = emu.crypto.name(provider);
+            if let Some(name) = uri.strip_prefix("bcrypt-hmac://") {
+                (name, true)
+            } else {
+                (
+                    uri.strip_prefix("bcrypt://").ok_or(STATUS_INVALID_HANDLE)?,
+                    false,
+                )
+            }
+        }
+    };
+    let (name, id) = match algorithm {
+        "MD5" => ("MD5", CALG_MD5),
+        "SHA1" => ("SHA1", CALG_SHA1),
+        "SHA256" => ("SHA256", CALG_SHA_256),
+        _ => return Err(STATUS_NOT_SUPPORTED),
+    };
+    Ok(HashAlgorithm { name, id, hmac })
+}
+
+fn create_hash(emu: &mut Emu, provider: u64, secret: u64, length: u32) -> Result<u64, u64> {
+    let algorithm = hash_algorithm(emu, provider)?;
+    let key = if algorithm.hmac {
+        Some(cng_input(emu, secret, length)?)
+    } else if secret != 0 || length != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    } else {
+        None
+    };
+    let handle = emu.crypto.open(format!("bcrypthash://{}", algorithm.name));
+    if !emu
+        .crypto
+        .create_digest(handle, algorithm.id, key.as_deref())
+    {
+        emu.crypto.close(handle);
+        return Err(STATUS_NOT_SUPPORTED);
+    }
     Ok(handle)
 }
 
@@ -143,10 +170,10 @@ pub fn BCryptCreateHash(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let result =
         if !memory::writable_pointer(emu, output) || (object == 0 && object_size as u32 != 0) {
             Err(STATUS_INVALID_PARAMETER)
-        } else if flags as u32 != 0 || secret != 0 || secret_size as u32 != 0 {
+        } else if flags as u32 != 0 {
             Err(STATUS_NOT_SUPPORTED)
         } else {
-            create_hash(emu, provider).and_then(|handle| {
+            create_hash(emu, provider, secret, secret_size as u32).and_then(|handle| {
                 if memory::write_pointer(emu, output, handle) {
                     Ok(())
                 } else {
@@ -192,16 +219,12 @@ pub fn BCryptFinishHash(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 
 pub fn BCryptHash(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [provider, secret, secret_size, input, size, output, capacity] = call.args(emu)?;
-    let result = if secret != 0 || secret_size as u32 != 0 {
-        Err(STATUS_NOT_SUPPORTED)
-    } else {
-        create_hash(emu, provider).and_then(|handle| {
-            let result = update_hash(emu, handle, input, size as u32 as usize)
-                .and_then(|()| finish_hash(emu, handle, output, capacity as u32));
-            release_hash(emu, handle);
-            result
-        })
-    };
+    let result = create_hash(emu, provider, secret, secret_size as u32).and_then(|handle| {
+        let result = update_hash(emu, handle, input, size as u32 as usize)
+            .and_then(|()| finish_hash(emu, handle, output, capacity as u32));
+        release_hash(emu, handle);
+        result
+    });
     log_api!(
         emu,
         "provider={provider:#x} input_size={size} output_size={capacity}"
@@ -236,7 +259,7 @@ pub fn BCryptOpenAlgorithmProvider(emu: &mut Emu, call: WindowsAbi) -> ApiResult
     } else if flags as u32 & !BCRYPT_ALG_HANDLE_HMAC_FLAG != 0
         || provider
             .as_deref()
-            .is_some_and(|p| !p.eq_ignore_ascii_case("Microsoft Primitive Provider"))
+            .is_some_and(|p| !p.eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER))
     {
         Err(STATUS_NOT_SUPPORTED)
     } else {
@@ -529,6 +552,37 @@ pub(crate) fn cipher(emu: &mut Emu, call: WindowsAbi, decrypt: bool) -> ApiResul
     Ok(ApiExit::Return(result.err().unwrap_or(STATUS_SUCCESS)))
 }
 
+pub fn BCryptSetProperty(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [object, property, input, length, flags] = call.args(emu)?;
+    let name = strings::read_text_checked(emu, property, true);
+    let uri = emu.crypto.name(object);
+    let status = if flags as u32 != 0 || name.is_none() || input == 0 {
+        STATUS_INVALID_PARAMETER
+    } else if uri.is_empty() {
+        STATUS_INVALID_HANDLE
+    } else if name.as_deref() != Some(BCRYPT_CHAINING_MODE)
+        || !matches!(
+            uri,
+            "bcrypt://AES" | "bcrypt://3DES" | "bcryptkey://aes-cbc" | "bcryptkey://3des-cbc"
+        )
+    {
+        STATUS_NOT_SUPPORTED
+    } else {
+        // CNG requires a NUL-terminated mode string regardless of cbInput.
+        // CBC is the default and the only chaining mode modeled for these objects.
+        match strings::read_text_checked(emu, input, true).as_deref() {
+            Some(BCRYPT_CHAIN_MODE_CBC) => STATUS_SUCCESS,
+            Some(_) => STATUS_NOT_SUPPORTED,
+            None => STATUS_INVALID_PARAMETER,
+        }
+    };
+    log_api!(
+        emu,
+        "object={object:#x} property={name:?} length={length} status={status:#x}"
+    );
+    Ok(ApiExit::Return(status))
+}
+
 pub fn BCryptGetProperty(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     const HASH_OBJECT_BYTES: u32 = 128;
 
@@ -545,7 +599,7 @@ pub fn BCryptGetProperty(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         let uri = emu.crypto.name(object);
         let alg = hash_algorithm(emu, object)
             .ok()
-            .map(|(n, _)| n)
+            .map(|algorithm| algorithm.name)
             .or_else(|| {
                 uri.strip_prefix("bcrypthash://")
                     .or_else(|| uri.strip_prefix("bcrypt-hmac://"))

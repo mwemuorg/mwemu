@@ -1,3 +1,5 @@
+use std::process;
+
 use crate::maps::mem64::Permission;
 use crate::winapi::catalog::{Advapi32, WinInet, Ws2_32};
 
@@ -151,7 +153,7 @@ fn handler_uri_lookup() {
 
 #[test]
 fn handler_find_by_uri() {
-    let unique_uri = format!("inet://test-find-{}", std::process::id());
+    let unique_uri = format!("inet://test-find-{}", process::id());
     let h = helper::handler_create(&unique_uri);
     let found = helper::handler_find_by_uri(&unique_uri);
     assert_eq!(found, Some(h), "should find handler by its URI");
@@ -1709,6 +1711,41 @@ fn textual_socket_endpoints_preserve_family_port_and_buffer_bounds() {
                 0
             );
             assert_eq!(emu.maps.read_string(out), input);
+        }
+    }
+}
+
+#[test]
+fn winsock_enumerates_only_modeled_transports_for_both_address_families() {
+    const FAMILY_OFFSET: u64 = 76;
+    const PROTOCOL_OFFSET: u64 = 92;
+    const NAME_OFFSET: u64 = 116;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let filter = data + 16;
+        let output = data + 128;
+        let dll = "ws2_32.dll";
+        assert_eq!(
+            call(&mut emu, dll, "WSAEnumProtocolsW", &[0, 0, data]),
+            SOCKET_ERROR
+        );
+        assert_eq!(emu.get_last_error(), WSANOTINITIALISED);
+        assert_eq!(call(&mut emu, dll, "WSAStartup", &[0x202, data]), 0);
+        emu.maps.write_dword(filter, IPPROTO_UDP);
+        emu.maps.write_dword(filter + 4, 0);
+        for (name, stride) in [("WSAEnumProtocolsA", 372), ("WSAEnumProtocolsW", 628)] {
+            emu.maps.write_dword(data, 0);
+            assert_eq!(call(&mut emu, dll, name, &[0, 0, data]), SOCKET_ERROR);
+            assert_eq!(emu.get_last_error(), WSAENOBUFS);
+            assert_eq!(emu.maps.read_dword(data), Some(4 * stride));
+            assert_eq!(call(&mut emu, dll, name, &[filter, output, data]), 2);
+            assert_eq!(emu.maps.read_dword(data), Some(2 * stride));
+            for (i, family) in [AF_INET, AF_INET6].into_iter().enumerate() {
+                let at = output + i as u64 * stride as u64;
+                assert_eq!(emu.maps.read_dword(at + FAMILY_OFFSET), Some(family));
+                assert_eq!(emu.maps.read_dword(at + PROTOCOL_OFFSET), Some(IPPROTO_UDP));
+                assert_eq!(emu.maps.read_byte(at + NAME_OFFSET), Some(b'U'));
+            }
         }
     }
 }

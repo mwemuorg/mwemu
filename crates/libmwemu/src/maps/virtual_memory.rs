@@ -199,9 +199,15 @@ impl Maps {
         } else {
             PageState::reserved()
         };
-        let name = self.unique_map_name(&format!("alloc_{base:x}"));
-        self.create_map(&name, base, size, state.permission)
-            .map_err(|_| MemoryError::Conflict)?;
+        // The allocation owns the address range. Only a commit needs backing pages.
+        if !self.is_range_free(base, size) {
+            return Err(MemoryError::Conflict);
+        }
+        if commit {
+            let name = self.unique_map_name(&format!("alloc_{base:x}"));
+            self.create_map(&name, base, size, state.permission)
+                .map_err(|_| MemoryError::NoMemory)?;
+        }
         self.register_allocation(Allocation::new(
             base,
             size,
@@ -293,7 +299,7 @@ impl Maps {
     }
 
     /// A stack owns its whole address range, but only the initial commit and guard need backing.
-    pub(crate) fn reserve_stack32(
+    pub(crate) fn reserve_stack(
         &mut self,
         base: u64,
         size: u64,

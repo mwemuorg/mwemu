@@ -22,7 +22,7 @@ pub struct Peb64 {
     kernel_callback_table: u64,
     system_reserved: u32,
     system_dependent_05: u32,
-    system_dependent_06: u64,
+    api_set_map: u64,
     tls_expansion_counter: u32,
     tls_bitmap: u64,
     tls_bitmap_bits: [u32; 2],
@@ -76,9 +76,9 @@ impl Peb64 {
     pub(crate) const IMAGE_BASE_ADDR_OFFSET: u64 = 0x10;
     pub(crate) const LDR_OFFSET: u64 = 0x18;
     pub(crate) const PROCESS_HEAP_OFFSET: u64 = 0x30;
-    pub(crate) const SYSTEM_DEPENDENT_06_OFFSET: u64 = 0x68;
+    pub(crate) const API_SET_MAP_OFFSET: u64 = 0x68;
     pub(crate) const CSR_STATIC_TABLE_OFFSET: u64 = 0xa90;
-    const CSR_SERVER_BASE: u64 = 0x7efe0000;
+    pub(crate) const CSR_SERVER_BASE: u64 = 0x7efe0000;
     pub(crate) const READ_ONLY_SHARED_MEMORY_BASE_OFFSET: u64 = 0x88;
     pub(crate) const SYSTEM_DEPENDENT_07_OFFSET: u64 = 0x90;
     pub(crate) const READ_ONLY_STATIC_SERVER_DATA_OFFSET: u64 = 0x98;
@@ -165,7 +165,7 @@ impl Peb64 {
             kernel_callback_table: 0x76f59500,
             system_reserved: 0,
             system_dependent_05: 0,
-            system_dependent_06: 0x7feff2f0000,
+            api_set_map: 0,
             tls_expansion_counter: 0,
             tls_bitmap: 0x77102590,
             tls_bitmap_bits: [0x1fff, 0],
@@ -237,7 +237,7 @@ layout::fields! {
         kernel_callback_table: Self::KERNEL_CALLBACK_TABLE_OFFSET,
         system_reserved: Self::SYSTEM_RESERVED_OFFSET,
         system_dependent_05: Self::SYSTEM_DEPENDENT_05_OFFSET,
-        system_dependent_06: Self::SYSTEM_DEPENDENT_06_OFFSET,
+        api_set_map: Self::API_SET_MAP_OFFSET,
         tls_expansion_counter: Self::TLS_EXPANSION_COUNTER_OFFSET,
         tls_bitmap: Self::TLS_BITMAP_OFFSET,
         tls_bitmap_bits: Self::TLS_BITMAP_BITS_OFFSET,

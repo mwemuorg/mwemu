@@ -95,11 +95,78 @@ fn query_locale(emu: &mut Emu, call: WindowsAbi, query: LocaleQuery) -> ApiResul
     Ok(ApiExit::Return(value))
 }
 
+const MAX_PROCESS_UI_LANGUAGES: usize = 5;
+
+// The guest NLS profile currently exposes US English and its neutral language.
+const UI_LANGUAGES: [(u16, &str, &str); 2] = [
+    (EN_US_LOCALE as u16, "0409", "en-US"),
+    (LANG_ENGLISH, "0009", "en"),
+];
+
+pub(crate) fn set_process_languages(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [flags, mut address, count] = call.args(emu)?;
+    let flags = flags as u32;
+    log_api!(
+        emu,
+        "flags={flags:#x} languages={address:#x} count={count:#x}"
+    );
+    if !matches!(flags, 0 | MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID) {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let mut languages = Vec::new();
+    if address != 0 {
+        for _ in 0..MAX_PROCESS_UI_LANGUAGES {
+            let Ok(units) = Encoding::Wide.read(emu, address) else {
+                return Ok(ApiExit::bad_address(emu));
+            };
+            if units.is_empty() {
+                break;
+            }
+            let Ok(value) = String::from_utf16(&units) else {
+                emu.set_last_error(ERROR_INVALID_PARAMETER);
+                return Ok(ApiExit::Return(0));
+            };
+            let Some(&(id, _, _)) = UI_LANGUAGES.iter().find(|(_, hex, name)| {
+                value.eq_ignore_ascii_case(if flags == MUI_LANGUAGE_ID { hex } else { name })
+            }) else {
+                return Ok(ApiExit::Unsupported);
+            };
+            if !languages.contains(&id) {
+                languages.push(id);
+            }
+            let width = ((units.len() + 1) * size_of::<u16>()) as u64;
+            let Some(next) = address.checked_add(width) else {
+                return Ok(ApiExit::bad_address(emu));
+            };
+            address = next;
+        }
+    }
+    if count != 0 && !languages.is_empty() && !emu.maps.write_dword(count, languages.len() as u32) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    emu.guest_windows.user.process_ui_languages = languages;
+    Ok(ApiExit::Return(1))
+}
+
+pub(crate) fn process_languages(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let flags = call.arg_u32(emu, 0)?;
+    if !matches!(flags, 0 | MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID) {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let mut names = Vec::new();
+    for lang in &emu.guest_windows.user.process_ui_languages {
+        let Some(&(_, hex, name)) = UI_LANGUAGES.iter().find(|(id, _, _)| id == lang) else {
+            return Ok(ApiExit::Unsupported);
+        };
+        names.push(if flags == MUI_LANGUAGE_ID { hex } else { name });
+    }
+    write_languages(emu, call, flags, &names.join("\0"), names.len() as u32)
+}
+
 pub(crate) fn preferred_languages(emu: &mut Emu, call: WindowsAbi, thread: bool) -> ApiResult {
     let flags = call.arg_u32(emu, 0)?;
-    let count = call.arg(emu, 1)?;
-    let out = call.arg(emu, 2)?;
-    let size = call.arg(emu, 3)?;
     let merge_flags = MUI_MERGE_USER_FALLBACK | MUI_MERGE_SYSTEM_FALLBACK;
     let merge = if thread { flags & merge_flags } else { 0 };
     if merge == MUI_MERGE_SYSTEM_FALLBACK {
@@ -116,6 +183,19 @@ pub(crate) fn preferred_languages(emu: &mut Emu, call: WindowsAbi, thread: bool)
             return Ok(ApiExit::Unsupported);
         }
     };
+    write_languages(emu, call, flags, text, if include_neutral { 2 } else { 1 })
+}
+
+fn write_languages(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    flags: u32,
+    text: &str,
+    total: u32,
+) -> ApiResult {
+    let count = call.arg(emu, 1)?;
+    let out = call.arg(emu, 2)?;
+    let size = call.arg(emu, 3)?;
     let mut bytes = Encoding::Wide.terminated(&text.encode_utf16().collect::<Vec<_>>());
     bytes.extend([0, 0]);
     let required = (bytes.len() / 2) as u32;
@@ -135,8 +215,9 @@ pub(crate) fn preferred_languages(emu: &mut Emu, call: WindowsAbi, thread: bool)
             return Err(ERROR_NOACCESS);
         }
         emu.maps.write_dword(size, required);
-        emu.maps
-            .write_dword(count, if include_neutral { 2 } else { 1 });
+        if total != 0 {
+            emu.maps.write_dword(count, total);
+        }
         if out == 0 && capacity == 0 {
             return Ok(());
         }

@@ -1,24 +1,34 @@
-//! Cooperatively execute a queued Windows image when the parent waits for it.
+//! Execute queued Windows images at waits and detached children at parent exit.
 
 use std::path::Path;
 
-use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386, pe_machine_type};
-
 use crate::arch::Arch;
-use crate::emu::Emu;
 use crate::emu::object_handle::ChildProcess;
+use crate::emu::{Emu, PeTarget};
 use crate::windows::constants::memory::CFG_DEFAULT_BASE;
 use crate::windows::peb::module_basename;
+use crate::windows::time::guest_file_time;
+
+use super::process_user_ticks;
 
 // Waiting runs a child on the caller's stack. Bound that stack even with unlimited guest time.
 const MAX_CHILD_DEPTH: u8 = 2;
 
 fn child_maps(folder: &str, arch: Arch) -> String {
     let path = Path::new(folder);
-    let sibling = match (path.file_name().and_then(|s| s.to_str()), arch) {
-        (Some("x86"), Arch::X86_64) => ["x86_64", "amd64"],
-        (Some("amd64" | "x86_64"), Arch::X86) => ["x86", "i386"],
+    let current = match path.file_name().and_then(|s| s.to_str()) {
+        Some("x86" | "i386") => Arch::X86,
+        Some("amd64" | "x86_64") => Arch::X86_64,
+        Some("arm64" | "aarch64") => Arch::Aarch64,
         _ => return folder.to_owned(),
+    };
+    if current == arch {
+        return folder.to_owned();
+    }
+    let sibling = match arch {
+        Arch::X86 => ["x86", "i386"],
+        Arch::X86_64 => ["x86_64", "amd64"],
+        Arch::Aarch64 => ["aarch64", "arm64"],
     };
     sibling
         .iter()
@@ -60,9 +70,20 @@ fn prepare(parent: &Emu, child: ChildProcess, arch: Arch, name: &str) -> Emu {
     guest.advance_guest_time(parent.guest_elapsed());
     guest.current_thread_mut().id = child.tid as u64;
     guest.environment = Some(child.environment.clone());
-    guest.handle_management.inherit_consoles(&child);
+    guest.console_state.ignore_ctrl_c = child.ignore_ctrl_c;
+    guest.handle_management.install_inherited_handles(&child);
     guest.windows_child = Some(Box::new(child));
     guest
+}
+
+pub(crate) fn run_detached_children(parent: &mut Emu) {
+    for pid in parent.handle_management.detached_children() {
+        let complete = run_child(parent, pid);
+        parent.handle_management.release_child(pid);
+        if !complete && parent.check_runtime_limits(parent.pc()).is_some() {
+            break;
+        }
+    }
 }
 
 pub(crate) fn run_child(parent: &mut Emu, pid: u32) -> bool {
@@ -77,11 +98,10 @@ pub(crate) fn run_child(parent: &mut Emu, pid: u32) -> bool {
     let Some((child, bytes)) = parent.handle_management.take_child_image(pid) else {
         return false;
     };
-    let arch = match pe_machine_type(&bytes) {
-        Some(IMAGE_FILE_MACHINE_I386) => Arch::X86,
-        Some(IMAGE_FILE_MACHINE_AMD64) => Arch::X86_64,
-        _ => return false,
+    let Some(target) = PeTarget::detect(&bytes) else {
+        return false;
     };
+    let arch = target.default_arch();
     let name = module_basename(&child.image).to_owned();
     let mut guest = prepare(parent, child, arch, &name);
     if guest.check_runtime_limits(guest.pc()).is_some() || guest.max_pos == Some(0) {
@@ -113,5 +133,10 @@ pub(crate) fn run_child(parent: &mut Emu, pid: u32) -> bool {
     );
     guest.process_terminated
         && !guest.api_policy.stopped()
-        && parent.handle_management.terminate_child(pid, code as u32)
+        && parent.handle_management.terminate_child(
+            pid,
+            code as u32,
+            guest_file_time(parent),
+            process_user_ticks(&guest),
+        )
 }

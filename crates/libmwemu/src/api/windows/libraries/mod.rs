@@ -7,15 +7,17 @@ use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::winapi::catalog::{
-    Advapi32, Bcrypt, Catalog, Library, Msvcrt, Ntdll, Ole32, WindowsApi,
+    Advapi32, Bcrypt, Cabinet, Catalog, ComCtl32, Kernel32, Library, Msvcrt, Ntdll, Ole32,
+    OleAut32, WindowsApi,
 };
 use crate::winapi::common::{self, crt, seh4};
-use crate::winapi::libraries::ole32::runtime::{stream, task_allocator};
+use crate::winapi::libraries::ole32::runtime::{context, stream, task_allocator};
 use crate::winapi::policy::{self, ApiRoute};
 use crate::winapi::{registry, signatures, winapi32, winapi64};
 
 pub mod advapi32;
 pub mod bcrypt;
+mod cabinet;
 pub mod comctl32;
 pub mod crypt32;
 pub mod dnsapi;
@@ -52,8 +54,10 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
         advapi32::tokens::EXPORTS,
         advapi32::tracing::EXPORTS,
         bcrypt::dispatch::EXPORTS,
+        cabinet::EXPORTS,
         comctl32::EXPORTS,
         common::files::legacy::KERNEL_ONLY,
+        common::files::lz::EXPORTS,
         common::iphlpapi::EXPORTS,
         common::ntdll::ETW,
         common::ntdll::EXPORTS,
@@ -69,6 +73,7 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
         kernel32::KERNEL_ONLY,
         kernel32::system::multimedia_timer::EXPORTS,
         msvcrt::LEGACY,
+        mscoree::EXPORTS,
         ntdll::EXPORTS,
         ntdll::file::EXPORTS,
         ntdll::loader::EXPORTS,
@@ -78,6 +83,7 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
         ole32::dispatch::marshaling::EXPORTS,
         ole32::dispatch::objects::EXPORTS,
         ole32::dispatch::runtime::EXPORTS,
+        ole32::dispatch::runtime::WINRT,
         ole32::dispatch::storage::EXPORTS,
         oleaut32::dispatch::EXPORTS,
         shell32::filesystem::EXPORTS,
@@ -155,6 +161,10 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
     catalog.add(common::crt::MEMORY);
     catalog.share(Library::Ntdll, common::crt::MEMORY);
     catalog.share(Library::Ucrt, common::crt::MEMORY);
+    catalog.share(Library::Msvcr110, common::crt::MEMORY);
+    catalog.alias(Library::Ntdll, Kernel32::RtlPcToFileHeader);
+    catalog.add(common::modules::IMAGE_HELPERS);
+    catalog.share(Library::ImageHlp, common::modules::IMAGE_HELPERS);
     catalog.share(Library::Vcruntime140, common::crt::MEMORY);
     catalog.add(common::ntdll::COUNTED_STRINGS);
     catalog.share(Library::Ntoskrnl, common::ntdll::COUNTED_STRINGS);
@@ -198,6 +208,7 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
             Ole32::CoCreateInstanceFromApp,
             Ole32::CoInitializeEx,
             Ole32::CoGetMalloc,
+            Ole32::CoGetContextToken,
             Ole32::CoTaskMemAlloc,
             Ole32::CoTaskMemFree,
             Ole32::CoTaskMemRealloc,
@@ -238,6 +249,7 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
         catalog.add(winapi32::libgcc::EXPORTS);
         catalog.add(mfc42u::EXPORTS);
         catalog.add(ntdll::X86);
+        catalog.add(msvcrt::X86);
         for library in [
             Library::Ntdll,
             Library::Msvcrt,
@@ -248,6 +260,15 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
         }
         catalog.alias(Library::Ucrt, Msvcrt::_ftol);
     }
+    if arch.is_64bits() {
+        catalog.add(winapi64::ntdll::DYNAMIC_TABLES);
+        catalog.add(winapi64::ntdll::GROWABLE_TABLES);
+        for provider in [Library::Kernel32, Library::KernelBase] {
+            for api in winapi64::ntdll::DYNAMIC_TABLES {
+                catalog.add(&[api.with_library(provider)]);
+            }
+        }
+    }
     if arch.is_x64() {
         catalog.add(winapi64::ntdll::X64);
         for provider in [Library::Kernel32, Library::KernelBase] {
@@ -255,7 +276,6 @@ pub(super) fn catalog(arch: Arch) -> Catalog {
                 Ntdll::__C_specific_handler,
                 Ntdll::RtlUnwind,
                 Ntdll::RtlUnwindEx,
-                Ntdll::RtlVirtualUnwind,
             ] {
                 catalog.add(&[api.with_library(provider)]);
             }
@@ -287,9 +307,22 @@ pub(crate) fn gateway_by_import(emu: &mut Emu, dll: &str, api: &str, address: u6
     } else {
         Cow::Borrowed(dll)
     };
-    let api = api.trim();
-    policy::enter_gateway(emu, &dll, api, address, ApiRoute::Import);
     let library = dll.trim_end_matches(".dll");
+    // Stable public ordinals for imports without a mapped export directory.
+    let api = match (library, api.trim()) {
+        ("cabinet", "#40") => Cabinet::CreateDecompressor.name,
+        ("cabinet", "#43") => Cabinet::Decompress.name,
+        ("cabinet", "#45") => Cabinet::CloseDecompressor.name,
+        ("comctl32", "#17") => ComCtl32::InitCommonControls.name,
+        ("oleaut32", "#2") => OleAut32::SysAllocString.name,
+        ("oleaut32", "#4") => OleAut32::SysAllocStringLen.name,
+        ("oleaut32", "#6") => OleAut32::SysFreeString.name,
+        ("oleaut32", "#7") => OleAut32::SysStringLen.name,
+        ("oleaut32", "#8") => OleAut32::VariantInit.name,
+        ("oleaut32", "#9") => OleAut32::VariantClear.name,
+        (_, name) => name,
+    };
+    policy::enter_gateway(emu, &dll, api, address, ApiRoute::Import);
     if crt::is_universal_library(library) || library == "msvcrt" {
         dispatch_named(library, api, address, emu);
     } else if matches!(library, "kernel32" | "ntdll" | "kernelbase") || !invoke(library, api, emu) {
@@ -354,6 +387,7 @@ fn dispatch_map(address: u64, name: &str, emu: &mut Emu) {
     }
     let library = policy::library_from_map(name);
     match name {
+        context::HOOK_MAP => context::invoke(emu, address),
         stream::HOOK_MAP => stream::invoke(emu, address),
         task_allocator::HOOK_MAP => task_allocator::invoke(emu, address),
         "not_loaded" => {

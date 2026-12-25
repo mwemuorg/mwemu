@@ -33,7 +33,9 @@ pub fn allocator32_test() {
         Kernel32::VirtualAlloc,
         &[0, 1024, MEM_RESERVE as u64, PAGE_EXECUTE_READWRITE as u64],
     );
-    assert!(emu.maps.is_allocated(p));
+    assert_ne!(p, 0);
+    assert!(!emu.maps.query_memory(p).state.unwrap().committed);
+    assert!(!emu.maps.is_mapped(p));
 
     helpers::call_winapi(
         &mut emu,

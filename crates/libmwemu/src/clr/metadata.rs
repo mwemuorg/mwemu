@@ -3,7 +3,19 @@
 use std::ops::Range;
 use std::str::from_utf8;
 
-use super::{CliResult, take};
+use sha1::{Digest, Sha1};
+
+use super::{
+    CliResult, ELEMENT_TYPE_BOOLEAN, ELEMENT_TYPE_BYREF, ELEMENT_TYPE_CLASS as CLASS,
+    ELEMENT_TYPE_GENERICINST as GENERIC, ELEMENT_TYPE_I, ELEMENT_TYPE_I4,
+    ELEMENT_TYPE_OBJECT as OBJECT, ELEMENT_TYPE_PTR, ELEMENT_TYPE_STRING,
+    ELEMENT_TYPE_SZARRAY as ARRAY, ELEMENT_TYPE_U, ELEMENT_TYPE_U1,
+    ELEMENT_TYPE_VALUETYPE as VALUE_TYPE, ELEMENT_TYPE_VOID, FIELD_SIGNATURE, GENERIC_METHOD,
+    INSTANCE, INSTANTIATION, take,
+};
+
+const MAX_GENERIC_ARITY: usize = 16;
+const MAX_TYPE_NODES: usize = 64;
 
 const MODULE: usize = 0;
 const TYPE_REF: usize = 1;
@@ -12,13 +24,17 @@ const FIELD: usize = 4;
 const METHOD_DEF: usize = 6;
 const PARAM: usize = 8;
 const MEMBER_REF: usize = 10;
+const CLASS_LAYOUT: usize = 15;
 const STANDALONE_SIG: usize = 17;
 const MODULE_REF: usize = 26;
 const IMPL_MAP: usize = 28;
 const TYPE_SPEC: usize = 27;
+const FIELD_RVA: usize = 29;
+const ASSEMBLY: usize = 32;
 const ASSEMBLY_REF: usize = 35;
 const FILE: usize = 38;
 const EXPORTED_TYPE: usize = 39;
+const MANIFEST_RESOURCE: usize = 40;
 const METHOD_SPEC: usize = 43;
 const METHOD_SPEC_TOKEN: u32 = (METHOD_SPEC as u32) << TOKEN_SHIFT;
 const POINTER_TABLES: u64 = (1 << 3) | (1 << 5) | (1 << 7) | (1 << 19) | (1 << 22);
@@ -193,6 +209,52 @@ pub(super) struct Tables<'a> {
     types: Vec<TypeDef>,
 }
 
+pub(super) struct ExternalMember<'a> {
+    pub assembly: &'a str,
+    version: &'a [u8],
+    key_token: Option<u64>,
+    pub namespace: &'a str,
+    pub class: &'a str,
+    pub name: &'a str,
+    pub signature: &'a [u8],
+}
+
+// CLI public key tokens identify references. They do not authenticate images.
+fn public_key_token(key: &[u8], full_key: bool) -> CliResult<Option<u64>> {
+    if key.is_empty() {
+        return Ok(None);
+    }
+    if full_key {
+        let digest = Sha1::digest(key);
+        let token = digest.last_chunk().ok_or("short assembly key digest")?;
+        Ok(Some(u64::from_le_bytes(*token)))
+    } else {
+        let token = key.try_into().map_err(|_| "invalid public key token")?;
+        Ok(Some(u64::from_be_bytes(token)))
+    }
+}
+
+fn display_name(name: &str, version: &[u8], key: Option<u64>) -> CliResult<String> {
+    let ([a, b, c, d], []) = version.as_chunks::<2>() else {
+        return Err("invalid assembly version");
+    };
+    let token = key.map_or_else(|| "null".to_owned(), |value| format!("{value:016x}"));
+    Ok(format!(
+        "{}, Version={}.{}.{}.{}, Culture=neutral, PublicKeyToken={token}",
+        name,
+        u16::from_le_bytes(*a),
+        u16::from_le_bytes(*b),
+        u16::from_le_bytes(*c),
+        u16::from_le_bytes(*d)
+    ))
+}
+
+impl ExternalMember<'_> {
+    pub fn display_name(&self) -> CliResult<String> {
+        display_name(self.assembly, self.version, self.key_token)
+    }
+}
+
 pub(super) struct Member<'a> {
     pub namespace: &'a str,
     pub class: &'a str,
@@ -254,9 +316,16 @@ impl<'a> Tables<'a> {
         if heaps & EXTRA_DATA != 0 {
             cursor += 4;
         }
-        if [METHOD_DEF, TYPE_DEF, FIELD]
-            .iter()
-            .any(|&id| rows[id] > MAX_ROWS)
+        if [
+            METHOD_DEF,
+            TYPE_DEF,
+            FIELD,
+            FIELD_RVA,
+            CLASS_LAYOUT,
+            MANIFEST_RESOURCE,
+        ]
+        .iter()
+        .any(|&id| rows[id] > MAX_ROWS)
         {
             return Err("too many rows for the bounded runtime");
         }
@@ -413,6 +482,15 @@ impl<'a> Tables<'a> {
         self.signature(self.tables[STANDALONE_SIG].row(id)?, 0)
     }
 
+    pub fn check_catch_type(&self, token: u32) -> CliResult<()> {
+        let table = (token >> TOKEN_SHIFT) as usize;
+        if !matches!(table, TYPE_DEF | TYPE_REF | TYPE_SPEC) {
+            return Err("invalid exception type");
+        }
+        self.tables[table].row((token & TOKEN_ROW_MASK) as usize)?;
+        Ok(())
+    }
+
     pub fn check_type(&self, coded: usize) -> CliResult<()> {
         let table = match coded & 3 {
             0 => TYPE_DEF,
@@ -476,11 +554,36 @@ impl<'a> Tables<'a> {
     }
 
     pub fn definition(&self, token: u32) -> CliResult<Method<'a>> {
+        self.method_definition(token, false)
+    }
+
+    pub fn local_spec(&self, token: u32) -> CliResult<Option<(u32, &'a [u8])>> {
+        let row = self.tables[METHOD_SPEC].row(row_id(token, METHOD_SPEC_TOKEN)?)?;
+        let target = index(row, 0, self.method_ref_width)?;
+        if target & 1 != 0 {
+            return Ok(None);
+        }
+        if target >> 1 > TOKEN_ROW_MASK as usize {
+            return Err("invalid MethodSpec target");
+        }
+        let [INSTANTIATION, 1, ty @ ..] = self.signature(row, self.method_ref_width)? else {
+            return Err("expected one generic method argument");
+        };
+        Ok(Some((METHOD_TOKEN | (target >> 1) as u32, ty)))
+    }
+
+    pub fn method_definition(&self, token: u32, generic: bool) -> CliResult<Method<'a>> {
         let id = row_id(token, METHOD_TOKEN)?;
         let row = self.tables[METHOD_DEF].row(id)?;
         let flags = word(row, 6)?;
         let signature = self.signature(row, 8 + self.string_width)?;
-        let convention = if flags & STATIC == 0 { 0x20 } else { 0 };
+        let mut convention = if flags & STATIC == 0 { INSTANCE } else { 0 };
+        if generic {
+            convention |= GENERIC_METHOD;
+            if signature.get(1) != Some(&1) {
+                return Err("invalid generic arity");
+            }
+        }
         if flags & (ABSTRACT | PINVOKE_IMPL) != 0
             || word(row, 4)? & (CODE_TYPE_MASK | UNMANAGED) != 0
             || signature.first() != Some(&convention)
@@ -495,38 +598,215 @@ impl<'a> Tables<'a> {
         })
     }
 
-    // Only direct, concrete subclasses of Object with no per-instance storage.
-    pub fn check_stateless_class(&self, owner: usize) -> CliResult<()> {
+    pub fn class_name(&self, owner: usize) -> CliResult<(&'a str, &'a str)> {
+        let row = self.tables[TYPE_DEF].row(owner + 1)?;
+        Ok((self.name(row, 4 + self.string_width)?, self.name(row, 4)?))
+    }
+
+    pub fn derives_from_stream(&self, owner: usize) -> CliResult<bool> {
         const ABSTRACT_OR_INTERFACE: u32 = 0xa0;
         let row = self.tables[TYPE_DEF].row(owner + 1)?;
         let start = 4 + 2 * self.string_width;
         let end = row.len() - self.method_width - self.field_width;
         let base = index(row, start, end - start)?;
-        if owner == 0
-            || dword(row, 0)? & ABSTRACT_OR_INTERFACE != 0
-            || base & 3 != 1
-            || self.external_type(base >> 2)? != ("System", "Object")
-        {
+        if owner == 0 || dword(row, 0)? & ABSTRACT_OR_INTERFACE != 0 || base & 3 != 1 {
             return Err("unsupported managed base type");
         }
-        for field in self.types[owner].fields.clone() {
-            if word(self.tables[FIELD].row(field)?, 0)? & STATIC == 0 {
-                return Err("managed instance fields are unsupported");
-            }
+        match self.external_type(base >> 2)? {
+            ("System", "Object") => Ok(false),
+            ("System.IO", "Stream") => Ok(true),
+            _ => Err("unsupported managed base type"),
         }
-        Ok(())
     }
 
     pub fn field(&self, token: u32) -> CliResult<Field<'a>> {
+        self.field_kind(token, true)
+    }
+
+    pub fn field_kind(&self, token: u32, is_static: bool) -> CliResult<Field<'a>> {
         let id = row_id(token, FIELD_TOKEN)?;
         let row = self.tables[FIELD].row(id)?;
-        if word(row, 0)? & STATIC == 0 {
-            return Err("expected static field");
+        if (word(row, 0)? & STATIC != 0) != is_static {
+            return Err("field storage class mismatch");
         }
         Ok(Field {
             owner: self.types.partition_point(|t| t.fields.end <= id),
             signature: self.signature(row, 2 + self.string_width)?,
         })
+    }
+
+    // FieldRVA has no size column. The declared field type bounds the bytes
+    // that RuntimeHelpers.InitializeArray may copy, even inside a larger map.
+    pub fn field_data(&self, token: u32) -> CliResult<(u32, usize)> {
+        const HAS_FIELD_RVA: u16 = 0x100;
+        let id = row_id(token, FIELD_TOKEN)?;
+        let field = self.field(token)?;
+        if word(self.tables[FIELD].row(id)?, 0)? & HAS_FIELD_RVA == 0 {
+            return Err("field has no initial data");
+        }
+        let size = match field.signature {
+            [FIELD_SIGNATURE, 4 | 5] => 1,
+            [FIELD_SIGNATURE, 6 | 7] => 2,
+            [FIELD_SIGNATURE, 8 | 9] => 4,
+            [FIELD_SIGNATURE, 10 | 11] => 8,
+            [FIELD_SIGNATURE, VALUE_TYPE, ty @ ..] => {
+                let (coded, tail) = compressed(ty)?;
+                if !tail.is_empty() || coded & 3 != 0 {
+                    return Err("expected a local value type");
+                }
+                self.layout_size(coded >> 2)?
+            }
+            _ => return Err("unsupported field initializer"),
+        };
+        let table = self.tables[FIELD_RVA];
+        for row in table.bytes.chunks_exact(table.width) {
+            if index(row, 4, self.field_width)? == id {
+                return Ok((dword(row, 0)?, size));
+            }
+        }
+        Err("missing FieldRVA")
+    }
+
+    fn layout_size(&self, id: usize) -> CliResult<usize> {
+        let ty = self.tables[TYPE_DEF].row(id)?;
+        let extends = 4 + 2 * self.string_width;
+        let width = ty.len() - extends - self.field_width - self.method_width;
+        let parent = index(ty, extends, width)?;
+        if parent & 3 != 1
+            || self.external_type(parent >> 2)? != ("System", "ValueType")
+            || !self.types[id - 1].fields.is_empty()
+        {
+            return Err("expected an opaque value type");
+        }
+        let table = self.tables[CLASS_LAYOUT];
+        for row in table.bytes.chunks_exact(table.width) {
+            if index(row, 6, table.width - 6)? == id {
+                return Ok(dword(row, 2)? as usize);
+            }
+        }
+        Err("missing ClassLayout")
+    }
+
+    pub fn resource_names(&self) -> CliResult<Vec<&'a str>> {
+        let table = self.tables[MANIFEST_RESOURCE];
+        table
+            .bytes
+            .chunks_exact(table.width)
+            .map(|row| self.name(row, 8))
+            .collect()
+    }
+
+    pub fn is_type_definition(&self, token: u32) -> bool {
+        row_id(token, (TYPE_DEF as u32) << TOKEN_SHIFT).is_ok_and(|id| id <= self.types.len())
+    }
+
+    pub fn local_class(&self, ty: &[u8]) -> CliResult<Option<usize>> {
+        let (coded, tail) = compressed(ty)?;
+        if !tail.is_empty() || coded & 3 != 0 {
+            return Ok(None);
+        }
+        self.check_type(coded)?;
+        Ok(Some((coded >> 2) - 1))
+    }
+
+    pub fn int_enum(&self, coded: usize) -> CliResult<bool> {
+        if coded & 3 != 0 {
+            return Ok(false);
+        }
+        let id = coded >> 2;
+        let row = self.tables[TYPE_DEF].row(id)?;
+        let start = 4 + 2 * self.string_width;
+        let end = row.len() - self.method_width - self.field_width;
+        let base = index(row, start, end - start)?;
+        if base & 3 != 1 || self.external_type(base >> 2)? != ("System", "Enum") {
+            return Ok(false);
+        }
+        let fields = &self.types[id - 1].fields;
+        if fields.is_empty() {
+            return Ok(false);
+        }
+        let field = self.tables[FIELD].row(fields.start)?;
+        Ok(self.name(field, 2)? == "value__"
+            && self.signature(field, 2 + self.string_width)? == [FIELD_SIGNATURE, ELEMENT_TYPE_I4])
+    }
+
+    pub fn skip_types<'s>(&self, mut data: &'s [u8], mut count: usize) -> CliResult<&'s [u8]> {
+        for _ in 0..MAX_TYPE_NODES {
+            if count == 0 {
+                return Ok(data);
+            }
+            let (&element, rest) = data.split_first().ok_or("truncated type")?;
+            data = rest;
+            count -= 1;
+            match element {
+                VALUE_TYPE | CLASS => {
+                    let (coded, tail) = compressed(data)?;
+                    self.check_type(coded)?;
+                    data = tail;
+                }
+                ARRAY => count += 1,
+                GENERIC => {
+                    let [CLASS, owner @ ..] = data else {
+                        return Err("expected generic class");
+                    };
+                    let (coded, args) = compressed(owner)?;
+                    self.check_type(coded)?;
+                    let (arity, tail) = compressed(args)?;
+                    if arity == 0 || arity > MAX_GENERIC_ARITY {
+                        return Err("unsupported generic arity");
+                    }
+                    count += arity;
+                    data = tail;
+                }
+                ELEMENT_TYPE_BOOLEAN..=ELEMENT_TYPE_STRING | OBJECT => {}
+                _ => return Err("unsupported generic argument"),
+            }
+        }
+        Err("managed type complexity limit")
+    }
+
+    pub fn type_spec(&self, token: u32) -> CliResult<&'a [u8]> {
+        let row = self.tables[TYPE_SPEC].row(row_id(token, (TYPE_SPEC as u32) << TOKEN_SHIFT)?)?;
+        self.signature(row, 0)
+    }
+
+    pub fn nullable_u32(&self, token: u32) -> CliResult<()> {
+        let row = self.tables[TYPE_SPEC].row(row_id(token, (TYPE_SPEC as u32) << TOKEN_SHIFT)?)?;
+        let [GENERIC, VALUE_TYPE, owner @ ..] = self.signature(row, 0)? else {
+            return Err("expected generic value type");
+        };
+        if self.class_prefix(owner, "System", "Nullable`1")? != [1, 9] {
+            return Err("unsupported Nullable type");
+        }
+        Ok(())
+    }
+
+    pub fn assembly_display_name(&self) -> CliResult<String> {
+        let row = self.tables[ASSEMBLY].row(1)?;
+        if !self
+            .name(row, 16 + self.blob_width + self.string_width)?
+            .is_empty()
+        {
+            return Err("unsupported assembly identity");
+        }
+        display_name(
+            self.assembly_name()?,
+            &row[4..12],
+            public_key_token(self.signature(row, 16)?, true)?,
+        )
+    }
+
+    pub fn resource_offset(&self, name: &str) -> CliResult<Option<u32>> {
+        let table = self.tables[MANIFEST_RESOURCE];
+        for row in table.bytes.chunks_exact(table.width) {
+            if self.name(row, 8)? == name {
+                if row[8 + self.string_width..].iter().any(|&byte| byte != 0) {
+                    return Err("external manifest resource");
+                }
+                return Ok(Some(dword(row, 0)?));
+            }
+        }
+        Ok(None)
     }
 
     pub fn string(&self, token: u32) -> CliResult<&'a [u8]> {
@@ -543,6 +823,162 @@ impl<'a> Tables<'a> {
         Ok(text)
     }
 
+    pub fn external_member(&self, token: u32) -> CliResult<ExternalMember<'a>> {
+        let row = self.tables[MEMBER_REF].row(row_id(token, MEMBER_TOKEN)?)?;
+        let parent = index(row, 0, self.parent_width)?;
+        if parent & 7 != 1 {
+            return Err("unsupported assembly reference");
+        }
+        let ty = self.tables[TYPE_REF].row(parent >> 3)?;
+        let scope = index(ty, 0, self.scope_width)?;
+        if scope & 3 != 2 {
+            return Err("unsupported type scope");
+        }
+        let reference = self.tables[ASSEMBLY_REF].row(scope >> 2)?;
+        let name_offset = 12 + self.blob_width;
+        let assembly = self.name(reference, name_offset)?;
+        if assembly.is_empty()
+            || !assembly
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            || assembly.starts_with('.')
+            || assembly.ends_with('.')
+            || !self
+                .name(reference, name_offset + self.string_width)?
+                .is_empty()
+        {
+            return Err("unsupported assembly identity");
+        }
+        const ASSEMBLY_PUBLIC_KEY: u32 = 1;
+        let full_key = dword(reference, 8)? & ASSEMBLY_PUBLIC_KEY != 0;
+        Ok(ExternalMember {
+            assembly,
+            key_token: public_key_token(self.signature(reference, 12)?, full_key)?,
+
+            version: &reference[..8],
+            namespace: self.name(ty, self.scope_width + self.string_width)?,
+            class: self.name(ty, self.scope_width)?,
+            name: self.name(row, self.parent_width)?,
+            signature: self.signature(row, self.parent_width + self.string_width)?,
+        })
+    }
+
+    pub fn assembly_name(&self) -> CliResult<&'a str> {
+        self.name(self.tables[ASSEMBLY].row(1)?, 16 + self.blob_width)
+    }
+
+    pub fn require_identity(&self, call: &ExternalMember<'_>) -> CliResult<()> {
+        let assembly = self.tables[ASSEMBLY].row(1)?;
+        let name = 16 + self.blob_width;
+        if self.tables[ASSEMBLY].len() != 1
+            || !self
+                .name(assembly, name)?
+                .eq_ignore_ascii_case(call.assembly)
+            || &assembly[4..12] != call.version
+            || !self.name(assembly, name + self.string_width)?.is_empty()
+            || public_key_token(self.signature(assembly, 16)?, true)? != call.key_token
+        {
+            return Err("assembly identity mismatch");
+        }
+        Ok(())
+    }
+
+    // Coded type references are local to each metadata stream. Compare named
+    // types at equivalent positions, including arguments of generic types.
+    fn signature_matches(&self, left: &[u8], caller: &Tables<'_>, right: &[u8]) -> CliResult<bool> {
+        let ([conv, n, aa @ ..], [other, m, bb @ ..]) = (left, right) else {
+            return Err("short method signature");
+        };
+        if conv != other || n != m {
+            return Ok(false);
+        }
+        let (mut a, mut b) = (aa, bb);
+        let mut remaining = *n as usize + 1;
+        while remaining > 0 {
+            let (Some((&ty, aa)), Some((&kind, bb))) = (a.split_first(), b.split_first()) else {
+                return Err("missing parameter type");
+            };
+            if ty != kind {
+                return Ok(false);
+            }
+            a = aa;
+            b = bb;
+            match ty {
+                ELEMENT_TYPE_PTR | ELEMENT_TYPE_BYREF | ARRAY => continue,
+                VALUE_TYPE | CLASS | GENERIC => {
+                    if ty == GENERIC {
+                        let (Some((&k, r)), Some((&other, s))) = (a.split_first(), b.split_first())
+                        else {
+                            return Err("missing generic type");
+                        };
+                        if k != other || !matches!(k, VALUE_TYPE | CLASS) {
+                            return Ok(false);
+                        }
+                        a = r;
+                        b = s;
+                    }
+                    let (l, r) = compressed(a)?;
+                    let (m, s) = compressed(b)?;
+                    if l & 3 != 1
+                        || m & 3 != 1
+                        || self.external_type(l >> 2)? != caller.external_type(m >> 2)?
+                    {
+                        return Ok(false);
+                    }
+                    a = r;
+                    b = s;
+                    if ty == GENERIC {
+                        let (n, r) = compressed(a)?;
+                        let (m, s) = compressed(b)?;
+                        if n != m || n == 0 || n > MAX_GENERIC_ARITY {
+                            return Ok(false);
+                        }
+                        remaining += n;
+                        a = r;
+                        b = s;
+                    }
+                }
+                ELEMENT_TYPE_VOID..=ELEMENT_TYPE_STRING
+                | ELEMENT_TYPE_I
+                | ELEMENT_TYPE_U
+                | OBJECT => {}
+                _ => return Ok(false),
+            }
+            remaining -= 1;
+        }
+        Ok(a.is_empty() && b.is_empty())
+    }
+
+    pub fn resolve_method(&self, caller: &Tables<'_>, call: &ExternalMember<'_>) -> CliResult<u32> {
+        const PUBLIC_TYPE: u32 = 1;
+        const VISIBILITY_MASK: u32 = 7;
+        const PUBLIC_METHOD: u16 = 6;
+        const ACCESS_MASK: u16 = 7;
+        for (i, ty) in self.types.iter().enumerate().skip(1) {
+            let row = self.tables[TYPE_DEF].row(i + 1)?;
+            if dword(row, 0)? & VISIBILITY_MASK != PUBLIC_TYPE
+                || self.name(row, 4)? != call.class
+                || self.name(row, 4 + self.string_width)? != call.namespace
+            {
+                continue;
+            }
+            for id in ty.methods.clone() {
+                let row = self.tables[METHOD_DEF].row(id)?;
+                if word(row, 6)? & ACCESS_MASK == PUBLIC_METHOD
+                    && self.name(row, 8)? == call.name
+                    && self.signature_matches(
+                        self.signature(row, 8 + self.string_width)?,
+                        caller,
+                        call.signature,
+                    )?
+                {
+                    return Ok(METHOD_TOKEN | id as u32);
+                }
+            }
+        }
+        Err("no matching public method")
+    }
+
     pub fn member(&self, token: u32) -> CliResult<Member<'a>> {
         let row = self.tables[MEMBER_REF].row(row_id(token, MEMBER_TOKEN)?)?;
         let parent = index(row, 0, self.parent_width)?;
@@ -550,12 +986,18 @@ impl<'a> Tables<'a> {
             1 => (parent >> 3, &[][..]), // TypeRef
             4 => {
                 let spec = self.tables[TYPE_SPEC].row(parent >> 3)?;
-                let [0x15, 0x12, rest @ ..] = self.signature(spec, 0)? else {
+                let [GENERIC, kind @ (CLASS | VALUE_TYPE), rest @ ..] = self.signature(spec, 0)?
+                else {
                     return Err("unsupported generic type");
                 };
                 let (coded, args) = compressed(rest)?;
                 if coded & 3 != 1 {
                     return Err("unsupported generic owner");
+                }
+                if *kind == VALUE_TYPE
+                    && self.external_type(coded >> 2)? != ("System", "Nullable`1")
+                {
+                    return Err("unsupported generic value type");
                 }
                 (coded >> 2, args)
             }
@@ -601,6 +1043,15 @@ impl<'a> Tables<'a> {
         Ok(())
     }
 
+    pub fn require_byte_array(&self, token: u32) -> CliResult<()> {
+        const BYTE_ARRAY: &[u8] = &[ARRAY, ELEMENT_TYPE_U1];
+        let row = self.tables[TYPE_SPEC].row(row_id(token, (TYPE_SPEC as u32) << TOKEN_SHIFT)?)?;
+        if self.signature(row, 0)? != BYTE_ARRAY {
+            return Err("expected byte array type");
+        }
+        Ok(())
+    }
+
     pub fn require_type_ref(&self, token: u32, namespace: &str, class: &str) -> CliResult<()> {
         let id = row_id(token, (TYPE_REF as u32) << TOKEN_SHIFT)?;
         if self.external_type(id)? != (namespace, class) {
@@ -628,9 +1079,11 @@ impl<'a> Tables<'a> {
         if !matches!(
             assembly_name,
             "mscorlib"
+                | "System.Core"
                 | "System"
                 | "System.Runtime"
                 | "System.Collections"
+                | "System.Windows.Forms"
                 | "System.IO"
                 | "System.IO.FileSystem"
                 | "System.Text.Encoding"

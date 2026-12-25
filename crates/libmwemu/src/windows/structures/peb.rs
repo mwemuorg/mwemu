@@ -21,6 +21,7 @@ pub struct Peb {
     reserved7: u32,
     reserved8: u32,
     atl_thunk_slist_ptr32: u32,
+    api_set_map: u32,
     post_process_init_routine: u32,
     reserved12: u32,
     session_id: u32,
@@ -30,11 +31,20 @@ impl Peb {
     pub(crate) const IMAGE_BASE_ADDR_OFFSET: u64 = 0x08;
     pub(crate) const LDR_OFFSET: u64 = 0x0c;
     pub(crate) const PROCESS_HEAP_OFFSET: u64 = 0x18;
+    pub(crate) const API_SET_MAP_OFFSET: u64 = 0x38;
+
+    pub(crate) const READ_ONLY_SHARED_MEMORY_BASE_OFFSET: u64 = 0x4c;
+    pub(crate) const READ_ONLY_STATIC_SERVER_DATA_OFFSET: u64 = 0x54;
+    pub(crate) const CSR_SERVER_READ_ONLY_SHARED_MEMORY_BASE_OFFSET: u64 = 0x248;
+    pub(crate) const ANSI_CODE_PAGE_DATA_OFFSET: u64 = 0x58;
+    pub(crate) const OEM_CODE_PAGE_DATA_OFFSET: u64 = 0x5c;
+    pub(crate) const UNICODE_CASE_TABLE_DATA_OFFSET: u64 = 0x60;
+    pub(crate) const GDI_SHARED_HANDLE_TABLE_OFFSET: u64 = 0x94;
 
     const READ_IMAGE_FILE_EXEC_OPTIONS_OFFSET: u64 = 0x01;
     const BIT_FIELD_OFFSET: u64 = 0x03;
     const MUTANT_OFFSET: u64 = 0x04;
-    const PROCESS_PARAMETERS_OFFSET: u64 = 0x10;
+    pub(crate) const PROCESS_PARAMETERS_OFFSET: u64 = 0x10;
     const SUBSYSTEM_DATA_OFFSET: u64 = 0x14;
     const FAST_PEB_LOCK_OFFSET: u64 = 0x1c;
     const ATL_THUNK_SLIST_PTR_OFFSET: u64 = 0x20;
@@ -47,8 +57,11 @@ impl Peb {
     const RESERVED12_OFFSET: u64 = 0x1d0;
     pub(crate) const SESSION_ID_OFFSET: u64 = 0x1d4;
 
+    // On Windows 11 the WOW64INFO block follows the 32-bit PEB.
+    pub(crate) const WOW64_INFO_OFFSET: u64 = 0x488;
+
     pub fn size() -> usize {
-        800
+        0x1000
     }
 
     pub fn new(image_base_addr: u32, ldr: u32, process_parameters: u32, process_heap: u32) -> Self {
@@ -85,6 +98,7 @@ layout::fields! {
         reserved7: Self::RESERVED7_OFFSET,
         reserved8: Self::RESERVED8_OFFSET,
         atl_thunk_slist_ptr32: Self::ATL_THUNK_SLIST_PTR32_OFFSET,
+        api_set_map: Self::API_SET_MAP_OFFSET,
         post_process_init_routine: Self::POST_PROCESS_INIT_ROUTINE_OFFSET,
         reserved12: Self::RESERVED12_OFFSET,
         session_id: Self::SESSION_ID_OFFSET,

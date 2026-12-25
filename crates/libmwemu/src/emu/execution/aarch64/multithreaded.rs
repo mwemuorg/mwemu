@@ -19,11 +19,20 @@ impl Emu {
         self.run_multi_threaded_aarch64_with_visits(end_addr, AHashMap::new())
     }
 
-    #[allow(deprecated)]
     pub(super) fn run_multi_threaded_aarch64_with_visits(
         &mut self,
         end_addr: Option<u64>,
         mut looped: AHashMap<u64, u64>,
+    ) -> Result<u64, MwemuError> {
+        self.run_scheduled_aarch64(end_addr, &mut looped, None)
+    }
+
+    #[allow(deprecated)]
+    pub(super) fn run_scheduled_aarch64(
+        &mut self,
+        end_addr: Option<u64>,
+        looped: &mut AHashMap<u64, u64>,
+        resume_thread: Option<usize>,
     ) -> Result<u64, MwemuError> {
         assert_aarch64_arch(self, "run_multi_threaded_aarch64");
 
@@ -43,6 +52,9 @@ impl Emu {
                 if !self.select_runnable_thread() {
                     self.check_execution_stop()?;
                     return Err(MwemuError::new("all emulated threads blocked or suspended"));
+                }
+                if resume_thread == Some(self.current_thread_id) {
+                    return Ok(self.pc());
                 }
                 if self.deliver_macos_alarm() {
                     continue;
@@ -70,7 +82,7 @@ impl Emu {
                     pc,
                     &mut prev_addr,
                     &mut repeat_counter,
-                    &mut looped,
+                    looped,
                     "infinite loop found",
                 )?;
                 if loop_hit {

@@ -4,10 +4,9 @@ use super::{
     CALL, CALLVIRT, ELEMENT_TYPE_BOOLEAN as BOOL, ELEMENT_TYPE_CLASS as CLASS,
     ELEMENT_TYPE_STRING as STRING, NEWOBJ, Runtime, Stack, Value, io::utf16, pop,
 };
-use crate::clr::{CliResult, ELEMENT_TYPE_VOID as VOID, metadata::Member};
+use crate::clr::{CliResult, ELEMENT_TYPE_VOID as VOID, INSTANCE, metadata::Member};
 use crate::winapi::{common::process, log_api};
 
-const INSTANCE: u8 = 0x20;
 const MAX_START_INFOS: usize = 64;
 
 pub(super) struct StartInfo<'a> {
@@ -147,12 +146,14 @@ impl<'a> Runtime<'_, 'a> {
             }
             (CALL, "Process", "Start", [0, 1, CLASS, types @ ..]) => {
                 let [CLASS, ty @ ..] =
-                    self.tables
+                    self.module
+                        .tables
                         .class_prefix(types, "System.Diagnostics", "Process")?
                 else {
                     return Err("invalid process return type");
                 };
-                self.tables
+                self.module
+                    .tables
                     .require_class(ty, "System.Diagnostics", "ProcessStartInfo")?;
                 let pid = self.start_process(pop(stack)?)?;
                 stack.push(Value::Process(pid));

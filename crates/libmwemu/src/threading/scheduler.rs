@@ -183,7 +183,11 @@ impl ThreadScheduler {
         }
 
         // Decode and execute (delivers pre- and post-hooks exactly once).
+        let pc = emu.pc();
         let (sz, result_ok) = emu.decode_and_execute();
+        if !result_ok && emu.cfg.arch.is_x86() && emu.resume_x86_exception_handler(pc) {
+            return emu.check_execution_stop().is_ok();
+        }
         if sz == 0 {
             return false;
         }

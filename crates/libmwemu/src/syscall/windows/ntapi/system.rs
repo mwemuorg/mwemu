@@ -1,14 +1,20 @@
-use crate::api::abi::windows::{WindowsAbi, WindowsAbi::WinSyscall};
+use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE};
-use crate::winapi::common::memory::{pointer_size, write_pointer};
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::common::ntdll::read_unicode_string;
-use crate::winapi::common::process::current_process_id;
+use crate::winapi::common::process::{current_process_id, query_current_process};
 use crate::winapi::policy::{self, api_try};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::SYSTEM_PROCESS_ID;
-use crate::windows::constants::syscalls::*;
+use crate::windows::constants::system::{RELATION_GROUP, TIME_ZONE_ID_UNKNOWN};
+use crate::windows::structures::{
+    ACTIVE_PROCESSOR_MASK, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_INTEL, PROCESSORS,
+    processor_topology,
+};
+use crate::windows::time::{guest_file_time, performance_count};
+use rs_header::pe::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
 
 /// Synthetic kernel image base/size/full path used by `SystemModuleInformation`
 /// and `SystemModuleInformationEx`. The values are stable across runs.
@@ -20,10 +26,7 @@ const FAKE_KERNEL_FULL_PATH: &[u8] = b"\\SystemRoot\\system32\\ntoskrnl.exe";
 const SYNTHETIC_HANDLE_COUNT: u32 = 3;
 const SYNTHETIC_SESSION_ID: u32 = 1;
 
-/// `SYSTEM_INFORMATION_CLASS` values commonly hit during ntdll bootstrap and
-/// the practical Sogen-compatible classes. Numeric assignments are sourced from
-/// PHNT `ntexapi.h` (x64 Windows). Local to this module because the numbers
-/// reflect the implementation contract.
+// SYSTEM_INFORMATION_CLASS values from PHNT ntexapi.h.
 const SYSTEM_BASIC_INFORMATION: u64 = 0x00;
 const SYSTEM_PROCESSOR_INFORMATION: u64 = 0x01;
 const SYSTEM_PERFORMANCE_INFORMATION: u64 = 0x02;
@@ -33,15 +36,16 @@ const SYSTEM_DEVICE_INFORMATION: u64 = 0x07;
 const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u64 = 0x08;
 const SYSTEM_MODULE_INFORMATION: u64 = 0x0B;
 const SYSTEM_FILE_CACHE_INFORMATION: u64 = 0x15;
-const SYSTEM_EXCEPTION_INFORMATION: u64 = 0x21;
-const SYSTEM_KERNEL_DEBUGGER_INFORMATION: u64 = 0x23;
 const SYSTEM_FULL_MEMORY_INFORMATION: u64 = 0x19;
 const SYSTEM_SUMMARY_MEMORY_INFORMATION: u64 = 0x1D;
+const SYSTEM_EXCEPTION_INFORMATION: u64 = 0x21;
+const SYSTEM_KERNEL_DEBUGGER_INFORMATION: u64 = 0x23;
 const SYSTEM_CURRENT_TIME_ZONE_INFORMATION: u64 = 0x2C;
 const SYSTEM_RANGE_START_INFORMATION: u64 = 0x32;
 const SYSTEM_NUMA_PROCESSOR_MAP: u64 = 0x37;
 const SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT: u64 = 0x3A;
 const SYSTEM_NUMA_AVAILABLE_MEMORY: u64 = 0x3C;
+const SYSTEM_EMULATION_BASIC_INFORMATION: u64 = 0x3E;
 const SYSTEM_EXTENDED_HANDLE_INFORMATION: u64 = 0x40;
 const SYSTEM_LOGICAL_PROCESSOR_INFORMATION: u64 = 0x49;
 const SYSTEM_MODULE_INFORMATION_EX: u64 = 0x4D;
@@ -52,7 +56,6 @@ const SYSTEM_TIME_ZONE_INFORMATION: u64 = 0x5D;
 const SYSTEM_DYNAMIC_TIME_ZONE_INFORMATION: u64 = 0x66;
 const SYSTEM_CODE_INTEGRITY_INFORMATION: u64 = 0x67;
 const SYSTEM_ERROR_PORT_TIMEOUTS: u64 = 0x73;
-const SYSTEM_EMULATION_BASIC_INFORMATION: u64 = 0x3E;
 const SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX: u64 = 0x95;
 const SYSTEM_CODE_INTEGRITY_POLICY_INFORMATION: u64 = 0xA4;
 const SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES: u64 = 0xB5;
@@ -61,16 +64,14 @@ const SYSTEM_FLUSH_INFORMATION: u64 = 0xC0;
 const SYSTEM_HYPERVISOR_SHARED_PAGE_INFORMATION: u64 = 0xC5;
 const SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES2: u64 = 0xE6;
 
-/// Fixed payload sizes for the classes we model directly. The values are the
-/// authoritative native x64 sizes from PHNT `ntexapi.h`. Callers must accept at
-/// least these sizes.
 const SYSTEM_BASIC_INFO_SIZE_32: u32 = 44;
 const SYSTEM_BASIC_INFO_SIZE_64: u32 = 64;
 const SYSTEM_PROCESSOR_INFO_SIZE: u32 = 0x0C;
 const SYSTEM_TIME_OF_DAY_INFO_SIZE: u32 = 0x30;
-const SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE: u32 = 0x30;
+const PROCESSOR_PERFORMANCE_ENTRY_SIZE: u32 = 0x30;
+const SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE: u32 = PROCESSOR_PERFORMANCE_ENTRY_SIZE * PROCESSORS;
 const SYSTEM_DEVICE_INFO_SIZE: u32 = 0x18;
-const SYSTEM_FILE_CACHE_INFO_SIZE: u32 = 0x3C;
+const SYSTEM_FILE_CACHE_INFO_SIZE: u32 = 0x40;
 const SYSTEM_EXCEPTION_INFO_SIZE: u32 = 0x10;
 const SYSTEM_MODULE_INFO_REQUIRED: u32 = 0x130;
 const SYSTEM_MODULE_INFO_EX_REQUIRED: u32 = 0x140;
@@ -107,39 +108,17 @@ const CODE_INTEGRITY_OPTION_ENABLED: u32 = 0x1;
 /// Default thread scheduling values used for `SYSTEM_PROCESS_INFORMATION`.
 const THREAD_BASE_PRIORITY: u32 = 8;
 
-/// Write the required 4-byte length to a non-null `ReturnLength` pointer.
-/// Returns `true` when the write succeeded. Returns `true` for a null pointer
-/// (nothing to do). Returns `false` only when the pointer is non-null and the
-/// write failed — the dispatcher must propagate that as an error status.
-fn write_return_length(emu: &mut Emu, ret_len_ptr: u64, n: u32) -> bool {
-    if ret_len_ptr == 0 {
-        return true;
-    }
-    // Validate the full 4-byte destination range, then write.
-    if !emu.maps.validate_write_range(ret_len_ptr, 4) {
-        return false;
-    }
-    emu.maps.write_bytes(ret_len_ptr, &n.to_le_bytes())
+fn write_return_length(emu: &mut Emu, pointer: u64, length: u32) -> bool {
+    pointer == 0
+        || (emu
+            .maps
+            .validate_write_range(pointer, size_of::<u32>() as u64)
+            && emu.maps.write_dword(pointer, length))
 }
 
-/// Fill `[addr, addr + n)` with zero bytes. Returns `true` on success and
-/// `false` if the range cannot be fully written. Callers must propagate the
-/// failure.
 fn bulk_write_zero(emu: &mut Emu, addr: u64, n: u32) -> bool {
-    if n == 0 {
-        return true;
-    }
-    if !emu.maps.validate_write_range(addr, u64::from(n)) {
-        return false;
-    }
-    // `write_bytes` already handles single-map fast path and boundary
-    // crossings, and reports whether the bulk write succeeded.
-    let amount = match usize::try_from(n) {
-        Ok(amount) => amount,
-        Err(_) => return false,
-    };
-    let zeros = vec![0u8; amount];
-    emu.maps.write_bytes(addr, &zeros)
+    emu.maps.validate_write_range(addr, n as u64)
+        && emu.maps.write_bytes(addr, &vec![0; n as usize])
 }
 
 fn validate_modeled_output_buffer(
@@ -196,25 +175,22 @@ fn fill_system_basic_information(emu: &mut Emu, info: u64, size: u32) -> bool {
     };
     write_pointer(emu, minimum, ALLOCATION_GRANULARITY)
         && write_pointer(emu, minimum + width, maximum)
-        && write_pointer(emu, minimum + 2 * width, 1)
-        && emu.maps.write_byte(minimum + 3 * width, 1)
+        && write_pointer(emu, minimum + 2 * width, ACTIVE_PROCESSOR_MASK as u64)
+        && emu.maps.write_byte(minimum + 3 * width, PROCESSORS as u8)
 }
 
-/// Fill a 0x0C-byte x64 `SYSTEM_PROCESSOR_INFORMATION`:
-///   +0x00  ProcessorArchitecture  USHORT
-///   +0x02  ProcessorLevel         USHORT
-///   +0x04  ProcessorRevision      USHORT
-///   +0x06  MaximumProcessors      USHORT
-///   +0x08  ProcessorFeatureBits   ULONG
-/// Only the declared 12 bytes are written; nothing beyond the native
-/// structure is touched.
-fn fill_system_processor_information(emu: &mut Emu, info: u64) -> bool {
-    if !bulk_write_zero(emu, info, SYSTEM_PROCESSOR_INFO_SIZE) {
-        return false;
-    }
-    // ProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64; all other
-    // fields remain zero except MaximumProcessors.
-    emu.maps.write_word(info, 0x0009) && emu.maps.write_word(info + 0x06, 1)
+fn fill_system_processor_information(emu: &mut Emu, info: u64, native: bool) -> bool {
+    const MAXIMUM_PROCESSORS: u64 = 6;
+    let architecture = if native || emu.cfg.arch.is_64bits() {
+        PROCESSOR_ARCHITECTURE_AMD64
+    } else {
+        PROCESSOR_ARCHITECTURE_INTEL
+    };
+    bulk_write_zero(emu, info, SYSTEM_PROCESSOR_INFO_SIZE)
+        && emu.maps.write_word(info, architecture)
+        && emu
+            .maps
+            .write_word(info + MAXIMUM_PROCESSORS, PROCESSORS as u16)
 }
 
 /// Compute the per-thread state for `SystemProcessInformation`. Precedence:
@@ -297,49 +273,65 @@ fn write_system_thread_information(
         && emu.maps.write_dword(addr + WAIT_REASON, wait_reason)
 }
 
-/// Write a single x64 `RTL_PROCESS_MODULE_INFORMATION` (0x128 bytes) at
-/// `addr` for the synthetic `ntoskrnl.exe`. Offsets follow the PHNT x64
-/// definition:
-///   +0x00  Section         HANDLE
-///   +0x08  MappedBase      PVOID
-///   +0x10  ImageBase       PVOID
-///   +0x18  ImageSize       ULONG
-///   +0x1C  Flags           ULONG
-///   +0x20  LoadCount       USHORT
-///   +0x22  OffsetToFileName USHORT
-///   +0x24  FullPathName[256]
-fn write_rtl_process_module_information(emu: &mut Emu, addr: u64) -> bool {
-    const SIZE: u32 = 0x128;
-    if !bulk_write_zero(emu, addr, SIZE) {
-        return false;
-    }
-    let Ok(filename_offset) = u16::try_from(FAKE_KERNEL_DIR.len()) else {
-        return false;
-    };
+// Both x64 classes put RTL_PROCESS_MODULE_INFORMATION after an eight-byte header.
+// LoadOrderIndex and InitOrderIndex precede LoadCount and stay zero for the first image.
+fn write_module_information(emu: &mut Emu, info: u64, extended: bool) -> bool {
+    const MODULE: u64 = 8;
+    const MAPPED_BASE: u64 = 0x08;
+    const IMAGE_BASE: u64 = 0x10;
+    const IMAGE_SIZE: u64 = 0x18;
+    const LOAD_COUNT: u64 = 0x24;
+    const FILENAME_OFFSET: u64 = 0x26;
+    const FULL_PATH: u64 = 0x28;
+    const DEFAULT_BASE: u64 = 0x138;
 
-    // Section and Flags remain zero. FullPathName is NUL-terminated by the
-    // structure-wide zero fill.
-    emu.maps.write_qword(addr + 0x08, FAKE_KERNEL_BASE)
-        && emu.maps.write_qword(addr + 0x10, FAKE_KERNEL_BASE)
-        && emu.maps.write_dword(addr + 0x18, FAKE_KERNEL_SIZE)
-        && emu.maps.write_word(addr + 0x20, 1)
-        && emu.maps.write_word(addr + 0x22, filename_offset)
-        && emu.maps.write_bytes(addr + 0x24, FAKE_KERNEL_FULL_PATH)
+    let module = info + MODULE;
+    let header = if extended {
+        emu.maps.write_qword(info + DEFAULT_BASE, FAKE_KERNEL_BASE)
+    } else {
+        emu.maps.write_dword(info, 1)
+    };
+    header
+        && emu.maps.write_qword(module + MAPPED_BASE, FAKE_KERNEL_BASE)
+        && emu.maps.write_qword(module + IMAGE_BASE, FAKE_KERNEL_BASE)
+        && emu.maps.write_dword(module + IMAGE_SIZE, FAKE_KERNEL_SIZE)
+        && emu.maps.write_word(module + LOAD_COUNT, 1)
+        && emu
+            .maps
+            .write_word(module + FILENAME_OFFSET, FAKE_KERNEL_DIR.len() as u16)
+        && emu
+            .maps
+            .write_bytes(module + FULL_PATH, FAKE_KERNEL_FULL_PATH)
 }
 
-/// Write a 0x20-byte x64 `SYSTEM_CODEINTEGRITYPOLICY_INFORMATION`:
-///   +0x00  Options        ULONG
-///   +0x04  HVCIOptions    ULONG
-///   +0x08  Version        ULONGLONG
-///   +0x10  PolicyGuid     GUID (16 bytes)
-/// Only the declared 32 bytes are written.
-fn fill_system_code_integrity_policy_information(emu: &mut Emu, info: u64) -> bool {
-    if !bulk_write_zero(emu, info, SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE) {
-        return false;
+pub(crate) fn native_system_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let class = call.arg_u32(emu, 0)? as u64;
+    let output = call.arg(emu, 1)?;
+    let length = call.arg_u32(emu, 2)?;
+    let returned = call.arg(emu, 3)?;
+    if class == SYSTEM_BASIC_INFORMATION {
+        return query_system_information(emu, call);
     }
-    // The structure-wide zero fill models Options, HVCIOptions, Version, and
-    // PolicyGuid as zero.
-    true
+    if class != SYSTEM_PROCESSOR_INFORMATION {
+        return Ok(ApiExit::Unsupported);
+    }
+    let status = match validate_modeled_output_buffer(
+        emu,
+        output,
+        length,
+        returned,
+        SYSTEM_PROCESSOR_INFO_SIZE,
+    ) {
+        Err(status) => status,
+        Ok(())
+            if fill_system_processor_information(emu, output, true)
+                && write_return_length(emu, returned, SYSTEM_PROCESSOR_INFO_SIZE) =>
+        {
+            STATUS_SUCCESS
+        }
+        Ok(()) => STATUS_ACCESS_VIOLATION,
+    };
+    Ok(ApiExit::Return(status))
 }
 
 pub(crate) fn query_system_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -383,7 +375,9 @@ fn write_system_information(
         _ if !emu.cfg.arch.is_64bits()
             && !matches!(
                 class,
-                SYSTEM_DEVICE_INFORMATION
+                SYSTEM_PROCESSOR_INFORMATION
+                    | SYSTEM_DEVICE_INFORMATION
+                    | SYSTEM_NUMA_PROCESSOR_MAP
                     | SYSTEM_TIME_OF_DAY_INFORMATION
                     | SYSTEM_KERNEL_DEBUGGER_INFORMATION
             ) =>
@@ -401,7 +395,7 @@ fn write_system_information(
                 ret_len_ptr,
                 SYSTEM_PROCESSOR_INFO_SIZE,
             )?;
-            if !fill_system_processor_information(emu, info)
+            if !fill_system_processor_information(emu, info, false)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_PROCESSOR_INFO_SIZE)
             {
                 return Err(STATUS_ACCESS_VIOLATION);
@@ -429,9 +423,15 @@ fn write_system_information(
             if !bulk_write_zero(emu, info, SYSTEM_TIME_OF_DAY_INFO_SIZE) {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
-            // CurrentTime at +0x08, TimeZoneId at +0x18.
-            if !emu.maps.write_qword(info + 0x08, 1)
-                || !emu.maps.write_dword(info + 0x18, 0x2)
+            const CURRENT_TIME: u64 = 8;
+            const TIME_ZONE_ID: u64 = 24;
+            let now = guest_file_time(emu);
+            let boot = now.saturating_sub(performance_count(emu));
+            if !emu.maps.write_qword(info, boot)
+                || !emu.maps.write_qword(info + CURRENT_TIME, now)
+                || !emu
+                    .maps
+                    .write_dword(info + TIME_ZONE_ID, TIME_ZONE_ID_UNKNOWN)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_TIME_OF_DAY_INFO_SIZE)
             {
                 return Err(STATUS_ACCESS_VIOLATION);
@@ -486,12 +486,17 @@ fn write_system_information(
             if !bulk_write_zero(emu, info, SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE) {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
-            // IdleTime +0x00, KernelTime +0x08; user/dpc/interrupt remain 0.
-            let tick = emu.pos;
-            if !emu.maps.write_qword(info, tick)
-                || !emu.maps.write_qword(info + 0x08, tick)
-                || !write_return_length(emu, ret_len_ptr, SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE)
-            {
+            const KERNEL_TIME: u64 = 8;
+            let ticks = performance_count(emu);
+            for cpu in 0..PROCESSORS {
+                let entry = info + (cpu * PROCESSOR_PERFORMANCE_ENTRY_SIZE) as u64;
+                if !emu.maps.write_qword(entry, ticks)
+                    || !emu.maps.write_qword(entry + KERNEL_TIME, ticks)
+                {
+                    return Err(STATUS_ACCESS_VIOLATION);
+                }
+            }
+            if !write_return_length(emu, ret_len_ptr, SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE) {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
         }
@@ -554,52 +559,17 @@ fn write_system_information(
             }
         }
 
-        SYSTEM_MODULE_INFORMATION => {
-            validate_modeled_output_buffer(
-                emu,
-                info,
-                len,
-                ret_len_ptr,
-                SYSTEM_MODULE_INFO_REQUIRED,
-            )?;
-            if !bulk_write_zero(emu, info, SYSTEM_MODULE_INFO_REQUIRED) {
-                return Err(STATUS_ACCESS_VIOLATION);
-            }
-            // NumberOfModules at +0x00; the module array starts at +0x08.
-            if !emu.maps.write_dword(info, 1)
-                || !write_rtl_process_module_information(emu, info + 0x08)
-                || !write_return_length(emu, ret_len_ptr, SYSTEM_MODULE_INFO_REQUIRED)
-            {
-                return Err(STATUS_ACCESS_VIOLATION);
-            }
-        }
-
-        SYSTEM_MODULE_INFORMATION_EX => {
-            validate_modeled_output_buffer(
-                emu,
-                info,
-                len,
-                ret_len_ptr,
-                SYSTEM_MODULE_INFO_EX_REQUIRED,
-            )?;
-            if !bulk_write_zero(emu, info, SYSTEM_MODULE_INFO_EX_REQUIRED) {
-                return Err(STATUS_ACCESS_VIOLATION);
-            }
-            // Native x64 `RTL_PROCESS_MODULE_INFORMATION_EX` (0x140 bytes):
-            //   +0x000  NextOffset     ULONG
-            //   +0x004  padding
-            //   +0x008  BaseInfo       RTL_PROCESS_MODULE_INFORMATION (0x128)
-            //   +0x130  ImageChecksum  ULONG
-            //   +0x134  TimeDateStamp  ULONG
-            //   +0x138  DefaultBase    PVOID
-            // We write only the 0x140-byte native structure.
-            if !write_rtl_process_module_information(emu, info + 0x08)
-                || !emu.maps.write_dword(info + 0x130, 0) // ImageChecksum
-                || !emu.maps.write_dword(info + 0x134, 0) // TimeDateStamp
-                || !emu
-                    .maps
-                    .write_qword(info + 0x138, FAKE_KERNEL_BASE) // DefaultBase
-                || !write_return_length(emu, ret_len_ptr, SYSTEM_MODULE_INFO_EX_REQUIRED)
+        SYSTEM_MODULE_INFORMATION | SYSTEM_MODULE_INFORMATION_EX => {
+            let extended = class == SYSTEM_MODULE_INFORMATION_EX;
+            let size = if extended {
+                SYSTEM_MODULE_INFO_EX_REQUIRED
+            } else {
+                SYSTEM_MODULE_INFO_REQUIRED
+            };
+            validate_modeled_output_buffer(emu, info, len, ret_len_ptr, size)?;
+            if !bulk_write_zero(emu, info, size)
+                || !write_module_information(emu, info, extended)
+                || !write_return_length(emu, ret_len_ptr, size)
             {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
@@ -683,11 +653,11 @@ fn write_system_information(
                 ret_len_ptr,
                 SYSTEM_CODE_INTEGRITY_INFO_SIZE,
             )?;
-            // Length at +0x00, CodeIntegrityOptions at +0x04.
+            const CODE_INTEGRITY_OPTIONS: u64 = 4;
             if !emu.maps.write_dword(info, SYSTEM_CODE_INTEGRITY_INFO_SIZE)
                 || !emu
                     .maps
-                    .write_dword(info + 0x04, CODE_INTEGRITY_OPTION_ENABLED)
+                    .write_dword(info + CODE_INTEGRITY_OPTIONS, CODE_INTEGRITY_OPTION_ENABLED)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_CODE_INTEGRITY_INFO_SIZE)
             {
                 return Err(STATUS_ACCESS_VIOLATION);
@@ -702,7 +672,7 @@ fn write_system_information(
                 ret_len_ptr,
                 SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE,
             )?;
-            if !fill_system_code_integrity_policy_information(emu, info)
+            if !bulk_write_zero(emu, info, SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE)
                 || !write_return_length(emu, ret_len_ptr, SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE)
             {
                 return Err(STATUS_ACCESS_VIOLATION);
@@ -737,7 +707,12 @@ fn write_system_information(
                 SYSTEM_HYPERVISOR_SHARED_PAGE_INFO_SIZE
             };
             validate_modeled_output_buffer(emu, info, len, ret_len_ptr, required)?;
+            const FIRST_PROCESSOR_MASK: u64 = 8;
             if !bulk_write_zero(emu, info, required)
+                || (class == SYSTEM_NUMA_PROCESSOR_MAP
+                    && !emu
+                        .maps
+                        .write_dword(info + FIRST_PROCESSOR_MASK, ACTIVE_PROCESSOR_MASK))
                 || !write_return_length(emu, ret_len_ptr, required)
             {
                 return Err(STATUS_ACCESS_VIOLATION);
@@ -783,29 +758,31 @@ fn write_system_information(
     Ok(())
 }
 
-/// `NtQueryDebugFilterState(ComponentId, Level)` — returns FALSE (0) to indicate
-/// that debug output is suppressed for this component/level (no debugger attached).
-pub fn nt_query_debug_filter_state(emu: &mut Emu) {
-    let component = emu.regs().rcx;
-    let level = emu.regs().rdx;
+pub(crate) fn nt_query_debug_filter_state(emu: &mut Emu, call: WindowsAbi) {
+    let component = api_try!(emu, call.arg_u32(emu, 0));
+    let level = api_try!(emu, call.arg_u32(emu, 1));
     log_orange!(
         emu,
-        "syscall 0x{:x}: NtQueryDebugFilterState component=0x{:x}, level=0x{:x}",
-        WIN64_NTQUERYDEBUGFILTERSTATE,
-        component,
-        level
+        "NtQueryDebugFilterState component={component:#x} level={level:#x}"
     );
-    emu.regs_mut().rax = 0; // FALSE — debug output suppressed
+    call.set_return(emu, STATUS_SUCCESS);
 }
 
-pub(super) fn query_license_value(emu: &mut Emu) {
-    let call = WinSyscall;
+pub(crate) fn query_license_value(emu: &mut Emu, call: WindowsAbi) {
     let name = api_try!(emu, call.arg(emu, 0));
     match read_unicode_string(emu, name) {
         Ok(name)
             if name.eq_ignore_ascii_case(
                 "TerminalServices-RemoteConnectionManager-AllowAppServerMode",
-            ) =>
+            ) || [
+                "WindowsExcludedProcs",
+                "Kernel-MUI-Number-Allowed",
+                "Kernel-MUI-Language-Allowed",
+                "Kernel-MUI-Language-Disallowed",
+                "Kernel-MUI-Language-SKU",
+            ]
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key)) =>
         {
             log_orange!(
                 emu,
@@ -816,4 +793,123 @@ pub(super) fn query_license_value(emu: &mut Emu) {
         Ok(_) => policy::unsupported_with_abi(emu, "ntdll", "NtQueryLicenseValue", emu.pc(), call),
         Err(status) => call.set_return(emu, status),
     }
+}
+
+pub(crate) fn query_system_information_ex(emu: &mut Emu, call: WindowsAbi) {
+    const SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION: u32 = 0x6b;
+    let class = api_try!(emu, call.arg_u32(emu, 0));
+    let input = api_try!(emu, call.arg(emu, 1));
+    let input_length = api_try!(emu, call.arg_u32(emu, 2));
+    let output = api_try!(emu, call.arg(emu, 3));
+    let length = api_try!(emu, call.arg_u32(emu, 4));
+    let returned = api_try!(emu, call.arg(emu, 5));
+    log_orange!(
+        emu,
+        "NtQuerySystemInformationEx class={class:#x} input={input:#x} output={output:#x} length={length}"
+    );
+    if matches!(
+        class as u64,
+        SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES | SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES2
+    ) {
+        let status = supported_architectures(emu, input, input_length, output, length, returned);
+        return call.set_return(emu, status);
+    }
+    let group = if class == SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION {
+        if input_length != size_of::<u32>() as u32 {
+            return call.set_return(emu, STATUS_INFO_LENGTH_MISMATCH);
+        }
+        let Some(relationship) = emu.maps.read_dword(input) else {
+            call.set_return(emu, STATUS_ACCESS_VIOLATION);
+            return;
+        };
+        relationship == RELATION_GROUP
+    } else {
+        false
+    };
+    let info = if group {
+        processor_topology(pointer_size(emu) as usize, Some(RELATION_GROUP))
+    } else {
+        Vec::new()
+    };
+    let required = info.len() as u32;
+    if returned != 0 && !emu.maps.write_dword(returned, required) {
+        call.set_return(emu, STATUS_ACCESS_VIOLATION);
+        return;
+    }
+    if !group {
+        if !emu.cfg.arch.is_64bits() {
+            return call.set_return(emu, STATUS_INVALID_INFO_CLASS);
+        }
+        // Other loader probes expect an empty answer. Leave the caller's buffer intact.
+        call.set_return(emu, STATUS_SUCCESS);
+        return;
+    }
+    if output == 0 || length < required {
+        call.set_return(emu, STATUS_INFO_LENGTH_MISMATCH);
+        return;
+    }
+
+    let status = if emu.maps.write_bytes(output, &info) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_ACCESS_VIOLATION
+    };
+    call.set_return(emu, status);
+}
+
+/// SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION ends with an empty record.
+fn supported_architectures(
+    emu: &mut Emu,
+    input: u64,
+    input_length: u32,
+    output: u64,
+    length: u32,
+    returned: u64,
+) -> u64 {
+    const KERNEL_MODE: u32 = 1 << 16;
+    const USER_MODE: u32 = 1 << 17;
+    const NATIVE: u32 = 1 << 18;
+    const PROCESS: u32 = 1 << 19;
+    const SIZE: u32 = size_of::<[u32; 3]>() as u32;
+    let process = if input == 0 && input_length == 0 {
+        false
+    } else {
+        if input_length as u64 != pointer_size(emu) {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        let Some(handle) = read_pointer(emu, input) else {
+            return STATUS_ACCESS_VIOLATION;
+        };
+        if handle != 0 && !query_current_process(emu, handle) {
+            return STATUS_INVALID_HANDLE;
+        }
+        handle != 0
+    };
+    if !write_return_length(emu, returned, SIZE) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if length < SIZE {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if output == 0 || !emu.maps.validate_write_range(output, SIZE as u64) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let mut entries = [
+        IMAGE_FILE_MACHINE_AMD64 as u32 | KERNEL_MODE | USER_MODE | NATIVE,
+        IMAGE_FILE_MACHINE_I386 as u32 | USER_MODE,
+        0,
+    ];
+    if process {
+        let index = if emu.cfg.arch.is_64bits() { 0 } else { 1 };
+        entries[index] |= PROCESS;
+    }
+    for (index, value) in entries.into_iter().enumerate() {
+        if !emu
+            .maps
+            .write_dword(output + (index * size_of::<u32>()) as u64, value)
+        {
+            return STATUS_ACCESS_VIOLATION;
+        }
+    }
+    STATUS_SUCCESS
 }

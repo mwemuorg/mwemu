@@ -1,16 +1,20 @@
 use super::{
-    EXPORT_DIRECTORY_OFFSET32, LDR_NAME_RESERVE, LdrNames, command_line, init_ldr_hash_table,
-    link_ldr_hash, map_wide_string, named_export, unicode_capacity, unlink_dynamic_entry,
+    EXPORT_DIRECTORY_OFFSET32, LDR_NAME_RESERVE, LdrNames, append_ldr_node, command_line,
+    init_activation_stack, init_api_set_map, init_ldr_hash_table, link_ldr_hash, named_export,
+    unicode_capacity, unlink_dynamic_entry,
 };
 use crate::emu;
 use crate::err::MwemuError;
+use crate::maps::Maps;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::winapi::common::modules::main_module_path;
 use crate::winapi::environment_store;
 use crate::windows::constants::exceptions::EXCEPTION_CHAIN_END;
+use crate::windows::structures::UnicodeString;
 use crate::windows::structures::{
-    ImageExportDirectory, LdrDataTableEntry, ListEntry, OrdinalTable, Peb, PebLdrData,
-    RtlUserProcessParameters32, Structure, TEB, heap32,
+    ImageExportDirectory, LdrDataTableEntry, ListEntry, OrdinalTable, Peb, Peb64, PebLdrData,
+    RtlUserProcessParameters32, Structure, TEB, TEB64, heap32,
 };
 use goblin::pe::header::PE_POINTER_OFFSET;
 
@@ -36,43 +40,64 @@ pub fn init_ldr(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
         module_entry + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET as u32;
     ldr.in_memory_order_module_list.blink =
         module_entry + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET as u32;
-    ldr.in_initialization_order_module_list.flink =
-        module_entry + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32;
-    ldr.in_initialization_order_module_list.blink =
-        module_entry + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32;
-    ldr.entry_in_progress = module_entry;
+    // Only DLLs participate in initialization order. The EXE remains in load and memory order.
+    let init_head = (ldr_addr + PebLdrData::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET) as u32;
+    ldr.in_initialization_order_module_list.flink = init_head;
+    ldr.in_initialization_order_module_list.blink = init_head;
     ldr.save(ldr_addr, &mut emu.maps)?;
     init_ldr_hash_table(emu, module_entry as u64, &image_path)?;
 
     Ok(ldr_addr)
 }
 
+pub(crate) fn current_parameters(maps: &Maps) -> Option<u64> {
+    if let Some(peb) = maps.get_map_by_name("peb")
+        && let Some(base) = maps.read_dword(peb.get_base() + Peb::PROCESS_PARAMETERS_OFFSET)
+        && base != 0
+    {
+        return Some(base as u64);
+    }
+    maps.get_map_by_name("RtlUserProcessParameters32")
+        .map(|map| map.get_base())
+}
+
 pub fn init_arguments(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     let image_path = main_module_path(emu);
     let params = command_line(emu, &image_path);
-    let filename_len = unicode_capacity(&image_path)?;
-    let cmdline_len = unicode_capacity(&params)?;
-
-    let addr = emu.maps.map(
-        "RtlUserProcessParameters32",
-        RtlUserProcessParameters32::size() as u64,
-        Permission::READ_WRITE_EXECUTE,
-    );
-    if addr == 0 {
-        return Err(MwemuError::new("cannot allocate process parameters"));
-    }
-
     let mut params_struct = RtlUserProcessParameters32::new();
-    params_struct.image_path_name.length = filename_len - size_of::<u16>() as u16;
-    params_struct.image_path_name.maximum_length = filename_len;
-    params_struct.image_path_name.buffer =
-        map_wide_string(&mut emu.maps, "file_name", &image_path, filename_len)?;
-
-    params_struct.command_line.length = cmdline_len - size_of::<u16>() as u16;
-    params_struct.command_line.maximum_length = cmdline_len;
-    params_struct.command_line.buffer =
-        map_wide_string(&mut emu.maps, "command_line", &params, cmdline_len)?;
-
+    let mut block_size = RtlUserProcessParameters32::size() as u32;
+    // LdrInitializeThunk relocates the block and rebases all four string buffers.
+    let mut strings = [
+        (
+            &mut params_struct.current_directory,
+            emu.cfg.cwd_path.as_str(),
+        ),
+        (&mut params_struct.dll_path, ""),
+        (&mut params_struct.image_path_name, image_path.as_str()),
+        (&mut params_struct.command_line, params.as_str()),
+    ];
+    for (descriptor, text) in &mut strings {
+        let capacity = unicode_capacity(text)?;
+        **descriptor = UnicodeString {
+            length: capacity - size_of::<u16>() as u16,
+            maximum_length: capacity,
+            buffer: block_size,
+        };
+        block_size += capacity as u32;
+    }
+    let block = emu
+        .maps
+        .alloc_rw_pages("RtlUserProcessParameters32", block_size as u64)
+        .ok_or_else(|| MwemuError::new("cannot allocate the x86 process parameters"))?;
+    let addr = block.get_base();
+    for (descriptor, text) in strings {
+        let buffer = addr + descriptor.buffer as u64;
+        descriptor.buffer = u32::try_from(buffer)
+            .map_err(|_| MwemuError::new("process parameter exceeds x86 address space"))?;
+        block.write_wide_string(buffer, text);
+    }
+    params_struct.length = block_size;
+    params_struct.maximum_length = block_size;
     params_struct.save(addr, &mut emu.maps)?;
     environment_store::initialize(emu).map_err(|error| {
         MwemuError::new(&format!(
@@ -96,11 +121,82 @@ fn init_process_heap(emu: &mut emu::Emu) -> Result<u32, MwemuError> {
     Ok(h as u32)
 }
 
+/// WoW64 clients use the signed WowTebOffset to read shared native state, including GDI handles.
+pub(crate) fn init_wow64(emu: &mut emu::Emu, teb: u64, peb: u64) -> Result<(), MwemuError> {
+    let native = emu
+        .maps
+        .get_map_by_name("wow64_teb")
+        .ok_or_else(|| MwemuError::new("missing native WoW64 TEB"))?
+        .get_base();
+    let native_peb = emu
+        .maps
+        .map("wow64_peb", Peb64::size() as u64, Permission::READ_WRITE);
+    if native_peb == 0 {
+        return Err(MwemuError::new("cannot allocate the native WoW64 PEB"));
+    }
+    let guest = TEB::load(teb, &emu.maps)?;
+    let mut thread = TEB64::new(native_peb);
+    thread.nt_tib.self_pointer = native;
+    thread.nt_tib.exception_list = teb;
+    thread.process_id = guest.process_id as u64;
+    thread.thread_id = guest.thread_id as u64;
+    thread.save(native, &mut emu.maps)?;
+    let image = emu
+        .maps
+        .read_dword(peb + Peb::IMAGE_BASE_ADDR_OFFSET)
+        .ok_or_else(|| MwemuError::new("missing x86 image base"))?;
+    let session = emu
+        .maps
+        .read_dword(peb + Peb::SESSION_ID_OFFSET)
+        .ok_or_else(|| MwemuError::new("missing x86 session"))?;
+    const WOW64_TLS_WOW64INFO: u64 = 10;
+    const WOW64_CPUFLAGS_MSFT64: u32 = 1;
+    let info = peb + Peb::WOW64_INFO_OFFSET;
+    let slot = native + TEB64::TLS_SLOTS_OFFSET + WOW64_TLS_WOW64INFO * size_of::<u64>() as u64;
+    let offset = (teb - native) as u32;
+    if !emu.maps.write_dword(info, PAGE_SIZE as u32)
+        || !emu
+            .maps
+            .write_dword(info + size_of::<u32>() as u64, WOW64_CPUFLAGS_MSFT64)
+        || !emu.maps.write_qword(slot, info)
+        || !emu
+            .maps
+            .write_dword(teb + TEB::WOW_TEB_OFFSET, offset.wrapping_neg())
+        || !emu.maps.write_dword(native + TEB64::WOW_TEB_OFFSET, offset)
+        || !emu
+            .maps
+            .write_qword(native_peb + Peb64::IMAGE_BASE_ADDR_OFFSET, image as u64)
+        || !emu
+            .maps
+            .write_dword(native_peb + Peb64::SESSION_ID_OFFSET, session)
+    {
+        return Err(MwemuError::new(
+            "cannot link the WoW64 process and thread environments",
+        ));
+    }
+    Ok(())
+}
+
 pub fn init_peb(emu: &mut emu::Emu) -> Result<(), MwemuError> {
     let ldr = init_ldr(emu)?;
     let args_addr = init_arguments(emu)?;
     let heap_addr = init_process_heap(emu)?;
+    init_process_blocks(emu, args_addr, ldr as u32, heap_addr, false)
+}
 
+/// In SSDT mode ntdll creates the loader lists and process heap itself.
+pub(crate) fn init_peb_teb_empty(emu: &mut emu::Emu, wow64: bool) -> Result<(), MwemuError> {
+    let args = init_arguments(emu)?;
+    init_process_blocks(emu, args, 0, 0, wow64)
+}
+
+fn init_process_blocks(
+    emu: &mut emu::Emu,
+    args_addr: u64,
+    ldr: u32,
+    heap_addr: u32,
+    wow64: bool,
+) -> Result<(), MwemuError> {
     let peb_addr = emu
         .maps
         .lib32_alloc(Peb::size() as u64)
@@ -108,13 +204,21 @@ pub fn init_peb(emu: &mut emu::Emu) -> Result<(), MwemuError> {
     emu.maps
         .create_map("peb", peb_addr, Peb::size() as u64, Permission::READ_WRITE)
         .map_err(|error| MwemuError::new(&error))?;
-    let peb = Peb::new(0, ldr as u32, args_addr as u32, heap_addr);
+    let peb = Peb::new(0, ldr, args_addr as u32, heap_addr);
     peb.save(peb_addr, &mut emu.maps)?;
 
-    let teb_addr = emu
+    // Reserve room for the native TEB immediately below the WoW64 TEB.
+    let native_size = if wow64 { TEB64::map_size() as u64 } else { 0 };
+    let native = emu
         .maps
-        .lib32_alloc(TEB::map_size() as u64)
+        .lib32_alloc(native_size + TEB::map_size() as u64)
         .ok_or_else(|| MwemuError::new("cannot alloc the TEB32"))?;
+    let teb_addr = native + native_size;
+    if native_size != 0 {
+        emu.maps
+            .create_map("wow64_teb", native, native_size, Permission::READ_WRITE)
+            .map_err(|error| MwemuError::new(&error))?;
+    }
     emu.maps
         .create_map(
             "teb",
@@ -132,6 +236,10 @@ pub fn init_peb(emu: &mut emu::Emu) -> Result<(), MwemuError> {
     }
     teb.thread_id = emu.current_thread().id as u32;
     teb.save(teb_addr, &mut emu.maps)?;
+    init_activation_stack(emu, teb_addr)?;
+    if emu.cfg.emulate_winapi {
+        init_api_set_map(emu)?;
+    }
     Ok(())
 }
 
@@ -418,9 +526,7 @@ pub(crate) fn link_dynamic_entry(
         return Err(MwemuError::new("missing PEB loader data"));
     }
 
-    // The 32-bit lists are circular and use the first entry as the head rather
-    // than an in-list sentinel node. Append to the tail so initialization order
-    // remains visible to PEB walkers: EXE, ntdll, kernel32, kernelbase, ... .
+    // The 32-bit load and memory lists are circular through the image entry.
     let first_flink = emu
         .maps
         .read_dword(ldr_addr + PebLdrData::IN_LOAD_ORDER_MODULE_LIST_OFFSET)
@@ -449,27 +555,27 @@ pub(crate) fn link_dynamic_entry(
         tail as u32,
     )?;
 
+    let sentinel_init = ldr_addr + PebLdrData::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET;
+    if let Err(error) = append_ldr_node(
+        emu,
+        sentinel_init,
+        space_addr + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
+    ) {
+        unlink_dynamic_entry(emu, space_addr);
+        return Err(error);
+    }
+
     // Link the new entry after the current tail and before the first entry.
     emu.maps.write_dword(tail, space_addr as u32);
     emu.maps.write_dword(
         tail + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET,
         (space_addr + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET) as u32,
     );
-    emu.maps.write_dword(
-        tail + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET,
-        (space_addr + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET) as u32,
-    );
     emu.maps
         .write_dword(first_flink + ListEntry::BLINK_OFFSET, space_addr as u32);
     emu.maps.write_dword(
         first_flink + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET + ListEntry::BLINK_OFFSET,
         (space_addr + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET) as u32,
-    );
-    emu.maps.write_dword(
-        first_flink
-            + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET
-            + ListEntry::BLINK_OFFSET,
-        (space_addr + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET) as u32,
     );
 
     // Keep the list-head Blink values synchronized with the circular entries.
@@ -480,10 +586,6 @@ pub(crate) fn link_dynamic_entry(
     emu.maps.write_dword(
         ldr_addr + PebLdrData::IN_MEMORY_ORDER_MODULE_LIST_OFFSET + ListEntry::BLINK_OFFSET,
         (space_addr + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET) as u32,
-    );
-    emu.maps.write_dword(
-        ldr_addr + PebLdrData::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET + ListEntry::BLINK_OFFSET,
-        (space_addr + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET) as u32,
     );
     Ok(space_addr)
 }
@@ -520,6 +622,9 @@ pub fn create_ldr_entry(
         };
         (address, 0)
     };
+    let image_name = names
+        .image_basename(emu, base as u64)
+        .and_then(|addr| u32::try_from(addr).ok());
     let mem = emu
         .maps
         .create_map(&lib, space_addr, sz, Permission::READ_WRITE)
@@ -534,10 +639,6 @@ pub fn create_ldr_entry(
             next_flink + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET as u32;
         ldr.in_memory_order_links.blink =
             prev_flink + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET as u32;
-        ldr.in_initialization_order_links.flink =
-            next_flink + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32;
-        ldr.in_initialization_order_links.blink =
-            prev_flink + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32;
     } else {
         ldr.in_load_order_links.flink = space_addr as u32;
         ldr.in_load_order_links.blink = space_addr as u32;
@@ -545,10 +646,6 @@ pub fn create_ldr_entry(
             space_addr as u32 + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET as u32;
         ldr.in_memory_order_links.blink =
             space_addr as u32 + LdrDataTableEntry::IN_MEMORY_ORDER_LINKS_OFFSET as u32;
-        ldr.in_initialization_order_links.flink =
-            space_addr as u32 + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32;
-        ldr.in_initialization_order_links.blink =
-            space_addr as u32 + LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32;
     }
     ldr.dll_base = base_addr;
     ldr.entry_point = entry_point;
@@ -558,7 +655,8 @@ pub fn create_ldr_entry(
     ldr.full_dll_name.buffer = space_addr as u32 + LdrDataTableEntry::size() as u32;
     ldr.base_dll_name.length = names.base_capacity - 2;
     ldr.base_dll_name.maximum_length = names.base_capacity;
-    ldr.base_dll_name.buffer = ldr.full_dll_name.buffer + u32::from(names.full_capacity);
+    ldr.base_dll_name.buffer =
+        image_name.unwrap_or(ldr.full_dll_name.buffer + names.basename_offset() as u32);
     ldr.flags = 0;
     ldr.load_count = 0;
     ldr.tls_index = 0;
@@ -566,7 +664,6 @@ pub fn create_ldr_entry(
     ldr.hash_links.flink = hash_links_addr;
     ldr.hash_links.blink = hash_links_addr;
     mem.write_wide_string(u64::from(ldr.full_dll_name.buffer), &names.full);
-    mem.write_wide_string(u64::from(ldr.base_dll_name.buffer), libname);
     ldr.save(space_addr, &mut emu.maps)?;
     if next_flink != 0
         && let Err(error) = link_ldr_hash(emu, space_addr, libname)

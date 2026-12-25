@@ -17,6 +17,7 @@ use crate::exception::seh32;
 use crate::exception::types::{ExceptionRecord, ExceptionType, MemoryAccess};
 use crate::maps::mem64::Permission;
 use crate::threading::context::ArchThreadState;
+use crate::winapi::policy::{ApiStopReason, invoke_callback};
 use crate::windows::constants::exceptions::*;
 use crate::windows::structures::TEB;
 
@@ -27,10 +28,16 @@ const END_ADDRESS_OFFSET: u64 = offset_of!(RuntimeFunction, end_address) as u64;
 pub(crate) struct RuntimeFunctionTable {
     table: u64,
     base: u64,
-    count: u32,
     first_rva: u32,
     end_rva: u32,
-    sorted: bool,
+    source: RuntimeFunctions,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum RuntimeFunctions {
+    Array { count: u32, sorted: bool },
+    Growable { count: u32, capacity: u32 },
+    Callback { routine: u64, context: u64 },
 }
 
 impl Emu {
@@ -138,13 +145,41 @@ impl Emu {
         }
     }
 
+    fn runtime_entry_size(&self) -> u64 {
+        if self.cfg.arch.is_aarch64() {
+            size_of::<[u32; 2]>() as u64
+        } else {
+            RUNTIME_FUNCTION_SIZE
+        }
+    }
+
+    fn runtime_entry_range(&self, base: u64, entry: u64) -> Option<(u32, u32)> {
+        let begin = self.maps.read_dword(entry)?;
+        let second = self
+            .maps
+            .read_dword(entry.checked_add(END_ADDRESS_OFFSET)?)?;
+        if !self.cfg.arch.is_aarch64() {
+            return Some((begin, second));
+        }
+        // ARM64 stores the instruction count in packed .pdata or an external .xdata header.
+        const FLAG_MASK: u32 = 0b11;
+        const PACKED_LENGTH_MASK: u32 = (1 << 11) - 1;
+        const XDATA_LENGTH_MASK: u32 = (1 << 18) - 1;
+        let instructions = match second & FLAG_MASK {
+            0 => self.maps.read_dword(base.checked_add(second as u64)?)? & XDATA_LENGTH_MASK,
+            1 | 2 => (second >> FLAG_MASK.count_ones()) & PACKED_LENGTH_MASK,
+            _ => return None,
+        };
+        Some((
+            begin,
+            begin.checked_add(instructions * size_of::<u32>() as u32)?,
+        ))
+    }
+
     /// Resolve a guest PC to its half-open range in a static or registered function table.
     pub fn resolve_function_range(&self, addr: u64) -> Option<(u64, u64)> {
         let (base, entry) = self.runtime_function_entry(addr)?;
-        let begin = self.maps.read_dword(entry)?;
-        let end = self
-            .maps
-            .read_dword(entry.checked_add(END_ADDRESS_OFFSET)?)?;
+        let (begin, end) = self.runtime_entry_range(base, entry)?;
         Some((
             base.checked_add(u64::from(begin))?,
             base.checked_add(u64::from(end))?,
@@ -152,42 +187,126 @@ impl Emu {
     }
 
     pub(crate) fn register_runtime_functions(&mut self, table: u64, count: u32, base: u64) -> bool {
-        let Ok(size) = usize::try_from(u64::from(count) * RUNTIME_FUNCTION_SIZE) else {
+        let Ok(size) = usize::try_from(u64::from(count) * self.runtime_entry_size()) else {
             return false;
         };
         if table == 0 || !self.maps.can_access_range(table, size, Permission::READ) {
             return false;
         }
-        let mut registration = RuntimeFunctionTable {
+        let mut first_rva = u32::MAX;
+        let mut end_rva = 0;
+        let mut sorted = true;
+        for index in 0..u64::from(count) {
+            let entry = table + index * self.runtime_entry_size();
+            let Some((begin, end)) = self.runtime_entry_range(base, entry) else {
+                return false;
+            };
+            sorted &= begin >= end_rva;
+            first_rva = first_rva.min(begin);
+            end_rva = end_rva.max(end);
+        }
+        self.runtime_function_tables.push(RuntimeFunctionTable {
             table,
             base,
-            count,
-            first_rva: u32::MAX,
-            end_rva: 0,
-            sorted: true,
-        };
-        for index in 0..u64::from(count) {
-            let entry = table + index * RUNTIME_FUNCTION_SIZE;
-            let Some(begin) = self.maps.read_dword(entry) else {
-                return false;
-            };
-            let Some(end) = self.maps.read_dword(entry + END_ADDRESS_OFFSET) else {
-                return false;
-            };
-            registration.sorted &= begin >= registration.end_rva;
-            registration.first_rva = registration.first_rva.min(begin);
-            registration.end_rva = registration.end_rva.max(end);
-        }
-        self.runtime_function_tables.push(registration);
+            first_rva,
+            end_rva,
+            source: RuntimeFunctions::Array { count, sorted },
+        });
         true
     }
 
-    pub(crate) fn unregister_runtime_functions(&mut self, table: u64) -> bool {
-        let Some(index) = self
-            .runtime_function_tables
-            .iter()
-            .position(|item| item.table == table)
+    pub(crate) fn register_function_callback(
+        &mut self,
+        identifier: u64,
+        base: u64,
+        length: u32,
+        routine: u64,
+        context: u64,
+    ) -> bool {
+        const CALLBACK_TAG: u64 = 0b11;
+        if identifier & CALLBACK_TAG != CALLBACK_TAG
+            || routine == 0
+            || length == 0
+            || base.checked_add(length as u64).is_none()
+        {
+            return false;
+        }
+        self.runtime_function_tables.push(RuntimeFunctionTable {
+            table: identifier,
+            base,
+            first_rva: 0,
+            end_rva: length,
+            source: RuntimeFunctions::Callback { routine, context },
+        });
+        true
+    }
+
+    pub(crate) fn register_growable_functions(
+        &mut self,
+        table: u64,
+        count: u32,
+        capacity: u32,
+        base: u64,
+        end: u64,
+    ) -> bool {
+        let Some(end_rva) = end
+            .checked_sub(base)
+            .and_then(|len| u32::try_from(len).ok())
         else {
+            return false;
+        };
+        if end_rva == 0
+            || count > capacity
+            || capacity == 0
+            || table == 0
+            || table
+                .checked_add(capacity as u64 * self.runtime_entry_size())
+                .is_none()
+            || !self.readable_runtime_entries(table, count)
+            || self.runtime_function_tables.iter().any(|entry| {
+                entry.table == table && matches!(entry.source, RuntimeFunctions::Growable { .. })
+            })
+        {
+            return false;
+        }
+        self.runtime_function_tables.push(RuntimeFunctionTable {
+            table,
+            base,
+            first_rva: 0,
+            end_rva,
+            source: RuntimeFunctions::Growable { count, capacity },
+        });
+        true
+    }
+
+    fn readable_runtime_entries(&self, table: u64, count: u32) -> bool {
+        count == 0
+            || usize::try_from(count as u64 * self.runtime_entry_size())
+                .is_ok_and(|bytes| self.maps.can_access_range(table, bytes, Permission::READ))
+    }
+
+    pub(crate) fn grow_runtime_functions(&mut self, table: u64, new_count: u32) {
+        let eligible = self.runtime_function_tables.iter().position(|item| {
+            item.table == table
+                && matches!(
+                    item.source, RuntimeFunctions::Growable { count, capacity }
+                        if new_count > count && new_count <= capacity
+                )
+        });
+        if let Some(index) = eligible
+            && self.readable_runtime_entries(table, new_count)
+            && let RuntimeFunctions::Growable { count, .. } =
+                &mut self.runtime_function_tables[index].source
+        {
+            *count = new_count;
+        }
+    }
+
+    pub(crate) fn unregister_runtime_functions(&mut self, table: u64, growable: bool) -> bool {
+        let Some(index) = self.runtime_function_tables.iter().position(|item| {
+            item.table == table
+                && matches!(item.source, RuntimeFunctions::Growable { .. }) == growable
+        }) else {
             return false;
         };
         self.runtime_function_tables.remove(index);
@@ -198,7 +317,7 @@ impl Emu {
         if let Some((base, table, count)) = self.image_runtime_function_table(addr) {
             let rva = u32::try_from(addr.checked_sub(base)?).ok()?;
             return self
-                .find_runtime_entry(table, count, rva, true)
+                .find_runtime_entry(base, table, count, rva, true)
                 .map(|entry| (base, entry));
         }
         self.runtime_function_tables.iter().find_map(|item| {
@@ -206,9 +325,43 @@ impl Emu {
             if !(item.first_rva..item.end_rva).contains(&rva) {
                 return None;
             }
-            self.find_runtime_entry(item.table, item.count, rva, item.sorted)
+            let (count, sorted) = match item.source {
+                RuntimeFunctions::Array { count, sorted } => (count, sorted),
+                RuntimeFunctions::Growable { count, .. } => (count, true),
+                RuntimeFunctions::Callback { .. } => return None,
+            };
+            self.find_runtime_entry(item.base, item.table, count, rva, sorted)
                 .map(|entry| (item.base, entry))
         })
+    }
+
+    /// Only guest lookups may run a JIT callback. Diagnostic queries stay side-effect free.
+    pub(crate) fn lookup_runtime_function(
+        &mut self,
+        pc: u64,
+    ) -> Result<Option<(u64, u64)>, ApiStopReason> {
+        if let Some(entry) = self.runtime_function_entry(pc) {
+            return Ok(Some(entry));
+        }
+        let registration = self.runtime_function_tables.iter().find_map(|item| {
+            let RuntimeFunctions::Callback { routine, context } = item.source else {
+                return None;
+            };
+            (pc.checked_sub(item.base)? < item.end_rva as u64)
+                .then_some((item.base, routine, context))
+        });
+        let Some((base, routine, context)) = registration else {
+            return Ok(None);
+        };
+        let entry = invoke_callback(
+            self,
+            "ntdll",
+            "RtlInstallFunctionTableCallback",
+            routine,
+            [pc, context],
+        )
+        .ok_or(ApiStopReason::CallbackFailed)?;
+        Ok((entry != 0).then_some((base, entry)))
     }
 
     fn image_runtime_function_table(&self, addr: u64) -> Option<(u64, u64, u32)> {
@@ -240,15 +393,16 @@ impl Emu {
         let table_size = u64::from(read_dword(
             directory + offset_of!(DataDirectory, size) as u64,
         )?);
-        if table_rva == 0 || table_size < RUNTIME_FUNCTION_SIZE {
+        if table_rva == 0 || table_size < self.runtime_entry_size() {
             return None;
         }
         let table = image_address(u64::from(table_rva), table_size)?;
-        Some((base, table, (table_size / RUNTIME_FUNCTION_SIZE) as u32))
+        Some((base, table, (table_size / self.runtime_entry_size()) as u32))
     }
 
     fn find_runtime_entry(
         &self,
+        base: u64,
         table: u64,
         count: u32,
         addr_rva: u32,
@@ -258,11 +412,8 @@ impl Emu {
         let mut hi = u64::from(count);
         while lo < hi {
             let mid = if sorted { lo + (hi - lo) / 2 } else { lo };
-            let entry_addr = table.checked_add(mid * RUNTIME_FUNCTION_SIZE)?;
-            let begin = self.maps.read_dword(entry_addr)?;
-            let end = self
-                .maps
-                .read_dword(entry_addr.checked_add(END_ADDRESS_OFFSET)?)?;
+            let entry_addr = table.checked_add(mid * self.runtime_entry_size())?;
+            let (begin, end) = self.runtime_entry_range(base, entry_addr)?;
             if sorted && addr_rva < begin {
                 hi = mid;
             } else if !(begin..end).contains(&addr_rva) {

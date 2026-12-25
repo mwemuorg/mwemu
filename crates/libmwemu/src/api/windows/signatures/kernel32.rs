@@ -2,11 +2,19 @@ use super::{CallingConvention, Contract, KernelBase, Layout, Parameter, ReturnTy
 
 contracts! {
     Kernel32 prototypes {
+        CreateJobObjectA => signature!(Stdcall, Handle, 2; Pointer(attributes), AnsiString(name)),
+        CreateJobObjectW => signature!(Stdcall, Handle, 2; Pointer(attributes), WideString(name)),
+        AssignProcessToJobObject => signature!(Stdcall, Win32Bool, 2; Pointer(job), Pointer(process)),
+        SetInformationJobObject => signature!(Stdcall, Win32Bool, 4; Pointer(job), Dword(class), Pointer(information), Dword(length)),
+        IsProcessInJob => signature!(Stdcall, Win32Bool, 3; Pointer(process), Pointer(job), Pointer(result)),
+        QueryInformationJobObject => signature!(Stdcall, Generic, 5; Pointer(h_job), Dword(job_object_information_class), Pointer(lp_job_object_information), Dword(cb_job_object_information_length), Pointer(lp_return_length)),
         WinExec => signature!(Stdcall, WinExec, 2; AnsiString(command_line), Dword(show_command)),
         DebugSetProcessKillOnExit => signature!(Stdcall, Win32Bool, 1; Dword(kill_on_exit)),
         DeviceIoControl => signature!(Stdcall, Win32Bool, 8; Pointer(h_device), Dword(dw_io_control_code), Pointer(lp_in_buffer), Dword(n_in_buffer_size), Pointer(lp_out_buffer), Dword(n_out_buffer_size), Pointer(lp_bytes_returned), Pointer(lp_overlapped)),
         UnregisterTraceGuids => KernelBase::UnregisterTraceGuids.contract(),
         SetThreadAffinityMask => signature!(Stdcall, Generic, 2; Pointer(thread), Pointer(affinity_mask)),
+        GetProcessPreferredUILanguages => signature!(Stdcall, Win32Bool, 4; Dword(flags), Pointer(count), Pointer(languages), Pointer(size)),
+        SetProcessPreferredUILanguages => signature!(Stdcall, Win32Bool, 3; Dword(flags), Pointer(languages), Pointer(count)),
         SetProcessWorkingSetSize => KernelBase::SetProcessWorkingSetSize.contract(),
         SetProcessAffinityMask => signature!(Stdcall, Win32Bool, 2; Pointer(process), Pointer(affinity_mask)),
         CloseState => signature!(Stdcall, Void, 1; Pointer(state)),
@@ -62,6 +70,8 @@ contracts! {
         FindActCtxSectionStringA => signature!(Stdcall, Win32Bool, 5; Dword(flags), Pointer(extension_guid), Dword(section_id), AnsiString(key), Pointer(returned_data)),
         EndUpdateResourceW => signature!(Stdcall, Win32Bool, 2; Pointer(update), Dword(discard)),
         EndUpdateResourceA => signature!(Stdcall, Win32Bool, 2; Pointer(update), Dword(discard)),
+        GetHandleInformation => signature!(Stdcall, Win32Bool, 2; Pointer(handle), Pointer(flags)),
+        SetHandleInformation => signature!(Stdcall, Win32Bool, 3; Pointer(handle), Dword(mask), Dword(flags)),
         DuplicateHandle => signature!(Stdcall, Win32Bool, 7; Pointer(source_process), Pointer(source_handle), Pointer(target_process), Pointer(target_handle), Dword(access), Dword(inherit), Dword(options)),
         CreateProcessW => signature!(Stdcall, Win32Bool, 10; WideString(application), WideString(command_line), Pointer(process_attributes), Pointer(thread_attributes), Dword(inherit_handles), Dword(creation_flags), Pointer(environment), WideString(current_directory), Pointer(startup_info), Pointer(process_information)),
         CreateProcessA => signature!(Stdcall, Win32Bool, 10; AnsiString(application), AnsiString(command_line), Pointer(process_attributes), Pointer(thread_attributes), Dword(inherit_handles), Dword(creation_flags), Pointer(environment), AnsiString(current_directory), Pointer(startup_info), Pointer(process_information)),
@@ -117,6 +127,7 @@ contracts! {
         GetApplicationUserModelId => signature!(Stdcall, Win32Status, 3; Pointer(h_process), Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
         GetCurrentApplicationUserModelId => signature!(Stdcall, Win32Status, 2; Pointer(application_user_model_id_length), Pointer(application_user_model_id)),
         GetCurrentPackageFamilyName => signature!(Stdcall, Win32Status, 2; Pointer(package_family_name_length), Pointer(package_family_name)),
+        GetProcessTimes => signature!(Stdcall, Win32Bool, 5; Pointer(process), Pointer(creation_time), Pointer(exit_time), Pointer(kernel_time), Pointer(user_time)),
         GetCurrentPackageFullName => signature!(Stdcall, Win32Status, 2; Pointer(package_full_name_length), Pointer(package_full_name)),
         GetCurrentPackageId => signature!(Stdcall, Win32Status, 2; Pointer(buffer_length), Pointer(buffer)),
         GetCurrentPackageInfo => signature!(Stdcall, Win32Status, 4; Dword(flags), Pointer(buffer_length), Pointer(buffer), Pointer(count)),
@@ -131,6 +142,7 @@ contracts! {
         GetLogicalProcessorInformation => signature!(Stdcall, Win32Bool, 2; Pointer(buffer), Pointer(returned_length)),
         GetLogicalProcessorInformationEx => signature!(Stdcall, Generic, 3; Dword(relationship_type), Pointer(buffer), Pointer(returned_length)),
         GetMachineTypeAttributes => signature!(Stdcall, Hresult, 2; Word(machine), Pointer(machine_type_attributes)),
+        GetNumaHighestNodeNumber => signature!(Stdcall, Generic, 1; Pointer(highest_node_number)),
         GetNumaNodeProcessorMask2 => signature!(Stdcall, Generic, 4; Word(node_number), Pointer(processor_masks), Word(processor_mask_count), Pointer(required_mask_count)),
         GetPackageApplicationIds => signature!(Stdcall, Win32Status, 4; Pointer(package_info_reference), Pointer(buffer_length), Pointer(buffer), Pointer(count)),
         GetPackageFamilyName => signature!(Stdcall, Win32Status, 3; Pointer(h_process), Pointer(package_family_name_length), Pointer(package_family_name)),
@@ -189,6 +201,8 @@ contracts! {
         RemoveVectoredContinueHandler => signature!(Stdcall, Generic, 1; Pointer(handle)),
         RtlCaptureStackBackTrace => signature!(Stdcall, Generic, 4; Dword(frames_to_skip), Dword(frames_to_capture), Pointer(back_trace), Pointer(back_trace_hash)),
         RtlLookupFunctionEntry => signature!(Stdcall, Generic, 3; Pointer(control_pc), Pointer(image_base), Pointer(history_table)),
+        DisableThreadLibraryCalls => signature!(Stdcall, Generic, 1; Pointer(module)),
+        RtlPcToFileHeader => signature!(Stdcall, Generic, 2; Pointer(pc), Pointer(base_of_image)),
         RtlVirtualUnwind => signature!(Stdcall, Generic, 8; Dword(handler_type), Pointer(image_base), Pointer(control_pc), Pointer(function_entry), Pointer(context_record), Pointer(handler_data), Pointer(establisher_frame), Pointer(context_pointers)),
         SetDllDirectoryA => signature!(Stdcall, Win32Bool, 1; AnsiString(path)),
         SetDllDirectoryW => signature!(Stdcall, Win32Bool, 1; WideString(path)),
@@ -211,8 +225,10 @@ contracts! {
         GetConsoleProcessList => signature!(Stdcall, Generic, 2; Pointer(process_list), Dword(capacity)),
         GetProcessPriorityBoost => signature!(Stdcall, Win32Bool, 2; Pointer(process), Pointer(disabled)),
         SetProcessPriorityBoost => signature!(Stdcall, Win32Bool, 2; Pointer(process), Dword(disable)),
+        GenerateConsoleCtrlEvent => signature!(Stdcall, Win32Bool, 2; Dword(event), Dword(group)),
         SetConsoleCtrlHandler => signature!(Stdcall, Win32Bool, 2; Pointer(handler), Dword(add)),
         SetConsoleCP | SetConsoleOutputCP => signature!(Stdcall, Win32Bool, 1; Dword(code_page)),
+        WerRegisterRuntimeExceptionModule | WerUnregisterRuntimeExceptionModule => signature!(Stdcall, Hresult, 2; WideString(callback_dll), Pointer(context)),
         WerGetFlags => signature!(Stdcall, Hresult, 2; Pointer(process), Pointer(flags)),
         WerSetFlags => signature!(Stdcall, Hresult, 1; Dword(flags)),
         SetThreadDescription => signature!(Stdcall, Hresult, 2; Pointer(h_thread), WideString(lp_thread_description)),
@@ -249,6 +265,7 @@ contracts! {
         | FreeEnvironmentStringsW | FreeLibrary | FreeResource | GetActiveProcessorCount
         | GetDriveTypeA | GetDriveTypeW | GetFileAttributesA | GetFileAttributesW | GetFileType
         | GetLocalTime | GetMaximumProcessorCount | GetModuleHandleA | GetModuleHandleW
+        | CreateMemoryResourceNotification
         | GetPhysicallyInstalledSystemMemory | GetPriorityClass | GetProcessId
         | GetProcessIdOfThread | GetStartupInfoA | GetStartupInfoW | GetStdHandle | GetSystemTime
         | GetSystemTimeAsFileTime | GetSystemTimePreciseAsFileTime | GetThreadId
@@ -291,7 +308,7 @@ contracts! {
         | IsDBCSLeadByteEx | IsWow64Process | LoadResource | LocalAlloc | LocalFileTimeToFileTime
         | LocaleNameToLCID | Module32First | Module32FirstW | Module32Next | Module32NextW
         | MoveFileA | MoveFileFromAppW | MoveFileW | Process32First | Process32FirstW
-        | Process32Next | Process32NextW | SetConsoleCursorInfo | SetConsoleMode
+        | Process32Next | Process32NextW | QueryMemoryResourceNotification | SetConsoleCursorInfo | SetConsoleMode
         | SetEnvironmentVariableA | SetEnvironmentVariableW | SetFileAttributesA
         | SetFileAttributesFromAppW | SetFileAttributesW | SetMailslotInfo | SetPriorityClass
         | SetThreadContext | SetThreadErrorMode | SetThreadPriority | SizeofResource | StrCSpnA
@@ -308,8 +325,8 @@ contracts! {
         | GetAtomNameA | GetAtomNameW | GetComputerNameExA | GetComputerNameExW
         | GetEnvironmentVariableA | GetEnvironmentVariableW | GetFileAttributesExA
         | GetFileAttributesExFromAppW | GetFileAttributesExW | GetLongPathNameA
-        | GetLongPathNameW | GetModuleFileNameA | GetModuleFileNameW | GetModuleHandleExA
-        | GetModuleHandleExW | GetProcessAffinityMask | GetProcessDEPPolicy
+        | GetLongPathNameW | LocateXStateFeature | GetModuleFileNameA | GetModuleFileNameW | GetModuleHandleExA
+        | GetModuleHandleExW | GetProcessAffinityMask | GetProcessGroupAffinity | GetProcessDEPPolicy
         | GetProcessWorkingSetSize | GetProfileIntA | GetProfileIntW | GetShortPathNameA
         | GetShortPathNameW | GetSystemWow64Directory2A | GetSystemWow64Directory2W
         | GetVolumePathNameA | GetVolumePathNameW | GlobalGetAtomNameA | GlobalGetAtomNameW
@@ -373,6 +390,7 @@ contracts! {
         SetCriticalSectionSpinCount => KernelBase::SetCriticalSectionSpinCount.layout(),
         SetHandleCount => KernelBase::SetHandleCount.layout(),
         SetThreadLocale => KernelBase::SetThreadLocale.layout(),
+        TzSpecificLocalTimeToSystemTime => KernelBase::TzSpecificLocalTimeToSystemTime.layout(),
         SystemTimeToTzSpecificLocalTime => KernelBase::SystemTimeToTzSpecificLocalTime.layout(),
         TerminateProcess => KernelBase::TerminateProcess.layout(),
         UnhandledExceptionFilter => KernelBase::UnhandledExceptionFilter.layout(),

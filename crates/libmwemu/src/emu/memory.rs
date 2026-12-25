@@ -1,8 +1,9 @@
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::windows::constants::memory::{PAGE_GUARD, PAGE_READWRITE};
-use crate::windows::structures::{MemoryOperation, TEB};
+use crate::windows::structures::{MemoryOperation, TEB, TEB64};
 
 impl Emu {
     /// This is not used on the emulation.
@@ -453,8 +454,10 @@ impl Emu {
         const MAX_DIST_BELOW_RSP: u64 = 0x100000; // 1 MiB
         const GROW_PAGE_SIZE: u64 = 0x1000; // 4 KiB
 
-        if !self.cfg.is_x64() {
-            return self.grow_pe_stack32(fault_addr);
+        if !self.cfg.is_x64()
+            || (self.os.is_windows() && self.maps.allocation_at(fault_addr).is_some())
+        {
+            return self.grow_pe_stack(fault_addr);
         }
 
         let rsp = self.regs().rsp;
@@ -504,7 +507,7 @@ impl Emu {
         }
     }
 
-    fn grow_pe_stack32(&mut self, fault_addr: u64) -> bool {
+    fn grow_pe_stack(&mut self, fault_addr: u64) -> bool {
         let page = fault_addr & !(PAGE_SIZE - 1);
         let Some(teb) = self.windows_teb() else {
             return false;
@@ -515,15 +518,20 @@ impl Emu {
         let Some(allocation) = self.maps.allocation_at(page) else {
             return false;
         };
+        let limit_address = teb
+            + if self.cfg.is_x64() {
+                TEB64::NT_TIB_STACK_LIMIT_OFFSET
+            } else {
+                TEB::NT_TIB_STACK_LIMIT_OFFSET
+            };
         if self.current_thread_id != 0
             || page <= allocation.base
             || !allocation.contains(stack.get_base(), 1)
             || allocation.state(page).protection & PAGE_GUARD == 0
-            || self.maps.read_dword(teb + TEB::NT_TIB_STACK_LIMIT_OFFSET)
-                != Some((page + PAGE_SIZE) as u32)
+            || read_pointer(self, limit_address) != Some(page + PAGE_SIZE)
             || !self.maps.can_access_range(
-                teb + TEB::NT_TIB_STACK_LIMIT_OFFSET,
-                size_of::<u32>(),
+                limit_address,
+                pointer_size(self) as usize,
                 Permission::WRITE,
             )
         {
@@ -545,7 +553,6 @@ impl Emu {
         {
             return false;
         }
-        self.maps
-            .write_dword(teb + TEB::NT_TIB_STACK_LIMIT_OFFSET, page as u32)
+        write_pointer(self, limit_address, page)
     }
 }

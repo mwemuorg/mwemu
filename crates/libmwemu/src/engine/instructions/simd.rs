@@ -91,6 +91,15 @@ pub fn pack(emu: &mut Emu, ins: &Instruction, bits: u32, signed: bool) -> bool {
     emu.set_operand_xmm_value_128(ins, 0, result)
 }
 
+/// Legacy MOVSS and MOVSD merge register operands. A load clears the high lanes.
+pub fn move_scalar_float(emu: &mut Emu, ins: &Instruction, bits: u32) -> bool {
+    if ins.op0_kind() == OpKind::Register && ins.op1_kind() == OpKind::Register {
+        let mask = low_bits_u128(u128::MAX, bits);
+        return binop(emu, ins, |dest, src| (dest & !mask) | (src & mask));
+    }
+    move_scalar(emu, ins, bits)
+}
+
 /// MOVD/MOVQ share scalar transfers to and from MMX/XMM registers.
 pub fn move_scalar(emu: &mut Emu, ins: &Instruction, bits: u32) -> bool {
     let source_is_simd =

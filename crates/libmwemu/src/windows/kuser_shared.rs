@@ -7,7 +7,6 @@ use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
 use crate::maps::scalar::LittleEndianScalar;
 use crate::maps::virtual_memory::PAGE_SIZE;
-use crate::windows::constants::process::DEP_OPT_IN;
 use crate::windows::constants::system::*;
 use crate::windows::constants::time::{FILETIME_TICKS_PER_SECOND, SYSTEM_TIME_INCREMENT};
 use crate::windows::structures::PROCESSORS;
@@ -336,7 +335,7 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     // reinterpretation. Fields left at zero keep their zero-initialized value.
     let base = USER_KUSER_SHARED_ADDR;
     emu.maps
-        .write_bytes(base, &vec![0u8; std::mem::size_of::<KuserSharedData>()]);
+        .write_bytes(base, &vec![0u8; size_of::<KuserSharedData>()]);
 
     macro_rules! wr8 {
         ($($f:tt).+, $v:expr) => {
@@ -386,7 +385,7 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     wr64!(SystemExpirationDate, 0x01dc26860a9ff300);
     wr32!(SuiteMask, 0x00000110);
     let mut mitigation = KuserSharedData00(0);
-    mitigation.set_nx_support_policy(DEP_OPT_IN);
+    mitigation.set_nx_support_policy(emu.cfg.dep_policy as u8);
     mitigation.set_seh_validation_policy(2);
     wr8!(MitigationPolicies, mitigation.0);
     wr16!(CyclesPerYield, 0x0064);
@@ -424,15 +423,36 @@ pub fn init_kuser_shared_data(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
 
 #[cfg(test)]
 mod tests {
-    use super::USER_KUSER_SHARED_ADDR;
-    use super::{KuserSharedData, SHARED_DATA_MAP, init_kuser_shared_data};
-    use crate::emu64;
-    use crate::maps::{mem64::Permission, virtual_memory::PAGE_SIZE};
-    use crate::windows::constants::system::WINDOWS_DIRECTORY;
     use std::mem::offset_of;
     use std::time::Duration;
 
+    use super::{
+        KuserSharedData, KuserSharedData00, SHARED_DATA_MAP, USER_KUSER_SHARED_ADDR,
+        init_kuser_shared_data,
+    };
+    use crate::config::DepPolicy;
+    use crate::maps::{mem64::Permission, virtual_memory::PAGE_SIZE};
+    use crate::windows::constants::system::WINDOWS_DIRECTORY;
     use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
+    use crate::{emu32, emu64};
+
+    #[test]
+    fn system_dep_policy_sets_only_the_nx_bits() {
+        for policy in [
+            DepPolicy::AlwaysOff,
+            DepPolicy::AlwaysOn,
+            DepPolicy::OptIn,
+            DepPolicy::OptOut,
+        ] {
+            let mut emu = emu32();
+            emu.cfg.set_dep_policy(policy);
+            let base = init_kuser_shared_data(&mut emu).unwrap();
+            let address = base + offset_of!(KuserSharedData, MitigationPolicies) as u64;
+            let value = KuserSharedData00(emu.maps.read_byte(address).unwrap());
+            assert_eq!(value.nx_support_policy(), policy as u8);
+            assert_eq!(value.seh_validation_policy(), 2);
+        }
+    }
 
     #[test]
     fn clock_refresh_respects_the_guest_view_and_invalidates_executable_bytes() {

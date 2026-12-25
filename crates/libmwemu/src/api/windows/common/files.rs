@@ -6,14 +6,15 @@ use crate::winapi::common::trace::input_string;
 pub(crate) mod cleanup;
 pub(crate) mod information;
 pub(crate) mod legacy;
+pub(crate) mod lz;
 pub(crate) mod mutation;
 pub(crate) use mutation::rename;
 pub(crate) mod names;
 mod native;
-pub(crate) use native::open_native_file;
+pub(crate) use native::{native_query_attributes, open_native_file};
 pub(crate) mod search;
 pub(crate) mod volume;
-pub(crate) use information::native_query_file;
+pub(crate) use information::{native_query_directory, native_query_file, native_set_file};
 pub(crate) use volume::drive_number_type;
 
 use std::fs::Metadata;
@@ -21,7 +22,7 @@ use std::io::{self, SeekFrom};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::emu::Emu;
-use crate::emu::object_handle::FileHandle;
+use crate::emu::object_handle::{FileHandle, NativeObject};
 use crate::maps::mem64::Permission;
 use crate::winapi::common::guest_files::GuestFileRead;
 use crate::winapi::common::memory::{
@@ -32,10 +33,11 @@ use crate::winapi::environment_store;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::process::*;
-use crate::windows::constants::security::GENERIC_READ;
+use crate::windows::constants::security::{GENERIC_READ, GENERIC_WRITE};
 use crate::windows::constants::time::{
     FILETIME_TICKS_PER_SECOND, NANOSECONDS_PER_FILETIME_TICK, UNIX_EPOCH_AS_FILETIME,
 };
+use crate::windows::structures::{Peb64, RtlUserProcessParameters64};
 use crate::windows::time::filetime_ticks;
 use goblin::pe::header::COFF_MACHINE_X86;
 
@@ -317,7 +319,20 @@ fn open_win32_file(emu: &mut Emu, call: WindowsAbi, wide: bool, extended: bool) 
         let attributes = call.arg_u32(emu, 5)?;
         (disposition, Ok(attributes))
     };
-    let name = absolute_guest_path(emu, name_ptr, wide);
+    let name = file_names::encoding(emu, wide)
+        .read(emu, name_ptr)
+        .and_then(|path| {
+            if path.is_empty() {
+                return Err(ERROR_PATH_NOT_FOUND);
+            }
+            let name = if file_names::is_null_device(emu, &path)? {
+                r"\??\NUL".to_owned()
+            } else {
+                let full = file_names::absolute_path(&emu.cfg.cwd_path, path)?;
+                String::from_utf16(&full).map_err(|_| ERROR_INVALID_PARAMETER)?
+            };
+            Ok(name)
+        });
     log_api!(
         emu,
         "path={name:?} access={access:#x} disposition={disposition}"
@@ -362,6 +377,17 @@ fn open_file(
     flags: u32,
     share: u32,
 ) -> Option<Result<(u64, bool), u64>> {
+    if name.eq_ignore_ascii_case(r"\??\NUL") {
+        if !matches!(
+            disposition as usize,
+            OPEN_EXISTING | OPEN_ALWAYS | CREATE_ALWAYS
+        ) {
+            return Some(Err(ERROR_INVALID_PARAMETER));
+        }
+        let file = FileHandle::null_device(name, access, flags, share);
+        let handle = emu.handle_management.insert_file_handle(file);
+        return Some(Ok((handle as u64, true)));
+    }
     if let Some(result) = ipc::open(emu, &name, access, disposition, flags) {
         return Some(result.map(|handle| (handle, false)));
     }
@@ -557,6 +583,70 @@ fn set_file_pointer(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResul
     Ok(ApiExit::Return(value))
 }
 
+struct Overlapped {
+    address: u64,
+    offset: u64,
+    event_id: Option<u64>,
+}
+
+impl Overlapped {
+    fn load(emu: &mut Emu, overlapped: u64) -> Result<Self, u64> {
+        let width = pointer_size(emu);
+        let offset_field = 2 * width;
+        let event_field = offset_field + size_of::<u64>() as u64;
+        if !emu
+            .maps
+            .validate_write_range(overlapped, event_field + width)
+        {
+            return Err(ERROR_NOACCESS);
+        }
+        let offset = emu
+            .maps
+            .read_qword(overlapped + offset_field)
+            .ok_or(ERROR_NOACCESS)?;
+        let event = read_pointer(emu, overlapped + event_field).ok_or(ERROR_NOACCESS)?;
+        let event_id = if event == 0 {
+            None
+        } else {
+            if !wait::is_notification_event(emu, event) {
+                return Err(ERROR_INVALID_HANDLE);
+            }
+            emu.handle_management.waitable_id(event)
+        };
+        Ok(Self {
+            address: overlapped,
+            offset,
+            event_id,
+        })
+    }
+
+    fn complete(&self, emu: &mut Emu, status: u64, count: usize) {
+        let high = self.address + pointer_size(emu);
+        write_pointer(emu, self.address, status);
+        write_pointer(emu, high, count as u64);
+        if let Some(event) = self
+            .event_id
+            .and_then(|id| emu.handle_management.waitable(id))
+        {
+            event.set_event(true);
+        }
+    }
+
+    fn read_at(&self, emu: &mut Emu, handle: u64, buffer: u64, size: usize) -> Result<usize, u64> {
+        // A synchronous handle accepts an explicit offset without queuing an I/O request.
+        if file(emu, handle)?.is_overlapped() {
+            return Err(ERROR_NOT_SUPPORTED);
+        }
+        let count = transfer(emu, handle, buffer, size, false, Some(self.offset))?;
+        if count == 0 && size != 0 {
+            self.complete(emu, STATUS_END_OF_FILE, 0);
+            return Err(ERROR_HANDLE_EOF);
+        }
+        self.complete(emu, STATUS_SUCCESS, count);
+        Ok(count)
+    }
+}
+
 fn change_file_lock(emu: &mut Emu, call: WindowsAbi, unlock: bool) -> ApiResult {
     let handle = call.arg(emu, 0)?;
     let flags = if unlock { 0 } else { call.arg_u32(emu, 1)? };
@@ -577,40 +667,16 @@ fn change_file_lock(emu: &mut Emu, call: WindowsAbi, unlock: bool) -> ApiResult 
         {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let width = pointer_size(emu);
-        let offset_field = 2 * width;
-        let event_field = offset_field + size_of::<u64>() as u64;
-        if !emu
-            .maps
-            .validate_write_range(overlapped, event_field + width)
-        {
-            return Err(ERROR_NOACCESS);
-        }
-        let offset = emu
-            .maps
-            .read_qword(overlapped + offset_field)
-            .ok_or(ERROR_NOACCESS)?;
+        let request = Overlapped::load(emu, overlapped)?;
+        let offset = request.offset;
         let end = offset.checked_add(length).ok_or(ERROR_INVALID_PARAMETER)?;
-        let event = read_pointer(emu, overlapped + event_field).ok_or(ERROR_NOACCESS)?;
-        let event_id = if event == 0 {
-            None
-        } else {
-            if !wait::is_notification_event(emu, event) {
-                return Err(ERROR_INVALID_HANDLE);
-            }
-            emu.handle_management.waitable_id(event)
-        };
         emu.handle_management.change_file_lock(
             handle,
             offset..end,
             flags & LOCKFILE_EXCLUSIVE_LOCK != 0,
             unlock,
         )?;
-        write_pointer(emu, overlapped, STATUS_SUCCESS);
-        write_pointer(emu, overlapped + width, 0);
-        if let Some(event) = event_id.and_then(|id| emu.handle_management.waitable(id)) {
-            event.set_event(true);
-        }
+        request.complete(emu, STATUS_SUCCESS, 0);
         Ok(())
     })();
     match result {
@@ -625,6 +691,47 @@ fn change_file_lock(emu: &mut Emu, call: WindowsAbi, unlock: bool) -> ApiResult 
     }
 }
 
+// The guest x64 loader duplicates its ConDrv output handle for stderr.
+// Consult the live process parameters so a reused handle cannot redirect a file.
+fn native_console_output(emu: &Emu, handle: u64) -> Result<Option<u32>, u64> {
+    let Some(NativeObject::ConsoleDevice { access, .. }) =
+        emu.handle_management.native_object(handle)
+    else {
+        return Ok(None);
+    };
+    if access & (FILE_WRITE_DATA | GENERIC_WRITE) == 0 {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let params = emu
+        .maps
+        .get_map_by_name("peb")
+        .and_then(|peb| {
+            emu.maps
+                .read_qword(peb.get_base() + Peb64::PROCESS_PARAMETERS_OFFSET)
+        })
+        .filter(|&address| address != 0)
+        .ok_or(ERROR_INVALID_HANDLE)?;
+    for (offset, selector) in [
+        (
+            RtlUserProcessParameters64::STANDARD_OUTPUT_OFFSET,
+            STD_OUTPUT_HANDLE,
+        ),
+        (
+            RtlUserProcessParameters64::STANDARD_ERROR_OFFSET,
+            STD_ERROR_HANDLE,
+        ),
+    ] {
+        if params
+            .checked_add(offset)
+            .and_then(|at| emu.maps.read_qword(at))
+            == Some(handle)
+        {
+            return Ok(Some(selector));
+        }
+    }
+    Err(ERROR_INVALID_HANDLE)
+}
+
 fn transfer(
     emu: &mut Emu,
     handle: u64,
@@ -633,7 +740,9 @@ fn transfer(
     write: bool,
     offset: Option<u64>,
 ) -> Result<usize, u64> {
-    if size as u64 > emu.maps.max_alloc_size {
+    if size as u64 > emu.maps.max_alloc_size
+        && (write || emu.handle_management.file_handle(handle).is_none())
+    {
         return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
     let accessible = if write {
@@ -654,10 +763,12 @@ fn transfer(
     if write {
         let bytes = read_guest_bytes(emu, buffer, size).ok_or(ERROR_NOACCESS)?;
         let standard = handle == (handle as u32 as u64) || handle == (handle as i32 as i64 as u64);
-        let selector = emu
-            .handle_management
-            .console(handle)
-            .map(|(selector, _)| selector)
+        let selector = native_console_output(emu, handle)?
+            .or_else(|| {
+                emu.handle_management
+                    .console(handle)
+                    .map(|(selector, _)| selector)
+            })
             .or_else(|| standard.then_some(handle as u32));
         if matches!(selector, Some(STD_OUTPUT_HANDLE | STD_ERROR_HANDLE)) {
             if selector == Some(STD_OUTPUT_HANDLE) {
@@ -675,28 +786,48 @@ fn transfer(
             .write(&bytes)
             .map_err(|e| io_error(&e, ERROR_WRITE_FAULT))
     } else {
-        let file = file(emu, handle)?;
-        let remaining = file
+        let guest = file(emu, handle)?;
+        let remaining = guest
             .length()
             .map_err(|e| io_error(&e, ERROR_READ_FAULT))?
-            .saturating_sub(offset.unwrap_or_else(|| file.get_position()));
-        let mut bytes = vec![0; (size as u64).min(remaining) as usize];
-        let original_position = file.get_position();
-        let seek = offset.filter(|_| !bytes.is_empty());
+            .saturating_sub(offset.unwrap_or_else(|| guest.get_position()));
+        let requested = (size as u64).min(remaining) as usize;
+        let original_position = guest.get_position();
+        let seek = offset.filter(|_| requested != 0);
         if let Some(start) = seek {
-            file.seek(SeekFrom::Start(start))
+            guest
+                .seek(SeekFrom::Start(start))
                 .map_err(|e| io_error(&e, ERROR_READ_FAULT))?;
         }
-        let read = file.read(&mut bytes).map_err(|error| {
-            if seek.is_some() {
-                let _ = file.seek(SeekFrom::Start(original_position));
-            }
-            io_error(&error, ERROR_READ_FAULT)
-        })?;
-        if read != 0 && !emu.maps.write_bytes(buffer, &bytes[..read]) {
+        let result = read_chunks(emu, handle, buffer, requested);
+        if result.is_err() && seek.is_some() {
+            let _ = file(emu, handle)?.seek(SeekFrom::Start(original_position));
+        }
+        result
+    }
+}
+
+fn read_chunks(emu: &mut Emu, handle: u64, buffer: u64, requested: usize) -> Result<usize, u64> {
+    const CHUNK_SIZE: u64 = 64 * 1024;
+    let limit = emu.maps.max_alloc_size.min(CHUNK_SIZE) as usize;
+    if limit == 0 && requested != 0 {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let mut bytes = vec![0; requested.min(limit)];
+    let mut total = 0;
+    loop {
+        // Even a zero-length read checks access rights on the guest file.
+        let chunk = bytes.len().min(requested - total);
+        let read = file(emu, handle)?
+            .read(&mut bytes[..chunk])
+            .map_err(|error| io_error(&error, ERROR_READ_FAULT))?;
+        if read != 0 && !emu.maps.write_bytes(buffer + total as u64, &bytes[..read]) {
             return Err(ERROR_NOACCESS);
         }
-        Ok(read)
+        total += read;
+        if total == requested || read < chunk {
+            return Ok(total);
+        }
     }
 }
 
@@ -714,23 +845,40 @@ fn read_write_file(emu: &mut Emu, call: WindowsAbi, write: bool) -> ApiResult {
         size,
         overlapped
     );
-    let result = if count == 0
-        || !emu
-            .maps
-            .validate_write_range(count, size_of::<u32>() as u64)
-    {
-        Err(ERROR_NOACCESS)
+    let valid_count = if count == 0 {
+        overlapped != 0
     } else {
-        emu.maps.write_dword(count, 0);
-        if overlapped != 0 {
-            Err(ERROR_NOT_SUPPORTED)
-        } else {
-            transfer(emu, handle, buffer, size, write, None)
+        emu.maps
+            .validate_write_range(count, size_of::<u32>() as u64)
+            && emu.maps.write_dword(count, 0)
+    };
+    let result = if !valid_count {
+        Err(ERROR_NOACCESS)
+    } else if overlapped == 0 {
+        match transfer(emu, handle, buffer, size, write, None) {
+            Err(ERROR_INVALID_HANDLE) if write => {
+                match guest_files::write_file(emu, handle, buffer, size) {
+                    Ok(written) => Ok(written),
+                    Err(guest_files::Failure::Stopped) => return Ok(ApiExit::Stopped),
+                    Err(
+                        guest_files::Failure::Status(status)
+                        | guest_files::Failure::UnsupportedSection(status),
+                    ) => Err(guest_files::win32_error(status)),
+                }
+            }
+            result => result,
         }
+    } else if write {
+        Err(ERROR_NOT_SUPPORTED)
+    } else {
+        Overlapped::load(emu, overlapped)
+            .and_then(|request| request.read_at(emu, handle, buffer, size))
     };
     let success = match result {
         Ok(bytes) => {
-            emu.maps.write_dword(count, bytes as u32);
+            if count != 0 {
+                emu.maps.write_dword(count, bytes as u32);
+            }
             true
         }
         Err(error) => {
@@ -882,10 +1030,7 @@ fn directory_path(emu: &mut Emu, call: WindowsAbi, wide: bool, directory: Direct
                 emu.set_last_error(ERROR_BAD_ARGUMENTS);
                 return Ok(ApiExit::Return(0));
             }
-            format!(
-                r"{}\SysWOW64",
-                emu.cfg.windows_directory.trim_end_matches('\\')
-            )
+            file_names::wow64_directory(emu)
         }
         Directory::Temporary2 if emu.cfg.user_name.eq_ignore_ascii_case("SYSTEM") => {
             let key: Vec<_> = "SystemTemp".encode_utf16().collect();
@@ -1054,14 +1199,26 @@ pub(crate) fn nt_transfer_file(emu: &mut Emu, call: WindowsAbi, write: bool) -> 
 
 pub(crate) fn query_volume_information(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [handle, io, output, length, class] = call.args(emu)?;
-    if class as u32 != FILE_FS_DEVICE_INFORMATION
-        || !(emu.handle_management.is_console_device(handle)
-            || emu.handle_management.console(handle).is_some())
-    {
-        {
-            return Ok(ApiExit::Unsupported);
-        };
+    if class as u32 != FILE_FS_DEVICE_INFORMATION {
+        return Ok(ApiExit::Unsupported);
     }
+    let (device, flags) = if emu.handle_management.is_console_device(handle)
+        || emu.handle_management.console(handle).is_some()
+    {
+        (
+            FILE_DEVICE_CONSOLE,
+            FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL,
+        )
+    } else if emu.file_handles.contains_key(&handle)
+        || emu
+            .handle_management
+            .file_handle(handle)
+            .is_some_and(|file| !file.is_null_device())
+    {
+        (FILE_DEVICE_DISK, FILE_DEVICE_IS_MOUNTED)
+    } else {
+        return Ok(ApiExit::Unsupported);
+    };
     let width = pointer_size(emu);
     let size = size_of::<[u32; 2]>() as u64;
     let status = if (length as u32) < size as u32 {
@@ -1071,9 +1228,9 @@ pub(crate) fn query_volume_information(emu: &mut Emu, call: WindowsAbi) -> ApiRe
     {
         STATUS_ACCESS_VIOLATION
     } else {
-        emu.maps.write_dword(output, FILE_DEVICE_CONSOLE);
+        emu.maps.write_dword(output, device);
         emu.maps
-            .write_dword(output + 4, FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL);
+            .write_dword(output + size_of::<u32>() as u64, flags);
         write_pointer(emu, io, STATUS_SUCCESS);
         write_pointer(emu, io + width, size);
         STATUS_SUCCESS

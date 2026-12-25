@@ -49,8 +49,13 @@ impl Emu {
 
     // One virtual microsecond per instruction or REP iteration, independent of host speed.
     #[inline]
+    pub(crate) fn instruction_duration(count: u64) -> Duration {
+        Duration::from_micros(count)
+    }
+
+    #[inline]
     pub(crate) fn account_guest_instructions(&mut self, count: u64) {
-        self.advance_guest_time(Duration::from_micros(count));
+        self.advance_guest_time(Self::instruction_duration(count));
     }
 
     pub(crate) fn sleep_guest_thread(&mut self, duration: Duration) {

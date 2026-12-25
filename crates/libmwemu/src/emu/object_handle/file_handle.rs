@@ -286,6 +286,7 @@ pub struct FileHandle {
     // --- File Position and State ---
     file_position: u64, // Current position in the file (for seeking/reading/writing)
     // Duplicated handles share the enumeration cursor, including its exhausted state.
+    pub(crate) directory_filter: Option<String>,
     pub(crate) directory_entries: Option<VecDeque<(String, fs::Metadata)>>,
     // --- Sharing and Security (Simplified for Emulation) ---
     sharing_mode: u32, // Sharing flags (FILE_SHARE_READ, FILE_SHARE_WRITE, etc.)
@@ -531,6 +532,7 @@ impl FileHandle {
                 locks: Vec::new(),
                 posix_delete_pending: false,
                 file_position: 0,
+                directory_filter: None,
                 directory_entries: None,
                 sharing_mode,
                 is_valid: true, // Assume valid upon creation
@@ -563,6 +565,14 @@ impl FileHandle {
         Self::virtual_file(name, FileBacking::Null, 0, access, attributes, share)
     }
 
+    pub(super) fn null_parameters(&self) -> Option<(u32, u32, u32)> {
+        self.is_null_device().then_some((
+            self.access_mode,
+            self.flags_and_attributes,
+            self.sharing_mode,
+        ))
+    }
+
     pub(crate) fn is_null_device(&self) -> bool {
         matches!(self.file, Some(FileBacking::Null))
     }
@@ -587,6 +597,7 @@ impl FileHandle {
             locks: Vec::new(),
             posix_delete_pending: false,
             file_position: 0,
+            directory_filter: None,
             directory_entries: None,
             sharing_mode,
             is_valid: true,
@@ -818,6 +829,10 @@ impl FileHandle {
 
     pub fn get_path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn is_overlapped(&self) -> bool {
+        self.flags_and_attributes as usize & FILE_FLAG_OVERLAPPED != 0
     }
 
     pub fn get_position(&self) -> u64 {

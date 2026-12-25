@@ -6,40 +6,44 @@ use minidump::format::VS_FFI_SIGNATURE;
 use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
 use tempfile::{Builder, tempdir};
 
+use crate::arch::{Arch, OperatingSystem};
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{
-    self, call_winapi_export as call, prepare_winapi as prepare, roundtrip_snapshot,
+    self, call_winapi_export as call, call_winapi_import, prepare_winapi as prepare,
+    roundtrip_snapshot,
 };
 use crate::threading::scheduler::ThreadScheduler;
 use crate::winapi::common::guest_files::{self, GuestFileRead};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::common::strings::{self, encode_text};
+use crate::winapi::common::wait;
 use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
 use crate::winapi::{helper, registry_store};
 use crate::windows::constants::controls::{
-    BI_RLE4, BI_RLE8, BITMAPINFOHEADER, PM_REMOVE, USER_TIMER_MINIMUM, WM_APP, WM_NEXTDLGCTL,
-    WM_QUIT, WM_TIMER,
+    BI_RLE4, BI_RLE8, BITMAPINFOHEADER, PM_REMOVE, USER_TIMER_MINIMUM, WM_APP, WM_COMMAND,
+    WM_INITDIALOG, WM_NEXTDLGCTL, WM_QUIT, WM_TIMER,
 };
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::memory::{PAGE_READONLY, SEC_COMMIT};
 use crate::windows::constants::nls::{CP_IBM437, CP_UTF8, CP_WINDOWS_1252, EN_US_LOCALE};
 use crate::windows::constants::process::*;
-use crate::windows::constants::security::{DELETE, GENERIC_READ, GENERIC_WRITE};
+use crate::windows::constants::security::{DELETE, GENERIC_READ, GENERIC_WRITE, SYNCHRONIZE};
 use crate::windows::constants::shell::*;
 use crate::windows::structures::{VS_FIXEDFILEINFO, VS_VERSIONINFO};
-use crate::{emu32, emu64};
+use crate::{emu_aarch64, emu32, emu64};
 
 const MARKER: u32 = 0xcccc_cccc;
 
 const FILE_EXPORT_BASE: u64 = 0x0500_0000;
 const FILE_PROVIDER_CODE: u64 = 0x0510_0000;
-const FILE_EXPORT_NAMES: [&str; 7] = [
+const FILE_EXPORT_NAMES: [&str; 8] = [
     "NtOpenFile",
     "NtQueryInformationFile",
     "NtReadFile",
+    "NtWriteFile",
     "NtCreateSection",
     "NtMapViewOfSection",
     "NtUnmapViewOfSection",
@@ -54,6 +58,8 @@ const SECTION_TOKEN: u64 = 0xbeef;
 enum FileProvider {
     Complete,
     InterruptRead,
+    NoDataSection,
+    AccessDenied,
     Empty,
     MissingSize,
 }
@@ -135,6 +141,15 @@ fn file_provider(is64: bool, mode: FileProvider, expected_share: u32) -> (Emu, u
                     assert!(emu.maps.write_qword(output + 8, size as u64));
                 }
             }
+            "NtWriteFile" => {
+                let (file, io, buffer, length) = (arg(0), arg(4), arg(5), arg(6));
+                assert_eq!(file, FILE_TOKEN);
+                assert_eq!((arg(1), arg(2), arg(3), arg(7), arg(8)), (0, 0, 0, 0, 0));
+                assert_eq!(emu.maps.read_dword(buffer), Some(MARKER));
+                let written = length.min(3);
+                assert!(write_pointer(emu, io + pointer_size(emu), written));
+                emu.maps.write_dword(data + 16, written as u32);
+            }
             "NtReadFile" => {
                 let (file, io, buffer, length, offset) = (arg(0), arg(4), arg(5), arg(6), arg(7));
                 assert_eq!(file, FILE_TOKEN);
@@ -157,7 +172,17 @@ fn file_provider(is64: bool, mode: FileProvider, expected_share: u32) -> (Emu, u
             "NtCreateSection" => {
                 let (output, kind, file) = (arg(0), arg(5), arg(6));
                 assert_eq!((kind, file), (u64::from(SEC_COMMIT), FILE_TOKEN));
-                assert!(write_pointer(emu, output, SECTION_TOKEN));
+                match mode {
+                    FileProvider::NoDataSection => {
+                        emu.regs_mut().rax = STATUS_INVALID_PARAMETER;
+                        return true;
+                    }
+                    FileProvider::AccessDenied => {
+                        emu.regs_mut().rax = STATUS_ACCESS_DENIED;
+                        return true;
+                    }
+                    _ => assert!(write_pointer(emu, output, SECTION_TOKEN)),
+                }
             }
             "NtMapViewOfSection" => {
                 let (section, base, size) = (arg(0), arg(2), arg(6));
@@ -186,6 +211,63 @@ fn file_provider(is64: bool, mode: FileProvider, expected_share: u32) -> (Emu, u
         true
     });
     (emu, data)
+}
+
+#[test]
+fn write_file_accepts_a_guest_provider_handle_and_preserves_a_short_write() {
+    for is64 in [false, true] {
+        let (mut emu, data) = file_provider(is64, FileProvider::Complete, FILE_SHARE_READ);
+        let (pc, sp) = (emu.pc(), emu.sp());
+        let buffer = data + 32;
+        let count = data + 48;
+        emu.maps.write_dword(buffer, MARKER);
+        emu.maps.write_dword(count, MARKER);
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "WriteFile",
+                &[FILE_TOKEN, buffer, 4, count, 0]
+            ),
+            1
+        );
+        assert_eq!(emu.maps.read_dword(count), Some(3));
+        assert_eq!(emu.maps.read_dword(data + 16), Some(3));
+        assert_eq!((emu.pc(), emu.sp()), (pc, sp));
+        assert_eq!(
+            call(
+                &mut emu,
+                "kernel32.dll",
+                "WriteFile",
+                &[FILE_TOKEN, 0, 4, count, 0]
+            ),
+            0
+        );
+        assert_eq!(emu.maps.read_dword(count), Some(0));
+    }
+}
+
+#[test]
+fn virtual_image_can_fall_back_to_file_reads_when_the_provider_rejects_data_sections() {
+    for (is64, mode) in iproduct!(
+        [false, true],
+        [FileProvider::NoDataSection, FileProvider::AccessDenied]
+    ) {
+        let (mut emu, data) = file_provider(is64, mode, FILE_SHARE_READ);
+        let result = guest_files::read_image_file(&mut emu, r"C:\test.bin", FILE_SHARE_READ);
+        if mode == FileProvider::AccessDenied {
+            assert!(matches!(
+                result,
+                GuestFileRead::Failed(STATUS_ACCESS_DENIED)
+            ));
+            assert_eq!(emu.maps.read_dword(data), Some(0));
+        } else {
+            assert!(matches!(result, GuestFileRead::File(bytes) if bytes == FILE_CONTENT));
+            assert_ne!(emu.maps.read_dword(data), Some(0));
+        }
+        assert_eq!(emu.maps.read_dword(data + 8), Some(1));
+        assert_eq!(emu.maps.read_dword(data + 12), Some(0));
+    }
 }
 
 #[test]
@@ -374,6 +456,30 @@ fn native_nt_file_queries_and_reads_use_the_open_handle() {
                 &[handle, 0, 0, 0, io, buffer, 2, position, 0],
             )
         };
+        let position = [
+            handle,
+            io,
+            output,
+            size_of::<u64>() as u64,
+            FILE_POSITION_INFORMATION as u64,
+        ];
+        let beyond_4g = (u32::MAX as u64) + 32;
+        emu.maps.write_qword(output, beyond_4g);
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtSetInformationFile", &position),
+            STATUS_SUCCESS
+        );
+        assert_eq!(read_pointer(&emu, io + width), Some(0));
+        emu.maps.write_qword(output, 0);
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtQueryInformationFile", &position),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            read_pointer(&emu, io + width),
+            Some(size_of::<u64>() as u64)
+        );
+        assert_eq!(emu.maps.read_qword(output), Some(beyond_4g));
         emu.maps.write_qword(offset, 2);
         assert_eq!(read(&mut emu, offset), STATUS_SUCCESS);
         assert_eq!(emu.maps.read_word(buffer), Some(u16::from_le_bytes(*b"cd")));
@@ -485,6 +591,46 @@ fn win32_file_and_loader_ask_the_guest_provider_for_the_same_path() {
         assert_eq!(emu.get_last_error(), ERROR_BAD_EXE_FORMAT);
         assert_eq!(emu.maps.read_dword(data + 4), Some(1));
         assert_eq!(emu.maps.read_dword(data + 12), Some(1));
+    }
+}
+
+#[test]
+fn read_file_limits_temporary_storage_and_returns_short_reads_at_eof() {
+    const CHUNK: u64 = 128;
+    let contents = vec![0x42; CHUNK as usize + 7];
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        let buffer = data + 256;
+        let file = FileHandle::from_guest_bytes(
+            r"C:\private\data.bin".into(),
+            contents.clone(),
+            GENERIC_READ,
+            FILE_ATTRIBUTE_NORMAL as u32,
+            FILE_SHARE_READ,
+        );
+        let handle = emu.handle_management.insert_file_handle(file) as u64;
+        emu.maps.memset(buffer, 0x55, 2 * CHUNK as usize);
+        emu.maps.max_alloc_size = CHUNK;
+        for expected in [contents.len() as u32, 0] {
+            assert_eq!(
+                call(
+                    &mut emu,
+                    "kernel32.dll",
+                    "ReadFile",
+                    &[handle, buffer, 2 * CHUNK, data, 0]
+                ),
+                1
+            );
+            assert_eq!(emu.maps.read_dword(data), Some(expected));
+            assert_eq!(
+                emu.maps.read_bytes(buffer, contents.len()).as_ref(),
+                contents.as_slice()
+            );
+            assert_eq!(
+                emu.maps.read_byte(buffer + contents.len() as u64),
+                Some(0x55)
+            );
+        }
     }
 }
 
@@ -998,16 +1144,64 @@ fn file_apis_share_handles_data_positions_and_dword_output_counts() {
             u32::MAX as u64
         );
         assert_eq!(emu.get_last_error(), ERROR_NEGATIVE_SEEK);
+        let overlapped = data + 0x400;
+        let width = pointer_size(&emu);
+        let offset = overlapped + 2 * width;
+        assert!(emu.maps.write_bytes(overlapped, &[0; 32]));
+        assert!(emu.maps.write_qword(offset, 1));
+        let read = [handle, buffer, 8, output, overlapped];
+        assert_eq!(call(&mut emu, library, "ReadFile", &read), 1);
+        assert_eq!(emu.maps.read_bytes(buffer, 2).as_ref(), b"ba");
+        assert_eq!(emu.maps.read_dword(output), Some(2));
+        assert_eq!(read_pointer(&emu, overlapped), Some(STATUS_SUCCESS));
+        assert_eq!(read_pointer(&emu, overlapped + width), Some(2));
+        assert_eq!(emu.maps.read_qword(offset), Some(1));
+
         assert_eq!(
             call(
                 &mut emu,
                 library,
                 "ReadFile",
-                &[handle, buffer, 1, output, data]
+                &[handle, buffer, 1, 0, overlapped]
+            ),
+            1
+        );
+        assert_eq!(read_pointer(&emu, overlapped + width), Some(1));
+        assert_eq!(
+            call(
+                &mut emu,
+                library,
+                "SetFilePointer",
+                &[handle, 0, 0, FILE_CURRENT as u64]
+            ),
+            2
+        );
+        // A nonzero OffsetHigh must not wrap a read back into this small file.
+        emu.maps.write_qword(offset, 1 << u32::BITS);
+        assert_eq!(call(&mut emu, library, "ReadFile", &read), 0);
+        assert_eq!(emu.get_last_error(), ERROR_HANDLE_EOF);
+        assert_eq!(emu.maps.read_dword(output), Some(0));
+        assert_eq!(read_pointer(&emu, overlapped), Some(STATUS_END_OF_FILE));
+        assert_eq!(read_pointer(&emu, overlapped + width), Some(0));
+        assert_eq!(
+            call(
+                &mut emu,
+                library,
+                "SetFilePointer",
+                &[handle, 0, 0, FILE_CURRENT as u64]
+            ),
+            2
+        );
+        assert_eq!(
+            call(
+                &mut emu,
+                library,
+                "ReadFile",
+                &[handle, buffer, 1, output, 1]
             ),
             0
         );
-        assert_eq!(emu.get_last_error(), ERROR_NOT_SUPPORTED);
+        assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
         assert_eq!(call(&mut emu, library, "GetFileSizeEx", &[handle, 0]), 0);
         // A valid low DWORD equal to the error sentinel must clear LastError.
         emu.maps.write_dword(output, 0);
@@ -3008,16 +3202,145 @@ fn temporary_file_names_and_attributes_refer_to_the_guest_file() {
 }
 
 #[test]
+fn native_directory_scan_tracks_byte_counts_and_does_not_skip_a_short_record() {
+    const NAME_OFFSET: u64 = 94;
+    const FILE_NAME_LENGTH: u64 = 60;
+    let sandbox = tempdir().unwrap();
+    let dir = sandbox.path().join("c/listing");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("test.txt"), b"abc").unwrap();
+    for is64 in [false, true] {
+        let (mut emu, path) = helpers::prepare_file_api(is64, sandbox.path());
+        let io = path + 128;
+        let info = io + pointer_size(&emu);
+        let buf = path + 256;
+        emu.maps.write_wide_string(path, r"C:\listing");
+        let handle = call(
+            &mut emu,
+            "kernel32.dll",
+            "CreateFileW",
+            &[
+                path,
+                FILE_LIST_DIRECTORY as u64,
+                0,
+                0,
+                OPEN_EXISTING as u64,
+                FILE_FLAG_BACKUP_SEMANTICS as u64,
+                0,
+            ],
+        );
+        let query = |emu: &mut Emu, single, restart, size| {
+            let status = call(
+                emu,
+                "ntdll.dll",
+                "NtQueryDirectoryFile",
+                &[
+                    handle,
+                    0,
+                    0,
+                    0,
+                    io,
+                    buf,
+                    size,
+                    FILE_BOTH_DIRECTORY_INFORMATION as u64,
+                    single,
+                    0,
+                    restart,
+                ],
+            );
+            assert_eq!(read_pointer(emu, io), Some(status));
+            (status, read_pointer(emu, info).unwrap())
+        };
+        assert_eq!(
+            query(&mut emu, 1, 0, 512),
+            (STATUS_SUCCESS, NAME_OFFSET + 2)
+        );
+        assert_eq!(emu.maps.read_dword(buf), Some(0));
+        assert_eq!(emu.maps.read_word(buf + NAME_OFFSET), Some(b'.' as u16));
+        assert_eq!(query(&mut emu, 0, 0, 96), (STATUS_SUCCESS, 0));
+        assert_eq!(
+            query(&mut emu, 0, 0, 512),
+            (STATUS_SUCCESS, 104 + NAME_OFFSET + 16)
+        );
+        assert_eq!(emu.maps.read_dword(buf), Some(104));
+        assert_eq!(emu.maps.read_dword(buf + 104 + FILE_NAME_LENGTH), Some(16));
+        assert_eq!(emu.maps.read_dword(buf + 104), Some(0));
+        assert_eq!(query(&mut emu, 0, 0, 512), (STATUS_NO_MORE_FILES, 0));
+        assert_eq!(
+            query(&mut emu, 1, 1, 512),
+            (STATUS_SUCCESS, NAME_OFFSET + 2)
+        );
+        let descriptor = io + 32;
+        let filter = descriptor + 16;
+        let width = pointer_size(&emu);
+        let pattern = "*.TXT";
+        let length = (pattern.encode_utf16().count() * size_of::<u16>()) as u16;
+        emu.maps.write_wide_string(filter, pattern);
+        emu.maps.write_word(descriptor, length);
+        emu.maps.write_word(descriptor + 2, length + 2);
+        assert!(write_pointer(&mut emu, descriptor + width, filter));
+        let flags = SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY;
+        let args = [
+            handle,
+            0,
+            0,
+            0,
+            io,
+            buf,
+            512,
+            FILE_BOTH_DIRECTORY_INFORMATION as u64,
+            flags as u64,
+            descriptor,
+        ];
+        let stack = emu.sp();
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtQueryDirectoryFileEx", &args),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.sp(), stack);
+        assert_eq!(emu.maps.read_dword(buf + FILE_NAME_LENGTH), Some(16));
+        assert_eq!(read_pointer(&emu, info), Some(NAME_OFFSET + 16));
+        assert_eq!(query(&mut emu, 1, 0, 512), (STATUS_NO_MORE_FILES, 0));
+        assert_eq!(
+            query(&mut emu, 1, 1, 512),
+            (STATUS_SUCCESS, NAME_OFFSET + 16)
+        );
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtClose", &[handle]),
+            STATUS_SUCCESS
+        );
+    }
+}
+
+#[test]
 fn directory_information_resumes_on_the_file_object_and_restarts_on_request() {
-    const HEADER: u64 = 104;
-    const MIN_SIZE: u64 = 112;
-    const FIRST: u64 = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS as u64;
-    const NEXT: u64 = FILE_ID_BOTH_DIRECTORY_INFO_CLASS as u64;
+    const FILE_NAME_LENGTH: u64 = 60;
+    const END_OF_FILE: u64 = 40;
+    const FILE_ID: u64 = 96;
+    const EA_SIZE: u64 = 64;
+    let classes = [
+        (
+            FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS,
+            FILE_ID_BOTH_DIRECTORY_INFO_CLASS,
+            104u64,
+            112u64,
+        ),
+        (
+            FILE_FULL_DIRECTORY_RESTART_INFO_CLASS,
+            FILE_FULL_DIRECTORY_INFO_CLASS,
+            68,
+            72,
+        ),
+    ];
     let sandbox = tempdir().unwrap();
     let dir = sandbox.path().join("c/listing");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("test-abc.txt"), b"abc").unwrap();
-    for (is64, library) in iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"]) {
+    for (is64, library, (restart, next, header, minimum)) in
+        iproduct!([false, true], ["kernel32.dll", "kernelbase.dll"], classes)
+    {
+        let first = restart as u64;
+        let next = next as u64;
         let (mut emu, path) = helpers::prepare_file_api(is64, sandbox.path());
         let buffer = path + 256;
         emu.maps.write_wide_string(path, r"C:\listing");
@@ -3046,7 +3369,7 @@ fn directory_information_resumes_on_the_file_object_and_restarts_on_request() {
             )
         };
         let denied = open(&mut emu, 0);
-        assert_eq!(query(&mut emu, denied, FIRST, MIN_SIZE), 0);
+        assert_eq!(query(&mut emu, denied, first, minimum), 0);
         assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
         assert_eq!(call(&mut emu, library, "CloseHandle", &[denied]), 1);
         let handle = open(&mut emu, FILE_LIST_DIRECTORY as u64);
@@ -3055,41 +3378,44 @@ fn directory_information_resumes_on_the_file_object_and_restarts_on_request() {
             .duplicate_file_handle(handle, 0)
             .unwrap();
         emu.maps.memset(buffer, 0xa5, 512);
-        assert_eq!(query(&mut emu, handle, FIRST, MIN_SIZE - 1), 0);
+        assert_eq!(query(&mut emu, handle, first, minimum - 1), 0);
         assert_eq!(emu.get_last_error(), ERROR_BAD_LENGTH);
         assert_eq!(emu.maps.read_byte(buffer), Some(0xa5));
-        assert_eq!(query(&mut emu, handle, FIRST, MIN_SIZE), 1);
+        assert_eq!(query(&mut emu, handle, first, minimum), 1);
         assert_eq!(emu.maps.read_dword(buffer), Some(0));
-        assert_eq!(emu.maps.read_dword(buffer + 60), Some(2));
-        assert_eq!(emu.maps.read_word(buffer + HEADER), Some(b'.' as u16));
-        assert_eq!(emu.maps.read_byte(buffer + MIN_SIZE), Some(0xa5));
-        assert_eq!(query(&mut emu, duplicate, NEXT, 512), 1);
+        assert_eq!(emu.maps.read_dword(buffer + FILE_NAME_LENGTH), Some(2));
+        assert_eq!(emu.maps.read_word(buffer + header), Some(b'.' as u16));
+        assert_eq!(emu.maps.read_byte(buffer + minimum), Some(0xa5));
+        assert_eq!(query(&mut emu, duplicate, next, 512), 1);
         let offset = emu.maps.read_dword(buffer).unwrap() as u64;
-        assert_eq!(offset, MIN_SIZE);
+        assert_eq!(offset, minimum);
         let item = buffer + offset;
         assert_eq!(emu.maps.read_dword(item), Some(0));
-        assert_eq!(emu.maps.read_qword(item + 40), Some(3));
-        assert_ne!(emu.maps.read_qword(item + 96), Some(0));
+        assert_eq!(emu.maps.read_qword(item + END_OF_FILE), Some(3));
+        assert_eq!(emu.maps.read_dword(item + EA_SIZE), Some(0));
+        if restart == FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS {
+            assert_ne!(emu.maps.read_qword(item + FILE_ID), Some(0));
+        }
         let expected = "test-abc.txt"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
-        assert_eq!(emu.maps.read_dword(item + 60), Some(expected.len() as u32));
+        assert_eq!(
+            emu.maps.read_dword(item + FILE_NAME_LENGTH),
+            Some(expected.len() as u32)
+        );
         assert_eq!(
             emu.maps
-                .try_read_bytes(item + HEADER, expected.len())
+                .try_read_bytes(item + header, expected.len())
                 .unwrap()
                 .as_ref(),
             expected.as_slice()
         );
-        assert_eq!(query(&mut emu, handle, NEXT, 512), 0);
+        assert_eq!(query(&mut emu, handle, next, 512), 0);
         assert_eq!(emu.get_last_error(), ERROR_NO_MORE_FILES);
-        assert_eq!(query(&mut emu, duplicate, FIRST, 512), 1);
-        assert_eq!(emu.maps.read_dword(buffer), Some(MIN_SIZE as u32));
-        assert_eq!(
-            emu.maps.read_dword(buffer + MIN_SIZE),
-            Some(MIN_SIZE as u32)
-        );
+        assert_eq!(query(&mut emu, duplicate, first, 512), 1);
+        assert_eq!(emu.maps.read_dword(buffer), Some(minimum as u32));
+        assert_eq!(emu.maps.read_dword(buffer + minimum), Some(minimum as u32));
         for h in [duplicate, handle] {
             assert_eq!(call(&mut emu, library, "CloseHandle", &[h]), 1);
         }
@@ -3341,6 +3667,56 @@ fn unsupported_file_operations_stop_without_closing_the_input_handle() {
         assert_eq!(outcome.call.library, library.trim_end_matches(".dll"));
         assert!(helper::handler_exist(handle));
         helper::handler_close(handle);
+    }
+}
+
+#[test]
+fn legacy_lz_copy_handles_plain_files_overlap_and_truncation() {
+    const OF_CREATE: u64 = 0x1000;
+    const LZERROR_READ: i32 = -3;
+    const LZERROR_BADINHANDLE: i32 = -1;
+    const LZ: &str = "lz32.dll";
+    let sandbox = tempdir().unwrap();
+    let dir = sandbox.path().join("c/lz");
+    fs::create_dir_all(&dir).unwrap();
+    // Two literals and a six-byte match that overlaps its source in the ring.
+    let stream = b"SZDD\x88\xf0\x27\x33A\0\x08\0\0\0\x03AB\xf0\xf3";
+    for is64 in [false, true] {
+        let (mut emu, name) = helpers::prepare_file_api(is64, sandbox.path());
+        emu.cfg.cwd_path = r"C:\lz".to_owned();
+        let info = name + 256;
+        for (input, expected) in [
+            (stream.as_slice(), 8),
+            (b"plain", 5),
+            (&stream[..stream.len() - 1], LZERROR_READ),
+        ] {
+            fs::write(dir.join("in.bin"), input).unwrap();
+            emu.maps.write_string(name, "in.bin");
+            let src = call_winapi_import(&mut emu, LZ, "LZOpenFileA", &[name, info, 0]);
+            assert!((src as i32) >= 0);
+            assert_eq!(emu.maps.read_string(info + 8), r"C:\lz\in.bin");
+            emu.maps.write_wide_string(name, "out.bin");
+            let dst = call_winapi_import(&mut emu, LZ, "LZOpenFileW", &[name, info, OF_CREATE]);
+            assert!((dst as i32) >= 0);
+            emu.set_last_error(ERROR_INVALID_DATA);
+            assert_eq!(
+                call_winapi_import(&mut emu, LZ, "LZCopy", &[src, dst]) as i32,
+                expected
+            );
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_DATA);
+            call_winapi_import(&mut emu, LZ, "LZClose", &[src]);
+            assert_eq!(
+                call_winapi_import(&mut emu, LZ, "LZCopy", &[src, dst]) as i32,
+                LZERROR_BADINHANDLE
+            );
+            call_winapi_import(&mut emu, LZ, "LZClose", &[dst]);
+            let expected_bytes = match expected {
+                8 => b"ABABABAB".as_slice(),
+                5 => b"plain",
+                _ => b"",
+            };
+            assert_eq!(fs::read(dir.join("out.bin")).unwrap(), expected_bytes);
+        }
     }
 }
 
@@ -3893,6 +4269,53 @@ fn native_path_keeps_dos_devices_and_verbatim_files_in_their_namespaces() {
 }
 
 #[test]
+fn win32_null_device_discards_writes_and_never_opens_a_host_file() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        let count = data + 128;
+        for (api, name) in [("CreateFileW", "nul"), ("CreateFileA", r"\\.\NUL")] {
+            if api.ends_with('W') {
+                emu.maps.write_wide_string(data, name);
+            } else {
+                emu.maps.write_string(data, name);
+            }
+            let handle = call(
+                &mut emu,
+                "kernel32.dll",
+                api,
+                &[
+                    data,
+                    (GENERIC_READ | GENERIC_WRITE) as u64,
+                    0,
+                    0,
+                    OPEN_EXISTING as u64,
+                    0,
+                    0,
+                ],
+            );
+            assert_eq!(
+                call(&mut emu, "kernel32.dll", "GetFileType", &[handle]),
+                FILE_TYPE_CHAR
+            );
+            for (method, expected) in [("WriteFile", 4), ("ReadFile", 0)] {
+                assert_eq!(
+                    call(
+                        &mut emu,
+                        "kernel32.dll",
+                        method,
+                        &[handle, data, 4, count, 0]
+                    ),
+                    1
+                );
+                assert_eq!(emu.maps.read_dword(count), Some(expected));
+            }
+            assert!(emu.emulated_stdout.is_empty());
+            assert_eq!(call(&mut emu, "kernel32.dll", "CloseHandle", &[handle]), 1);
+        }
+    }
+}
+
+#[test]
 fn native_null_device_reads_eof_and_reports_a_character_device() {
     for is64 in [false, true] {
         let (mut emu, data) = prepare(is64);
@@ -3964,6 +4387,63 @@ fn native_null_device_reads_eof_and_reports_a_character_device() {
                 call(&mut emu, "ntdll.dll", "NtClose", &[file]),
                 STATUS_SUCCESS
             );
+        }
+    }
+}
+
+#[test]
+fn native_symbolic_links_validate_counted_names_and_use_guest_pointer_width() {
+    const DLL: &str = "ntdll.dll";
+    const QUERY: u64 = 1;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        let width = pointer_size(&emu);
+        let desc = data + 0x40;
+        let object = data + 0x80;
+        let buffer = data + 0x100;
+        let returned = data + 0x200;
+        emu.maps.write_dword(object, (6 * width) as u32);
+        write_pointer(&mut emu, object + 2 * width, desc);
+        emu.maps
+            .write_dword(object + 3 * width, OBJ_CASE_INSENSITIVE);
+        write_pointer(&mut emu, desc + width, buffer);
+        emu.maps.write_wide_string(buffer, r"\??\C:");
+        emu.maps.write_qword(data, u64::MAX);
+        let open =
+            |emu: &mut Emu| call(emu, DLL, "NtOpenSymbolicLinkObject", &[data, QUERY, object]);
+        assert_eq!(open(&mut emu), STATUS_OBJECT_PATH_SYNTAX_BAD);
+        assert_eq!(emu.maps.read_qword(data), Some(u64::MAX));
+        for (name, target) in [
+            (r"\??\C:", SYSTEM_VOLUME_DEVICE),
+            (r"\KnownDlls32\KnownDllPath", r"C:\Windows\SysWOW64"),
+        ] {
+            emu.maps.write_wide_string(buffer, name);
+            call(&mut emu, DLL, "RtlInitUnicodeString", &[desc, buffer]);
+            assert_eq!(open(&mut emu), STATUS_SUCCESS);
+            let handle = read_pointer(&emu, data).unwrap();
+            if !is64 {
+                assert_eq!(emu.maps.read_dword(data + width), Some(u32::MAX));
+            }
+            let query = |emu: &mut Emu| {
+                call(
+                    emu,
+                    DLL,
+                    "NtQuerySymbolicLinkObject",
+                    &[handle, desc, returned],
+                )
+            };
+            emu.maps.write_word(desc + 2, 0);
+            assert_eq!(query(&mut emu), STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(
+                emu.maps.read_dword(returned),
+                Some((target.len() * 2) as u32)
+            );
+            emu.maps.write_word(desc + 2, 128);
+            assert_eq!(query(&mut emu), STATUS_SUCCESS);
+            assert_eq!(emu.maps.read_wide_string(buffer), target);
+            assert_eq!(emu.maps.read_word(desc), Some((target.len() * 2) as u16));
+            assert_eq!(call(&mut emu, DLL, "NtClose", &[handle]), STATUS_SUCCESS);
+            assert_eq!(query(&mut emu), STATUS_INVALID_HANDLE);
         }
     }
 }
@@ -4063,6 +4543,63 @@ fn native_path_open_read_and_close_share_the_guest_file() {
         assert_eq!(read_pointer(&emu, io + width), Some(0xfeed));
         call(&mut emu, "ntdll.dll", "RtlFreeUnicodeString", &[desc]);
         assert_eq!(read_pointer(&emu, desc + width), Some(0));
+        // A volume object and its root directory are distinct NT names.
+        let directory_options = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+        let open_directory = [
+            out,
+            SYNCHRONIZE as u64,
+            obj,
+            io,
+            share,
+            directory_options as u64,
+        ];
+        for name in [r"\Device", r"\Device\", r"\", r"\KnownDlls"] {
+            emu.maps.write_wide_string(buf, name);
+            call(&mut emu, "ntdll.dll", "RtlInitUnicodeString", &[desc, buf]);
+            assert_eq!(
+                call(&mut emu, "ntdll.dll", "NtOpenFile", &open_directory),
+                STATUS_OBJECT_TYPE_MISMATCH
+            );
+        }
+        emu.maps.write_wide_string(buf, SYSTEM_VOLUME_DEVICE);
+        call(&mut emu, "ntdll.dll", "RtlInitUnicodeString", &[desc, buf]);
+        write_pointer(&mut emu, out, 0xfeed);
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtOpenFile", &open_directory),
+            STATUS_NOT_A_DIRECTORY
+        );
+        assert_eq!(read_pointer(&emu, out), Some(0xfeed));
+        assert_eq!(read_pointer(&emu, io), Some(0xf00d));
+        emu.maps
+            .write_wide_string(buf, &format!(r"{SYSTEM_VOLUME_DEVICE}\"));
+        call(&mut emu, "ntdll.dll", "RtlInitUnicodeString", &[desc, buf]);
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtOpenFile", &open_directory),
+            STATUS_SUCCESS
+        );
+        let root = read_pointer(&emu, out).unwrap();
+        assert!(emu.handle_management.file_handle(root).unwrap().is_dir());
+        assert_eq!(
+            call(&mut emu, "ntdll.dll", "NtClose", &[root]),
+            STATUS_SUCCESS
+        );
+        for (name, status) in [
+            ("test.bin", STATUS_SUCCESS),
+            ("none.bin", STATUS_OBJECT_NAME_NOT_FOUND),
+            (r"..\test.bin", STATUS_OBJECT_NAME_INVALID),
+        ] {
+            let path = format!(r"{SYSTEM_VOLUME_DEVICE}\native-path-io\{name}");
+            emu.maps.write_wide_string(buf, &path);
+            call(&mut emu, "ntdll.dll", "RtlInitUnicodeString", &[desc, buf]);
+            assert_eq!(call(&mut emu, "ntdll.dll", "NtOpenFile", &open), status);
+            if status == STATUS_SUCCESS {
+                let file = read_pointer(&emu, out).unwrap();
+                assert_eq!(
+                    call(&mut emu, "ntdll.dll", "NtClose", &[file]),
+                    STATUS_SUCCESS
+                );
+            }
+        }
     }
 }
 
@@ -4175,9 +4712,9 @@ fn native_delete_access_resolves_names_relative_to_directory_handles() {
     let sandbox = tempdir().unwrap();
     let dir = sandbox.path().join("c/parent");
     fs::create_dir_all(dir.join("sub")).unwrap();
-    fs::write(dir.join("one.bin"), b"guest").unwrap();
     let nt = "ntdll.dll";
     for is64 in [false, true] {
+        fs::write(dir.join("one.bin"), b"guest").unwrap();
         let (mut emu, data) = helpers::prepare_file_api(is64, sandbox.path());
         let width = pointer_size(&emu);
         let desc = data + 128;
@@ -4234,11 +4771,29 @@ fn native_delete_access_resolves_names_relative_to_directory_handles() {
             ("ZwOpenFile", 0, r"\??\C:\parent\one.bin"),
         ] {
             assert_eq!(
-                open(&mut emu, api, root, name, FILE_OPEN_REPARSE_POINT),
+                open(
+                    &mut emu,
+                    api,
+                    root,
+                    name,
+                    FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_NON_DIRECTORY_FILE
+                ),
                 STATUS_SUCCESS
             );
             assert_eq!(read_pointer(&emu, io), Some(STATUS_SUCCESS));
             assert_eq!(read_pointer(&emu, io + width), Some(FILE_OPENED));
+            const BASIC_ATTRIBUTES: u64 = 4 * size_of::<u64>() as u64;
+            assert_eq!(
+                call(&mut emu, nt, "NtQueryAttributesFile", &[object, buffer]),
+                STATUS_SUCCESS
+            );
+            let attributes = emu.maps.read_dword(buffer + BASIC_ATTRIBUTES).unwrap();
+            assert_ne!(attributes, 0);
+            assert_eq!(attributes & FILE_ATTRIBUTE_DIRECTORY as u32, 0);
+            assert_eq!(
+                call(&mut emu, nt, "NtQueryAttributesFile", &[object, 0]),
+                STATUS_ACCESS_VIOLATION
+            );
             let handle = read_pointer(&emu, output).unwrap();
             assert_eq!(
                 call(
@@ -4312,6 +4867,43 @@ fn native_delete_access_resolves_names_relative_to_directory_handles() {
             );
             fs::remove_file(link).unwrap();
         }
+        assert_eq!(
+            open(
+                &mut emu,
+                "NtOpenFile",
+                parent,
+                "one.bin",
+                FILE_OPEN_FOR_BACKUP_INTENT
+            ),
+            STATUS_SUCCESS
+        );
+        let handle = read_pointer(&emu, output).unwrap();
+        let flags = FILE_DISPOSITION_DELETE
+            | FILE_DISPOSITION_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK
+            | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+        emu.maps.write_dword(buffer, flags);
+        let mut args = [
+            handle,
+            io,
+            buffer,
+            1,
+            FILE_DISPOSITION_INFORMATION_EX as u64,
+        ];
+        assert_eq!(
+            call(&mut emu, nt, "NtSetInformationFile", &args),
+            STATUS_INFO_LENGTH_MISMATCH
+        );
+        args[3] = size_of::<u32>() as u64;
+        assert_eq!(
+            call(&mut emu, nt, "NtSetInformationFile", &args),
+            STATUS_SUCCESS
+        );
+        assert_eq!(read_pointer(&emu, io), Some(STATUS_SUCCESS));
+        assert_eq!(read_pointer(&emu, io + width), Some(0));
+        assert!(dir.join("one.bin").exists());
+        assert_eq!(call(&mut emu, nt, "NtClose", &[handle]), STATUS_SUCCESS);
+        assert!(!dir.join("one.bin").exists());
         for handle in [sub, parent] {
             assert_eq!(call(&mut emu, nt, "NtClose", &[handle]), STATUS_SUCCESS);
         }
@@ -4597,38 +5189,38 @@ fn accelerator_resources_validate_the_end_flag_and_share_handles() {
     }
 }
 
+fn button_dialog(extended: bool, button_id: u16) -> Vec<u8> {
+    const BUTTON: u16 = 0x80;
+    let mut words: Vec<u16> = if extended {
+        vec![1, u16::MAX, 0, 0, 0, 0, 0, 0]
+    } else {
+        vec![0, 0, 0, 0]
+    };
+    words.extend([1, 0, 0, 100, 60, 0, 0, 0]); // count, bounds, menu, class, title
+    if extended {
+        words.extend([0, 0, 0, 0, 0, 0x5001]); // help ID, extended style, visible child tab stop
+    } else {
+        words.extend([0, 0x5001, 0, 0]);
+    }
+    words.extend([1, 1, 16, 10, button_id]);
+    if extended {
+        words.push(0);
+    }
+    words.extend([u16::MAX, BUTTON, b'O' as u16, b'K' as u16, 0, 0]);
+    words.into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
 #[test]
 fn modeless_dialog_validates_controls_before_calling_the_guest() {
     const RT_DIALOG: u32 = 5;
     const RESOURCE_ENTRY: u64 = 16;
     const CALLBACK: u64 = 0x2800_0000;
     const ID_OK: u16 = 1;
-    const BUTTON: u16 = 0x80;
-    const WM_INITDIALOG: u32 = 0x110;
     for (is64, extended) in iproduct!([false, true], [false, true]) {
         let (mut emu, base, data) = prepare_resource_image(is64, false);
         let directory = base + RESOURCE_RVA;
         emu.maps.write_dword(directory + RESOURCE_ENTRY, RT_DIALOG);
-        let mut words: Vec<u16> = if extended {
-            vec![1, u16::MAX, 0, 0, 0, 0, 0, 0]
-        } else {
-            vec![0, 0, 0, 0]
-        };
-        words.extend([1, 0, 0, 100, 60, 0, 0, 0]); // count, bounds, menu, class, title
-        if extended {
-            words.extend([0, 0, 0, 0, 0, 0x5001]); // help ID, extended style, visible child tab stop
-        } else {
-            words.extend([0, 0x5001, 0, 0]);
-        }
-        words.extend([1, 1, 16, 10, ID_OK]);
-        if extended {
-            words.push(0);
-        }
-        words.extend([u16::MAX, BUTTON, b'O' as u16, b'K' as u16, 0, 0]);
-        let bytes = words
-            .into_iter()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>();
+        let bytes = button_dialog(extended, ID_OK);
         emu.maps.write_bytes(base + RESOURCE_PAYLOAD, &bytes);
         let length = directory + RESOURCE_DATA_ENTRY + 4;
         emu.maps.write_dword(length, bytes.len() as u32 - 1);
@@ -4818,9 +5410,50 @@ fn dialog_proc_args(emu: &Emu) -> (u64, u32) {
 }
 
 #[test]
+fn modal_dialog_delivers_only_requested_button_clicks() {
+    const BUTTON_ID: u16 = 13;
+    for is64 in [false, true] {
+        let (mut emu, base, data) = prepare_modal_dialog(is64);
+        emu.maps.write_bytes(data, &button_dialog(false, BUTTON_ID));
+        emu.queue_dialog_button(BUTTON_ID, "OK");
+        emu.queue_dialog_button(BUTTON_ID, "Cancel");
+        emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
+            if pc == DIALOG_PROC {
+                let (hwnd, message) = dialog_proc_args(emu);
+                if message == WM_COMMAND {
+                    let (id, sender) = if is64 {
+                        (emu.regs().r8, emu.regs().r9)
+                    } else {
+                        (
+                            emu.maps.read_dword(emu.sp() + 12).unwrap() as u64,
+                            emu.maps.read_dword(emu.sp() + 16).unwrap() as u64,
+                        )
+                    };
+                    assert_eq!(id, BUTTON_ID as u64);
+                    assert_ne!(sender, 0);
+                    assert_eq!(sender, emu.guest_windows.control(hwnd, BUTTON_ID as u32));
+                    assert_eq!(call(emu, "user32.dll", "EndDialog", &[hwnd, id]), 1);
+                } else {
+                    assert_eq!(message, WM_INITDIALOG);
+                }
+                emu.regs_mut().rax = 0;
+            }
+            true
+        });
+        let result = call(
+            &mut emu,
+            "user32.dll",
+            "DialogBoxIndirectParamW",
+            &[base, data, 0, DIALOG_PROC, 0],
+        );
+        assert_eq!(result, BUTTON_ID as u64);
+        assert_eq!(emu.guest_windows.user.dialog_buttons.len(), 1);
+    }
+}
+
+#[test]
 fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
     const DLL: &str = "user32.dll";
-    const WM_INITDIALOG: u32 = 0x110;
     for (is64, timer, indirect) in iproduct!([false, true], [false, true], [false, true]) {
         let (mut emu, base, data) = prepare_modal_dialog(is64);
         let size = base + RESOURCE_RVA + RESOURCE_DATA_ENTRY + 4;
@@ -4861,6 +5494,9 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
         assert_ne!(owner, 0);
         args[2] = owner;
         assert_eq!(call(&mut emu, DLL, "EndDialog", &[owner, 42]), 0);
+        if timer {
+            assert_ne!(call(&mut emu, DLL, "SetTimer", &[0, 0, 100, 0]), 0);
+        }
         let result = if is64 { 0x1_0000_0042 } else { 42 };
         emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
             if pc != DIALOG_PROC {
@@ -4869,15 +5505,7 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
             let (hwnd, message) = dialog_proc_args(emu);
             assert!(!emu.guest_windows.get(owner).unwrap().enabled);
             if timer && message == WM_INITDIALOG {
-                assert_ne!(
-                    call(
-                        emu,
-                        DLL,
-                        "SetTimer",
-                        &[hwnd, 1, USER_TIMER_MINIMUM as u64, 0]
-                    ),
-                    0
-                );
+                assert_ne!(call(emu, DLL, "SetTimer", &[hwnd, 1, 250, 0]), 0);
             } else {
                 assert_eq!(message, if timer { WM_TIMER } else { WM_INITDIALOG });
                 assert_eq!(call(emu, DLL, "EndDialog", &[hwnd, result]), 1);
@@ -4886,7 +5514,11 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
             emu.regs_mut().rax = 0;
             true
         });
+        let start = emu.tick;
         assert_eq!(call(&mut emu, DLL, api, &args), result);
+        if timer {
+            assert_eq!(emu.tick - start, 250);
+        }
         assert_eq!(emu.guest_windows.enumerate(0), [owner]);
         assert!(emu.guest_windows.get(owner).unwrap().enabled);
         assert!(emu.guest_windows.user.modal_results.is_empty());
@@ -4894,29 +5526,152 @@ fn modal_dialog_returns_end_dialog_result_after_init_or_a_timer() {
 }
 
 #[test]
-fn modal_dialog_stops_when_only_a_timer_without_a_guest_procedure_is_pending() {
-    const DLL: &str = "user32.dll";
-    for is64 in [false, true] {
-        let (mut emu, base, _) = prepare_modal_dialog(is64);
+fn callback_waits_for_a_worker_then_returns_on_its_own_stack() {
+    const WORKER: u64 = DIALOG_PROC + 0x100;
+    const ARM_NOP: u32 = 0xd503_201f;
+    const ARM_RET: u32 = 0xd65f_03c0;
+    for (arch, critical) in iproduct!([Arch::X86, Arch::X86_64, Arch::Aarch64], [false, true]) {
+        let mut emu = if arch == Arch::Aarch64 {
+            let mut arm = emu_aarch64();
+            arm.set_os(OperatingSystem::Windows);
+            arm.maps
+                .create_map(
+                    "callback",
+                    DIALOG_PROC,
+                    0x1000,
+                    Permission::READ_WRITE_EXECUTE,
+                )
+                .unwrap();
+            arm.set_sp(DIALOG_PROC + 0x1000);
+            arm.set_pc(DIALOG_CALLER);
+            arm
+        } else {
+            prepare_modal_dialog(arch.is_64bits()).0
+        };
+        emu.cfg.enable_threading = true;
         emu.set_api_mode(ApiMode::Strict);
-        let period = USER_TIMER_MINIMUM as u64;
-        let timer = call(&mut emu, DLL, "SetTimer", &[0, 0, period, 0]);
-        assert_ne!(timer, 0);
-        emu.set_hook_on_pre_instruction(|emu, pc, _, _| {
-            if pc == DIALOG_PROC {
-                emu.regs_mut().rax = 0;
+        let owner = emu.current_thread().id;
+        // The hooks invoke the APIs at the NOPs. Only the owner should reach RET.
+        let resume = if arch == Arch::Aarch64 {
+            emu.maps.write_dword(DIALOG_PROC, ARM_NOP);
+            emu.maps.write_dword(DIALOG_PROC + 4, ARM_RET);
+            emu.maps.write_dword(WORKER, ARM_NOP);
+            DIALOG_PROC + 4
+        } else {
+            emu.maps.write_bytes(DIALOG_PROC, &[0x90, 0xc3]);
+            emu.maps.write_bytes(WORKER, &[0x90, 0xcc]);
+            DIALOG_PROC + 1
+        };
+        let worker = call(
+            &mut emu,
+            "kernel32.dll",
+            "CreateThread",
+            &[0, 0, WORKER, 0, 0, 0],
+        );
+        assert_ne!(worker, 0);
+        let object = if critical {
+            let section = WORKER + 0x100;
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlInitializeCriticalSection",
+                &[section],
+            );
+            let (tid, _) = emu.handle_management.thread_handle(worker).unwrap();
+            assert!(emu.global_locks.enter(section, tid));
+            section
+        } else {
+            let event = call(&mut emu, "kernel32.dll", "CreateEventW", &[0, 0, 0, 0]);
+            assert_ne!(event, 0);
+            event
+        };
+        emu.set_hook_on_pre_instruction(move |emu, pc, _, _| {
+            match pc {
+                DIALOG_PROC => {
+                    assert_eq!(emu.current_thread().id, owner);
+                    if critical {
+                        call(emu, "ntdll.dll", "RtlEnterCriticalSection", &[object]);
+                        assert_eq!(emu.current_thread().blocked_on_cs, Some(object));
+                    } else {
+                        call(
+                            emu,
+                            "kernel32.dll",
+                            "WaitForSingleObject",
+                            &[object, INFINITE as u64],
+                        );
+                    }
+                }
+                WORKER => {
+                    assert_ne!(emu.current_thread().id, owner);
+                    if critical {
+                        call(emu, "ntdll.dll", "RtlLeaveCriticalSection", &[object]);
+                    } else {
+                        assert_eq!(call(emu, "kernel32.dll", "SetEvent", &[object]), 1);
+                    }
+                }
+                pc if pc == resume => {
+                    assert_eq!(emu.current_thread().id, owner);
+                    assert!(emu.current_thread().is_runnable(emu.tick));
+                    if critical {
+                        assert_eq!(emu.global_locks.crit_map[&object].owner_tid, Some(owner));
+                    }
+                    if arch == Arch::Aarch64 {
+                        assert_eq!(emu.regs_aarch64().x[0], WAIT_OBJECT_0);
+                        emu.regs_aarch64_mut().x[0] = 42;
+                    } else {
+                        assert_eq!(emu.regs().rax, WAIT_OBJECT_0);
+                        emu.regs_mut().rax = 42;
+                    }
+                }
+                _ => panic!("unexpected instruction at {pc:#x}"),
             }
             true
         });
-        // The procedure never ends the dialog and the timer message reaches no guest code.
-        let invoke = |emu: &mut Emu| helpers::invoke_winapi_export(emu, DLL, "DialogBoxParamW");
-        let args = [base, RESOURCE_NAME_ID, 0, DIALOG_PROC, 0];
-        helpers::with_winapi_args(&mut emu, invoke, &args);
-        assert!(emu.api_policy.stopped());
-        assert!(emu.guest_windows.enumerate(0).is_empty());
-        assert!(emu.guest_windows.user.modal_results.is_empty());
-        assert!(emu.user_timers.kill(0, timer));
+        let sp = emu.sp();
+        let result = match arch {
+            Arch::Aarch64 => emu.aarch64_call64(DIALOG_PROC, &[]).unwrap(),
+            Arch::X86_64 => emu.call64(DIALOG_PROC, &[]).unwrap(),
+            Arch::X86 => emu.call32(DIALOG_PROC, &[]).unwrap() as u64,
+        };
+        assert_eq!(result, 42);
+        assert_eq!(emu.current_thread().id, owner);
+        assert_eq!(emu.sp(), sp);
+        assert_eq!(emu.pc(), DIALOG_CALLER);
     }
+}
+
+#[test]
+fn modal_dialog_stops_when_only_a_timer_without_a_guest_procedure_is_pending() {
+    const DLL: &str = "user32.dll";
+    helpers::run_with_timeout(helpers::TEST_BUDGET, || {
+        for is64 in [false, true] {
+            let (mut emu, base, _) = prepare_modal_dialog(is64);
+            emu.set_api_mode(ApiMode::Strict);
+            let period = USER_TIMER_MINIMUM as u64;
+            let timer = call(&mut emu, DLL, "SetTimer", &[0, 0, period, 0]);
+            assert_ne!(timer, 0);
+            emu.set_hook_on_pre_instruction(|emu, pc, _, _| {
+                if pc == DIALOG_PROC {
+                    emu.regs_mut().rax = 0;
+                }
+                true
+            });
+            // The procedure never ends the dialog and the timer message reaches no guest code.
+            let start = emu.tick;
+            let invoke = |emu: &mut Emu| helpers::invoke_winapi_export(emu, DLL, "DialogBoxParamW");
+            let args = [base, RESOURCE_NAME_ID, 0, DIALOG_PROC, 0];
+            helpers::with_winapi_args(&mut emu, invoke, &args);
+            assert_eq!(emu.tick, start);
+            assert_eq!(
+                emu.api_policy.last_outcome.as_ref().unwrap().disposition,
+                ApiDisposition::Stopped(ApiStopReason::StrictPolicy)
+            );
+            assert!(emu.guest_windows.enumerate(0).is_empty());
+            assert!(emu.guest_windows.user.modal_results.is_empty());
+            assert!(emu.user_timers.kill(0, timer));
+        }
+    })
+    .unwrap();
 }
 
 #[test]
@@ -4954,6 +5709,7 @@ fn modal_dialog_waits_for_a_worker_and_delivers_messages_on_the_owner_thread() {
             emu.regs_mut().rax = 1;
             true
         });
+        assert_ne!(call(&mut emu, "user32.dll", "SetTimer", &[0, 0, 100, 0]), 0);
         let sp = emu.sp();
         let api = if wide {
             "DialogBoxParamW"
@@ -4968,6 +5724,10 @@ fn modal_dialog_waits_for_a_worker_and_delivers_messages_on_the_owner_thread() {
         );
         let hwnd = emu.guest_windows.active(thread);
         assert_ne!(hwnd, owner);
+        assert!(!emu.current_thread().is_runnable(emu.tick));
+        assert_eq!(wait::next_deadline(&emu), None);
+        emu.advance_to_guest_tick(emu.tick + 100);
+        wait::poll(&mut emu);
         assert!(!emu.current_thread().is_runnable(emu.tick));
         assert!(ThreadScheduler::schedule_next_thread(&mut emu));
         for message in [WM_APP, WM_APP + 1] {

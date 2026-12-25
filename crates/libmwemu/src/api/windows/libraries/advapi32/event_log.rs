@@ -1,6 +1,9 @@
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
+use crate::maps::mem64::Permission;
+use crate::winapi::common::memory::{pointer_size, read_pointer};
+use crate::winapi::common::security::read_sid;
 use crate::winapi::common::trace::input_string;
 use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::errors::*;
@@ -26,7 +29,10 @@ pub(crate) fn open_log(emu: &mut Emu, call: WindowsAbi, wide: bool, source: bool
         if value.is_empty() {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        Ok(emu.handle_management.open_event_log(source))
+        // Unregistered event sources write to the guest Application log.
+        let application =
+            source || String::from_utf16_lossy(&value).eq_ignore_ascii_case("Application");
+        Ok(emu.handle_management.open_event_log(source, application))
     });
     let handle = result.unwrap_or_else(|e| {
         emu.set_last_error(e);
@@ -107,14 +113,78 @@ pub fn EventProviderEnabled(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(0))
 }
 
+pub(crate) fn report(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    const MAX_DATA: usize = 0xf000;
+    const MAX_STRING_UNITS: usize = 31_839;
+    let [
+        handle,
+        kind,
+        category,
+        event,
+        sid,
+        count,
+        size,
+        strings,
+        data,
+    ] = call.args(emu)?;
+    let count = count as u16;
+    let size = size as u32 as usize;
+    log_api!(
+        emu,
+        "source={handle:#x} type={} category={} event_id={:#x} sid={sid:#x} strings={strings:#x} count={count} data={data:#x} size={size}",
+        kind as u16,
+        category as u16,
+        event as u32
+    );
+    let result = (|| {
+        if !emu.handle_management.is_event_log(handle) {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        if size > MAX_DATA {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        if sid != 0 && read_sid(emu, sid).is_none() {
+            return Err(ERROR_INVALID_SID);
+        }
+        if size != 0 && (data == 0 || !emu.maps.can_access_range(data, size, Permission::READ)) {
+            return Err(ERROR_NOACCESS);
+        }
+        let encoding = Encoding::from_wide(wide);
+        let mut units = 0;
+        for i in 0..count {
+            let at = strings
+                .checked_add(i as u64 * pointer_size(emu))
+                .ok_or(ERROR_NOACCESS)?;
+            let address = read_pointer(emu, at)
+                .filter(|&p| p != 0)
+                .ok_or(ERROR_NOACCESS)?;
+            let text = encoding.read(emu, address)?;
+            units += text.len() + 1;
+            if text.len() > MAX_STRING_UNITS || units > u16::MAX as usize {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+        }
+        if !emu.handle_management.report_event(handle) {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        emu.set_last_error(error);
+    }
+    Ok(ApiExit::Return(result.is_ok() as u64))
+}
+
 pub fn GetNumberOfEventLogRecords(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [event_log, count] = call.args(emu)?;
     log_api!(emu, "event_log={event_log:#x} count={count:#x}");
-    let error = if !emu.handle_management.is_event_log(event_log) {
-        Some(ERROR_INVALID_HANDLE)
-    } else if count == 0
+    let Some(records) = emu.handle_management.event_count(event_log) else {
+        emu.set_last_error(ERROR_INVALID_HANDLE);
+        return Ok(ApiExit::Return(0));
+    };
+    let error = if count == 0
         || !emu.maps.validate_write_range(count, 4)
-        || !emu.maps.write_dword(count, 0)
+        || !emu.maps.write_dword(count, records)
     {
         Some(ERROR_NOACCESS)
     } else {

@@ -17,6 +17,8 @@ pub use command_line::CommandLineToArgvW;
 
 windows_exports! {
     Shell32, EXPORTS, {
+        ShellExecuteA => process::shell_open(false),
+        ShellExecuteW => process::shell_open(true),
         ShellExecuteEx => process::shell_execute(false),
         ShellExecuteExA => process::shell_execute(false),
         ShellExecuteExW => process::shell_execute(true),
@@ -28,8 +30,6 @@ windows_exports! {
         DllCanUnloadNow => self::DllCanUnloadNow(),
     } unsupported {
         "CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle",
-        "ShellExecuteA",
-        "ShellExecuteW",
         "AppCompat_RunDLLW",
         "AssocCreateForClasses",
         "AssocElemCreateForKey",

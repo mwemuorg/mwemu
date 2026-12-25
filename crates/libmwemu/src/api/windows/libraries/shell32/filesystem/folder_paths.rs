@@ -1,7 +1,7 @@
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
-use crate::winapi::common::{buffers, memory, strings, trace};
+use crate::winapi::common::{buffers, file_names, memory, strings, trace};
 use crate::winapi::environment_store::{Encoding, PROFILE};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::MAX_PATH;
@@ -119,7 +119,7 @@ fn folder_path(emu: &Emu, folder: u32, token: u64, kind: u32) -> Result<String, 
         CSIDL_PROFILE => profile.into(),
         CSIDL_SYSTEMX86 => {
             if emu.cfg.arch.is_64bits() {
-                format!(r"{}\SysWOW64", emu.cfg.windows_directory)
+                file_names::wow64_directory(emu)
             } else {
                 emu.cfg.system_directory.clone()
             }

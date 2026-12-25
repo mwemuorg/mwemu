@@ -42,7 +42,7 @@ macro_rules! log_red {
                     "** {:x}> {}:{:x} {}",
                     tid,
                     $emu.pos,
-                    $emu.regs().rip,
+                    $emu.pc(),
                     format_args!($($arg)*)
                 );
             } else {
@@ -51,7 +51,7 @@ macro_rules! log_red {
                     $emu.colors.light_red,
                     tid,
                     $emu.pos,
-                    $emu.regs().rip,
+                    $emu.pc(),
                     format_args!($($arg)*),
                     $emu.colors.nc
                 );
@@ -69,8 +69,8 @@ macro_rules! log_orange {
                 "** {:x}> {}:{:x} {}",
                 tid,
                 $emu.pos,
-                $emu.regs().rip,
-                format!($($arg)*)
+                $emu.pc(),
+                format_args!($($arg)*)
             );
         } else {
             log::trace!(
@@ -78,8 +78,8 @@ macro_rules! log_orange {
                 $emu.colors.orange,
                 tid,
                 $emu.pos,
-                $emu.regs().rip,
-                format!($($arg)*),
+                $emu.pc(),
+                format_args!($($arg)*),
                 $emu.colors.nc
             );
         }

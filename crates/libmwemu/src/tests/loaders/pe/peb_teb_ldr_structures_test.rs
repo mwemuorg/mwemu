@@ -4,6 +4,8 @@ use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::tests::helpers;
+use crate::winapi::common::memory::read_pointer;
+use crate::windows::constants::errors::STATUS_DLL_INIT_FAILED;
 use crate::windows::peb::{peb32, peb64};
 use crate::windows::structures::{self, ImageExportDirectory, Structure};
 use crate::{emu32, emu64};
@@ -115,6 +117,45 @@ fn loader_walk_discards_the_last_module_when_the_next_record_is_incomplete() {
 }
 
 #[test]
+fn ssdt_loaders_publish_the_api_set_namespace_and_activation_stack() {
+    const API_SET_MAP32: u64 = 0x38;
+    const API_SET_MAP64: u64 = 0x68;
+    const SCHEMA_VERSION: u32 = 6;
+    for is64 in [false, true] {
+        let mut emu = if is64 { emu64() } else { emu32() };
+        emu.cfg.emulate_winapi = true;
+        if is64 {
+            peb64::init_peb_teb_empty(&mut emu).unwrap();
+        } else {
+            peb32::init_peb(&mut emu).unwrap();
+        }
+        let peb = emu.maps.get_map_by_name("peb").unwrap().get_base();
+        let pointer = if is64 {
+            emu.maps.read_qword(peb + API_SET_MAP64).unwrap()
+        } else {
+            emu.maps.read_dword(peb + API_SET_MAP32).unwrap() as u64
+        };
+        assert_ne!(pointer, 0);
+        assert_eq!(emu.maps.read_dword(pointer), Some(SCHEMA_VERSION));
+        let size = emu.maps.read_dword(pointer + 4).unwrap() as usize;
+        assert!(size > 0 && emu.maps.can_access_range(pointer, size, Permission::READ));
+        assert!(!emu.maps.can_access_range(pointer, 1, Permission::WRITE));
+        let teb = emu.maps.get_mem("teb").get_base();
+        let (stack, slot, width) = if is64 {
+            (teb + 0x290, teb + 0x2c8, 8)
+        } else {
+            (teb + 0x184, teb + 0x1a8, 4)
+        };
+        assert_eq!(read_pointer(&emu, slot), Some(stack));
+        let head = stack + width;
+        assert_eq!(read_pointer(&emu, stack), Some(0));
+        assert_eq!(read_pointer(&emu, head), Some(head));
+        assert_eq!(read_pointer(&emu, head + width), Some(head));
+        assert_eq!(emu.maps.read_dword(stack + 3 * width + 4), Some(1));
+    }
+}
+
+#[test]
 fn fresh_teb_has_no_tls_values_or_active_heap_walk() {
     // Independent offsets for the Windows 11 x64 TEB.
     const FIRST_TLS_SLOT: u64 = 0x1480;
@@ -133,6 +174,7 @@ fn fresh_teb_has_no_tls_values_or_active_heap_walk() {
 fn peb_round_trip_preserves_guest_layout_on_both_architectures() {
     const INPUT: u64 = 0x10000;
     const OUTPUT: u64 = 0x20000;
+    const API_SET_MAP32: u64 = 0x38;
     const POST_INIT32: u64 = 0x14c;
     const SESSION32: u64 = 0x1d4;
     const POST_INIT64: u64 = 0x230;
@@ -183,6 +225,7 @@ fn peb_round_trip_preserves_guest_layout_on_both_architectures() {
                 assert_eq!(emu.maps.read_dword(OUTPUT + offset), Some(value));
             }
         } else {
+            emu.maps.write_dword(INPUT + API_SET_MAP32, 0x1234_0000);
             emu.maps.write_dword(INPUT + POST_INIT32, 0x1234_5000);
             emu.maps.write_dword(INPUT + SESSION32, 7);
             let peb = structures::Peb::load(INPUT, &emu.maps).unwrap();
@@ -190,42 +233,76 @@ fn peb_round_trip_preserves_guest_layout_on_both_architectures() {
                 .unwrap();
             assert_eq!(emu.maps.read_dword(OUTPUT + POST_INIT32), Some(0x1234_5000));
             assert_eq!(emu.maps.read_dword(OUTPUT + SESSION32), Some(7));
-            assert_eq!(emu.maps.read_dword(OUTPUT + 0x38), Some(0xcccc_cccc));
+            assert_eq!(
+                emu.maps.read_dword(OUTPUT + API_SET_MAP32),
+                Some(0x1234_0000)
+            );
+            assert_eq!(
+                emu.maps.read_dword(OUTPUT + API_SET_MAP32 + 4),
+                Some(0xcccc_cccc)
+            );
         }
+    }
+}
+
+const NTDLL_IMAGE_BASE: u64 = 0x1_8000_0000;
+const NTDLL_IMAGE_SIZE: usize = 2 * 1024 * 1024;
+
+fn loader_with_returning_thunk(guest_loader: bool) -> (Emu, u64, u64) {
+    const RET: u8 = 0xc3;
+    let (mut emu, entry_point) = helpers::prepare_winapi(true);
+    emu.cfg.emulate_winapi = guest_loader;
+    peb64::init_peb(&mut emu).unwrap();
+    emu.maps
+        .create_map(
+            "ntdll.pe",
+            NTDLL_IMAGE_BASE,
+            NTDLL_IMAGE_SIZE as u64,
+            Permission::READ_WRITE_EXECUTE,
+        )
+        .unwrap();
+    let thunk = helpers::register_single_export(
+        &mut emu,
+        "ntdll.dll",
+        NTDLL_IMAGE_BASE,
+        "LdrInitializeThunk",
+    );
+    assert!(emu.maps.write_byte(thunk, RET));
+    (emu, entry_point, thunk)
+}
+
+#[test]
+fn x64_loader_does_not_enter_the_exe_after_a_bootstrap_stop() {
+    for exit_code in [None, Some(STATUS_DLL_INIT_FAILED)] {
+        let (mut emu, entry, thunk) = loader_with_returning_thunk(true);
+        peb64::dynamic_link_module(NTDLL_IMAGE_BASE, 0, "ntdll.dll", &mut emu);
+        emu.hooks.on_pre_instruction(move |emu, pc, _, _| {
+            assert_eq!(pc, thunk);
+            emu.current_thread_mut().exit_value = exit_code;
+            emu.stop();
+            false
+        });
+        assert!(emu.bootstrap_loader_init(entry).is_err());
+        assert!(!emu.ldr_init_done);
+        assert!(emu.process_terminated);
+        assert_eq!(emu.current_thread().exit_value, exit_code);
+        assert_ne!(emu.regs().rip, entry);
     }
 }
 
 #[test]
 fn x64_loader_leaves_private_ntdll_state_to_the_guest() {
-    const IMAGE_BASE: u64 = 0x1_8000_0000;
-    const IMAGE_SIZE: usize = 2 * 1024 * 1024;
-    const RET: u8 = 0xc3;
-
     for guest_loader in [false, true] {
-        let (mut emu, entry_point) = helpers::prepare_winapi(true);
-        emu.cfg.emulate_winapi = guest_loader;
-        peb64::init_peb(&mut emu).unwrap();
-        emu.maps
-            .create_map(
-                "ntdll.pe",
-                IMAGE_BASE,
-                IMAGE_SIZE as u64,
-                Permission::READ_WRITE_EXECUTE,
-            )
-            .unwrap();
-        let thunk = helpers::register_single_export(
-            &mut emu,
-            "ntdll.dll",
-            IMAGE_BASE,
-            "LdrInitializeThunk",
-        );
-        assert!(emu.maps.write_byte(thunk, RET));
-        let before = emu.maps.read_bytes(IMAGE_BASE, IMAGE_SIZE).into_owned();
+        let (mut emu, entry_point, _) = loader_with_returning_thunk(guest_loader);
+        let before = emu
+            .maps
+            .read_bytes(NTDLL_IMAGE_BASE, NTDLL_IMAGE_SIZE)
+            .into_owned();
 
-        peb64::dynamic_link_module(IMAGE_BASE, 0, "ntdll.dll", &mut emu);
+        peb64::dynamic_link_module(NTDLL_IMAGE_BASE, 0, "ntdll.dll", &mut emu);
         assert_eq!(
             peb64::get_module_base("ntdll.dll", &mut emu),
-            Some(IMAGE_BASE)
+            Some(NTDLL_IMAGE_BASE)
         );
         assert_eq!(emu.maps.exists_mapname("ldr_hash_table"), !guest_loader);
         if guest_loader {
@@ -237,11 +314,83 @@ fn x64_loader_leaves_private_ntdll_state_to_the_guest() {
         assert_eq!(peb64::get_module_base("ntdll.dll", &mut emu), None);
 
         // The guest thunk only returns. Any change to its image came from the host loader.
-        let after = emu.maps.read_bytes(IMAGE_BASE, IMAGE_SIZE);
-        assert_eq!(after.len(), IMAGE_SIZE);
+        let after = emu.maps.read_bytes(NTDLL_IMAGE_BASE, NTDLL_IMAGE_SIZE);
+        assert_eq!(after.len(), NTDLL_IMAGE_SIZE);
         if let Some(rva) = before.iter().zip(after.iter()).position(|(a, b)| a != b) {
             panic!("host loader wrote to ntdll+{rva:#x}");
         }
+    }
+}
+
+#[test]
+fn repaired_exe_name_has_a_readable_final_vector_without_extending_the_string() {
+    const NAME: &str = "sample.exe";
+    const PATH: &str = r"C:\sample.exe";
+    const CHUNK: u64 = size_of::<u128>() as u64;
+    let mut emu = emu64();
+    emu.cfg.exe_name = NAME.into();
+    peb64::init_peb(&mut emu).unwrap();
+    let ldr = emu.maps.get_map_by_name("ldr").unwrap().get_base();
+    let entry = structures::PebLdrData64::load(ldr, &emu.maps)
+        .unwrap()
+        .in_load_order_module_list
+        .flink;
+    emu.base = structures::LdrDataTableEntry64::load(entry, &emu.maps)
+        .unwrap()
+        .dll_base;
+    peb64::fix_exe_module_name(&mut emu);
+    let dll = structures::LdrDataTableEntry64::load(entry, &emu.maps).unwrap();
+    let path = dll.full_dll_name;
+    assert_eq!(emu.maps.read_wide_string(path.buffer), PATH);
+    assert_eq!(path.length as usize, PATH.encode_utf16().count() * 2);
+    assert_eq!(path.maximum_length, path.length + 2);
+    let end = path.buffer + path.length as u64;
+    assert_eq!(
+        dll.base_dll_name.buffer + dll.base_dll_name.length as u64,
+        end
+    );
+    assert!(
+        emu.maps
+            .try_read_bytes(end / CHUNK * CHUNK, CHUNK as usize)
+            .is_some()
+    );
+}
+
+#[test]
+fn loader_reuses_the_mapped_ntdll_name_without_writing_to_the_image() {
+    const IMAGE: u64 = 0x1000_0000;
+    const LITERAL: u64 = IMAGE + PAGE_SIZE + 0x112;
+    for is64 in [false, true] {
+        let mut emu = if is64 { emu64() } else { emu32() };
+        emu.maps
+            .create_map("ntdll.pe", IMAGE, PAGE_SIZE, Permission::READ_WRITE)
+            .unwrap();
+        let data = emu
+            .maps
+            .create_map(
+                if is64 { "ntdll.rdata" } else { "ntdll.text" },
+                IMAGE + PAGE_SIZE,
+                PAGE_SIZE,
+                Permission::READ_WRITE,
+            )
+            .unwrap();
+        data.write_wide_string(LITERAL, "ntdll.dll");
+        data.set_permission(Permission::READ);
+        let buffer = if is64 {
+            let at = peb64::create_ldr_entry(&mut emu, IMAGE, 0, "ntdll.dll", 0, 0).unwrap();
+            structures::LdrDataTableEntry64::load(at, &emu.maps)
+                .unwrap()
+                .base_dll_name
+                .buffer
+        } else {
+            let at = peb32::create_ldr_entry(&mut emu, IMAGE as u32, 0, "ntdll.dll", 0, 0).unwrap();
+            structures::LdrDataTableEntry::load(at, &emu.maps)
+                .unwrap()
+                .base_dll_name
+                .buffer as u64
+        };
+        assert_eq!(buffer, LITERAL);
+        assert_eq!(emu.maps.read_wide_string(buffer), "ntdll.dll");
     }
 }
 
@@ -287,6 +436,8 @@ fn loader_entries_preserve_guest_image_and_dll_paths() {
                 [entry.full_dll_name, entry.base_dll_name]
                     .map(|s| (u64::from(s.buffer), s.length, s.maximum_length))
             };
+            let [(path, path_len, _), (file, file_len, _)] = names;
+            assert_eq!(file, path + (path_len - file_len) as u64);
             for ((buffer, length, capacity), expected) in names.into_iter().zip([full, base]) {
                 assert_eq!(emu.maps.read_wide_string(buffer), expected);
                 assert_eq!(length as usize, expected.encode_utf16().count() * 2);
@@ -336,10 +487,6 @@ pub fn peb_teb_ldr_structures_test() {
     assert_eq!(
         ldr_struct.in_load_order_module_list.flink,
         ldr_struct.in_memory_order_module_list.flink - 0x8
-    );
-    assert_eq!(
-        ldr_struct.in_initialization_order_module_list.flink,
-        ldr_struct.in_memory_order_module_list.flink + 0x8
     );
     assert_eq!(ldr_addr, peb_struct.ldr as u64);
 
@@ -426,26 +573,25 @@ pub fn peb_teb_ldr_structures_test() {
         ldr_entry.in_memory_order_links.flink,
         ldr_entry.in_load_order_links.flink + 0x8
     );
+    assert_eq!(ldr_entry.in_initialization_order_links.flink, 0);
     assert_eq!(
-        ldr_entry.in_initialization_order_links.flink,
-        ldr_entry.in_memory_order_links.flink + 0x8
+        ldr_struct.in_initialization_order_module_list.flink,
+        ldr_entry.in_load_order_links.flink
+            + structures::LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32
     );
 
     assert_eq!(
         ldr_entry.in_memory_order_links.blink,
         ldr_entry.in_load_order_links.blink + 0x8
     );
-    assert_eq!(
-        ldr_entry.in_initialization_order_links.blink,
-        ldr_entry.in_memory_order_links.blink + 0x8
-    );
+    assert_eq!(ldr_entry.in_initialization_order_links.blink, 0);
 
     let sample_w = emu.maps.get_addr_name(ldr_entry.dll_base as u64);
     assert!(sample_w.is_some());
     let sample = sample_w.unwrap();
     assert_eq!(sample, "exe32win_minecraft.pe");
 
-    // The core libraries follow the executable in loader initialization order.
+    // The first DLL links back to the initialization list head.
     for expected in ["ntdll.dll", "kernel32.dll", "kernelbase.dll"] {
         ldr_entry = structures::LdrDataTableEntry::load(
             ldr_entry.in_load_order_links.flink as u64,
@@ -465,10 +611,13 @@ pub fn peb_teb_ldr_structures_test() {
             ldr_entry.in_memory_order_links.blink,
             ldr_entry.in_load_order_links.blink + 0x8
         );
-        assert_eq!(
-            ldr_entry.in_initialization_order_links.blink,
-            ldr_entry.in_memory_order_links.blink + 0x8
-        );
+        let previous = if expected == "ntdll.dll" {
+            (ldr_addr + structures::PebLdrData::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET) as u32
+        } else {
+            ldr_entry.in_load_order_links.blink
+                + structures::LdrDataTableEntry::IN_INITIALIZATION_ORDER_LINKS_OFFSET as u32
+        };
+        assert_eq!(ldr_entry.in_initialization_order_links.blink, previous);
         assert_eq!(
             emu.maps
                 .read_wide_string(ldr_entry.base_dll_name.buffer as u64),
@@ -627,19 +776,18 @@ pub fn peb_teb_ldr_structures_test() {
         ldr_entry.in_memory_order_links.flink,
         ldr_entry.in_load_order_links.flink + 0x10
     );
+    assert_eq!(ldr_entry.in_initialization_order_links.flink, 0);
     assert_eq!(
-        ldr_entry.in_initialization_order_links.flink,
-        ldr_entry.in_memory_order_links.flink + 0x10
+        ldr_struct.in_initialization_order_module_list.flink,
+        ldr_entry.in_load_order_links.flink
+            + structures::LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET
     );
 
     assert_eq!(
         ldr_entry.in_memory_order_links.blink,
         ldr_entry.in_load_order_links.blink + 0x10
     );
-    assert_eq!(
-        ldr_entry.in_initialization_order_links.blink,
-        ldr_entry.in_memory_order_links.blink + 0x10
-    );
+    assert_eq!(ldr_entry.in_initialization_order_links.blink, 0);
 
     let sample_w = emu.maps.get_addr_name(ldr_entry.dll_base);
     assert!(sample_w.is_some());

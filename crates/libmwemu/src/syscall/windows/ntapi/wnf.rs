@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::abi::windows::WindowsAbi::WinSyscall;
+use crate::api::abi::windows::WindowsAbi;
 use crate::api::windows::common::memory::read_array;
 use crate::api::windows::policy;
 use crate::emu::Emu;
@@ -36,8 +36,7 @@ impl WnfSubscriptions {
     }
 }
 
-pub(super) fn subscribe(emu: &mut Emu) {
-    let call = WinSyscall;
+pub(crate) fn subscribe(emu: &mut Emu, call: WindowsAbi) {
     let [name, stamp, mask, output] = api_try!(emu, call.args(emu));
     if mask as u32 != WIN11_ETW_WNF_EVENT_MASK {
         return policy::unsupported_with_abi(
@@ -85,8 +84,7 @@ pub(super) fn subscribe(emu: &mut Emu) {
     call.set_return(emu, STATUS_SUCCESS);
 }
 
-pub(super) fn unsubscribe(emu: &mut Emu) {
-    let call = WinSyscall;
+pub(crate) fn unsubscribe(emu: &mut Emu, call: WindowsAbi) {
     let name = api_try!(emu, call.arg(emu, 0));
     let Some(state) = emu.maps.read_qword(name) else {
         return call.set_return(emu, STATUS_ACCESS_VIOLATION);
@@ -115,8 +113,7 @@ pub(super) fn unsubscribe(emu: &mut Emu) {
     call.set_return(emu, status);
 }
 
-pub(super) fn query_state_data(emu: &mut Emu) {
-    let call = WinSyscall;
+pub(crate) fn query_state_data(emu: &mut Emu, call: WindowsAbi) {
     let [state, type_id, scope, stamp, data, size] = api_try!(emu, call.args(emu));
     let Some(state) = emu.maps.read_qword(state) else {
         return call.set_return(emu, STATUS_ACCESS_VIOLATION);

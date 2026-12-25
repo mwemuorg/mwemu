@@ -1,42 +1,14 @@
 use crate::color;
 use crate::emu::Emu;
 use crate::emu::decoded_instruction::DecodedInstruction;
+use crate::engine::instructions::simd;
 use crate::engine::string::{StringRegisters, advance_index, read_fault, write_fault};
-use iced_x86::Instruction;
+use iced_x86::{Code, Instruction};
 
 pub fn execute(emu: &mut Emu, ins: &Instruction, _instruction_sz: usize, _rep_step: bool) -> bool {
-    let sz0 = emu.get_operand_sz(ins, 0);
-    let sz1 = emu.get_operand_sz(ins, 1);
-
-    // Iced shares this mnemonic between scalar-double and string forms.
-    // Scalar memory accesses use 64 bits; memory loads also clear the upper half.
-    if ins.op_count() == 2 && (sz0 == 128 || sz1 == 128) {
+    if matches!(ins.code(), Code::Movsd_xmm_xmmm64 | Code::Movsd_xmmm64_xmm) {
         emu.show_instruction(color!("LightCyan"), &DecodedInstruction::X86(*ins));
-
-        return if sz0 == 128 && sz1 == 128 {
-            let src = match emu.get_operand_xmm_value_128(ins, 1, true) {
-                Some(v) => v,
-                None => return false,
-            };
-            let dst = match emu.get_operand_xmm_value_128(ins, 0, true) {
-                Some(v) => v,
-                None => return false,
-            };
-            let res = (dst & 0xffffffff_ffffffff_00000000_00000000) | (src & 0xffffffff_ffffffff);
-            emu.set_operand_xmm_value_128(ins, 0, res)
-        } else if sz0 == 128 {
-            let src = match emu.get_operand_value(ins, 1, true) {
-                Some(v) => v as u128,
-                None => return false,
-            };
-            emu.set_operand_xmm_value_128(ins, 0, src & 0xffffffff_ffffffff)
-        } else {
-            let src = match emu.get_operand_xmm_value_128(ins, 1, true) {
-                Some(v) => v,
-                None => return false,
-            };
-            emu.set_operand_value(ins, 0, src as u64)
-        };
+        return simd::move_scalar_float(emu, ins, u64::BITS);
     }
 
     if emu.rep.unwrap_or(0) == 0 || emu.cfg.verbose >= 3 {

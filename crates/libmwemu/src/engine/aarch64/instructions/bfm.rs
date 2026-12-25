@@ -29,11 +29,3 @@ pub fn execute(emu: &mut Emu, ins: &Instruction) -> bool {
     write_reg(emu, &ins.operands[0], result);
     true
 }
-
-fn low_mask(width: u32) -> u64 {
-    if width >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << width) - 1
-    }
-}

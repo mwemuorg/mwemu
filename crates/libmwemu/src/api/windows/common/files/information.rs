@@ -1,7 +1,9 @@
 use std::fs::{self, File, Metadata};
-use std::io;
+use std::io::{self, SeekFrom};
 use std::path::Path;
 
+use self::directory::Layout;
+pub(crate) use self::directory::native_query_directory;
 use super::cleanup::MAX_CREATED_ENTRIES;
 use super::mutation::unlink;
 use super::{
@@ -14,6 +16,7 @@ use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{pointer_size, write_pointer};
+use crate::winapi::common::modules::{main_module_path, module_path};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::security::{DELETE, GENERIC_ALL};
@@ -81,6 +84,60 @@ fn standard_information(guest: &FileHandle) -> io::Result<FileStandardInformatio
     })
 }
 
+fn native_file_position(
+    emu: &mut Emu,
+    handle: u64,
+    io: u64,
+    buffer: u64,
+    capacity: u32,
+    set: bool,
+) -> u64 {
+    const SIZE: u64 = size_of::<i64>() as u64;
+    let width = pointer_size(emu);
+    if capacity < SIZE as u32 {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if io == 0 || buffer == 0 || !emu.maps.validate_write_range(io, 2 * width) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let position = if set {
+        let Some(value) = emu.maps.read_qword(buffer) else {
+            return STATUS_ACCESS_VIOLATION;
+        };
+        if value > i64::MAX as u64 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        Some(value)
+    } else {
+        if !emu.maps.validate_write_range(buffer, SIZE) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        None
+    };
+    let Ok(guest) = file(emu, handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if guest.is_dir() || guest.is_null_device() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let bytes = if let Some(value) = position {
+        if guest.seek(SeekFrom::Start(value)).is_err() {
+            return STATUS_UNSUCCESSFUL;
+        }
+        0
+    } else {
+        let current = guest.get_position();
+        if !emu.maps.write_qword(buffer, current) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        SIZE
+    };
+    if !write_pointer(emu, io, STATUS_SUCCESS) || !write_pointer(emu, io + width, bytes) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    STATUS_SUCCESS
+}
+
 pub(crate) fn native_query_file(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [handle, io, output, capacity, class] = call.args(emu)?;
     let class = class as u32;
@@ -89,6 +146,16 @@ pub(crate) fn native_query_file(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         "handle={handle:#x} class={class} capacity={}",
         capacity as u32
     );
+    if class == FILE_POSITION_INFORMATION {
+        return Ok(ApiExit::Return(native_file_position(
+            emu,
+            handle,
+            io,
+            output,
+            capacity as u32,
+            false,
+        )));
+    }
     if class != FILE_STANDARD_INFORMATION {
         return Ok(ApiExit::Unsupported);
     }
@@ -131,6 +198,16 @@ fn information_times(emu: &Emu, name: &str, metadata: &Metadata) -> [u64; 4] {
     [created, accessed, written, changed]
 }
 
+pub(super) fn basic_information(emu: &Emu, name: &str, metadata: &Metadata) -> Vec<u8> {
+    let mut output = Vec::with_capacity(BASIC_INFO_SIZE);
+    for time in information_times(emu, name, metadata) {
+        output.extend_from_slice(&time.to_le_bytes());
+    }
+    output.extend_from_slice(&guest_attributes(emu, name, metadata).to_le_bytes());
+    output.resize(BASIC_INFO_SIZE, 0);
+    output
+}
+
 fn information(
     emu: &Emu,
     name: &str,
@@ -138,16 +215,10 @@ fn information(
     class: Option<u32>,
 ) -> io::Result<Option<Vec<u8>>> {
     let metadata = file.metadata()?;
-    let attributes = guest_attributes(emu, name, &metadata);
     if class == Some(FILE_BASIC_INFO_CLASS) {
-        let mut output = Vec::with_capacity(BASIC_INFO_SIZE);
-        for time in information_times(emu, name, &metadata) {
-            output.extend_from_slice(&time.to_le_bytes());
-        }
-        output.extend_from_slice(&attributes.to_le_bytes());
-        output.resize(BASIC_INFO_SIZE, 0);
-        return Ok(Some(output));
+        return Ok(Some(basic_information(emu, name, &metadata)));
     }
+    let attributes = guest_attributes(emu, name, &metadata);
     if class == Some(FILE_ATTRIBUTE_TAG_INFO_CLASS) {
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(None);
@@ -174,12 +245,20 @@ fn write_information(
     output: u64,
     capacity: usize,
 ) -> Result<(), u64> {
-    let (size, restart) = match class {
+    let (size, listing) = match class {
         None => (BY_HANDLE_INFORMATION_SIZE, None),
         Some(FILE_BASIC_INFO_CLASS) => (BASIC_INFO_SIZE, None),
         Some(FILE_ATTRIBUTE_TAG_INFO_CLASS) => (ATTRIBUTE_TAG_SIZE, None),
-        Some(FILE_ID_BOTH_DIRECTORY_INFO_CLASS) => (directory::MIN_SIZE, Some(false)),
-        Some(FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS) => (directory::MIN_SIZE, Some(true)),
+        Some(
+            kind @ (FILE_ID_BOTH_DIRECTORY_INFO_CLASS | FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS),
+        ) => {
+            let restart = kind == FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
+            (Layout::IdBoth.minimum(), Some((Layout::IdBoth, restart)))
+        }
+        Some(kind @ (FILE_FULL_DIRECTORY_INFO_CLASS | FILE_FULL_DIRECTORY_RESTART_INFO_CLASS)) => {
+            let restart = kind == FILE_FULL_DIRECTORY_RESTART_INFO_CLASS;
+            (Layout::Full.minimum(), Some((Layout::Full, restart)))
+        }
         Some(_) => return Err(ERROR_NOT_SUPPORTED),
     };
     if capacity < size {
@@ -188,8 +267,20 @@ fn write_information(
     if output == 0 || !emu.maps.validate_write_range(output, size as u64) {
         return Err(ERROR_NOACCESS);
     }
-    if let Some(restart) = restart {
-        return directory::query(emu, handle, output, capacity, restart);
+    if let Some((layout, restart)) = listing {
+        return directory::query(
+            emu,
+            handle,
+            output,
+            capacity,
+            layout,
+            directory::Scan {
+                restart,
+                single: false,
+                partial: false,
+            },
+        )
+        .map(|_| ());
     }
     let guest = emu
         .handle_management
@@ -340,7 +431,9 @@ fn set_disposition(emu: &mut Emu, handle: u64, buffer: u64, size: u32) -> Result
         .filter(|_| buffer != 0)
         .ok_or(ERROR_NOACCESS)?;
     const POSIX_DELETE: u32 = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS;
-    if flags != 0 && flags & !FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE != POSIX_DELETE {
+    const OPTIONS: u32 =
+        FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE | FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK;
+    if flags != 0 && flags & !OPTIONS != POSIX_DELETE {
         return Err(ERROR_NOT_SUPPORTED);
     }
     let guest = emu
@@ -353,6 +446,17 @@ fn set_disposition(emu: &mut Emu, handle: u64, buffer: u64, size: u32) -> Result
     if flags != 0 {
         let metadata =
             disposition_target(emu, guest).map_err(|e| io_error(&e, ERROR_ACCESS_DENIED))?;
+        if flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK != 0 && !guest.is_dir() {
+            let path = file_names::absolute_text(emu, guest.guest_name())?;
+            if path.eq_ignore_ascii_case(&main_module_path(emu))
+                || emu.export_indexes.iter_ordered().any(|module| {
+                    module_path(emu, module.base)
+                        .is_some_and(|image| image.eq_ignore_ascii_case(&path))
+                })
+            {
+                return Err(ERROR_ACCESS_DENIED);
+            }
+        }
         if !guest.is_dir()
             && flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE == 0
             && guest_attributes(emu, guest.guest_name(), &metadata) & FILE_ATTRIBUTE_READONLY as u32
@@ -363,6 +467,45 @@ fn set_disposition(emu: &mut Emu, handle: u64, buffer: u64, size: u32) -> Result
     }
     file(emu, handle)?.posix_delete_pending = flags != 0;
     Ok(())
+}
+
+pub(crate) fn native_set_file(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, io, buffer, length, class] = call.args(emu)?;
+    let class = class as u32;
+    let length = length as u32;
+    log_api!(
+        emu,
+        "handle={handle:#x} class={class} buffer={buffer:#x} length={length}"
+    );
+    if class == FILE_POSITION_INFORMATION {
+        return Ok(ApiExit::Return(native_file_position(
+            emu, handle, io, buffer, length, true,
+        )));
+    }
+    if class != FILE_DISPOSITION_INFORMATION_EX {
+        return Ok(ApiExit::Unsupported);
+    }
+    let width = pointer_size(emu);
+    let status = if io == 0 || !emu.maps.validate_write_range(io, 2 * width) {
+        STATUS_ACCESS_VIOLATION
+    } else {
+        match set_disposition(emu, handle, buffer, length) {
+            Ok(()) => {
+                write_pointer(emu, io, STATUS_SUCCESS);
+                write_pointer(emu, io + width, 0);
+                STATUS_SUCCESS
+            }
+            Err(ERROR_NOT_SUPPORTED) => return Ok(ApiExit::Unsupported),
+            Err(ERROR_BAD_LENGTH) => STATUS_INFO_LENGTH_MISMATCH,
+            Err(ERROR_NOACCESS) => STATUS_ACCESS_VIOLATION,
+            Err(ERROR_INVALID_HANDLE) => STATUS_INVALID_HANDLE,
+            Err(ERROR_ACCESS_DENIED) => STATUS_ACCESS_DENIED,
+            Err(ERROR_DIR_NOT_EMPTY) => STATUS_DIRECTORY_NOT_EMPTY,
+            Err(ERROR_FILE_NOT_FOUND) => STATUS_OBJECT_NAME_NOT_FOUND,
+            Err(_) => STATUS_UNSUCCESSFUL,
+        }
+    };
+    Ok(ApiExit::Return(status))
 }
 
 pub(crate) fn unlink_on_close(emu: &mut Emu, handle: u64) {

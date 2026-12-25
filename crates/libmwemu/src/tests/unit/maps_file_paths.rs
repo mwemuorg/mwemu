@@ -4,6 +4,7 @@ use std::path::{MAIN_SEPARATOR, Path};
 use itertools::iproduct;
 use tempfile::{Builder, tempdir};
 
+use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::config::Config;
 use crate::emu::Emu;
 use crate::emu::winver::{cache_folder, resolve_build};
@@ -211,7 +212,7 @@ fn open_known_dll(emu: &mut Emu, name: &str, relative: bool) -> u64 {
     emu.maps.write_wide_string(buffer, name);
     emu.regs_mut().rcx = args;
     emu.regs_mut().r8 = object_attributes;
-    nt_open_section(emu);
+    nt_open_section(emu, WinSyscall);
     emu.maps.read_qword(args).unwrap()
 }
 

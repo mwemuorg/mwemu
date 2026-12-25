@@ -563,6 +563,7 @@ pub mod vandpd;
 pub mod vandps;
 pub mod vblendpd;
 pub mod vblendps;
+pub mod vbroadcast128;
 pub mod vbroadcastsd;
 pub mod vbroadcastss;
 pub mod vcmppd;

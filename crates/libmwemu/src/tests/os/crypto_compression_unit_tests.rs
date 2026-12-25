@@ -12,8 +12,9 @@ use crate::winapi::common::{memory, strings};
 use crate::winapi::policy::ApiMode;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::{
-    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, NTE_BAD_HASH, NTE_BAD_KEY, NTE_BAD_KEY_STATE,
-    STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    ERROR_BAD_COMPRESSION_BUFFER, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_MORE_DATA,
+    ERROR_NO_MORE_ITEMS, NTE_BAD_HASH, NTE_BAD_KEY, NTE_BAD_KEY_STATE, STATUS_ACCESS_VIOLATION,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
 };
 use crate::windows::constants::memory::*;
 
@@ -817,37 +818,83 @@ fn xpress_huff_all_zero_table() {
     assert!(result.is_none());
 }
 
+// Windows Compress(COMPRESS_ALGORITHM_XPRESS_HUFF) on b"ABC".repeat(120).
+fn xpress_abc() -> Vec<u8> {
+    let mut input = vec![0; 256];
+    input[32] = 0x30;
+    input[33] = 0x23;
+    input[128] = 0x02;
+    input[143] = 0x20;
+    input.extend_from_slice(&[0xa8, 0xdc, 0, 0, 0xff, 0x62, 1]);
+    input
+}
+
 #[test]
-fn xpress_huff_single_symbol_stream() {
-    // Build a Huffman table where only symbol 0x41 ('A') has a code,
-    // with bit length 1. All other symbols have length 0.
-    //
-    // The 512 symbols are packed: table[i] = lens[2*i] | (lens[2*i+1] << 4)
-    // Symbol 0x41 = 65 decimal → table byte index = 65/2 = 32, is odd nibble
-    // So table[32] = 0x10 (low nibble=0 for sym 64, high nibble=1 for sym 65)
-    let mut table = [0u8; 256];
-    table[32] = 0x10; // symbol 65 ('A') gets bit length 1
+fn cabinet_buffer_mode_reports_size_and_checks_the_stream_and_handle() {
+    const DLL: &str = "cabinet.dll";
+    let mut buffer = vec![
+        0x0a, 0x51, 0xe5, 0xc0, 0x18, 0, 0x82, 4, 0x68, 1, 0, 0, 0, 0, 0, 0, 0x68, 1, 0, 0, 0, 0,
+        0, 0, 7, 1, 0, 0,
+    ];
+    buffer.extend(xpress_abc());
+    let expected = b"ABC".repeat(120);
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let [create, decompress, close] = if is64 {
+            ["#40", "#43", "#45"]
+        } else {
+            ["CreateDecompressor", "Decompress", "CloseDecompressor"]
+        };
+        let source = data + 0x100;
+        let output = data + 0x400;
+        let written = data + 0x20;
+        assert!(emu.maps.write_bytes(source, &buffer));
+        assert_eq!(
+            helpers::call_winapi_import(&mut emu, DLL, create, &[4, 0, data]),
+            1
+        );
+        let handle = read_pointer(&emu, data).unwrap();
+        let decode = |emu: &mut Emu, to, limit| {
+            helpers::call_winapi_import(
+                emu,
+                DLL,
+                decompress,
+                &[handle, source, buffer.len() as u64, to, limit, written],
+            )
+        };
+        assert_eq!(decode(&mut emu, 0, 0), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        let size = read_pointer(&emu, written).unwrap();
+        assert_eq!(size, expected.len() as u64);
+        assert_eq!(decode(&mut emu, output, size), 1);
+        assert_eq!(emu.maps.read_bytes(output, expected.len()), expected);
+        emu.maps.write_byte(source + 6, 0);
+        assert_eq!(decode(&mut emu, output, size), 0);
+        assert_eq!(emu.get_last_error(), ERROR_BAD_COMPRESSION_BUFFER);
+        assert_eq!(
+            helpers::call_winapi_import(&mut emu, DLL, close, &[handle]),
+            1
+        );
+        assert_eq!(decode(&mut emu, output, size), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_HANDLE);
+    }
+}
 
-    // Bitstream: all 0 bits → code 0 → this decodes to whatever code=0 maps to.
-    // With only symbol 65 having length 1, code 0 reversed = 0, fill_count = 2^14,
-    // so table indices 0..16383 all decode to symbol 65.
-    // But code 0 bit-reversed for len=1 is 0, and base = 0 << 14 = 0.
-    // fill_count = 1<<14 = 16384. So entries 0..16383 = 65 | (1<<9) = 65+512 = 577 = 0x0241.
-    //
-    // The bitstream is pairs of bytes interpreted as u16 LE. Each refill reads 2 bytes.
-    // Let's provide 8 bytes of zeros as the bitstream.
-    let mut input = Vec::new();
-    input.extend_from_slice(&table);
-    input.extend_from_slice(&[0u8; 8]); // bitstream: all zeros
-
-    let result = ntdll_common::xpress_huff_decompress(&input, 10);
-    assert!(result.is_some());
-    let out = result.unwrap();
-    assert!(!out.is_empty());
-    assert!(
-        out.iter().all(|&b| b == b'A'),
-        "all decoded bytes should be 'A'"
+#[test]
+fn xpress_huff_decodes_literals_and_overlapping_matches() {
+    let mut repeated = vec![0; 264];
+    repeated[32] = 0x10;
+    assert_eq!(
+        ntdll_common::xpress_huff_decompress(&repeated, 10).unwrap(),
+        b"AAAAAAAAAA"
     );
+    let bytes = xpress_abc();
+    assert_eq!(
+        ntdll_common::xpress_huff_decompress(&bytes, 360).unwrap(),
+        b"ABC".repeat(120)
+    );
+    assert!(ntdll_common::xpress_huff_decompress(&bytes[..bytes.len() - 1], 360).is_none());
+    assert!(ntdll_common::xpress_huff_decompress(&bytes, 359).is_none());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1275,6 +1322,119 @@ fn unsupported_digest_calls_preserve_context_and_have_no_return_value() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn bcrypt_provider_accepts_cbc_and_rejects_an_unmodeled_mode() {
+    let (mut emu, data) = prepare_winapi(true);
+    let name = data + 0x40;
+    let value = data + 0x80;
+    emu.maps.write_wide_string(name, "AES");
+    assert_eq!(
+        call(
+            &mut emu,
+            "bcrypt.dll",
+            "BCryptOpenAlgorithmProvider",
+            &[data, name, 0, 0]
+        ),
+        STATUS_SUCCESS
+    );
+    let provider = memory::read_pointer(&emu, data).unwrap();
+    emu.maps.write_wide_string(name, "ChainingMode");
+    for (mode, expected) in [
+        ("ChainingModeGCM", STATUS_NOT_SUPPORTED),
+        ("ChainingModeCBC", STATUS_SUCCESS),
+    ] {
+        emu.maps.write_wide_string(value, mode);
+        let bytes = 2 * (mode.len() as u64 + 1);
+        assert_eq!(
+            call(
+                &mut emu,
+                "bcrypt.dll",
+                "BCryptSetProperty",
+                &[provider, name, value, bytes, 0]
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn bcrypt_hmac_stream_and_single_call_match_rfc4231() {
+    // RFC 4231, test case 1.
+    let expected = [
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1,
+        0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32,
+        0xcf, 0xf7,
+    ];
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let key = data + 0x40;
+        let message = data + 0x80;
+        let output = data + 0xc0;
+        emu.maps.fill_range(key, 0x0b, 20);
+        emu.maps.write_bytes(message, b"Hi There");
+        emu.maps.write_wide_string(data + 0x100, "SHA256");
+        let bcrypt = |emu: &mut _, api: &str, args: &[u64]| call(emu, "bcrypt.dll", api, args);
+        assert_eq!(
+            bcrypt(
+                &mut emu,
+                "BCryptOpenAlgorithmProvider",
+                &[data, data + 0x100, 0, BCRYPT_ALG_HANDLE_HMAC_FLAG as u64]
+            ),
+            STATUS_SUCCESS
+        );
+        let provider = memory::read_pointer(&emu, data).unwrap();
+        assert_eq!(
+            bcrypt(
+                &mut emu,
+                "BCryptCreateHash",
+                &[provider, data, 0, 0, 0, 20, 0]
+            ),
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(memory::read_pointer(&emu, data), Some(provider));
+        assert_eq!(
+            bcrypt(
+                &mut emu,
+                "BCryptCreateHash",
+                &[provider, data, 0, 0, key, 20, 0]
+            ),
+            STATUS_SUCCESS
+        );
+        let hash = memory::read_pointer(&emu, data).unwrap();
+        assert_eq!(
+            bcrypt(&mut emu, "BCryptHashData", &[hash, message, 3, 0]),
+            STATUS_SUCCESS
+        );
+        let mut restored = roundtrip_snapshot(&emu);
+        assert_eq!(
+            bcrypt(&mut restored, "BCryptHashData", &[hash, message + 3, 5, 0]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            bcrypt(&mut restored, "BCryptFinishHash", &[hash, output, 32, 0]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(restored.maps.read_bytes(output, 32).as_ref(), expected);
+        assert_eq!(
+            bcrypt(
+                &mut emu,
+                "BCryptHash",
+                &[
+                    BCRYPT_HMAC_SHA256_ALG_HANDLE,
+                    key,
+                    20,
+                    message,
+                    8,
+                    output,
+                    32
+                ]
+            ),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_bytes(output, 32).as_ref(), expected);
     }
 }
 

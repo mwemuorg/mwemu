@@ -259,3 +259,7 @@ pub fn guard_mem(emu: &mut Emu, addr: u64, bytes: u32, is_write: bool) {
         emu.kernel_guard_access(rip, addr, bytes, is_write);
     }
 }
+
+pub(super) fn low_mask(width: u32) -> u64 {
+    u64::MAX >> (u64::BITS - width)
+}

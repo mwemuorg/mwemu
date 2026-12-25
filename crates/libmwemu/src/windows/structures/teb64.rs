@@ -43,11 +43,13 @@ impl TEB64 {
     pub const WOW32_RESERVED_OFFSET: u64 = 0x100;
     pub const CURRENT_LOCALE_OFFSET: u64 = 0x108;
     pub const FP_SOFTWARE_STATUS_REGISTER_OFFSET: u64 = 0x10c;
+    pub const ACTIVATION_STACK_OFFSET: u64 = 0x290;
     pub const EXCEPTION_CODE_OFFSET: u64 = 0x2c0;
     pub const ACTIVATION_CONTEXT_STACK_POINTER_OFFSET: u64 = 0x2c8;
     pub const LAST_STATUS_VALUE_OFFSET: u64 = 0x1250;
     pub const TLS_SLOTS_OFFSET: u64 = 0x1480;
     pub const TLS_EXPANSION_SLOTS_OFFSET: u64 = 0x1780;
+    pub(crate) const WOW_TEB_OFFSET: u64 = 0x180c;
 
     pub fn new(peb_addr: u64) -> TEB64 {
         TEB64 {

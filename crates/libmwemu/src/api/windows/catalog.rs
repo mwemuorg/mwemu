@@ -31,7 +31,7 @@ macro_rules! libraries {
                 match name.trim_end_matches(".dll") {
                     $($name => Some(Self::$id),)*
                     $($target => Some(Self::$alias),)*
-                    name if modules::is_core_com_contract(name) => Some(Self::Combase),
+                    name if modules::is_core_com_contract(name) || modules::is_core_winrt_contract(name) => Some(Self::Combase),
                     name if crt::is_universal_library(name) => Some(Self::Ucrt),
                     _ => None,
                 }
@@ -44,8 +44,11 @@ libraries! {
     exports {
         Advapi32 => "advapi32",
         Bcrypt => "bcrypt",
+        Cabinet => "cabinet",
+        Combase => "combase",
         ComCtl32 => "comctl32",
         Crypt32 => "crypt32",
+        DbgHelp => "dbghelp",
         DnsApi => "dnsapi",
         Gdi32 => "gdi32",
         GdiPlus => "gdiplus",
@@ -53,7 +56,9 @@ libraries! {
         Kernel32 => "kernel32",
         KernelBase => "kernelbase",
         Libgcc => "libgcc_s_dw2-1",
+        Lz32 => "lz32",
         Mfc42u => "mfc42u",
+        Mscoree => "mscoree",
         Msvcrt => "msvcrt",
         Ntdll => "ntdll",
         Ole32 => "ole32",
@@ -72,9 +77,9 @@ libraries! {
     }
     aliases {
         BcryptPrimitives => "bcryptprimitives",
-        Combase => "combase",
         CryptBase => "cryptbase",
-        Mscoree => "mscoree",
+        ImageHlp => "imagehlp",
+        Msvcr110 => "msvcr110",
         Ntoskrnl => "ntoskrnl",
         Ucrt => "ucrtbase",
         Vcruntime140 => "vcruntime140",
@@ -283,15 +288,26 @@ impl Catalog {
 }
 
 impl Library {
-    pub(crate) fn resolve(self, name: &str, arch: Arch) -> Option<WindowsApi> {
+    fn catalog(arch: Arch) -> &'static Catalog {
         static X86: LazyLock<Catalog> = LazyLock::new(|| libraries::catalog(Arch::X86));
         static AMD64: LazyLock<Catalog> = LazyLock::new(|| libraries::catalog(Arch::X86_64));
         static ARM64: LazyLock<Catalog> = LazyLock::new(|| libraries::catalog(Arch::Aarch64));
-        let catalog = match arch {
-            Arch::X86 => &*X86,
-            Arch::X86_64 => &*AMD64,
-            Arch::Aarch64 => &*ARM64,
-        };
+        match arch {
+            Arch::X86 => &X86,
+            Arch::X86_64 => &AMD64,
+            Arch::Aarch64 => &ARM64,
+        }
+    }
+
+    pub(crate) fn modeled_names(self, arch: Arch) -> impl Iterator<Item = &'static str> {
+        Self::catalog(arch).exports[self as usize]
+            .values()
+            .filter(|api| !matches!(api.binding, Binding::Unsupported(_)))
+            .map(|api| api.name)
+    }
+
+    pub(crate) fn resolve(self, name: &str, arch: Arch) -> Option<WindowsApi> {
+        let catalog = Self::catalog(arch);
         if let Some(api) = catalog.get(self, name) {
             return Some(api);
         }

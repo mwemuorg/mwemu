@@ -88,12 +88,19 @@ fn hello_win_x64_runs_tls_callbacks() {
 }
 
 #[test]
-fn wait_runs_the_created_image_once_across_windows_abis() {
+fn wait_or_parent_exit_runs_the_created_image_once_across_windows_abis() {
     helpers::setup();
     helpers::fixture_maps32();
     helpers::fixture_maps64();
+    helpers::fixture_maps_arm64();
     helpers::run_with_timeout(helpers::TEST_BUDGET, || {
-        for (parent64, image) in [(false, HELLO_WIN_X64), (true, HELLO_WIN_X86)] {
+        for (parent64, image, detached) in [
+            (false, HELLO_WIN_X64, false),
+            (true, HELLO_WIN_X86, false),
+            (true, HELLO_WIN_ARM64, false),
+            (false, HELLO_WIN_X64, true),
+            (true, HELLO_WIN_X86, true),
+        ] {
             let root = tempdir().unwrap();
             let path = root.path().join("c").join("hello.exe");
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -122,6 +129,24 @@ fn wait_runs_the_created_image_once_across_windows_abis() {
             let process = read_pointer(&emu, info).unwrap();
             let thread = read_pointer(&emu, info + pointer_size(&emu)).unwrap();
             fs::write(&path, b"replaced after CreateProcess").unwrap();
+            if detached {
+                for handle in [thread, process] {
+                    assert_eq!(
+                        helpers::call_winapi(&mut emu, Kernel32::CloseHandle, &[handle]),
+                        1
+                    );
+                }
+                assert!(emu.emulated_stdout.is_empty());
+                helpers::with_winapi_args(
+                    &mut emu,
+                    |emu| helpers::invoke_winapi_export(emu, "kernel32.dll", "ExitProcess"),
+                    &[7],
+                );
+                assert_eq!(emu.current_thread().exit_value, Some(7));
+                assert_eq!(emu.emulated_stdout, HELLO_OUTPUT);
+                assert!(emu.handle_management.detached_children().is_empty());
+                continue;
+            }
             let wait = |emu: &mut Emu, handle, timeout| {
                 helpers::call_winapi(emu, Kernel32::WaitForSingleObject, &[handle, timeout])
             };

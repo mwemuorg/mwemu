@@ -11,9 +11,7 @@ use crate::winapi::catalog::Library;
 use std::cmp;
 use std::str::from_utf8;
 
-use goblin::pe::header::{
-    DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
-};
+use goblin::pe::header::{SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
 use goblin::pe::optional_header::{
     MAGIC_32, MAGIC_64, SIZEOF_STANDARD_FIELDS_32, SIZEOF_STANDARD_FIELDS_64,
     SIZEOF_WINDOWS_FIELDS_32, SIZEOF_WINDOWS_FIELDS_64,
@@ -27,7 +25,7 @@ use super::{
 use crate::api::abi::windows::CallingConvention::Stdcall;
 use crate::api::abi::windows::WindowsAbi::WinApi;
 use crate::api::dispatch_api;
-use crate::api::windows::common::memory_ops;
+use crate::api::windows::common::{memory_ops, ntdll};
 use crate::api::windows::policy::api_try;
 use crate::emu::Emu;
 use crate::exception::types::ExceptionType;
@@ -1331,17 +1329,6 @@ fn RtlConvertSidToUnicodeString(emu: &mut Emu, symbol: &str) {
     call.set_return(emu, 0);
 }
 
-fn nt_header(emu: &Emu, base: u64) -> Option<u64> {
-    if emu.maps.read_word(base)? != DOS_MAGIC {
-        return None;
-    }
-    let offset = emu
-        .maps
-        .read_dword(base.checked_add(PE_POINTER_OFFSET as u64)?)?;
-    let header = base.checked_add(offset as u64)?;
-    (emu.maps.read_dword(header)? == PE_MAGIC).then_some(header)
-}
-
 fn RtlImageNtHeader(emu: &mut Emu, _symbol: &str, simple: bool) {
     let call = WinApi(Stdcall);
     let base = if simple {
@@ -1349,11 +1336,11 @@ fn RtlImageNtHeader(emu: &mut Emu, _symbol: &str, simple: bool) {
     } else {
         api_try!(emu, call.arg(emu, 1))
     };
-    let out = api_try!(emu, call.arg(emu, 3));
-    let nt = nt_header(emu, base).unwrap_or(0);
+    let nt = emu.pe_nt_header(base).unwrap_or(0);
     if simple {
         call.set_return(emu, nt);
     } else {
+        let out = api_try!(emu, call.arg(emu, 3));
         write_out_qword(emu, out, nt);
         call.set_return(
             emu,
@@ -1388,7 +1375,7 @@ fn RtlImageDirectoryEntryToData(emu: &mut Emu, _symbol: &str) {
     let base = api_try!(emu, call.arg(emu, 0));
     let dir = api_try!(emu, call.arg_u16(emu, 2)) as u64;
     let size_out = api_try!(emu, call.arg(emu, 3));
-    let Some(header) = nt_header(emu, base) else {
+    let Some(header) = emu.pe_nt_header(base) else {
         return call.set_return(emu, 0);
     };
     let Some((result, size)) = image_directory(emu, base, header, dir) else {
@@ -1676,12 +1663,8 @@ fn RtlTimeFieldsToTime(emu: &mut Emu, _symbol: &str) {
 fn RtlRandom(emu: &mut Emu, _symbol: &str) {
     let call = WinApi(Stdcall);
     let seed_ptr = api_try!(emu, call.arg(emu, 0));
-    let seed = memory_try!(emu, emu.maps.read_dword(seed_ptr));
-    let next = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-    if !emu.maps.write_dword(seed_ptr, next) {
-        return memory_fault(emu);
-    }
-    call.set_return(emu, (next >> 1) as u64);
+    let sample = memory_try!(emu, ntdll::rtl_sample(emu, seed_ptr, false));
+    call.set_return(emu, sample as u64);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

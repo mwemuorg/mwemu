@@ -179,6 +179,11 @@ impl Emu {
 
         loop {
             while self.is_running.load(atomic::Ordering::Relaxed) == 1 {
+                if self.callback_needs_scheduler() {
+                    self.run_callback_peers(|emu, owner| {
+                        emu.run_scheduled_x86(None, &mut looped, Some(owner))
+                    })?;
+                }
                 let pc = self.pc();
 
                 // A refetched REP keeps its progress in the guest registers. Count
@@ -196,12 +201,7 @@ impl Emu {
                 if let Err(error) =
                     ensure_instruction_cache_populated_x86(self, pc, &mut block, arch)
                 {
-                    if !self.process_terminated
-                        && self.force_reload
-                        && self.eh_ctx() != 0
-                        && self.pc() != pc
-                    {
-                        self.force_reload = false;
+                    if self.resume_x86_exception_handler(pc) {
                         continue;
                     }
                     return Err(error);
@@ -442,11 +442,7 @@ impl Emu {
                         if self.fault_count == previous_fault_count {
                             self.fault_count += 1;
                         }
-                        if self.force_reload && self.eh_ctx() != 0 && self.pc() != addr {
-                            // The instruction failed, but exception delivery moved PC
-                            // to a handler. Re-fetch there instead of stopping or
-                            // advancing past its first instruction.
-                            self.force_reload = false;
+                        if self.resume_x86_exception_handler(addr) {
                             break;
                         }
                         if self.cfg.soft_exception_recovery
@@ -486,6 +482,10 @@ impl Emu {
 
                     if self.memory_breakpoint_hit {
                         return Ok(self.pc());
+                    }
+
+                    if self.callback_needs_scheduler() {
+                        break;
                     }
 
                     // A clone() just created a second thread: hand over to the

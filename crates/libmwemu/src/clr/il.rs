@@ -2,18 +2,21 @@
 
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 use std::{mem, slice};
 
 use arrays::{ByteArrays, Operation};
 
-use super::frame::{CallFrame, Locals};
+use super::frame::{CallFrame, Kind, Locals};
 use super::metadata::{Import, Member, Tables, compressed, is_member, is_spec};
 use super::{
-    Body, CliResult, ELEMENT_TYPE_I4, ELEMENT_TYPE_I8, ELEMENT_TYPE_U4, ELEMENT_TYPE_VOID,
-    method_body, take,
+    Body, CliResult, ELEMENT_TYPE_BOOLEAN, ELEMENT_TYPE_BYREF as BYREF, ELEMENT_TYPE_CLASS,
+    ELEMENT_TYPE_GENERICINST, ELEMENT_TYPE_I as NATIVE_INT, ELEMENT_TYPE_I4, ELEMENT_TYPE_I8,
+    ELEMENT_TYPE_MVAR, ELEMENT_TYPE_OBJECT, ELEMENT_TYPE_STRING, ELEMENT_TYPE_SZARRAY,
+    ELEMENT_TYPE_U1, ELEMENT_TYPE_U4, ELEMENT_TYPE_VALUETYPE, ELEMENT_TYPE_VAR as VAR,
+    ELEMENT_TYPE_VOID, FIELD_SIGNATURE, INSTANCE, INSTANTIATION, Image, method_body, take,
 };
 use crate::emu::Emu;
 use crate::winapi::common::{crt_arguments, handles, modules};
@@ -23,57 +26,28 @@ use crate::windows::constants::files::STD_OUTPUT_HANDLE;
 use crate::windows::time::guest_file_time;
 
 mod arrays;
+mod assembly;
+mod collections;
 mod delegates;
 mod io;
+mod objects;
 mod process;
+mod reflection;
+mod text;
 
+const NOP: u8 = 0x00;
 const LDARG_0: u8 = 0x02;
 const LDARG_3: u8 = 0x05;
-const BEQ_S: u8 = 0x2e;
-const NEWARR: u8 = 0x8d;
-const LDELEM_U1: u8 = 0x91;
 const LDLOC_0: u8 = 0x06;
 const LDLOC_3: u8 = 0x09;
 const STLOC_0: u8 = 0x0a;
 const STLOC_3: u8 = 0x0d;
+const LDARG_S: u8 = 0x0e;
+const STARG_S: u8 = 0x10;
 const LDLOC_S: u8 = 0x11;
 const LDLOCA_S: u8 = 0x12;
 const STLOC_S: u8 = 0x13;
-const BLE_S: u8 = 0x31;
-const BLT_S: u8 = 0x32;
-const BLT: u8 = 0x3f;
-const CONV_I4: u8 = 0x69;
-const CONV_I8: u8 = 0x6a;
-const BOX: u8 = 0x8c;
-const LDLEN: u8 = 0x8e;
-const LDELEM_REF: u8 = 0x9a;
-const STELEM_REF: u8 = 0xa2;
-const ENDFINALLY: u8 = 0xdc;
-const LEAVE: u8 = 0xdd;
-const LEAVE_S: u8 = 0xde;
-const CEQ: u8 = 0x01;
-const CONSTRAINED: u8 = 0x16;
 const LDNULL: u8 = 0x14;
-const CALL: u8 = 0x28;
-const BNE_UN_S: u8 = 0x33;
-const CALLVIRT: u8 = 0x6f;
-const LDSTR: u8 = 0x72;
-const NEWOBJ: u8 = 0x73;
-const LDSFLD: u8 = 0x7e;
-const LDSFLDA: u8 = 0x7f;
-const STSFLD: u8 = 0x80;
-const PREFIX: u8 = 0xfe;
-const LDFTN: u8 = 0x06;
-const MAX_DEPTH: usize = 16;
-const ELEMENT_TYPE_BOOLEAN: u8 = 2;
-const ELEMENT_TYPE_STRING: u8 = 0x0e;
-const ELEMENT_TYPE_VALUETYPE: u8 = 0x11;
-const ELEMENT_TYPE_CLASS: u8 = 0x12;
-const ELEMENT_TYPE_GENERICINST: u8 = 0x15;
-const ELEMENT_TYPE_OBJECT: u8 = 0x1c;
-const ELEMENT_TYPE_SZARRAY: u8 = 0x1d;
-const FIELD_SIGNATURE: u8 = 0x06;
-const NOP: u8 = 0x00;
 const LDC_I4_M1: u8 = 0x15;
 const LDC_I4_0: u8 = 0x16;
 const LDC_I4_8: u8 = 0x1e;
@@ -81,19 +55,88 @@ const LDC_I4_S: u8 = 0x1f;
 const LDC_I4: u8 = 0x20;
 const DUP: u8 = 0x25;
 const POP: u8 = 0x26;
+const CALL: u8 = 0x28;
 const RET: u8 = 0x2a;
 const BR_S: u8 = 0x2b;
 const BRFALSE_S: u8 = 0x2c;
 const BRTRUE_S: u8 = 0x2d;
+const BEQ_S: u8 = 0x2e;
+const BGE_S: u8 = 0x2f;
+const BGT_S: u8 = 0x30;
+const BLE_S: u8 = 0x31;
+const BLT_S: u8 = 0x32;
+const BNE_UN_S: u8 = 0x33;
 const BR: u8 = 0x38;
 const BRFALSE: u8 = 0x39;
 const BRTRUE: u8 = 0x3a;
+const BEQ: u8 = 0x3b;
+const BGE: u8 = 0x3c;
+const BGT: u8 = 0x3d;
+const BLE: u8 = 0x3e;
+const BLT: u8 = 0x3f;
+const BNE_UN: u8 = 0x40;
+const SWITCH: u8 = 0x45;
+const LDIND_U1: u8 = 0x47;
+const LDIND_U2: u8 = 0x49;
+const LDIND_I4: u8 = 0x4a;
+const STIND_REF: u8 = 0x51;
+const STIND_I1: u8 = 0x52;
+const STIND_I4: u8 = 0x54;
 const ADD: u8 = 0x58;
 const SUB: u8 = 0x59;
 const MUL: u8 = 0x5a;
-const DEFAULT_STEPS: usize = 4096;
+const AND: u8 = 0x5f;
+const XOR: u8 = 0x61;
+const SHL: u8 = 0x62;
+const SHR: u8 = 0x63;
+const CONV_I4: u8 = 0x69;
+const CONV_I8: u8 = 0x6a;
+const CALLVIRT: u8 = 0x6f;
+const LDSTR: u8 = 0x72;
+const NEWOBJ: u8 = 0x73;
+const CASTCLASS: u8 = 0x74;
+const ISINST: u8 = 0x75;
+const THROW: u8 = 0x7a;
+const LDFLD: u8 = 0x7b;
+const STFLD: u8 = 0x7d;
+const LDSFLD: u8 = 0x7e;
+const LDSFLDA: u8 = 0x7f;
+const STSFLD: u8 = 0x80;
+const BOX: u8 = 0x8c;
+const NEWARR: u8 = 0x8d;
+const LDLEN: u8 = 0x8e;
+const LDELEMA: u8 = 0x8f;
+const LDELEM_U1: u8 = 0x91;
+const LDELEM_REF: u8 = 0x9a;
+const STELEM_I2: u8 = 0x9d;
+const STELEM_REF: u8 = 0xa2;
+const UNBOX_ANY: u8 = 0xa5;
+const LDTOKEN: u8 = 0xd0;
+const CONV_U2: u8 = 0xd1;
+const CONV_U1: u8 = 0xd2;
+const CONV_I: u8 = 0xd3;
+const ENDFINALLY: u8 = 0xdc;
+const LEAVE: u8 = 0xdd;
+const LEAVE_S: u8 = 0xde;
+const CONV_U: u8 = 0xe0;
+const PREFIX: u8 = 0xfe;
+
+// Second byte of instructions introduced by PREFIX.
+const CEQ: u8 = 0x01;
+const CGT: u8 = 0x02;
+const CLT: u8 = 0x04;
+const LDFTN: u8 = 0x06;
+const INITOBJ: u8 = 0x15;
+const CONSTRAINED: u8 = 0x16;
+const RETHROW: u8 = 0x1a;
+
+// Shared by the entry point, initializers, loaded assemblies and callbacks.
+// An explicit guest instruction limit still takes precedence.
+const MAX_DEPTH: usize = 16;
+const DEFAULT_STEPS: usize = 524_288;
 const MAX_STEPS: u64 = 16_777_216;
 const MAX_OTHER_CALLS: usize = 4096;
+const MAX_GUID_ARRAYS: usize = 128;
 const MAX_GENERATED_STRINGS: usize = 128;
 const MAX_STRING_UNITS: usize = 32_766;
 const MAX_DECODED_OPS: usize = 65_536;
@@ -105,6 +148,8 @@ enum Branch {
     If(bool),
     Equal,
     NotEqual,
+    GreaterEqual,
+    Greater,
     LessEqual,
     Less,
 }
@@ -115,17 +160,25 @@ enum Op {
     LocalAddress(usize),
     Constrained { ty: u32, method: u32 },
     Argument(usize),
+    StoreArgument(usize),
+    StoreChar,
     Length,
     Byte,
     ConvertLong,
     Element,
     ConvertInt,
+    Convert(u8),
+    Indirect(u8),
+    Switch(Vec<usize>),
     Leave(usize),
     EndFinally,
+    StoreRef,
+    StoreObject,
     Unsupported,
     Null,
     Token(u8, u32),
     Function(u32),
+    InitObject(u32),
     Nop,
     Constant(i32),
     Duplicate,
@@ -139,23 +192,45 @@ fn decode(code: &[u8], pc: &mut usize) -> CliResult<Op> {
     let opcode = *code.get(*pc).ok_or("missing IL opcode")?;
     *pc += 1;
     let operand = match opcode {
-        LDLOC_S..=STLOC_S => {
+        SWITCH => {
+            let count = u32::from_le_bytes(take(code, *pc)?) as usize;
+            *pc += size_of::<u32>();
+            if count > (code.len() - *pc) / size_of::<u32>() {
+                return Err("truncated switch table");
+            }
+            let end = *pc + count * size_of::<u32>();
+            let targets = code[*pc..end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| {
+                    end.checked_add_signed(i32::from_le_bytes(*bytes) as isize)
+                        .ok_or("invalid switch target")
+                })
+                .collect::<CliResult<_>>()?;
+            *pc = end;
+            return Ok(Op::Switch(targets));
+        }
+        LDARG_S | STARG_S..=STLOC_S => {
             let slot = usize::from(*code.get(*pc).ok_or("missing local index")?);
             *pc += 1;
             return Ok(match opcode {
+                LDARG_S => Op::Argument(slot),
+                STARG_S => Op::StoreArgument(slot),
                 LDLOC_S => Op::Load(slot),
                 LDLOCA_S => Op::LocalAddress(slot),
                 _ => Op::Store(slot),
             });
         }
-        LDC_I4_S | BR_S..=BEQ_S | BNE_UN_S | BLE_S | BLT_S | LEAVE_S => {
+        LDC_I4_S | BR_S..=BNE_UN_S | LEAVE_S => {
             let value = *code.get(*pc).ok_or("truncated short operand")?;
             *pc += 1;
             value as i8 as i32
         }
-        PREFIX if code.get(*pc) == Some(&CEQ) => {
+        PREFIX if matches!(code.get(*pc).copied(), Some(CEQ | CGT | CLT)) => {
+            let comparison = code[*pc];
             *pc += 1;
-            return Ok(Op::Binary(CEQ));
+            return Ok(Op::Binary(comparison));
         }
         // Decode the entire prefixed instruction as a unit so a branch cannot enter its operand.
         PREFIX if code.get(*pc) == Some(&CONSTRAINED) => {
@@ -169,17 +244,27 @@ fn decode(code: &[u8], pc: &mut usize) -> CliResult<Op> {
                 method: u32::from_le_bytes(take(&bytes, 6)?),
             });
         }
+        PREFIX if code.get(*pc) == Some(&INITOBJ) => {
+            let token = u32::from_le_bytes(take(code, *pc + 1)?);
+            *pc += 1 + size_of::<u32>();
+            return Ok(Op::InitObject(token));
+        }
+        PREFIX if code.get(*pc) == Some(&RETHROW) => {
+            *pc += 1;
+            return Ok(Op::Unsupported);
+        }
         PREFIX if code.get(*pc) == Some(&LDFTN) => {
             let token = u32::from_le_bytes(take(code, *pc + 1)?);
             *pc += 1 + size_of::<u32>();
             return Ok(Op::Function(token));
         }
-        CALL | CALLVIRT | NEWOBJ | LDSFLD | LDSFLDA | STSFLD | LDSTR | NEWARR => {
+        CALL | CALLVIRT | NEWOBJ | LDFLD | STFLD | LDSFLD | LDSFLDA | STSFLD | LDSTR | NEWARR
+        | LDTOKEN | BOX | CASTCLASS | ISINST | UNBOX_ANY | LDELEMA => {
             let token = u32::from_le_bytes(take(code, *pc)?);
             *pc += size_of::<u32>();
             return Ok(Op::Token(opcode, token));
         }
-        LDC_I4 | BR..=BRTRUE | BLT | LEAVE | BOX => {
+        LDC_I4 | BR..=BNE_UN | LEAVE => {
             let value = i32::from_le_bytes(take(code, *pc)?);
             *pc += size_of::<i32>();
             value
@@ -193,8 +278,13 @@ fn decode(code: &[u8], pc: &mut usize) -> CliResult<Op> {
         LDARG_0..=LDARG_3 => Op::Argument(usize::from(opcode - LDARG_0)),
         LDLEN => Op::Length,
         LDELEM_REF => Op::Element,
+        CONV_U1 | CONV_U2 | CONV_U | CONV_I => Op::Convert(opcode),
+        LDIND_U1 | LDIND_U2 | LDIND_I4 | STIND_I1 | STIND_I4 => Op::Indirect(opcode),
         CONV_I4 => Op::ConvertInt,
-        BOX | STELEM_REF => Op::Unsupported,
+        STIND_REF => Op::StoreRef,
+        STELEM_REF => Op::StoreObject,
+        STELEM_I2 => Op::StoreChar,
+        THROW => Op::Unsupported,
         CONV_I8 => Op::ConvertLong,
         LDELEM_U1 => Op::Byte,
         ENDFINALLY => Op::EndFinally,
@@ -208,13 +298,15 @@ fn decode(code: &[u8], pc: &mut usize) -> CliResult<Op> {
         DUP => Op::Duplicate,
         POP => Op::Pop,
         RET => Op::Return,
-        BR_S..=BEQ_S | BR..=BRTRUE | BNE_UN_S | BLE_S | BLT_S | BLT => {
+        BR_S..=BNE_UN_S | BR..=BNE_UN => {
             let condition = match opcode {
                 BRFALSE_S | BRFALSE => Branch::If(false),
                 BRTRUE_S | BRTRUE => Branch::If(true),
-                BEQ_S => Branch::Equal,
-                BNE_UN_S => Branch::NotEqual,
-                BLE_S => Branch::LessEqual,
+                BEQ_S | BEQ => Branch::Equal,
+                BNE_UN_S | BNE_UN => Branch::NotEqual,
+                BGE_S | BGE => Branch::GreaterEqual,
+                BGT_S | BGT => Branch::Greater,
+                BLE_S | BLE => Branch::LessEqual,
                 BLT_S | BLT => Branch::Less,
                 _ => Branch::Always,
             };
@@ -223,15 +315,38 @@ fn decode(code: &[u8], pc: &mut usize) -> CliResult<Op> {
                 .ok_or("invalid branch offset")?;
             Op::Branch { condition, target }
         }
-        ADD | SUB | MUL => Op::Binary(opcode),
+        ADD | SUB | MUL | AND | SHL | SHR | XOR => Op::Binary(opcode),
         _ => return Err("unsupported IL opcode"),
     })
+}
+
+// None identifies the original executable. Loaded assemblies use stable arena indices.
+pub(super) type ModuleId = Option<usize>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TypeIdentity {
+    Definition(Handle),
+    SystemObject,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Handle {
+    module: ModuleId,
+    token: u32,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Instance {
     pub(super) owner: usize,
+    pub(super) assembly: ModuleId,
     id: usize,
+    pub(super) stream: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Callback {
+    handle: Handle,
+    target: Option<Instance>,
 }
 
 #[derive(Clone, Copy)]
@@ -241,17 +356,33 @@ pub(super) struct Selector {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum ReaderSource {
+    File(usize),
+    Resource(usize),
+    Memory(usize),
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Value<'a> {
     Arguments,
+    Strings(usize),
+    Chars(usize),
+    StringDictionary(usize),
+    HybridDictionary(usize),
     Long(i64),
     File(usize),
     Directory(&'a [u8]),
-    Reader(usize),
+    Reader(ReaderSource),
     Buffered(usize, usize),
     Bytes(usize),
     Utf8,
+    Unicode,
+    Ascii,
+    Resource(usize),
+    MemoryStream(usize),
+    FieldHandle(u32),
     Assembly,
-    EventHandler(u32),
+    EventHandler(Handle),
     EventArgs,
     Instance(Instance),
     Selector(Selector),
@@ -263,32 +394,90 @@ pub(super) enum Value<'a> {
     Address(u32),
     DateTime(u64),
     Guid([u8; 16]),
-    GuidAddress(usize),
-    Object,
+    LocalAddress(usize),
+    Object(usize),
+    Assemblies(usize),
+    AssemblyName(&'a [u8]),
+    Culture,
+    ResolveArgs(&'a [u8]),
+    Deflate(usize),
+    Loaded(usize),
+    Entry(usize),
+    Parameters(usize),
+    Objects(usize),
+    ResourceSet(u32),
+    ByteAddress(usize),
+    // A managed interior address never denotes a host or guest virtual address.
+    Pointer(usize, usize),
+    BoxedInt(i32),
+    NullableUInt(Option<u32>),
+    TypeHandle(TypeIdentity),
+    Type(TypeIdentity),
+    Guids(usize),
+    IntMap(usize),
+    Delegate(Callback),
+    Sequence(usize),
+    ReaderWriterLock(usize),
+    CallbackMap(usize),
+    List(usize),
+    Md5,
+    Regex(usize),
+    Match(usize),
+    Groups(usize),
+    Group(&'a [u8]),
+    Registry(&'a [u8]),
+    GuidMap(usize),
     Stopwatch(usize),
     StartInfo(usize),
     Process(u32),
     Dictionary(usize),
     Domain,
     Function(u32),
-    Resolver(u32),
+    Resolver(Handle),
 }
 
-impl Value<'_> {
+impl<'a> Value<'a> {
+    fn text(self) -> CliResult<&'a [u8]> {
+        match self {
+            Self::Text(raw) if raw.len().is_multiple_of(size_of::<u16>()) => Ok(raw),
+            _ => Err("expected UTF-16 string"),
+        }
+    }
+
     fn binary(self, opcode: u8, rhs: Self) -> CliResult<Self> {
+        if matches!(opcode, CEQ | CGT | CLT) {
+            let order = self.compare(rhs)?;
+            let matches = match opcode {
+                CGT => order.is_gt(),
+                CLT => order.is_lt(),
+                _ => order.is_eq(),
+            };
+            return Ok(Self::Int(i32::from(matches)));
+        }
         match (self, rhs) {
+            (Self::Pointer(id, offset), Self::Int(n)) if matches!(opcode, ADD | SUB) => {
+                let delta = if opcode == SUB { -(n as i64) } else { n as i64 };
+                let index = offset
+                    .checked_add_signed(delta as isize)
+                    .ok_or("invalid managed pointer offset")?;
+                Ok(Self::Pointer(id, index))
+            }
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(match opcode {
                 ADD => a.wrapping_add(b),
                 SUB => a.wrapping_sub(b),
                 MUL => a.wrapping_mul(b),
-                CEQ => i32::from(a == b),
+                AND => a & b,
+                SHR => a.wrapping_shr(b as u32),
+                SHL => a.wrapping_shl(b as u32),
+                XOR => a ^ b,
                 _ => return Err("invalid binary opcode"),
             })),
             (Self::Long(a), Self::Long(b)) => Ok(match opcode {
                 ADD => Self::Long(a.wrapping_add(b)),
                 SUB => Self::Long(a.wrapping_sub(b)),
                 MUL => Self::Long(a.wrapping_mul(b)),
-                CEQ => Self::Int(i32::from(a == b)),
+                AND => Self::Long(a & b),
+                XOR => Self::Long(a ^ b),
                 _ => return Err("invalid binary opcode"),
             }),
             _ => Err("incompatible numeric operands"),
@@ -302,8 +491,26 @@ impl Value<'_> {
         }
     }
 
+    fn is_reference(self) -> bool {
+        matches!(
+            self,
+            Self::BoxedInt(_)
+                | Self::Resource(_)
+                | Self::Instance(_)
+                | Self::Loaded(_)
+                | Self::Assembly
+                | Self::MemoryStream(_)
+                | Self::Deflate(_)
+                | Self::Text(_)
+                | Self::Bytes(_)
+        )
+    }
+
     fn compare(self, other: Self) -> CliResult<Ordering> {
         match (self, other) {
+            (Self::Null, Self::Null) => Ok(Ordering::Equal),
+            (Self::Null, object) if object.is_reference() => Ok(Ordering::Less),
+            (object, Self::Null) if object.is_reference() => Ok(Ordering::Greater),
             (Self::Int(a), Self::Int(b)) => Ok(a.cmp(&b)),
             (Self::Long(a), Self::Long(b)) => Ok(a.cmp(&b)),
             _ => Err("incompatible numeric comparison"),
@@ -317,8 +524,11 @@ impl Value<'_> {
             Self::Null | Self::NullWindow => Ok(false),
             Self::DateTime(_)
             | Self::Guid(_)
-            | Self::GuidAddress(_)
+            | Self::NullableUInt(_)
+            | Self::ByteAddress(_)
+            | Self::LocalAddress(_)
             | Self::Address(_)
+            | Self::FieldHandle(_)
             | Self::Function(_) => Err("unsupported truth test"),
             _ => Ok(true),
         }
@@ -352,33 +562,40 @@ struct DecodedMethod {
 
 // The invocation owns all managed values. Calls and initializers share limits and static storage.
 struct Runtime<'emu, 'a> {
+    module: assembly::Module<'a>,
     emu: &'emu mut Emu,
     arguments: &'a [Vec<u8>],
-    location: &'a [u8],
     temp_path: Option<&'a [u8]>,
     strings: slice::Iter<'a, OnceCell<Vec<u8>>>,
-    exit_handlers: Vec<u32>,
-    instances: Vec<bool>,
+    exit_handlers: Vec<Handle>,
+    instances: Vec<objects::Object<'a>>,
     io: io::ManagedIo,
     arrays: ByteArrays,
-    decoded: BTreeMap<u32, Rc<DecodedMethod>>,
+    byte_refs: Vec<Value<'a>>,
+    objects: Vec<Vec<Value<'a>>>,
+    guids: Vec<Vec<[u8; 16]>>,
+    lists: Vec<Vec<Value<'a>>>,
+    locks: Vec<collections::Lock>,
+    callbacks: Vec<BTreeMap<&'a [u8], Callback>>,
+    sequences: Vec<collections::Sequence<'a>>,
+    int_maps: Vec<BTreeMap<i32, Value<'a>>>,
     decoded_ops: usize,
     step_limit: usize,
     other_calls: usize,
-    end: u64,
-    tables: Tables<'a>,
-    initialized: BTreeSet<usize>,
-    fields: BTreeMap<u32, Value<'a>>,
     start_infos: Vec<process::StartInfo<'a>>,
     stopwatches: Vec<Stopwatch>,
     dictionaries: Vec<BTreeMap<&'a [u8], &'a [u8]>>,
-    resolvers: Vec<u32>,
+    resolvers: Vec<Handle>,
+    string_arrays: Vec<Vec<&'a [u8]>>,
+    text: text::TextState<'a>,
+    binding: assembly::Binding<'a>,
+    reflection: reflection::Reflection<'a>,
     steps: usize,
 }
 
 pub(super) fn run(
     emu: &mut Emu,
-    end: u64,
+    image: Image<'_>,
     tables: Tables<'_>,
     token: u32,
 ) -> CliResult<(u32, usize)> {
@@ -410,31 +627,18 @@ pub(super) fn run(
     // Text values can outlive a call frame. Give each generated string one stable
     // slot for this invocation, shared by all methods and type initializers.
     let strings = Vec::from_iter((0..MAX_GENERATED_STRINGS).map(|_| OnceCell::new()));
-    let mut vm = Runtime {
-        arrays: ByteArrays::default(),
-        decoded: BTreeMap::new(),
-        decoded_ops: 0,
-        other_calls: 0,
-        step_limit,
-        arguments: &arguments,
-        location: &location,
-        temp_path: None,
-        strings: strings.iter(),
-        exit_handlers: Vec::new(),
-        instances: Vec::new(),
-        io: io::ManagedIo::default(),
+    let bytes = Vec::from_iter((0..assembly::MAX_IMAGES).map(|_| OnceCell::new()));
+    let images = Vec::from_iter((0..assembly::MAX_IMAGES).map(|_| OnceCell::new()));
+    let main = assembly::Module::new(None, image, tables, &location);
+    let mut vm = Runtime::new(
         emu,
-        end,
-        tables,
-        initialized: BTreeSet::new(),
-        fields: BTreeMap::new(),
-        start_infos: Vec::new(),
-        stopwatches: Vec::new(),
-        dictionaries: Vec::new(),
-        resolvers: Vec::new(),
-        steps: 0,
-    };
-    let entry = vm.tables.method(token)?;
+        main,
+        assembly::Binding::new(&bytes, &images),
+        &arguments,
+        &strings,
+        step_limit,
+    );
+    let entry = vm.module.tables.method(token)?;
     if entry.name == ".cctor" {
         return Err("invalid entry point");
     }
@@ -446,7 +650,7 @@ pub(super) fn run(
         "managed entry method={} steps={} static_fields={} assembly_resolvers={}",
         entry.name,
         vm.steps,
-        vm.fields.len(),
+        vm.module.fields.len(),
         vm.resolvers.len()
     );
     let result = vm.execute(token, 0, None);
@@ -467,11 +671,12 @@ pub(super) fn run(
     };
     // Delegate invocation uses a snapshot. Handlers added during shutdown are
     // not part of this notification, and each call shares the entry budget.
-    for token in mem::take(&mut vm.exit_handlers) {
+    for handle in mem::take(&mut vm.exit_handlers) {
+        let token = handle.token;
         let emu = &*vm.emu;
         log_api!(emu, "ProcessExit method={token:#010x} steps={}", vm.steps);
         let mut args = vec![Value::Domain, Value::EventArgs];
-        vm.execute(token, 0, Some(&mut args))?;
+        vm.with_module(handle.module, |vm| vm.execute(token, 0, Some(&mut args)))?;
     }
     if vm.expired() {
         return Err("IL time limit");
@@ -479,13 +684,56 @@ pub(super) fn run(
     Ok((code as u32, vm.steps))
 }
 
+impl<'emu, 'a> Runtime<'emu, 'a> {
+    fn new(
+        emu: &'emu mut Emu,
+        module: assembly::Module<'a>,
+        binding: assembly::Binding<'a>,
+        arguments: &'a [Vec<u8>],
+        strings: &'a [OnceCell<Vec<u8>>],
+        step_limit: usize,
+    ) -> Self {
+        Self {
+            arrays: ByteArrays::default(),
+            byte_refs: Vec::new(),
+            objects: Vec::new(),
+            guids: Vec::new(),
+            lists: Vec::new(),
+            locks: Vec::new(),
+            sequences: Vec::new(),
+            callbacks: Vec::new(),
+            int_maps: Vec::new(),
+            decoded_ops: 0,
+            other_calls: 0,
+            step_limit,
+            arguments,
+            temp_path: None,
+            strings: strings.iter(),
+            exit_handlers: Vec::new(),
+            instances: Vec::new(),
+            io: io::ManagedIo::default(),
+            emu,
+            start_infos: Vec::new(),
+            stopwatches: Vec::new(),
+            dictionaries: Vec::new(),
+            resolvers: Vec::new(),
+            string_arrays: Vec::new(),
+            text: text::TextState::default(),
+            module,
+            binding,
+            reflection: reflection::Reflection::default(),
+            steps: 0,
+        }
+    }
+}
+
 impl<'a> Runtime<'_, 'a> {
     fn initialize(&mut self, owner: usize, depth: usize) -> CliResult<()> {
         // Mark before evaluating the body. A .cctor can access its own fields.
-        if self.initialized.insert(owner)
-            && let Some(token) = self.tables.initializer(owner)
+        if self.module.initialized.insert(owner)
+            && let Some(token) = self.module.tables.initializer(owner)
         {
-            if self.tables.method(token)?.signature != [0, 0, ELEMENT_TYPE_VOID] {
+            if self.module.tables.method(token)?.signature != [0, 0, ELEMENT_TYPE_VOID] {
                 return Err("invalid initializer signature");
             }
             self.execute(token, depth + 1, Some(&mut Stack::new()))?;
@@ -502,13 +750,13 @@ impl<'a> Runtime<'_, 'a> {
         name: &str,
         offset: &mut usize,
     ) -> CliResult<Rc<DecodedMethod>> {
-        if let Some(method) = self.decoded.get(&token) {
+        if let Some(method) = self.module.decoded.get(&token) {
             return Ok(Rc::clone(method));
         }
-        if self.decoded.len() >= MAX_METHODS {
+        if self.module.decoded.len() >= MAX_METHODS {
             return Err("managed method cache limit");
         }
-        let body = method_body(self.emu, self.end, rva)?;
+        let body = method_body(self.emu, self.module.image, rva)?;
         let emu = &*self.emu;
         log_api!(
             emu,
@@ -525,14 +773,14 @@ impl<'a> Runtime<'_, 'a> {
             ops.push((*offset, decode(&body.code, &mut cursor)?));
             self.decoded_ops += 1;
         }
-        if let Some(region) = &body.finally {
-            region.validate(|at| {
+        if let Some(region) = &body.regions {
+            region.validate(&self.module.tables, |at| {
                 at == body.code.len() || ops.binary_search_by_key(&at, |(pos, _)| *pos).is_ok()
             })?;
         }
         *offset = 0;
         let method = Rc::new(DecodedMethod { body, ops });
-        self.decoded.insert(token, Rc::clone(&method));
+        self.module.decoded.insert(token, Rc::clone(&method));
         Ok(method)
     }
 
@@ -545,15 +793,41 @@ impl<'a> Runtime<'_, 'a> {
         if depth >= MAX_DEPTH {
             return Err("IL call depth limit");
         }
-        let method = self.tables.definition(token)?;
-        let frame = CallFrame::parse(&self.tables, &method, caller)?;
+        let tables = &self.module.tables;
+        let (target, generic) = if is_spec(token) {
+            let (target, ty) = tables
+                .local_spec(token)?
+                .ok_or("missing generic definition")?;
+            let kind = Kind::spec(ty, tables)?;
+            if !matches!(kind.initial(), Some(Value::Null)) {
+                return Err("expected reference type argument");
+            }
+            (target, Some(kind))
+        } else {
+            (token, None)
+        };
+        let method = tables.method_definition(target, generic.is_some())?;
+        let mut frame = CallFrame::parse(tables, &method, caller, self.module.id, generic)?;
         self.initialize(method.owner, depth)?;
         let mut offset = 0;
         let mark = self.arrays.mark();
+        let ref_mark = self.byte_refs.len();
         let result = self
             .method_code(token, method.rva, method.name, &mut offset)
-            .and_then(|code| self.evaluate(&code, &frame, depth, &mut offset));
-        self.arrays.release(mark);
+            .and_then(|code| {
+                self.observe_entry(token);
+                self.evaluate(&code, &mut frame, depth, &mut offset)
+            });
+        self.byte_refs.truncate(ref_mark);
+        // A byte array can escape through the result or a caller-owned ref slot.
+        if !matches!(result, Ok(Some(Value::Bytes(id))) if id >= mark)
+            && !self
+                .byte_refs
+                .iter()
+                .any(|v| matches!(v, Value::Bytes(id) if *id >= mark))
+        {
+            self.arrays.release(mark);
+        }
         result.inspect_err(|reason| {
             let emu = &*self.emu;
             log_api!(
@@ -575,17 +849,17 @@ impl<'a> Runtime<'_, 'a> {
     fn evaluate(
         &mut self,
         code: &DecodedMethod,
-        frame: &CallFrame<'a>,
+        frame: &mut CallFrame<'a>,
         depth: usize,
         offset: &mut usize,
     ) -> CliResult<Option<Value<'a>>> {
         let DecodedMethod { body, ops } = code;
-        let mut locals = Locals::parse(body, &self.tables)?;
+        let mut locals = Locals::parse(body, &self.module.tables)?;
         let instruction = |at: usize| {
             ops.binary_search_by_key(&at, |(pos, _)| *pos)
                 .map_err(|_| "branch target is not an instruction")
         };
-        let mut continuation = None;
+        let mut pending = Vec::new();
         let mut stack = Stack::new();
         let mut index = 0;
         loop {
@@ -608,21 +882,71 @@ impl<'a> Runtime<'_, 'a> {
             match op {
                 Op::Nop => {}
                 Op::Unsupported => return Err("unsupported IL instruction"),
-                Op::Load(slot) => stack.push(locals.load(*slot)?),
-                Op::LocalAddress(slot) => {
-                    if !matches!(locals.load(*slot)?, Value::Guid(_)) {
-                        return Err("unsupported local address");
+                Op::Load(slot) => stack.push(locals.read(*slot, &self.byte_refs)?),
+                Op::LocalAddress(slot) => stack.push(locals.address(*slot, &mut self.byte_refs)?),
+                Op::StoreObject => {
+                    let value = pop(&mut stack)?;
+                    let index = pop(&mut stack)?.integer()? as usize;
+                    let Value::Objects(id) = pop(&mut stack)? else {
+                        return Err("expected object array");
+                    };
+                    if !matches!(
+                        value,
+                        Value::Arguments | Value::Null | Value::BoxedInt(_) | Value::Text(_)
+                    ) {
+                        return Err("unsupported reflection argument");
                     }
-                    stack.push(Value::GuidAddress(*slot));
+                    *self
+                        .objects
+                        .get_mut(id)
+                        .and_then(|arr| arr.get_mut(index))
+                        .ok_or("invalid object array index")? = value;
+                }
+                Op::StoreRef => {
+                    let value = pop(&mut stack)?;
+                    let Value::ByteAddress(id) = pop(&mut stack)? else {
+                        return Err("expected array reference");
+                    };
+                    Locals::store_ref(&mut self.byte_refs, id, value)?;
                 }
                 Op::Constrained { ty, method } => {
                     self.guid_to_string(*ty, *method, &locals, &mut stack)?;
                 }
-                Op::Store(slot) => locals.store(*slot, pop(&mut stack)?)?,
+                Op::Store(slot) => locals.write(*slot, pop(&mut stack)?, &mut self.byte_refs)?,
+                Op::StoreArgument(i) => frame.store_argument(*i, pop(&mut stack)?)?,
+                Op::StoreChar => {
+                    let value = pop(&mut stack)?.integer()? as u16;
+                    let index = pop(&mut stack)?.integer()? as usize;
+                    let Value::Chars(id) = pop(&mut stack)? else {
+                        return Err("expected character array");
+                    };
+                    *self
+                        .text
+                        .chars
+                        .get_mut(id)
+                        .and_then(|a| a.get_mut(index))
+                        .ok_or("invalid character array index")? = value;
+                }
                 Op::Argument(i) => stack.push(frame.argument(*i)?),
                 Op::Length => {
                     let n = match pop(&mut stack)? {
+                        Value::Chars(id) => self
+                            .text
+                            .chars
+                            .get(id)
+                            .ok_or("invalid character array")?
+                            .len(),
+                        Value::Guids(id) => self.guids.get(id).ok_or("invalid Guid array")?.len(),
                         Value::Arguments => self.arguments.len(),
+                        Value::Strings(id) => self
+                            .string_arrays
+                            .get(id)
+                            .ok_or("invalid string array")?
+                            .len(),
+                        Value::Parameters(count) | Value::Assemblies(count) => count,
+                        Value::Objects(id) => {
+                            self.objects.get(id).ok_or("invalid object array")?.len()
+                        }
                         Value::Bytes(id) => self.arrays.bytes(id)?.len(),
                         _ => return Err("expected managed array"),
                     };
@@ -631,6 +955,24 @@ impl<'a> Runtime<'_, 'a> {
                 Op::Element | Op::Byte => {
                     let i = pop(&mut stack)?.integer()? as usize;
                     let value = match (op, pop(&mut stack)?) {
+                        (Op::Element, Value::Assemblies(count)) if i < count => {
+                            if i == 0 {
+                                Value::Assembly
+                            } else {
+                                Value::Loaded(i - 1)
+                            }
+                        }
+                        (Op::Element, Value::Strings(id)) => Value::Text(
+                            self.string_arrays
+                                .get(id)
+                                .and_then(|a| a.get(i))
+                                .ok_or("invalid string index")?,
+                        ),
+                        (Op::Element, Value::Objects(id)) => *self
+                            .objects
+                            .get(id)
+                            .and_then(|arr| arr.get(i))
+                            .ok_or("invalid object array index")?,
                         (Op::Element, Value::Arguments) => {
                             Value::Text(self.arguments.get(i).ok_or("invalid argument index")?)
                         }
@@ -640,6 +982,31 @@ impl<'a> Runtime<'_, 'a> {
                         _ => return Err("incompatible array type"),
                     };
                     stack.push(value);
+                }
+                Op::Convert(kind) => {
+                    let v = pop(&mut stack)?;
+                    stack.push(match (kind, v) {
+                        (&CONV_U1, Value::Int(n)) => Value::Int(n & u8::MAX as i32),
+                        (&CONV_U2, Value::Int(n)) => Value::Int(n as u16 as i32),
+                        (&CONV_U | &CONV_I, Value::Int(_) | Value::Pointer(_, _) | Value::Null) => {
+                            v
+                        }
+                        _ => return Err("unsupported IL conversion"),
+                    });
+                }
+                Op::Indirect(kind) => {
+                    self.arrays
+                        .indirect(*kind, &mut stack, self.emu.cfg.arch.is_64bits())?;
+                }
+                Op::Switch(targets) => {
+                    let selector = pop(&mut stack)?.integer()? as usize;
+                    if let Some(&target) = targets.get(selector) {
+                        if let Some(region) = &body.regions {
+                            region.check_transfer(pc, target, stack.is_empty())?;
+                        }
+                        index = instruction(target)?;
+                        continue;
+                    }
                 }
                 Op::ConvertInt | Op::ConvertLong => {
                     let n = match pop(&mut stack)? {
@@ -654,22 +1021,22 @@ impl<'a> Runtime<'_, 'a> {
                     });
                 }
                 Op::Leave(target) => {
-                    let region = body
-                        .finally
-                        .as_ref()
-                        .ok_or("leave outside protected region")?;
-                    let handler = region.leave(pc, *target)?;
-                    continuation = Some(instruction(*target)?);
+                    instruction(*target)?;
+                    if let Some(region) = &body.regions {
+                        region.leave(pc, *target, &mut pending)?;
+                    } else {
+                        pending.push(*target);
+                    }
                     stack.clear();
-                    index = instruction(handler)?;
+                    index = instruction(pending.pop().ok_or("missing leave target")?)?;
                     continue;
                 }
                 Op::EndFinally => {
-                    if !stack.is_empty() || !body.finally.as_ref().is_some_and(|r| r.in_handler(pc))
+                    if !stack.is_empty() || !body.regions.as_ref().is_some_and(|r| r.in_handler(pc))
                     {
                         return Err("invalid endfinally");
                     }
-                    index = continuation.take().ok_or("missing finally continuation")?;
+                    index = instruction(pending.pop().ok_or("missing finally continuation")?)?;
                     continue;
                 }
                 Op::Null => stack.push(Value::Null),
@@ -678,11 +1045,31 @@ impl<'a> Runtime<'_, 'a> {
                 Op::Pop => {
                     pop(&mut stack)?;
                 }
+                Op::InitObject(token) => {
+                    self.module.tables.nullable_u32(*token)?;
+                    let Value::LocalAddress(slot) = pop(&mut stack)? else {
+                        return Err("expected local address");
+                    };
+                    locals.store(slot, Value::NullableUInt(None))?;
+                }
                 Op::Function(token) => {
-                    self.tables.definition(*token)?;
+                    self.module.tables.definition(*token)?;
                     stack.push(Value::Function(*token));
                 }
-                Op::Token(opcode, token) => self.operand(*opcode, *token, &mut stack, depth)?,
+                Op::Token(UNBOX_ANY, token)
+                    if self.module.tables.type_spec(*token) == Ok(&[ELEMENT_TYPE_MVAR, 0][..]) =>
+                {
+                    let value = pop(&mut stack)?;
+                    stack.push(
+                        frame
+                            .generic
+                            .ok_or("unbound type argument")?
+                            .assign(value)?,
+                    );
+                }
+                Op::Token(opcode, token) => {
+                    self.operand(*opcode, *token, &mut stack, &mut locals, depth)?
+                }
                 Op::Binary(operation) => {
                     let right = pop(&mut stack)?;
                     let left = pop(&mut stack)?;
@@ -692,10 +1079,17 @@ impl<'a> Runtime<'_, 'a> {
                     let taken = match condition {
                         Branch::Always => true,
                         Branch::If(value) => pop(&mut stack)?.truth()? == *value,
-                        Branch::Less | Branch::LessEqual | Branch::Equal | Branch::NotEqual => {
+                        Branch::Less
+                        | Branch::LessEqual
+                        | Branch::Greater
+                        | Branch::GreaterEqual
+                        | Branch::Equal
+                        | Branch::NotEqual => {
                             let b = pop(&mut stack)?;
                             let order = pop(&mut stack)?.compare(b)?;
                             match condition {
+                                Branch::GreaterEqual => order.is_ge(),
+                                Branch::Greater => order.is_gt(),
                                 Branch::Less => order.is_lt(),
                                 Branch::LessEqual => order.is_le(),
                                 Branch::Equal => order.is_eq(),
@@ -704,23 +1098,23 @@ impl<'a> Runtime<'_, 'a> {
                         }
                     };
                     if taken {
-                        if let Some(region) = &body.finally {
-                            region.check_transfer(pc, *target, false)?;
+                        if let Some(region) = &body.regions {
+                            region.check_transfer(pc, *target, stack.is_empty())?;
                         }
                         index = instruction(*target)?;
                         continue;
                     }
                 }
                 Op::Return => {
-                    if let Some(region) = &body.finally {
+                    if let Some(region) = &body.regions {
                         region.check_return(pc)?;
                     }
                     return frame.finish(&stack);
                 }
             }
-            if let Some(region) = &body.finally {
+            if let Some(region) = &body.regions {
                 let next = ops.get(index).ok_or("missing ret")?.0;
-                region.check_transfer(pc, next, true)?;
+                region.check_transfer(pc, next, stack.is_empty())?;
             }
             if stack.len() > body.max_stack {
                 return Err("evaluation stack overflow");
@@ -733,9 +1127,12 @@ impl<'a> Runtime<'_, 'a> {
         opcode: u8,
         token: u32,
         stack: &mut Stack<'a>,
+        locals: &mut Locals<'a>,
         depth: usize,
     ) -> CliResult<()> {
-        if let Some(operation) = self.arrays.cached(token) {
+        if matches!(opcode, NEWARR | CALL)
+            && let Some(operation) = self.arrays.cached(self.module.id, token)
+        {
             let expected = if matches!(operation, Operation::Create) {
                 NEWARR
             } else {
@@ -747,33 +1144,173 @@ impl<'a> Runtime<'_, 'a> {
             return self.arrays.execute(operation, stack);
         }
         match opcode {
-            LDSTR => stack.push(Value::Text(self.tables.string(token)?)),
+            LDELEMA => {
+                self.module
+                    .tables
+                    .require_type_ref(token, "System", "Byte")?;
+                let index = pop(stack)?.integer()? as usize;
+                let Value::Bytes(id) = pop(stack)? else {
+                    return Err("expected byte array");
+                };
+                self.arrays.range_mut(id, index, 1)?;
+                stack.push(Value::Pointer(id, index));
+            }
+            ISINST | CASTCLASS
+                if let Ok(signature) = self.module.tables.type_spec(token)
+                    && signature.first() == Some(&ELEMENT_TYPE_GENERICINST) =>
+            {
+                let kind = Kind::spec(signature, &self.module.tables)?;
+                let value = pop(stack)?;
+                let cast = kind.assign(value);
+                stack.push(if opcode == ISINST {
+                    cast.unwrap_or(Value::Null)
+                } else {
+                    cast?
+                });
+            }
+            BOX | ISINST | UNBOX_ANY => {
+                self.module
+                    .tables
+                    .require_type_ref(token, "System", "Int32")?;
+                let value = pop(stack)?;
+                stack.push(match (opcode, value) {
+                    (BOX, Value::Int(n)) => Value::BoxedInt(n),
+                    (UNBOX_ANY, Value::BoxedInt(n)) => Value::Int(n),
+                    (ISINST, Value::BoxedInt(_)) => value,
+                    (ISINST, _) => Value::Null,
+                    _ => return Err("invalid boxed integer"),
+                });
+            }
+            CASTCLASS
+                if self
+                    .module
+                    .tables
+                    .require_type_ref(token, "System.Reflection", "Assembly")
+                    .is_ok() =>
+            {
+                if !matches!(
+                    stack.last(),
+                    Some(Value::Null | Value::Loaded(_) | Value::Assembly)
+                ) {
+                    return Err("invalid assembly cast");
+                }
+            }
+            CASTCLASS => {
+                self.module.tables.require_byte_array(token)?;
+                if !matches!(stack.last(), Some(Value::Null | Value::Bytes(_))) {
+                    return Err("invalid byte array cast");
+                }
+            }
+            LDTOKEN if self.module.tables.is_type_definition(token) => {
+                stack.push(Value::TypeHandle(TypeIdentity::Definition(
+                    self.module.handle(token),
+                )));
+            }
+            LDTOKEN
+                if self
+                    .module
+                    .tables
+                    .require_type_ref(token, "System", "Object")
+                    .is_ok() =>
+            {
+                stack.push(Value::TypeHandle(TypeIdentity::SystemObject));
+            }
+            LDTOKEN => {
+                self.module.tables.field(token)?;
+                stack.push(Value::FieldHandle(token));
+            }
+            LDSTR => stack.push(Value::Text(self.module.tables.string(token)?)),
+            NEWARR
+                if self
+                    .module
+                    .tables
+                    .require_type_ref(token, "System", "Char")
+                    .is_ok() =>
+            {
+                let n = pop(stack)?.integer()? as usize;
+                self.arrays
+                    .charge(n.checked_mul(2).ok_or("character array size overflow")?)?;
+                if self.text.chars.len() >= MAX_GENERATED_STRINGS {
+                    return Err("character array limit");
+                }
+                stack.push(Value::Chars(self.text.chars.len()));
+                self.text.chars.push(vec![0; n]);
+            }
+            NEWARR
+                if self
+                    .module
+                    .tables
+                    .require_type_ref(token, "System", "Object")
+                    .is_ok() =>
+            {
+                let n = pop(stack)?.integer()? as usize;
+                const MAX_OBJECTS: usize = 256;
+                if n > MAX_OBJECTS || self.objects.len() >= MAX_OBJECTS {
+                    return Err("object array limit");
+                }
+                stack.push(Value::Objects(self.objects.len()));
+                self.objects.push(vec![Value::Null; n]);
+            }
+            NEWARR
+                if self
+                    .module
+                    .tables
+                    .require_type_ref(token, "System", "Guid")
+                    .is_ok() =>
+            {
+                let length = pop(stack)?.integer()? as usize;
+                if self.guids.len() >= MAX_GUID_ARRAYS {
+                    return Err("managed Guid array limit");
+                }
+                self.arrays
+                    .charge(length.checked_mul(16).ok_or("invalid Guid array length")?)?;
+                stack.push(Value::Guids(self.guids.len()));
+                self.guids.push(vec![[0; 16]; length]);
+            }
             NEWARR => {
-                self.tables.require_type_ref(token, "System", "Byte")?;
-                return self.arrays.bind(token, Operation::Create, stack);
+                self.module
+                    .tables
+                    .require_type_ref(token, "System", "Byte")?;
+                return self
+                    .arrays
+                    .bind(self.module.id, token, Operation::Create, stack);
+            }
+            CALL | CALLVIRT
+                if is_spec(token) && self.module.tables.local_spec(token)?.is_some() =>
+            {
+                if let Some(result) = self.execute(token, depth + 1, Some(stack))? {
+                    stack.push(result)
+                }
             }
             CALL if is_spec(token) => {
-                let (member, arguments) = self.tables.method_spec(token)?;
-                if (member.namespace, member.class, member.name)
-                    == ("System.Linq", "Enumerable", "Select")
-                {
-                    return self.select(member, arguments, stack);
+                let (member, arguments) = self.module.tables.method_spec(token)?;
+                if (member.namespace, member.class) == ("System.Linq", "Enumerable") {
+                    if member.name == "Select"
+                        && arguments == [INSTANTIATION, 2, ELEMENT_TYPE_STRING, ELEMENT_TYPE_STRING]
+                    {
+                        return self.select(member, arguments, stack);
+                    }
+                    if matches!(
+                        member.name,
+                        "Where" | "Select" | "ToArray" | "FirstOrDefault"
+                    ) {
+                        return self.enumerable(member, arguments, stack, depth);
+                    }
                 }
-                let op = Operation::byte_sequence(&self.tables, member, arguments).inspect_err(
-                    |_| {
+                let op = Operation::byte_sequence(&self.module.tables, member, arguments)
+                    .inspect_err(|_| {
                         let emu = &*self.emu;
                         log_api!(emu, "unsupported MethodSpec token={token:#010x}");
-                    },
-                )?;
-                return self.arrays.bind(token, op, stack);
+                    })?;
+                return self.arrays.bind(self.module.id, token, op, stack);
             }
-            CALL if !is_member(token) => {
-                if let Some(import) = self.tables.import(token)? {
+            CALL | CALLVIRT if !is_member(token) => {
+                if let Some(import) = self.module.tables.import(token)? {
                     self.charge_call()?;
                     self.initialize(import.owner, depth)?;
                     return self.console_import(import, stack);
                 }
-                if self.tables.method(token)?.name == ".cctor" {
+                if self.module.tables.definition(token)?.name == ".cctor" {
                     return Err("explicit initializer calls are unsupported");
                 }
                 if let Some(value) = self.execute(token, depth + 1, Some(stack))? {
@@ -782,7 +1319,25 @@ impl<'a> Runtime<'_, 'a> {
             }
             NEWOBJ if !is_member(token) => return self.construct(token, depth, stack),
             CALL | NEWOBJ | CALLVIRT => {
-                let member = self.tables.member(token)?;
+                let member = match self.module.tables.member(token) {
+                    Ok(member) => member,
+                    Err("unsupported assembly reference") => {
+                        return self.library_call(opcode, token, stack, depth);
+                    }
+                    Err(reason) => return Err(reason),
+                };
+                if opcode == CALLVIRT
+                    && (member.namespace, member.class) == ("System.IO", "Stream")
+                    && let [INSTANCE, count, ..] = member.signature
+                    && let Some(index) = stack.len().checked_sub(*count as usize + 1)
+                    && let Value::Instance(instance) = stack[index]
+                    && let Some(stream) = self
+                        .instances
+                        .get(instance.id)
+                        .and_then(|object| object.inflater)
+                {
+                    stack[index] = Value::Deflate(stream);
+                }
                 if opcode == CALL
                     && member.parameters.is_empty()
                     && (member.namespace, member.class, member.name) == ("System", "String", "Join")
@@ -793,21 +1348,51 @@ impl<'a> Runtime<'_, 'a> {
                     && member.parameters.is_empty()
                     && (member.namespace, member.class, member.name) == ("System", "Array", "Copy")
                 {
-                    let op = Operation::copy(&self.tables, member)?;
-                    return self.arrays.bind(token, op, stack);
+                    let op = Operation::copy(&self.module.tables, member)?;
+                    return self.arrays.bind(self.module.id, token, op, stack);
                 }
-                self.framework(opcode, member, stack)?
+                if self.collection_call(opcode, &member, stack, locals, depth)? {
+                    return Ok(());
+                }
+                if !self.assembly_call(opcode, &member, stack, locals, depth)?
+                    && !self.reflection_call(opcode, &member, stack, locals)?
+                    && !self.text_call(opcode, &member, stack)?
+                {
+                    self.framework(opcode, member, stack)?;
+                }
+            }
+            LDFLD | STFLD => return self.instance_field(token, opcode == STFLD, stack),
+            LDSFLD if is_member(token) => {
+                let member = self.module.tables.member(token)?;
+                if self.reflection_call(opcode, &member, stack, locals)? {
+                    return Ok(());
+                }
+                if (member.namespace, member.class, member.name) != ("System", "String", "Empty")
+                    || member.signature != [FIELD_SIGNATURE, ELEMENT_TYPE_STRING]
+                {
+                    return Err("unsupported external field");
+                }
+                stack.push(Value::Text(&[]));
             }
             LDSFLD | STSFLD | LDSFLDA => {
-                let field = self.tables.field(token)?;
+                let field = self.module.tables.field(token)?;
                 self.initialize(field.owner, depth)?;
                 let default = match field.signature {
                     [
                         FIELD_SIGNATURE,
                         ELEMENT_TYPE_I4 | ELEMENT_TYPE_U4 | ELEMENT_TYPE_BOOLEAN,
                     ] => Value::Int(0),
+                    [FIELD_SIGNATURE, ELEMENT_TYPE_VALUETYPE, ty @ ..]
+                        if self
+                            .module
+                            .tables
+                            .require_class(ty, "System", "Guid")
+                            .is_ok() =>
+                    {
+                        Value::Guid([0; 16])
+                    }
                     [FIELD_SIGNATURE, ELEMENT_TYPE_VALUETYPE, ty @ ..] => {
-                        self.tables.require_class(ty, "System", "DateTime")?;
+                        self.module.tables.require_class(ty, "System", "DateTime")?;
                         Value::DateTime(0)
                     }
                     [FIELD_SIGNATURE, ELEMENT_TYPE_STRING | ELEMENT_TYPE_OBJECT]
@@ -819,15 +1404,28 @@ impl<'a> Runtime<'_, 'a> {
                     ] => Value::Null,
                     _ => return Err("unsupported static field type"),
                 };
-                let slot = self.fields.entry(token).or_insert(default);
+                let slot = self.module.fields.entry(token).or_insert(default);
                 if opcode == STSFLD {
                     let value = pop(stack)?;
+                    if let Value::Bytes(id) = value {
+                        if field.signature
+                            != [FIELD_SIGNATURE, ELEMENT_TYPE_SZARRAY, ELEMENT_TYPE_U1]
+                        {
+                            return Err("invalid static byte array field");
+                        }
+                        self.arrays.retain(id)?;
+                        *slot = value;
+                        return Ok(());
+                    }
                     if let Value::Instance(instance) = value {
                         let [FIELD_SIGNATURE, ELEMENT_TYPE_CLASS, ty @ ..] = field.signature else {
                             return Err("expected instance field type");
                         };
                         let (coded, tail) = compressed(ty)?;
-                        if !tail.is_empty() || coded != (instance.owner + 1) << 2 {
+                        if instance.assembly != self.module.id
+                            || !tail.is_empty()
+                            || coded != (instance.owner + 1) << 2
+                        {
                             return Err("incorrect managed instance type");
                         }
                         *slot = value;
@@ -843,7 +1441,7 @@ impl<'a> Runtime<'_, 'a> {
                         else {
                             return Err("expected delegate field type");
                         };
-                        delegates::check_selector(&self.tables, ty)?;
+                        delegates::check_selector(&self.module.tables, ty)?;
                         *slot = value;
                         return Ok(());
                     }
@@ -851,7 +1449,8 @@ impl<'a> Runtime<'_, 'a> {
                         let [FIELD_SIGNATURE, ELEMENT_TYPE_CLASS, ty @ ..] = field.signature else {
                             return Err("expected stopwatch field");
                         };
-                        self.tables
+                        self.module
+                            .tables
                             .require_class(ty, "System.Diagnostics", "Stopwatch")?;
                         *slot = value;
                         return Ok(());
@@ -859,12 +1458,24 @@ impl<'a> Runtime<'_, 'a> {
                     match (default, value) {
                         (Value::Int(_), Value::Int(_))
                         | (Value::DateTime(_), Value::DateTime(_))
+                        | (Value::Guid(_), Value::Guid(_))
                         | (
                             Value::Null,
                             Value::Null
-                            | Value::Object
+                            | Value::Object(_)
+                            | Value::List(_)
+                            | Value::CallbackMap(_)
+                            | Value::ReaderWriterLock(_)
+                            | Value::Delegate(_)
+                            | Value::ResourceSet(_)
+                            | Value::Regex(_)
+                            | Value::GuidMap(_)
+                            | Value::Assembly
+                            | Value::Loaded(_)
                             | Value::Text(_)
                             | Value::Dictionary(_)
+                            | Value::HybridDictionary(_)
+                            | Value::StringDictionary(_)
                             | Value::Domain
                             | Value::Resolver(_),
                         ) => *slot = value,
@@ -887,7 +1498,6 @@ impl<'a> Runtime<'_, 'a> {
     // The guest console supplies standard handles but owns no top-level HWND.
     // These imports use managed stack values only, with no native or host dispatch.
     fn console_import(&mut self, import: Import<'a>, stack: &mut Stack<'a>) -> CliResult<()> {
-        const NATIVE_INT: u8 = 0x18;
         match (import.name, import.signature) {
             ("GetConsoleWindow", [0, 0, NATIVE_INT])
                 if import.library.eq_ignore_ascii_case("kernel32.dll") =>
@@ -940,18 +1550,18 @@ impl<'a> Runtime<'_, 'a> {
         stack: &mut Stack<'a>,
     ) -> CliResult<()> {
         self.charge_call()?;
-        self.tables.require_type_ref(ty, "System", "Guid")?;
+        self.module.tables.require_type_ref(ty, "System", "Guid")?;
         let Member {
             namespace: "System",
             class: "Object",
             name: "ToString",
-            signature: [0x20, 0, ELEMENT_TYPE_STRING],
+            signature: [INSTANCE, 0, ELEMENT_TYPE_STRING],
             parameters: [],
-        } = self.tables.member(method)?
+        } = self.module.tables.member(method)?
         else {
             return Err("unsupported constrained method");
         };
-        let Value::GuidAddress(slot) = pop(stack)? else {
+        let Value::LocalAddress(slot) = pop(stack)? else {
             return Err("expected Guid address");
         };
         let Value::Guid(bytes) = locals.load(slot)? else {
@@ -972,6 +1582,48 @@ impl<'a> Runtime<'_, 'a> {
         Ok(())
     }
 
+    fn console_write(
+        &mut self,
+        line: bool,
+        signature: &[u8],
+        stack: &mut Stack<'a>,
+    ) -> CliResult<()> {
+        const MAX_CONSOLE_BYTES: usize = 8 * 1024 * 1024;
+        let mut text = match signature {
+            [0, 0, ELEMENT_TYPE_VOID] if line => String::new(),
+            [0, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_STRING] => match pop(stack)? {
+                Value::Text(bytes) => io::utf16(bytes)?,
+                Value::Null => String::new(),
+                _ => return Err("expected console text"),
+            },
+            [0, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_I4] => pop(stack)?.integer()?.to_string(),
+            [0, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_BOOLEAN] => if pop(stack)?.integer()? == 0 {
+                "False"
+            } else {
+                "True"
+            }
+            .to_owned(),
+            _ => return Err("unsupported Console.Write overload"),
+        };
+        if line {
+            text.push_str("\r\n");
+        }
+        let output = handles::standard_console(self.emu, STD_OUTPUT_HANDLE)
+            .ok_or("missing standard output")?;
+        if output == 0 {
+            return Ok(());
+        }
+        if self.emu.handle_management.console(output).is_none() {
+            return Err("redirected managed output");
+        }
+        let buffer = &mut self.emu.emulated_stdout;
+        if text.len() > MAX_CONSOLE_BYTES.saturating_sub(buffer.len()) {
+            return Err("managed console output limit");
+        }
+        buffer.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+
     fn framework(
         &mut self,
         opcode: u8,
@@ -979,21 +1631,28 @@ impl<'a> Runtime<'_, 'a> {
         stack: &mut Stack<'a>,
     ) -> CliResult<()> {
         // Accept only the modeled framework overloads. Resolving a reference never invokes the host CLR.
-        const INSTANCE: u8 = 0x20;
-        const BYREF: u8 = 0x10;
-        const NATIVE_INT: u8 = 0x18;
-        const VAR: u8 = 0x13;
         const VOID: u8 = ELEMENT_TYPE_VOID;
         const INT: u8 = ELEMENT_TYPE_I4;
         const STRING: u8 = ELEMENT_TYPE_STRING;
         const CLASS: u8 = ELEMENT_TYPE_CLASS;
         const DICTIONARY: &str = "Dictionary`2";
+        if member.namespace == "System.IO.Compression"
+            && member.class == "DeflateStream"
+            && member.parameters.is_empty()
+        {
+            return self.io_call(opcode, member, stack);
+        }
         if member.parameters.is_empty()
             && matches!(
                 (member.namespace, member.class),
                 (
                     "System.IO",
-                    "File" | "Stream" | "FileStream" | "BinaryReader" | "BufferedStream"
+                    "File"
+                        | "Stream"
+                        | "MemoryStream"
+                        | "FileStream"
+                        | "BinaryReader"
+                        | "BufferedStream"
                 ) | ("System", "IDisposable")
                     | ("System.Text", "Encoding")
             )
@@ -1015,6 +1674,79 @@ impl<'a> Runtime<'_, 'a> {
             parameters,
         } = member;
         match (opcode, namespace, class, name, signature, parameters) {
+            (
+                CALL,
+                "System.Windows.Forms",
+                "Application",
+                "get_ExecutablePath",
+                [0, 0, STRING],
+                [],
+            ) => {
+                stack.push(Value::Text(self.module.location));
+            }
+            (
+                NEWOBJ,
+                "System.Resources",
+                "ResourceManager",
+                ".ctor",
+                [INSTANCE, 2, VOID, STRING, CLASS, ty @ ..],
+                [],
+            ) => {
+                self.module
+                    .tables
+                    .require_class(ty, "System.Reflection", "Assembly")?;
+                if !matches!(pop(stack)?, Value::Assembly) {
+                    return Err("expected resource assembly");
+                }
+                let name = format!("{}.resources", io::utf16(pop(stack)?.text()?)?);
+                let offset = self
+                    .module
+                    .tables
+                    .resource_offset(&name)?
+                    .ok_or("missing resource set")?;
+                stack.push(Value::ResourceSet(offset));
+            }
+            (
+                CALLVIRT,
+                "System.Resources",
+                "ResourceManager",
+                "GetObject",
+                [INSTANCE, 1, ELEMENT_TYPE_OBJECT, STRING],
+                [],
+            ) => self.resource_object(stack)?,
+            (
+                CALLVIRT,
+                "System",
+                "String",
+                "Replace",
+                [INSTANCE, 2, STRING, STRING, STRING],
+                [],
+            ) => {
+                let new = io::utf16(pop(stack)?.text()?)?;
+                let old = io::utf16(pop(stack)?.text()?)?;
+                let text = io::utf16(pop(stack)?.text()?)?;
+                if old.is_empty()
+                    || text.matches(&old).count().saturating_mul(new.len()) > MAX_STRING_UNITS * 4
+                {
+                    return Err("invalid or excessive replacement");
+                }
+                let result = text
+                    .replace(&old, &new)
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                stack.push(Value::Text(self.store_text(result)?));
+            }
+            (
+                CALL,
+                "System.IO",
+                "Directory",
+                "GetFiles",
+                [0, 2, ELEMENT_TYPE_SZARRAY, STRING, STRING, STRING],
+                [],
+            ) => {
+                self.get_files(stack)?;
+            }
             (
                 CALL,
                 "System.IO",
@@ -1054,7 +1786,8 @@ impl<'a> Runtime<'_, 'a> {
                 [0, 1, CLASS, ty @ .., STRING],
                 [],
             ) => {
-                self.tables
+                self.module
+                    .tables
                     .require_class(ty, "System.IO", "DirectoryInfo")?;
                 let Value::Text(path) = pop(stack)? else {
                     return Err("expected directory path");
@@ -1111,8 +1844,57 @@ impl<'a> Runtime<'_, 'a> {
                 let emu = &*self.emu;
                 log_api!(emu, "Path.GetFileNameWithoutExtension");
             }
-            (CALL, "System", "String", "Concat", [0, 3, STRING, STRING, STRING, STRING], []) => {
-                let mut parts = [&[][..]; 3];
+            (CALLVIRT, "System", "String", "get_Length", [INSTANCE, 0, INT], []) => {
+                let text = pop(stack)?.text()?;
+                stack.push(Value::Int((text.len() / size_of::<u16>()) as i32));
+            }
+            (CALLVIRT, "System", "String", "Substring", [INSTANCE, 2, STRING, INT, INT], []) => {
+                let byte_offset = |units: i32| {
+                    usize::try_from(units)
+                        .map(|n| n * size_of::<u16>())
+                        .map_err(|_| "negative substring index or length")
+                };
+                let bytes = byte_offset(pop(stack)?.integer()?)?;
+                let start = byte_offset(pop(stack)?.integer()?)?;
+                let text = pop(stack)?.text()?;
+                let slice = text
+                    .get(start..)
+                    .and_then(|tail| tail.get(..bytes))
+                    .ok_or("substring outside managed string")?;
+                stack.push(Value::Text(slice));
+            }
+            (
+                CALLVIRT,
+                "System",
+                "String",
+                op @ ("StartsWith" | "EndsWith"),
+                [INSTANCE, 1, ELEMENT_TYPE_BOOLEAN, STRING],
+                [],
+            ) => {
+                let prefix = pop(stack)?.text()?;
+                let text = pop(stack)?.text()?;
+                // This overload uses the current culture. Limit it to plain ASCII paths.
+                let plain = |s: &[u8]| {
+                    s.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|&[byte, high]| high == 0 && (byte.is_ascii_graphic() || byte == b' '))
+                };
+                if !prefix.is_empty() && (!plain(prefix) || !plain(text)) {
+                    return Err("unsupported culture-sensitive prefix");
+                }
+                let found = if op == "StartsWith" {
+                    text.starts_with(prefix)
+                } else {
+                    text.ends_with(prefix)
+                };
+                stack.push(Value::Int(i32::from(found)));
+            }
+            (CALL, "System", "String", "Concat", [0, count @ 2..=4, STRING, types @ ..], [])
+                if types.len() == *count as usize && types.iter().all(|&ty| ty == STRING) =>
+            {
+                let mut storage = [&[][..]; 4];
+                let parts = &mut storage[..types.len()];
                 for part in parts.iter_mut().rev() {
                     *part = match pop(stack)? {
                         Value::Text(raw) => raw,
@@ -1122,7 +1904,7 @@ impl<'a> Runtime<'_, 'a> {
                 }
                 stack.push(Value::Text(self.store_text(parts.concat())?));
                 let emu = &*self.emu;
-                log_api!(emu, "String.Concat count=3");
+                log_api!(emu, "String.Concat count={count}");
             }
             (CALL, "System.IO", "Path", "GetDirectoryName", [0, 1, STRING, STRING], []) => {
                 let parent = match pop(stack)? {
@@ -1172,7 +1954,7 @@ impl<'a> Runtime<'_, 'a> {
                 [0, 0, ELEMENT_TYPE_VALUETYPE, ty @ ..],
                 [],
             ) => {
-                self.tables.require_class(ty, "System", "DateTime")?;
+                self.module.tables.require_class(ty, "System", "DateTime")?;
                 // GetLocalTime in the guest uses UTC. DateTime and FILETIME
                 // count 100 ns units from years 1 and 1601 respectively.
                 const FILE_TIME_EPOCH_TICKS: u64 = 504_911_232_000_000_000;
@@ -1194,11 +1976,13 @@ impl<'a> Runtime<'_, 'a> {
                 [],
             ) => {
                 let [ELEMENT_TYPE_VALUETYPE, other @ ..] =
-                    self.tables.class_prefix(ty, "System", "DateTime")?
+                    self.module.tables.class_prefix(ty, "System", "DateTime")?
                 else {
                     return Err("invalid DateTime comparison");
                 };
-                self.tables.require_class(other, "System", "DateTime")?;
+                self.module
+                    .tables
+                    .require_class(other, "System", "DateTime")?;
                 let (Value::DateTime(right), Value::DateTime(left)) = (pop(stack)?, pop(stack)?)
                 else {
                     return Err("expected two DateTime values");
@@ -1206,7 +1990,7 @@ impl<'a> Runtime<'_, 'a> {
                 stack.push(Value::Int(i32::from(left < right)));
             }
             (CALL, "System", "Guid", "NewGuid", [0, 0, ELEMENT_TYPE_VALUETYPE, ty @ ..], []) => {
-                self.tables.require_class(ty, "System", "Guid")?;
+                self.module.tables.require_class(ty, "System", "Guid")?;
                 // Match CoCreateGuid's guest random stream and Windows field layout.
                 let mut bytes = [0; 16];
                 for chunk in bytes.as_chunks_mut::<8>().0 {
@@ -1217,6 +2001,12 @@ impl<'a> Runtime<'_, 'a> {
                 stack.push(Value::Guid(bytes));
                 let emu = &*self.emu;
                 log_api!(emu, "Guid.NewGuid version=4");
+            }
+            (CALL, "System", "Console", "Write", signature, []) => {
+                self.console_write(false, signature, stack)?;
+            }
+            (CALL, "System", "Console", "WriteLine", signature, []) => {
+                self.console_write(true, signature, stack)?;
             }
             (
                 CALL,
@@ -1259,12 +2049,14 @@ impl<'a> Runtime<'_, 'a> {
                     return Err("expected static event handler");
                 };
                 let [0, 2, VOID, ELEMENT_TYPE_OBJECT, CLASS, ty @ ..] =
-                    self.tables.method(token)?.signature
+                    self.module.tables.method(token)?.signature
                 else {
                     return Err("unsupported event handler signature");
                 };
-                self.tables.require_class(ty, "System", "EventArgs")?;
-                stack.push(Value::EventHandler(token));
+                self.module
+                    .tables
+                    .require_class(ty, "System", "EventArgs")?;
+                stack.push(Value::EventHandler(self.module.handle(token)));
             }
             (
                 CALLVIRT,
@@ -1274,25 +2066,90 @@ impl<'a> Runtime<'_, 'a> {
                 [INSTANCE, 1, VOID, CLASS, ty @ ..],
                 [],
             ) => {
-                self.tables.require_class(ty, "System", "EventHandler")?;
-                let (Value::EventHandler(token), Value::Domain) = (pop(stack)?, pop(stack)?) else {
+                self.module
+                    .tables
+                    .require_class(ty, "System", "EventHandler")?;
+                let (Value::EventHandler(handle), Value::Domain) = (pop(stack)?, pop(stack)?)
+                else {
                     return Err("expected domain and process exit handler");
                 };
-                self.exit_handlers.push(token);
+                self.exit_handlers.push(handle);
                 let emu = &*self.emu;
-                log_api!(emu, "registered ProcessExit method={token:#010x}");
+                log_api!(emu, "registered ProcessExit method={:#010x}", handle.token);
+            }
+            (CALL, "System", "IntPtr", "get_Size", [0, 0, INT], []) => {
+                stack.push(Value::Int(if self.emu.cfg.arch.is_64bits() {
+                    8
+                } else {
+                    4
+                }));
+            }
+            (
+                CALL,
+                "System.Runtime.CompilerServices",
+                "RuntimeHelpers",
+                "InitializeArray",
+                [0, 2, VOID, CLASS, types @ ..],
+                [],
+            ) => {
+                let [ELEMENT_TYPE_VALUETYPE, handle @ ..] =
+                    self.module.tables.class_prefix(types, "System", "Array")?
+                else {
+                    return Err("invalid InitializeArray signature");
+                };
+                self.module
+                    .tables
+                    .require_class(handle, "System", "RuntimeFieldHandle")?;
+                let (Value::FieldHandle(token), Value::Bytes(id)) = (pop(stack)?, pop(stack)?)
+                else {
+                    return Err("expected array and field handle");
+                };
+                let (rva, size) = self.module.tables.field_data(token)?;
+                let count = self.arrays.bytes(id)?.len();
+                if count > size {
+                    return Err("field initializer too short");
+                }
+                self.arrays.charge(count)?;
+                let bytes = self.module.image.read(self.emu, rva, count)?;
+                self.arrays.range_mut(id, 0, count)?.copy_from_slice(&bytes);
+            }
+            (
+                CALLVIRT,
+                "System.Reflection",
+                "Assembly",
+                "GetManifestResourceStream",
+                [INSTANCE, 1, CLASS, ty @ .., STRING],
+                [],
+            ) => {
+                self.module
+                    .tables
+                    .require_class(ty, "System.IO", "Stream")?;
+                let raw = pop(stack)?.text()?;
+                let id = pop(stack)?.assembly_id()?;
+                let source = self.module_by_id(id)?;
+                let offset = source.tables.resource_offset(&io::utf16(raw)?)?;
+                let image = source.image;
+                stack.push(match offset {
+                    None => Value::Null,
+                    Some(offset) => self.io.open_resource(self.emu, image, offset)?,
+                });
             }
             (
                 CALL,
                 "System.Reflection",
                 "Assembly",
-                "GetEntryAssembly",
+                "GetEntryAssembly" | "GetExecutingAssembly",
                 [0, 0, CLASS, ty @ ..],
                 [],
             ) => {
-                self.tables
+                self.module
+                    .tables
                     .require_class(ty, "System.Reflection", "Assembly")?;
-                stack.push(Value::Assembly);
+                stack.push(if name == "GetEntryAssembly" {
+                    Value::Assembly
+                } else {
+                    self.module.assembly()
+                });
             }
             (
                 CALLVIRT,
@@ -1302,10 +2159,8 @@ impl<'a> Runtime<'_, 'a> {
                 [INSTANCE, 0, STRING],
                 [],
             ) => {
-                if !matches!(pop(stack)?, Value::Assembly) {
-                    return Err("expected entry assembly");
-                }
-                stack.push(Value::Text(self.location));
+                let id = pop(stack)?.assembly_id()?;
+                stack.push(Value::Text(self.module_by_id(id)?.location));
             }
             (CALL, "System", "Object", ".ctor", [INSTANCE, 0, VOID], []) => {
                 self.initialize_instance(pop(stack)?)?;
@@ -1321,7 +2176,7 @@ impl<'a> Runtime<'_, 'a> {
                 self.bind_selector(stack)?;
             }
             (NEWOBJ, "System", "Object", ".ctor", [INSTANCE, 0, VOID], []) => {
-                stack.push(Value::Object)
+                stack.push(Value::Object(self.other_calls))
             }
             (NEWOBJ, "System.Diagnostics", "Stopwatch", ".ctor", [INSTANCE, 0, VOID], []) => {
                 stack.push(Value::Stopwatch(self.stopwatches.len()));
@@ -1393,17 +2248,39 @@ impl<'a> Runtime<'_, 'a> {
                 "Exchange",
                 [0, 2, INT, BYREF, INT, INT],
                 [],
+            )
+            | (
+                CALL,
+                "System.Threading",
+                "Interlocked",
+                "CompareExchange",
+                [0, 3, INT, BYREF, INT, INT, INT],
+                [],
             ) => {
+                let expected = if name == "CompareExchange" {
+                    Some(pop(stack)?.integer()?)
+                } else {
+                    None
+                };
                 let value = pop(stack)?.integer()?;
                 let Value::Address(token) = pop(stack)? else {
                     return Err("expected a static field address");
                 };
-                let slot = self.fields.get_mut(&token).ok_or("invalid field address")?;
-                stack.push(Value::Int(slot.integer()?));
-                *slot = Value::Int(value);
+                let slot = self
+                    .module
+                    .fields
+                    .get_mut(&token)
+                    .ok_or("invalid field address")?;
+                let previous = slot.integer()?;
+                if expected.is_none_or(|n| n == previous) {
+                    *slot = Value::Int(value);
+                }
+                stack.push(Value::Int(previous));
             }
             (CALL, "System", "AppDomain", "get_CurrentDomain", [0, 0, CLASS, ty @ ..], []) => {
-                self.tables.require_class(ty, "System", "AppDomain")?;
+                self.module
+                    .tables
+                    .require_class(ty, "System", "AppDomain")?;
                 stack.push(Value::Domain)
             }
             (
@@ -1417,23 +2294,36 @@ impl<'a> Runtime<'_, 'a> {
                 let (Value::Function(token), Value::Null) = (pop(stack)?, pop(stack)?) else {
                     return Err("expected a static assembly resolver");
                 };
-                if !matches!(self.tables.method(token)?.signature, [0, 2, CLASS, _, ..]) {
+                let [0, 2, CLASS, ret @ ..] = self.module.tables.method(token)?.signature else {
                     return Err("unsupported resolver signature");
-                }
-                stack.push(Value::Resolver(token));
+                };
+                let [ELEMENT_TYPE_OBJECT, CLASS, args @ ..] =
+                    self.module
+                        .tables
+                        .class_prefix(ret, "System.Reflection", "Assembly")?
+                else {
+                    return Err("unsupported resolver arguments");
+                };
+                self.module
+                    .tables
+                    .require_class(args, "System", "ResolveEventArgs")?;
+                stack.push(Value::Resolver(self.module.handle(token)));
             }
             (
                 CALLVIRT,
                 "System",
                 "AppDomain",
                 "add_AssemblyResolve",
-                [INSTANCE, 1, VOID, CLASS, _, ..],
+                [INSTANCE, 1, VOID, CLASS, ty @ ..],
                 [],
             ) => {
-                let (Value::Resolver(token), Value::Domain) = (pop(stack)?, pop(stack)?) else {
+                self.module
+                    .tables
+                    .require_class(ty, "System", "ResolveEventHandler")?;
+                let (Value::Resolver(handle), Value::Domain) = (pop(stack)?, pop(stack)?) else {
                     return Err("expected an app domain and a resolver");
                 };
-                self.resolvers.push(token);
+                self.resolvers.push(handle);
             }
             _ => {
                 let emu = &*self.emu;

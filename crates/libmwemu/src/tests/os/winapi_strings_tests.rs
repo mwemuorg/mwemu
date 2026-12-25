@@ -9,7 +9,7 @@ use crate::tests::helpers::{
     self, call_winapi_export as call, prepare_winapi as prepare, roundtrip_snapshot,
 };
 use crate::winapi::catalog::{Kernel32, User32};
-use crate::winapi::common::memory::{pointer_size, write_pointer};
+use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
 use crate::windows::constants::system::{
@@ -640,6 +640,73 @@ fn paired_locale_exports_use_stack_arguments_and_bound_output() {
 }
 
 #[test]
+fn locale_sort_tokens_use_guest_pointer_width_and_can_replace_the_locale_name() {
+    for is64 in [false, true] {
+        let (mut emu, name) = prepare(is64);
+        let width = pointer_size(&emu);
+        let buffer = name + 0x100;
+        let text = name + 0x200;
+        let map = |emu: &mut Emu, args: &[u64; 9]| call(emu, "kernel32.dll", "LCMapStringEx", args);
+        let mut previous = 0;
+        for locale in ["", "en-US"] {
+            emu.maps.write_wide_string(name, locale);
+            emu.maps.memset(buffer, 0xa5, 9);
+            let mut query = [
+                name,
+                LCMAP_SORTHANDLE as u64,
+                0,
+                0,
+                buffer,
+                width / 2,
+                0,
+                0,
+                0,
+            ];
+            assert_eq!(map(&mut emu, &query), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(emu.maps.read_byte(buffer), Some(0xa5));
+            query[5] = width;
+            let token = map(&mut emu, &query);
+            assert_ne!(token, 0);
+            assert_ne!(token, previous);
+            assert_eq!(read_pointer(&emu, buffer), Some(token));
+            assert_eq!(emu.maps.read_byte(buffer + width), Some(0xa5));
+            assert_eq!(map(&mut emu, &query), token);
+            previous = token;
+            // A sort handle is pointer-sized, but the hash it selects is always a DWORD.
+            let mut hash = [0, LCMAP_HASH as u64, text, 3, buffer, 4, 0, 0, token];
+            emu.maps.memset(buffer, 0xa5, 8);
+            emu.maps.write_wide_string(text, "A\0b");
+            let first = map(&mut emu, &hash);
+            assert_ne!(first, 0);
+            assert_eq!(emu.maps.read_dword(buffer).map(u64::from), Some(first));
+            assert_eq!(emu.maps.read_byte(buffer + 4), Some(0xa5));
+            emu.maps.write_wide_string(text, "Ab");
+            hash[3] = 2;
+            assert_eq!(map(&mut emu, &hash), first);
+            emu.maps.write_wide_string(text, "ab");
+            let lower = map(&mut emu, &hash);
+            assert_ne!(first, lower);
+            hash[1] |= NORM_IGNORECASE as u64;
+            emu.maps.write_wide_string(text, "AB");
+            assert_eq!(map(&mut emu, &hash), lower);
+            hash[5] = 2;
+            assert_eq!(map(&mut emu, &hash), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(emu.maps.read_dword(buffer).map(u64::from), Some(lower));
+
+            emu.maps.write_wide_string(text, "ABc");
+            let mut casing = [name, LCMAP_LOWERCASE as u64, text, 4, text, 4, 0, 0, token];
+            assert_eq!(map(&mut emu, &casing), 0);
+            assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+            casing[0] = 0;
+            assert_eq!(map(&mut emu, &casing), 4);
+            assert_eq!(emu.maps.read_wide_string(text), "abc");
+        }
+    }
+}
+
+#[test]
 fn locale_case_maps_counted_latin_strings_on_both_abis() {
     fn wide(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(u16::to_le_bytes).collect()
@@ -895,6 +962,48 @@ fn call_counted_string(emu: &mut Emu, name: &str, args: &[u64], library: Option<
         call(emu, library, name, args)
     } else {
         helpers::with_winapi_args(emu, |emu| assert!(rtl::dispatch(name, emu)), args)
+    }
+}
+
+#[test]
+fn native_comparison_uses_counted_utf16_including_embedded_nulls() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        let width = pointer_size(&emu);
+        let left = data;
+        let right = data + 2 * width;
+        for (desc, letter) in [(left, b'a'), (right, b'A')] {
+            let buffer = desc + 0x100;
+            emu.maps.write_word(desc, 6);
+            emu.maps.write_word(desc + 2, 6);
+            assert!(write_pointer(&mut emu, desc + width, buffer));
+            emu.maps.write_word(buffer, 0xd800);
+            emu.maps.write_word(buffer + 2, 0);
+            emu.maps.write_word(buffer + 4, letter as u16);
+        }
+        let compare = |emu: &mut Emu, api, insensitive| {
+            call(emu, "ntdll.dll", api, &[left, right, insensitive]) as i32
+        };
+        assert!(compare(&mut emu, "RtlCompareUnicodeString", 0) > 0);
+        assert_eq!(compare(&mut emu, "RtlCompareUnicodeString", 1), 0);
+        assert_eq!(compare(&mut emu, "RtlEqualUnicodeString", 1), 1);
+        emu.maps.write_word(left, 4);
+        assert!(compare(&mut emu, "RtlCompareUnicodeString", 1) < 0);
+        assert_eq!(compare(&mut emu, "RtlEqualUnicodeString", 1), 0);
+    }
+}
+
+#[test]
+fn native_case_mapping_returns_one_utf16_unit() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare(is64);
+        for (api, input, expected) in [
+            ("RtlUpcaseUnicodeChar", 0xe4, 0xc4),
+            ("RtlDowncaseUnicodeChar", 'Z' as u64, 'z' as u64),
+            ("RtlUpcaseUnicodeChar", 0xd800, 0xd800),
+        ] {
+            assert_eq!(call(&mut emu, "ntdll.dll", api, &[input]), expected);
+        }
     }
 }
 
@@ -1581,6 +1690,54 @@ fn installed_and_supported_locales_match_guest_profile() {
                 expected
             );
         }
+    }
+}
+
+#[test]
+fn process_ui_languages_preserve_order_and_convert_between_ids_and_names() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare(is64);
+        let count = data + 128;
+        let capacity = count + 4;
+        let output = capacity + 4;
+        let set = |emu: &mut Emu, flags: u32, text, n| {
+            call(
+                emu,
+                "kernel32.dll",
+                "SetProcessPreferredUILanguages",
+                &[flags as u64, text, n],
+            )
+        };
+        let get = |emu: &mut Emu, out| {
+            call(
+                emu,
+                "kernelbase.dll",
+                "GetProcessPreferredUILanguages",
+                &[MUI_LANGUAGE_NAME as u64, count, out, capacity],
+            )
+        };
+        emu.maps.write_wide_string(data, "0409\0");
+        assert_eq!(set(&mut emu, MUI_LANGUAGE_ID, data, 0), 1);
+        emu.maps.write_wide_string(data, "0009\x000009\x000409\0");
+        assert_eq!(set(&mut emu, MUI_LANGUAGE_ID, data, count), 1);
+        assert_eq!(emu.maps.read_dword(count), Some(2));
+        assert_eq!(
+            set(&mut emu, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, data, count),
+            0
+        );
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        let mut emu = roundtrip_snapshot(&emu);
+        emu.maps.write_dword(capacity, 0);
+        assert_eq!(get(&mut emu, 0), 1);
+        assert_eq!(emu.maps.read_dword(capacity), Some(10));
+        assert_eq!(get(&mut emu, output), 1);
+        assert_eq!(emu.maps.read_wide_string(output), "en");
+        assert_eq!(emu.maps.read_wide_string(output + 6), "en-US");
+        assert_eq!(emu.maps.read_word(output + 18), Some(0));
+        assert_eq!(set(&mut emu, MUI_LANGUAGE_NAME, 0, 0), 1);
+        assert_eq!(get(&mut emu, output), 1);
+        assert_eq!(emu.maps.read_dword(capacity), Some(2));
+        assert_eq!(emu.maps.read_dword(output), Some(0));
     }
 }
 

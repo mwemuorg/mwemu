@@ -7,6 +7,17 @@ use crate::arch::Arch;
 use crate::debug::definitions::Definition;
 use serde::{Deserialize, Serialize};
 
+/// System DEP policy exposed to a Windows guest at process creation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum DepPolicy {
+    AlwaysOff = 0,
+    AlwaysOn = 1,
+    #[default]
+    OptIn = 2,
+    OptOut = 3,
+}
+
 /// Emulation configuration controlling architecture, memory layout, tracing, and runtime limits.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -25,6 +36,9 @@ pub struct Config {
     /// Allow downloads for the selected build. Snapshots restore this to false.
     #[serde(skip)]
     pub winver_downloads: bool,
+    // Preserve the frozen Config layout in V1–V5. Native snapshots store this separately.
+    #[serde(skip)]
+    pub dep_policy: DepPolicy,
 
     // --- Heap behavior ---
     pub max_alloc_size: u64, // allocation cap (default 16MB), larger are truncated
@@ -161,6 +175,7 @@ impl Config {
             maps_folder: "".to_string(),
             winver: None,
             winver_downloads: true,
+            dep_policy: DepPolicy::default(),
             console2: false,
             console_addr: 0,
             entry_point: CFG_DEFAULT_BASE,
@@ -225,7 +240,7 @@ impl Config {
         self.arch.is_aarch64()
     }
 
-    /// Returns true when the configured architecture is 32-bit x86.
+    /// Returns true for both 32-bit and 64-bit x86 guests.
     #[inline(always)]
     pub fn is_x86(&self) -> bool {
         self.arch.is_x86()
@@ -312,6 +327,12 @@ impl Config {
     /// Apply to both initial and on-demand DLLs. Only a selected build can use the network.
     pub fn set_winver_downloads(&mut self, enabled: bool) -> &mut Self {
         self.winver_downloads = enabled;
+        self
+    }
+
+    /// Choose the guest DEP policy before loading a Windows process.
+    pub fn set_dep_policy(&mut self, policy: DepPolicy) -> &mut Self {
+        self.dep_policy = policy;
         self
     }
 

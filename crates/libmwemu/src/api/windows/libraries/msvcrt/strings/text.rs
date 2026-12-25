@@ -200,6 +200,7 @@ windows_exports! {
         _wcsupr_s => change_case(Runtime::from(library), true, true, true),
         strdup => duplicate(Runtime::from(library), false),
         _strdup => duplicate(Runtime::from(library), false),
+        _mbsdup => duplicate(Runtime::from(library), false),
         _wcsdup => duplicate(Runtime::from(library), true),
         _atoi64 => decimal(Runtime::from(library), false),
         _wtoi64 => decimal(Runtime::from(library), true),

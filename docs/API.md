@@ -193,6 +193,20 @@ Each `Emu` starts without a Windows guest root. Call `emu.init_file_system(Some(
 
 Snapshots omit host bindings. Library callers must attach them again after restoring a snapshot. The CLI calls `emu.init_guest_file_system()` after loading or restoring the session. It maps the input selected on the command line and uses `file_root` beside the emulator executable.
 
+## Managed Windows applications
+
+### IL-only executables
+
+Use `libmwemu::emu::PeTarget::detect` and `PeTarget::resolve` before creating the emulator. With WinAPI interception, an AnyCPU executable defaults to x64 and accepts an explicit x86 or x64 guest. The interpreter shares the guest filesystem and instruction budget across assemblies.
+
+Use `Emu::set_hook_on_clr_assembly` to observe additional assemblies that the interpreter loads from bytes or a file. The callback receives the assembly name, the original PE bytes and a `ClrAssemblyEvent`. Copy the bytes inside the callback if you need them later. A separate `EntryPoint` event marks the first invocation of a loaded executable's managed entry point.
+
+### Native .NET apphosts
+
+For a framework-dependent Windows app, place a matching .NET runtime under the guest root. For example, put the runtime's `host/fxr` and `shared` directories under `C/runtime`. After attaching the filesystem, call `emu.register_dotnet_runtime(r"C:\runtime")?` before loading the apphost. This sets `InstallLocation` for the current guest architecture. The guest selects the runtime version and loads its DLLs. Registration leaves the host system unchanged.
+
+Enable guest threading. Set `Config::max_alloc_size` high enough for the largest runtime image. For example, the ARM64 .NET 10 runtime can exceed the default 16 MiB per allocation. A self-contained app supplies its own runtime.
+
 ## Shared partial models
 
 The table summarizes selected models and their limits. Guest layouts still follow the active architecture.

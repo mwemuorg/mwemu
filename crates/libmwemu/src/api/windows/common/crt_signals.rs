@@ -98,8 +98,10 @@ fn filter_signal(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         emu,
         "exception_code={code:#x} exception_pointers={pointers:#x}"
     );
+    // Only SIGSEGV has a configurable action in this model. Other signals
+    // retain SIG_DFL, and unmapped exceptions also continue the SEH search.
     if u64::from(code as u32) != STATUS_ACCESS_VIOLATION {
-        return Ok(ApiExit::Unsupported);
+        return Ok(ApiExit::Return(u64::from(EXCEPTION_CONTINUE_SEARCH)));
     }
     // UCRT continues searching when it cannot obtain per-thread exception state.
     let Some(base) = state(emu, false) else {

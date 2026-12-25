@@ -314,6 +314,24 @@ pub fn SetForegroundWindow(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(ok.into()))
 }
 
+pub(crate) fn bring_to_top(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let hwnd = call.arg(emu, 0)?;
+    log_api!(emu, "hwnd={hwnd:#x}");
+    let windows = &mut emu.guest_windows;
+    let Some(root) = windows.top_level(hwnd) else {
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return Ok(ApiExit::Return(0));
+    };
+    if !windows.position_after(hwnd, HWND_TOP) {
+        emu.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return Ok(ApiExit::Return(0));
+    }
+    if let Some(thread) = windows.get(root).map(|w| w.thread) {
+        windows.activate(thread, root);
+    }
+    Ok(ApiExit::Return(1))
+}
+
 pub fn SetWindowPos(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     let [hwnd, insert_after, x, y, width, height, flags] = call.args(emu)?;
     let flags = flags as u32;

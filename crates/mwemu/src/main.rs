@@ -7,18 +7,17 @@ use fast_log::appender::{Command, FastLogRecord, RecordFormat};
 use fast_log::filter::Filter;
 use libmwemu::ApiMode;
 use libmwemu::arch::{Arch, OperatingSystem};
+use libmwemu::config::DepPolicy;
 use libmwemu::debug::crashlog;
 use libmwemu::disable_color;
-use libmwemu::emu::Emu;
-use libmwemu::emu_aarch64;
+use libmwemu::emu::{Emu, PeTarget};
 use libmwemu::emu_context::log_emu_state;
-use libmwemu::emu32;
-use libmwemu::emu64;
 use libmwemu::gdb::GdbServer;
 use libmwemu::kernel::KernelOs;
 use libmwemu::script::Script;
 use libmwemu::serialization::Serialization;
 use std::collections::VecDeque;
+use std::fs;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -151,9 +150,9 @@ fn cli() -> App<'static, 'static> {
         .arg(clap_arg!("crashlog", "", "crashlog", "save a crash report and radare2 annotations in a new directory on failure or memory-safety findings", "DIR"))
         .arg(clap_arg!("verbose", "v", "verbose", "-v syscalls+api calls, -vv assembly, -vvv reps; default shows only syscalls", multiple: true))
         .arg(clap_arg!("verbose_at", "V", "verbose_at", "enable assembly display from position N (-V N) or between positions (-V N-M)", "RANGE"))
-        .arg(clap_arg!("64bits", "6", "64bits", "enable 64bits architecture emulation (rejected for PE32/x86 inputs)"))
+        .arg(clap_arg!("64bits", "6", "64bits", "select x86_64 for native x64, AnyCPU or raw code"))
         .arg(clap_arg!("aarch64", "", "aarch64", "enable AArch64/ARM64 architecture emulation"))
-        .arg(clap_arg!("arch", "", "arch", "target architecture: x86, x86_64 (or x64/amd64), aarch64 (or arm64)", "ARCH"))
+        .arg(clap_arg!("arch", "", "arch", "guest architecture: x86, x86_64 (x64/amd64), aarch64 (arm64). AnyCPU defaults to x86_64", "ARCH"))
         .arg(clap_arg!("sys", "", "sys", "target OS override: windows (or win), linux, macos (or osx/darwin). Defaults to the file format, or Windows for raw code", "OS"))
         .arg(clap_arg!("trace_memory", "m", "trace_memory", "trace all the memory accesses read and write."))
         .arg(clap_arg!("flags", "", "flags", "trace the flags hex value in every instruction."))
@@ -187,6 +186,14 @@ fn cli() -> App<'static, 'static> {
         .arg(clap_arg!("stack_trace", "p", "stack_trace", "trace stack on push/pop"))
         .arg(clap_arg!("test_mode", "t", "test", "test mode"))
         .arg(clap_arg!("banzai", "", "banzai", "skip unimplemented instructions and enable x86 cleanup fallback; default to simulate-success with a warning unless --api-mode or --strict-api is set"))
+        .arg(
+            Arg::with_name("dep_policy")
+                .long("dep-policy")
+                .takes_value(true)
+                .possible_values(&["opt-in", "opt-out", "always-on", "always-off"])
+                .conflicts_with("dump")
+                .help("system DEP policy for the emulated Windows x86 process (default: opt-in)"),
+        )
         .arg(clap_arg!("strict_api", "", "strict-api", "force strict Windows API policy, overriding --api-mode and --banzai"))
         .arg(Arg::with_name("api_mode").long("api-mode").takes_value(true).possible_values(&["strict", "simulate-fail", "simulate-success"]).help("unsupported Windows API policy: strict by default, simulate-success with --banzai; both simulation modes use generic fallback when no model exists"))
         .arg(clap_arg!("realistic_tick", "", "realistic-tick", "GetTickCount/GetTickCount64 tick at 64 Hz (15.625 ms) and reading them does not advance time, like real Windows; by default every read advances the clock by 1 ms"))
@@ -267,6 +274,26 @@ fn cli_loop_limit(matches: &ArgMatches) -> Option<u64> {
         matches.value_of("loop_limit")?.parse().ok()
     } else {
         None
+    }
+}
+
+fn cli_dep_policy(
+    matches: &ArgMatches,
+    arch: Arch,
+    windows: bool,
+) -> Result<Option<DepPolicy>, String> {
+    let Some(value) = matches.value_of("dep_policy") else {
+        return Ok(None);
+    };
+    if !windows || arch != Arch::X86 {
+        return Err("--dep-policy requires a 32-bit Windows guest".to_owned());
+    }
+    match value {
+        "always-off" => Ok(Some(DepPolicy::AlwaysOff)),
+        "always-on" => Ok(Some(DepPolicy::AlwaysOn)),
+        "opt-in" => Ok(Some(DepPolicy::OptIn)),
+        "opt-out" => Ok(Some(DepPolicy::OptOut)),
+        _ => Err(format!("invalid --dep-policy: {value}")),
     }
 }
 
@@ -352,26 +379,51 @@ fn main() -> process::ExitCode {
     }
 }
 
+fn guest_arch(matches: &ArgMatches, target: Option<PeTarget>) -> Result<Arch, String> {
+    let requested = if let Some(value) = matches.value_of("arch") {
+        Some(parse_option("--arch", value)?)
+    } else if matches.is_present("aarch64") {
+        Some(Arch::Aarch64)
+    } else if matches.is_present("64bits") {
+        Some(Arch::X86_64)
+    } else {
+        None
+    };
+    if matches.is_present("ssdt") {
+        match target {
+            Some(PeTarget::Fixed(Arch::X86 | Arch::X86_64)) => {}
+            None if requested == Some(Arch::X86_64) => {}
+            Some(PeTarget::AnyCpu) => {
+                return Err("AnyCPU startup requires WinAPI interception".to_owned());
+            }
+            _ => return Err("--ssdt requires an x86 PE or an x86-64 guest".to_owned()),
+        }
+    }
+    let Some(mut target) = target else {
+        return Ok(requested.unwrap_or(Arch::X86));
+    };
+    // A native entry override bypasses the managed entry thunk.
+    if target == PeTarget::AnyCpu && matches.is_present("entry_point") {
+        target = PeTarget::Fixed(Arch::X86);
+    }
+    target.resolve(requested).map_err(str::to_owned)
+}
+
 fn run(matches: &ArgMatches) -> Result<process::ExitCode, String> {
     let filename = matches
         .value_of("filename")
         .ok_or("specify an input with -f <FILENAME>")?;
 
-    let mut emu: Emu;
-
-    // Architecture selection: --arch takes precedence, then legacy -6/--aarch64
-    if let Some(arch_str) = matches.value_of("arch") {
-        let arch: Arch = parse_option("--arch", arch_str)?;
-        emu = Emu::new(arch);
-        emu.disable_ctrlc();
-    } else if matches.is_present("aarch64") {
-        emu = emu_aarch64();
-    } else if matches.is_present("64bits") {
-        emu = emu64();
+    // Decide before provisioning maps, including --winver and --iso.
+    let target = if matches.is_present("is_shellcode") {
+        None
     } else {
-        emu = emu32();
-    }
-
+        fs::read(filename)
+            .ok()
+            .and_then(|bytes| PeTarget::detect(&bytes))
+    };
+    let mut emu = Emu::new(guest_arch(matches, target)?);
+    emu.disable_ctrlc();
     emu.running_script = false;
     if let Some(limit) = matches.value_of("guest_memory_limit") {
         emu.maps
@@ -389,18 +441,6 @@ fn run(matches: &ArgMatches) -> Result<process::ExitCode, String> {
     }
 
     emu.cfg.filename = filename.to_owned();
-
-    // Reject the explicit `-6` + PE32 mismatch before we do anything expensive:
-    // no `--winver`/`--iso`/`--maps` provisioning, no logger setup, no LdrInit.
-    // The PE COFF `Machine` field is authoritative — the loader uses the same
-    // detector, so this never disagrees with `load_code` for a recognized PE.
-    // Shellcode/ELF/Mach-O/garbage fall through and are handled by `load_code`
-    // as usual.
-    if let Some(message) =
-        Emu::pe32_x64_mismatch_error(filename, emu.cfg.arch.is_x86() && emu.cfg.is_x64())
-    {
-        return Err(message.to_string());
-    }
 
     // verbose
     emu.cfg.verbose = matches.occurrences_of("verbose") as u32;
@@ -430,12 +470,7 @@ fn run(matches: &ArgMatches) -> Result<process::ExitCode, String> {
     if let Some(position) = hex_option(matches, "trace_start")? {
         emu.cfg.trace_start = position;
     }
-    if matches.is_present("ssdt") {
-        if !emu.cfg.arch.is_x86() || !emu.cfg.is_x64() {
-            return Err("--ssdt requires an x86-64 guest".to_owned());
-        }
-        emu.cfg.emulate_winapi = true;
-    }
+    emu.cfg.emulate_winapi = matches.is_present("ssdt");
     if matches.is_present("libc") {
         if !emu.cfg.arch.is_x86() || !emu.cfg.is_x64() {
             return Err("--libc requires an x86-64 guest".to_owned());
@@ -506,8 +541,12 @@ fn run(matches: &ArgMatches) -> Result<process::ExitCode, String> {
         emu.set_os(os);
         !os.is_windows()
     } else {
-        Emu::is_non_windows_file(filename, matches.is_present("is_shellcode"))
+        target.is_none() && Emu::is_non_windows_file(filename, matches.is_present("is_shellcode"))
     };
+
+    if let Some(policy) = cli_dep_policy(matches, emu.cfg.arch, !is_non_windows_target)? {
+        emu.cfg.set_dep_policy(policy);
+    }
 
     // maps
     if let Some(iso) = matches.value_of("iso") {
@@ -540,10 +579,10 @@ fn run(matches: &ArgMatches) -> Result<process::ExitCode, String> {
         // symbol server is contacted only when the user opts in with
         // `--winver <ver>` (fetch genuine system DLLs) or `--iso <file>`, so a
         // plain run never touches Microsoft's servers.
-        let legacy = if emu.cfg.is_x64() {
-            "maps/windows/x86_64/"
-        } else {
-            "maps/windows/x86/"
+        let legacy = match emu.cfg.arch {
+            Arch::X86 => "maps/windows/x86/",
+            Arch::X86_64 => "maps/windows/x86_64/",
+            Arch::Aarch64 => "maps/windows/aarch64/",
         };
         eprintln!(
             "[mwemu] using bundled maps ({}); pass --winver win11 to fetch genuine system DLLs",
@@ -554,9 +593,7 @@ fn run(matches: &ArgMatches) -> Result<process::ExitCode, String> {
 
     if let Some(address) = hex_option(matches, "code_base_address")? {
         emu.cfg.code_base_addr = address;
-        if !matches.is_present("entry_point")
-            && (matches.is_present("is_shellcode") || Emu::detect_pe_arch(filename).is_none())
-        {
+        if !matches.is_present("entry_point") && target.is_none() {
             return Err("--base requires --entry for input without a PE entry point".to_owned());
         }
     }

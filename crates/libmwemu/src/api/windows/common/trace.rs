@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write};
 
+use crate::api::abi::integer_return;
 use crate::api::abi::windows::CallingConvention::{Stdcall, Thiscall};
 use crate::api::abi::windows::WindowsAbi::{WinApi, WinInterrupt, WinSyscall, WinSysenter};
 use crate::api::abi::windows::{ArgumentError, WindowsAbi};
@@ -345,12 +346,12 @@ pub(crate) fn invoke(
         let _ = write!(&mut arguments, "{parameter}=");
         write_value(&mut arguments, call.arg(emu, index));
     }
-    let number = emu.regs().rax;
+    let number = service.map(|_| emu.regs().rax);
     handler(emu);
     let result = if emu.api_policy.stopped() {
         " (stopped)".to_string()
     } else if returns_value {
-        format!(" = 0x{:x}", emu.regs().rax)
+        format!(" = 0x{:x}", integer_return(emu))
     } else {
         String::new()
     };
@@ -361,7 +362,9 @@ pub(crate) fn invoke(
             }
         }
         WinSyscall | WinSysenter | WinInterrupt => {
-            let Some(service) = service else { return };
+            let (Some(service), Some(number)) = (service, number) else {
+                return;
+            };
             log_orange!(
                 emu,
                 "syscall 0x{:x}: {}({}){}",

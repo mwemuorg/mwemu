@@ -496,6 +496,9 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         Mnemonic::Vpbroadcastq => {
             instructions::vpbroadcastq::execute(emu, ins, instruction_sz, rep_step)
         }
+        Mnemonic::Vbroadcastf128 | Mnemonic::Vbroadcasti128 => {
+            instructions::vbroadcast128::execute(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::Vbroadcastss => {
             instructions::vbroadcastss::execute(emu, ins, instruction_sz, rep_step)
         }
@@ -707,10 +710,16 @@ fn execute(emu: &mut Emu, ins: &Instruction, instruction_sz: usize, rep_step: bo
         Mnemonic::Roundsd => instructions::roundsd::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Blendps => instructions::blendps::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Blendpd => instructions::blendpd::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Blendvps => instructions::blendvps::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Blendvpd => instructions::blendvpd::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Blendvps | Mnemonic::Vblendvps => {
+            instructions::blendvps::execute(emu, ins, instruction_sz, rep_step)
+        }
+        Mnemonic::Blendvpd | Mnemonic::Vblendvpd => {
+            instructions::blendvpd::execute(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::Pblendw => instructions::pblendw::execute(emu, ins, instruction_sz, rep_step),
-        Mnemonic::Pblendvb => instructions::pblendvb::execute(emu, ins, instruction_sz, rep_step),
+        Mnemonic::Pblendvb | Mnemonic::Vpblendvb => {
+            instructions::pblendvb::execute(emu, ins, instruction_sz, rep_step)
+        }
         Mnemonic::Pextrb => instructions::pextrb::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Pextrd => instructions::pextrd::execute(emu, ins, instruction_sz, rep_step),
         Mnemonic::Pinsrb => instructions::pinsrb::execute(emu, ins, instruction_sz, rep_step),

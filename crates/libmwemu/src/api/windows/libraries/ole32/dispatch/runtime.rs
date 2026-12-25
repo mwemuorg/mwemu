@@ -11,11 +11,19 @@ use crate::winapi::libraries::ole32::runtime::{identifiers, task_allocator};
 use crate::winapi::libraries::oleaut32::error_info;
 
 windows_exports! {
+    Combase, WINRT, {
+        RoInitialize => apartment::initialize_winrt(),
+        RoUninitialize => apartment::uninitialize(false),
+    }
+}
+
+windows_exports! {
     Ole32, EXPORTS, {
         CoCreateInstance => CoCreateInstance(),
         CoCreateGuid => CoCreateGuid(),
         CoFileTimeNow => CoFileTimeNow(),
         CoGetCurrentProcess => CoGetCurrentProcess(),
+        CoGetContextToken => apartment::context_token(),
         CoGetInstanceFromFile => CoGetInstanceFromFile(),
         CoTestCancel => CoTestCancel(),
         IsEqualGUID => IsEqualGUID(),
@@ -75,7 +83,6 @@ windows_exports! {
         "CoGetClassObject",
         "CoGetClassVersion",
         "CoGetComCatalog",
-        "CoGetContextToken",
         "CoGetCurrentLogicalThreadId",
         "CoGetDefaultContext",
         "CoGetInterceptor",

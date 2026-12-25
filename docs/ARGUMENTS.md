@@ -29,6 +29,12 @@ Use the console m command to see the memory maps.
 
 A Windows guest EXE or DLL that opts into ASLR with `DYNAMIC_BASE` can load at an aligned free address. Use `--seed` to reproduce placement with the same inputs and maps. Fixed images need their preferred range. For a PE, `--base` overrides automatic placement and preserves the entry RVA unless you also supply `--entry`.
 
+## Windows execution
+
+By default, mwemu intercepts calls to Windows APIs. For native x86 and x64 EXEs, `--syscall-mode` (alias `--ssdt`) runs the guest DLLs and intercepts system calls. Use `--maps` with DLLs for the guest architecture. On 64-bit Windows, `SysWOW64` contains the x86 DLLs and `System32` contains the x64 DLLs.
+
+For a 32-bit Windows guest, `--dep-policy` selects the guest system policy for data execution prevention (DEP). The default `opt-in` honors the PE image's `NX_COMPAT` flag. With `opt-out`, processes start with DEP enabled. The fixed policies `always-on` and `always-off` prevent the guest process from changing the setting. The option leaves the PE section permissions, image placement and host settings unchanged. A restored snapshot keeps its saved policy.
+
 ## Banzai & API mode
 
 `--api-mode strict|simulate-fail|simulate-success` selects the unsupported Windows API policy. Without either policy flag, the CLI defaults to `Strict`, or to `SimulateSuccess` with a one-time warning when `--banzai` is present. An explicit `--api-mode` overrides that default; `--strict-api` always forces strict behavior. Banzai also enables instruction skipping and fallback x86 cleanup metadata, subject to subsystem ABI rules. See [Windows API policy](API.md#windows-api-policy) for combinations and metadata requirements.
@@ -65,9 +71,13 @@ In Rust, call `emu.maps.set_guest_memory_limit(Some(bytes))` before loading. Rea
 
 C callers can use `mwemu_set_guest_memory_limit` and query the refusal with `mwemu_get_guest_memory_limit_exceeded`. In Python the properties are `guest_memory_limit`, `backing_bytes_used` and `guest_memory_limit_exceeded`. MCP accepts `guest_memory_limit` in `mwemu_config` and reports all three fields in `mwemu_status`.
 
-## 64bits
+## Guest architecture
 
-The 64bits engine is not 100% ready, but you can emulate some instructions, use the `-6` or `--64bits` to emulate 64bits shellcodes.
+For PE files, mwemu chooses the guest before it loads Windows DLLs. Native images use their machine type. An IL-only AnyCPU EXE uses the x64 CLR by default even though its file is PE32. A 32-bit requirement or preference, a native entry point or native TLS keeps a PE32 image on x86.
+
+Use `--arch x86`, `--arch x64` or `--arch aarch64` to select the guest explicitly. The `--arch` option takes precedence over `-6` (`--64bits`) and `--aarch64`. An incompatible selection fails before loading the PE. Raw code defaults to x86.
+
+AnyCPU startup requires WinAPI interception. Supplying `--entry` selects a native PE32 entry point and requires x86. Without an instruction limit, a managed invocation allows 524,288 IL steps. With a limit, it uses the remaining instruction allowance up to 16,777,216 steps.
 
 ## Registers
 

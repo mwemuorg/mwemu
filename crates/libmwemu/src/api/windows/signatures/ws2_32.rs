@@ -28,6 +28,7 @@ contracts! {
         WSAAsyncGetServByName => signature!(Stdcall, Generic, 6; Pointer(h_wnd), Dword(w_msg), AnsiString(name), AnsiString(proto), Pointer(buf), Dword(buflen)),
         WSAConnectByNameA => signature!(Stdcall, Generic, 9; Pointer(s), AnsiString(nodename), AnsiString(servicename), Pointer(local_address_length), Pointer(local_address), Pointer(remote_address_length), Pointer(remote_address), Pointer(timeout), Pointer(reserved)),
         WSAConnectByNameW => signature!(Stdcall, Generic, 9; Pointer(s), WideString(nodename), WideString(servicename), Pointer(local_address_length), Pointer(local_address), Pointer(remote_address_length), Pointer(remote_address), Pointer(timeout), Pointer(reserved)),
+        WSAEnumProtocolsA | WSAEnumProtocolsW => signature!(Stdcall, WinsockStatus, 3; Pointer(lpi_protocols), Pointer(lp_protocol_buffer), Pointer(lpdw_buffer_length)),
         WSAEnumNetworkEvents => signature!(Stdcall, WinsockStatus, 3; Pointer(s), Pointer(h_event_object), Pointer(lp_network_events)),
         WSALookupServiceBeginA | WSALookupServiceBeginW => signature!(Stdcall, WinsockStatus, 3; Pointer(lpqs_restrictions), Dword(dw_control_flags), Pointer(lph_lookup)),
         WSANSPIoctl => signature!(Stdcall, WinsockStatus, 8; Pointer(h_lookup), Dword(dw_control_code), Pointer(lpv_in_buffer), Dword(cb_in_buffer), Pointer(lpv_out_buffer), Dword(cb_out_buffer), Pointer(lpcb_bytes_returned), Pointer(lp_completion)),

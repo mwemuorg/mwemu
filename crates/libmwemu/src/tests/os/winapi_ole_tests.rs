@@ -15,6 +15,41 @@ use crate::windows::constants::memory::GMEM_MOVEABLE;
 use crate::windows::constants::system::*;
 
 #[test]
+fn winrt_initialization_uses_the_same_apartment_as_com() {
+    const CONTRACT: &str = "api-ms-win-core-winrt-l1-1-0.dll";
+    for is64 in [false, true] {
+        let (mut emu, output) = helpers::prepare_winapi(is64);
+        let import = helpers::call_winapi_import;
+        for (ro_mode, co_mode) in [(0, 2), (1, 0)] {
+            assert_eq!(import(&mut emu, CONTRACT, "RoInitialize", &[ro_mode]), S_OK);
+            assert_eq!(
+                import(&mut emu, "combase.dll", "RoInitialize", &[ro_mode]),
+                S_FALSE
+            );
+            assert_eq!(
+                call(&mut emu, "ole32.dll", "CoInitializeEx", &[0, co_mode]),
+                S_FALSE
+            );
+            assert_eq!(
+                import(&mut emu, CONTRACT, "RoInitialize", &[1 - ro_mode]),
+                RPC_E_CHANGED_MODE
+            );
+            import(&mut emu, CONTRACT, "RoUninitialize", &[]);
+            import(&mut emu, "combase.dll", "RoUninitialize", &[]);
+            assert_eq!(
+                call(&mut emu, "ole32.dll", "CoGetContextToken", &[output]),
+                S_OK
+            );
+            call(&mut emu, "ole32.dll", "CoUninitialize", &[]);
+            assert_eq!(
+                call(&mut emu, "ole32.dll", "CoGetContextToken", &[output]),
+                CO_E_NOTINITIALIZED
+            );
+        }
+    }
+}
+
+#[test]
 fn core_com_imports_and_ole32_share_the_guest_apartment() {
     const CONTRACT: &str = "api-ms-win-core-com-l1-1-0.dll";
     for is64 in [false, true] {
@@ -74,6 +109,33 @@ fn co_task_mem_free_null_64() {
     let mut emu = emu64();
     let ret = helpers::call_winapi(&mut emu, Ole32::CoTaskMemFree, &[0]);
     assert_eq!(ret, 0, "CoTaskMemFree(NULL) should not crash");
+}
+
+#[test]
+fn com_context_probe_leaves_the_token_untouched_before_initialization() {
+    for is64 in [false, true] {
+        let (mut emu, output) = helpers::prepare_winapi(is64);
+        let token = output + 128;
+        assert!(write_pointer(&mut emu, output, token));
+        for library in ["ole32.dll", "combase.dll"] {
+            let import = helpers::call_winapi_import;
+            assert_eq!(
+                import(&mut emu, library, "CoGetContextToken", &[0]),
+                E_POINTER
+            );
+            assert_eq!(
+                import(&mut emu, library, "CoGetContextToken", &[output]),
+                CO_E_NOTINITIALIZED
+            );
+            assert_eq!(read_pointer(&emu, output), Some(token));
+            assert_eq!(call(&mut emu, "ole32.dll", "CoInitialize", &[0]), S_OK);
+            call(&mut emu, "ole32.dll", "CoUninitialize", &[]);
+            assert_eq!(
+                import(&mut emu, library, "CoGetContextToken", &[output]),
+                CO_E_NOTINITIALIZED
+            );
+        }
+    }
 }
 
 #[test]
@@ -982,6 +1044,8 @@ fn malloc_call(emu: &mut Emu, object: u64, method: MallocMethod, params: &[u64])
     com_call(emu, object, method as u64, params)
 }
 
+const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+
 fn com_call(emu: &mut Emu, object: u64, slot: u64, params: &[u64]) -> u64 {
     let vtable = read_pointer(emu, object).unwrap();
     let target = read_pointer(emu, vtable + slot * memory::pointer_size(emu)).unwrap();
@@ -1009,6 +1073,47 @@ fn com_call(emu: &mut Emu, object: u64, slot: u64, params: &[u64]) -> u64 {
 }
 
 #[test]
+fn default_com_contexts_follow_apartments_and_survive_restore() {
+    const OLE: &str = "ole32.dll";
+    for is64 in [false, true] {
+        let (mut emu, output) = helpers::prepare_winapi(is64);
+        let token = |emu: &mut Emu| {
+            assert_eq!(call(emu, OLE, "CoGetContextToken", &[output]), S_OK);
+            read_pointer(emu, output).unwrap()
+        };
+        let original = emu.current_thread().id;
+        assert_eq!(call(&mut emu, OLE, "CoInitializeEx", &[0, 0]), S_OK);
+        let shared = token(&mut emu);
+        assert_ne!(shared, 0);
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(token(&mut emu), shared);
+        emu.current_thread_mut().id = original + 1;
+        assert_eq!(token(&mut emu), shared);
+        assert_eq!(call(&mut emu, OLE, "CoInitialize", &[0]), S_OK);
+        let local = token(&mut emu);
+        assert_ne!(local, shared);
+        let iid = output + 64;
+        assert!(emu.maps.write_bytes(iid, &[0; 16]));
+        assert_eq!(com_call(&mut emu, local, 0, &[iid, output]), E_NOINTERFACE);
+        assert_eq!(read_pointer(&emu, output), Some(0));
+        assert!(emu.maps.write_bytes(iid, &IID_IUNKNOWN));
+        assert_eq!(com_call(&mut emu, local, 0, &[iid, output]), S_OK);
+        assert_eq!(read_pointer(&emu, output), Some(local));
+        assert_eq!(com_call(&mut emu, local, 1, &[]), 2);
+        assert_eq!(com_call(&mut emu, local, 2, &[]), 1);
+        call(&mut emu, OLE, "CoUninitialize", &[]);
+        assert_eq!(token(&mut emu), shared);
+        assert_eq!(com_call(&mut emu, local, 2, &[]), 0);
+        emu.current_thread_mut().id = original;
+        call(&mut emu, OLE, "CoUninitialize", &[]);
+        assert_eq!(
+            call(&mut emu, OLE, "CoGetContextToken", &[output]),
+            CO_E_NOTINITIALIZED
+        );
+    }
+}
+
+#[test]
 fn shell_allocator_exposes_the_guest_com_task_allocator() {
     for is64 in [false, true] {
         let (mut emu, out) = helpers::prepare_winapi(is64);
@@ -1031,8 +1136,7 @@ fn shell_allocator_exposes_the_guest_com_task_allocator() {
             E_NOINTERFACE
         );
         assert_eq!(read_pointer(&emu, out), Some(0));
-        let unknown = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
-        assert!(emu.maps.write_bytes(iid, &unknown));
+        assert!(emu.maps.write_bytes(iid, &IID_IUNKNOWN));
         assert_eq!(
             malloc_call(&mut emu, object, QueryInterface, &[iid, out]),
             S_OK

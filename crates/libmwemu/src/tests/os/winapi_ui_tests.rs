@@ -3,7 +3,7 @@ use std::array;
 use crate::emu::{self, Emu};
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, call_winapi_export as call, prepare_winapi, roundtrip_snapshot};
-use crate::winapi::catalog::{Gdi32, User32};
+use crate::winapi::catalog::{ComCtl32, Gdi32, User32};
 use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::libraries::gdi32::TA_UPDATECP;
 use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
@@ -364,6 +364,45 @@ fn message_box_consumes_only_available_guest_buttons_once() {
         assert_eq!(show(&mut emu, "MessageBoxA", prompt), IDYES);
         assert_eq!(show(&mut emu, "MessageBoxW", prompt), IDNO);
         assert_eq!(show(&mut emu, "MessageBoxW", prompt), IDCANCEL);
+    }
+}
+
+#[test]
+fn task_dialog_uses_only_offered_buttons_and_writes_one_int() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let title = data + 32;
+        emu.maps.write_wide_string(title, "Question");
+        let show = |emu: &mut Emu, flags: u32, output| {
+            helpers::call_winapi(
+                emu,
+                ComCtl32::TaskDialog,
+                &[0, 0, title, 0, 0, flags as u64, 0, output],
+            )
+        };
+        let buttons = TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON;
+        emu.queue_message_box_response(IDCANCEL);
+        emu.set_last_error(ERROR_ACCESS_DENIED);
+        assert!(emu.maps.write_qword(data, u64::MAX));
+        assert_eq!(show(&mut emu, 0, data), S_OK);
+        assert_eq!(emu.maps.read_dword(data), Some(IDOK as u32));
+        assert_eq!(emu.maps.read_dword(data + 4), Some(u32::MAX));
+        assert_eq!(show(&mut emu, buttons, 1), HRESULT_E_INVALID_ARG);
+        assert_eq!(show(&mut emu, buttons, data), S_OK);
+        assert_eq!(emu.maps.read_dword(data), Some(IDCANCEL as u32));
+        assert_eq!(show(&mut emu, buttons, data), S_OK);
+        assert_eq!(emu.maps.read_dword(data), Some(IDOK as u32));
+        assert_eq!(show(&mut emu, TDCBF_CLOSE_BUTTON, 0), S_OK);
+        assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+        for (flags, button) in [
+            (TDCBF_YES_BUTTON, IDYES),
+            (TDCBF_NO_BUTTON, IDNO),
+            (TDCBF_RETRY_BUTTON, IDRETRY),
+            (TDCBF_CLOSE_BUTTON, IDCLOSE),
+        ] {
+            assert_eq!(show(&mut emu, flags, data), S_OK);
+            assert_eq!(emu.maps.read_dword(data), Some(button as u32));
+        }
     }
 }
 
@@ -1053,6 +1092,27 @@ fn dialog_focus_follows_explicit_and_relative_navigation() {
                 (DC_HASDEFID as u64) << 16 | DEFAULT_ID as u64
             );
         }
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::SendMessageW,
+                &[dialog, DM_SETDEFID as u64, OTHER_ID as u64, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            invoke(
+                &mut emu,
+                User32::SendMessageA,
+                &[dialog, DM_GETDEFID as u64, 0, 0]
+            ),
+            (DC_HASDEFID as u64) << u16::BITS | OTHER_ID as u64
+        );
+        assert_eq!(invoke(&mut emu, User32::GetFocus, &[]), edit);
+        for (hwnd, kind) in [(first, BS_PUSHBUTTON), (second, BS_DEFPUSHBUTTON)] {
+            let style = invoke(&mut emu, User32::GetWindowLongW, &[hwnd, GWL_STYLE as u64]);
+            assert_eq!(style as u32 & BS_TYPEMASK, kind);
+        }
         assert_eq!(invoke(&mut emu, User32::DestroyWindow, &[owner]), 1);
         assert_eq!(invoke(&mut emu, User32::GetFocus, &[]), 0);
         assert!(!emu.guest_windows.contains(dialog));
@@ -1067,24 +1127,29 @@ fn list_view_messages_share_columns_between_ansi_and_unicode() {
         emu.set_api_mode(ApiMode::Strict);
         let parent = create_test_window(&mut emu, "parent");
         emu.maps.write_string(data, "SysListView32");
-        let list = invoke(
-            &mut emu,
-            User32::CreateWindowExA,
-            &[
-                0,
-                data,
-                0,
-                (WS_CHILD | LVS_REPORT) as u64,
-                0,
-                0,
-                100,
-                40,
-                parent,
-                1,
-                0,
-                0,
-            ],
-        );
+        let create_list = |emu: &mut Emu, id: u64, style: u32| {
+            invoke(
+                emu,
+                User32::CreateWindowExA,
+                &[
+                    0,
+                    data,
+                    0,
+                    (WS_CHILD | LVS_REPORT | style) as u64,
+                    0,
+                    0,
+                    100,
+                    40,
+                    parent,
+                    id,
+                    0,
+                    0,
+                ],
+            )
+        };
+        let list = create_list(&mut emu, 1, 0);
+        let virtual_list = create_list(&mut emu, 2, LVS_OWNERDATA);
+        assert_ne!(list, virtual_list);
         let column = data + 128;
         let text = data + 256;
         let width = column + 8;
@@ -1098,6 +1163,21 @@ fn list_view_messages_share_columns_between_ansi_and_unicode() {
                 &[list, message as u64, index, value],
             )
         };
+        assert_eq!(send(&mut emu, LVM_GETITEMCOUNT, 0, 0), 0);
+        // Preallocation is only a hint for ordinary list views.
+        assert_eq!(send(&mut emu, LVM_SETITEMCOUNT, 123, 0), 1);
+        assert_eq!(send(&mut emu, LVM_GETITEMCOUNT, 0, 0), 0);
+        let owner_data = |emu: &mut Emu, message: u32, count| {
+            invoke(
+                emu,
+                User32::SendMessageA,
+                &[virtual_list, message as u64, count, 0],
+            )
+        };
+        assert_eq!(owner_data(&mut emu, LVM_SETITEMCOUNT, 123), 1);
+        assert_eq!(owner_data(&mut emu, LVM_SETITEMCOUNT, u32::MAX as u64), 0);
+        assert_eq!(owner_data(&mut emu, LVM_GETITEMCOUNT, 0), 123);
+        assert_eq!(send(&mut emu, LVM_GETITEMCOUNT, 0, 0), 0);
         assert!(
             emu.maps
                 .write_dword(column, LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM)
@@ -1276,6 +1356,28 @@ fn oem_and_window_handles_keep_guest_data_isolated() {
         assert_eq!(call(&mut other, lib, "IsWindow", &[child]), 0);
         assert_eq!(call(&mut emu, lib, "DestroyWindow", &[parent]), 1);
         assert_eq!(call(&mut emu, lib, "IsWindow", &[child]), 0);
+    }
+}
+
+#[test]
+fn web_links_without_a_guest_browser_report_no_association() {
+    for is64 in [false, true] {
+        let (mut emu, path) = prepare_winapi(is64);
+        for (api, url) in [
+            ("ShellExecuteA", "http://example.invalid/"),
+            ("ShellExecuteW", "HTTPS://example.invalid/"),
+        ] {
+            if api.ends_with('W') {
+                emu.maps.write_wide_string(path, url);
+            } else {
+                emu.maps.write_string(path, url);
+            }
+            assert_eq!(
+                call(&mut emu, "shell32.dll", api, &[0, 0, path, 0, 0, 1]),
+                SE_ERR_NOASSOC
+            );
+            assert_eq!(emu.get_last_error(), ERROR_NO_ASSOCIATION);
+        }
     }
 }
 
@@ -2235,6 +2337,90 @@ fn gdiplus_startup_issues_independent_pointer_sized_tokens() {
 }
 
 #[test]
+fn controls_keep_their_own_font_across_ansi_and_unicode_calls() {
+    for is64 in [false, true] {
+        let (mut emu, _) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let hwnd = create_test_window(&mut emu, "first");
+        let other = create_test_window(&mut emu, "second");
+        let font = if is64 { 0x1_0000_1234 } else { 0x1234 };
+        let get = |emu: &mut Emu, window| {
+            helpers::call_winapi(
+                emu,
+                User32::SendMessageW,
+                &[window, WM_GETFONT as u64, 0, 0],
+            )
+        };
+        assert_eq!(get(&mut emu, hwnd), 0);
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "NtdllDefWindowProc_A",
+                &[hwnd, WM_SETFONT as u64, font, 1]
+            ),
+            0
+        );
+        assert_eq!(get(&mut emu, hwnd), 0);
+        helpers::call_winapi(
+            &mut emu,
+            User32::SendMessageA,
+            &[hwnd, WM_SETFONT as u64, font, 1],
+        );
+        let mut emu = roundtrip_snapshot(&emu);
+        assert_eq!(get(&mut emu, hwnd), font);
+        assert_eq!(get(&mut emu, other), 0);
+        helpers::call_winapi(
+            &mut emu,
+            User32::SendMessageW,
+            &[hwnd, WM_SETFONT as u64, 0, 0],
+        );
+        assert_eq!(get(&mut emu, hwnd), 0);
+    }
+}
+
+#[test]
+fn timer_exception_policy_requires_a_process_and_a_bool() {
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        emu.set_api_mode(ApiMode::Strict);
+        let set = |emu: &mut Emu, handle, size| {
+            call(
+                emu,
+                "user32.dll",
+                "SetUserObjectInformationW",
+                &[
+                    handle,
+                    UOI_TIMERPROC_EXCEPTION_SUPPRESSION as u64,
+                    data,
+                    size,
+                ],
+            )
+        };
+        emu.maps.write_dword(data, 0);
+        assert_eq!(set(&mut emu, NT_CURRENT_PROCESS, 4), 1);
+        assert_eq!(set(&mut emu, NT_CURRENT_PROCESS, 3), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(set(&mut emu, 0, 4), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            call(
+                &mut emu,
+                "user32.dll",
+                "SetUserObjectInformationA",
+                &[
+                    NT_CURRENT_PROCESS,
+                    UOI_TIMERPROC_EXCEPTION_SUPPRESSION as u64,
+                    data,
+                    4
+                ]
+            ),
+            1
+        );
+    }
+}
+
+#[test]
 fn default_window_procedures_share_icons_between_user32_and_ntdll() {
     for is64 in [false, true] {
         let (mut emu, _) = prepare_winapi(is64);
@@ -3091,6 +3277,28 @@ fn selected_font_dimensions_drive_metrics_widths_and_text_extents() {
             assert_eq!(emu.maps.read_dword(out), Some(21));
             assert_eq!(emu.maps.read_dword(out + 4), Some(18));
         }
+        let flags = DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EXPANDTABS;
+        for (api, wide, text, w, h) in [
+            (User32::DrawTextW, true, "", 0, 0),
+            (User32::DrawTextA, false, "abc", 21, 18),
+            (User32::DrawTextW, true, "ab cd", 14, 36),
+            (User32::DrawTextW, true, "abcd", 28, 18),
+        ] {
+            if wide {
+                emu.maps.write_wide_string(data, text);
+            } else {
+                emu.maps.write_string(data, text);
+            }
+            invoke(&mut emu, User32::SetRect, &[out, 1, 2, 22, 2]);
+            let result = invoke(
+                &mut emu,
+                api,
+                &[dc, data, u32::MAX as u64, out, flags as u64],
+            );
+            assert_eq!(result, h.max(1) as u64);
+            assert_eq!(emu.maps.read_dword(out + 8), Some(1 + w));
+            assert_eq!(emu.maps.read_dword(out + 12), Some(2 + h));
+        }
         assert_eq!(invoke(&mut emu, Gdi32::GetTextMetricsA, &[dc, out]), 1);
         assert_eq!(emu.maps.read_dword(out), Some(18));
         assert_eq!(emu.maps.read_dword(out + 20), Some(7));
@@ -3132,6 +3340,16 @@ fn window_position_changes_sibling_order_without_resizing() {
                 expected
             );
         }
+        let bounds = emu.guest_windows.get(first).unwrap().bounds;
+        assert_eq!(invoke(&mut emu, User32::BringWindowToTop, &[first]), 1);
+        assert_eq!(invoke(&mut emu, User32::GetActiveWindow, &[]), first);
+        assert_eq!(
+            invoke(&mut emu, User32::GetWindow, &[second, GW_HWNDFIRST as u64]),
+            first
+        );
+        assert_eq!(emu.guest_windows.get(first).unwrap().bounds, bounds);
+        assert_eq!(invoke(&mut emu, User32::BringWindowToTop, &[0]), 0);
+        assert_eq!(emu.get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
     }
 }
 
@@ -3296,8 +3514,12 @@ fn edit_limits_and_backgrounds_respect_the_control_class_across_ansi_and_unicode
             emu.maps.write_dword(data + size as u64, u32::MAX);
             let mask =
                 helpers::call_winapi(&mut emu, export, &[first, EM_GETCHARFORMAT as u64, 0, data]);
-            assert_ne!(mask, 0);
+            const DEFAULT_HEIGHT_TWIPS: u32 = 200;
+            assert_eq!(mask, (CFM_SIZE | CFM_COLOR | CFM_BOLD) as u64);
+            assert_eq!(emu.maps.read_dword(data), Some(size));
             assert_eq!(emu.maps.read_dword(data + 4), Some(mask as u32));
+            assert_eq!(emu.maps.read_dword(data + 8), Some(CFE_AUTOCOLOR));
+            assert_eq!(emu.maps.read_dword(data + 12), Some(DEFAULT_HEIGHT_TWIPS));
             assert_eq!(emu.maps.read_dword(data + size as u64), Some(u32::MAX));
         }
         emu.maps.write_dword(data, 92);

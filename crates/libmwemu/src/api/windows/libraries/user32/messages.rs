@@ -653,6 +653,25 @@ pub(super) fn control_message(
         return Some(dialogs::dialog_message(emu, api, hwnd, id, wparam, lparam));
     }
     match id {
+        WM_SETFONT | WM_GETFONT
+            if control.style & WS_CHILD != 0 || control.class.eq_ignore_ascii_case("Static") =>
+        {
+            let fonts = &mut emu.guest_windows.user.control_fonts;
+            if id == WM_GETFONT {
+                return Some(ApiExit::Return(
+                    fonts.get(&hwnd).copied().unwrap_or_default(),
+                ));
+            }
+            if wparam == 0 {
+                fonts.remove(&hwnd);
+            } else {
+                fonts.insert(hwnd, wparam);
+            }
+            if lparam as u16 != 0 {
+                paint::redraw_control(emu, hwnd);
+            }
+            Some(ApiExit::Return(0))
+        }
         EM_SETSEL | EM_GETSEL | EM_REPLACESEL | EM_SETLIMITTEXT | EM_GETLIMITTEXT
         | EM_EXLIMITTEXT | EM_GETCHARFORMAT | EM_SETCHARFORMAT | EM_SETBKGNDCOLOR
             if control.class.eq_ignore_ascii_case("Edit")
@@ -801,7 +820,8 @@ fn deliver_message(
     let id = id as u32;
     log_api!(
         emu,
-        "hwnd={hwnd:#x} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}"
+        "hwnd={hwnd:#x} class={:?} message={id:#x} wparam={wparam:#x} lparam={lparam:#x}",
+        emu.guest_windows.get(hwnd).map(|w| w.class.as_str())
     );
     let encoding = Encoding::from_wide(wide);
     let result = if !emu.guest_windows.contains(hwnd) {
@@ -832,7 +852,7 @@ fn deliver_message(
                 }
                 return Ok(ApiExit::Return(previous));
             }
-            WM_NULL => Ok(0),
+            WM_NULL | WM_SETFONT | WM_GETFONT => Ok(0),
             WM_GETTEXTLENGTH => {
                 window_text(emu, hwnd, encoding, false).map(|s| s.len() / encoding.width())
             }
@@ -935,4 +955,11 @@ pub fn MsgWaitForMultipleObjectsEx(emu: &mut Emu, call: WindowsAbi) -> ApiResult
     );
     let result = wait_for_input(emu, count as u32, timeout as u32, mask as u32);
     Ok(ApiExit::Return(result))
+}
+
+pub(crate) fn message_beep(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let kind = call.arg_u32(emu, 0)?;
+    // The guest requests an asynchronous system sound. Keep the notification in the trace.
+    log_api!(emu, "type={kind:#x}");
+    Ok(ApiExit::Return(1))
 }

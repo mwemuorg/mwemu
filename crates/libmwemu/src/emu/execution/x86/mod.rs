@@ -27,6 +27,20 @@ pub(crate) use crate::emu::Emu;
 pub(crate) use super::assert_x86_arch;
 
 impl Emu {
+    /// A failed instruction can still deliver a guest exception. Fetch the
+    /// handler's first instruction without advancing by the faulting length.
+    pub(crate) fn resume_x86_exception_handler(&mut self, fault_pc: u64) -> bool {
+        if self.force_reload
+            && !self.process_terminated
+            && self.eh_ctx() != 0
+            && self.pc() != fault_pc
+        {
+            self.force_reload = false;
+            return true;
+        }
+        false
+    }
+
     // Synchronous guest calls must return on the thread that owns their stack frame.
     pub(super) fn should_schedule_x86_threads(&self) -> bool {
         self.cfg.enable_threading && self.threads.len() > 1 && self.call_depth == 0

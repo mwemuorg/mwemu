@@ -27,14 +27,14 @@ use crate::debug::definitions::{Definition, StoredContext};
 use crate::emu::decoded_instruction::DecodedInstruction;
 use crate::emu::disassemble::InstructionCache;
 use crate::emu::object_handle::file_handle::FileSystem;
-use crate::emu::object_handle::{ChildProcess, HandleManagement};
+use crate::emu::object_handle::{ChildProcess, FileImageSection, HandleManagement};
 use crate::hooks::Hooks;
 use crate::kernel::KernelEnv;
 use crate::loaders::macho::macho64::Macho64;
 use crate::maps::Maps;
 use crate::maps::heap_allocation::O1Heap;
 use crate::syscall::linux::files::LinuxFiles;
-use crate::syscall::windows::syscall64::wnf::WnfSubscriptions;
+use crate::syscall::windows::ntapi::wnf::WnfSubscriptions;
 use crate::threading::context::ThreadContext;
 use crate::threading::global_locks::GlobalLocks;
 use crate::threading::process::ProcessTable;
@@ -49,7 +49,7 @@ use crate::winapi::common::process::Priorities;
 use crate::winapi::common::winsock::sockets::SocketState;
 use crate::winapi::environment_store::Environment;
 use crate::winapi::libraries::kernel32::atoms::AtomTables;
-use crate::winapi::libraries::ole32::runtime::{Apartment, GlobalStream};
+use crate::winapi::libraries::ole32::runtime::{Apartment, GlobalStream, ObjectContext};
 use crate::winapi::profile_store::ProfileStore;
 use crate::winapi::registry_store::Registry;
 use crate::winapi::window_table::{TimerTable, WindowTable};
@@ -74,7 +74,7 @@ impl LastOp {
     };
 }
 
-pub use crate::emu::loaders::{MappedPe64, PeLoadInfo, PeLoadOptions};
+pub use crate::emu::loaders::{MappedPe64, PeLoadInfo, PeLoadOptions, PeTarget};
 
 /// One resolved call recorded while `cfg.trace_calls` is on (see
 /// `engine/instructions/call.rs`). Only calls whose target resolves to a
@@ -199,6 +199,7 @@ pub struct Emu {
     pub(crate) heap_terminate_on_corruption: bool,
     pub(crate) process_error_mode: u32,
     pub(crate) wer_flags: Option<u32>,
+    pub(crate) wer_modules: Vec<(String, u64)>,
     pub(crate) console_host_process: u64,
     pub(crate) raise_on_invalid_handle_close: bool,
     pub(crate) windows_file_system: Option<FileSystem>,
@@ -222,6 +223,7 @@ pub struct Emu {
     pub(crate) runtime_function_tables: Vec<RuntimeFunctionTable>,
     pub(crate) com_apartments: BTreeMap<u64, Apartment>,
     pub(crate) movable_locks: BTreeMap<u64, u8>,
+    pub(crate) com_contexts: BTreeMap<u64, ObjectContext>,
     pub(crate) com_streams: BTreeMap<u64, GlobalStream>,
     pub(crate) task_allocator_refs: u32,
     pub(crate) keyboard_state: BTreeMap<u64, Vec<u8>>,
@@ -313,7 +315,7 @@ pub struct Emu {
     // --- Win32 resource management ---
     pub(crate) handle_management: HandleManagement, // file and object handle table
     pub(crate) section_handles: HashMap<u64, String>, // KnownDll section handle → DLL filename — from NtOpenSection only
-    pub(crate) file_section_names: HashMap<u64, String>, // file-backed section handle → DLL filename — from NtCreateSection(file_handle)
+    pub(crate) file_image_sections: HashMap<u64, FileImageSection>,
     pub(crate) file_handles: HashMap<u64, String>, // NtOpenFile handle → resolved basename (e.g., "kernelbase.dll"); used by NtCreateSection to inherit the dll name
     pub(crate) failed_dll_downloads: HashSet<PathBuf>,
     pub(crate) virtual_system32_dlls: HashSet<String>, // basenames (lowercase) of DLLs that passed the virtual SYSTEM32 path in NtOpenFile/NtCreateFile

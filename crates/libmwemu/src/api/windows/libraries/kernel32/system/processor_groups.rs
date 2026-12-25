@@ -3,69 +3,22 @@ use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::pointer_size;
 use crate::windows::constants::errors::*;
-use crate::windows::constants::system::*;
-use crate::windows::structures::{ACTIVE_PROCESSOR_MASK, PROCESSORS};
+use crate::windows::structures::processor_topology;
 
 pub(crate) fn GetActiveProcessorGroupCount(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
-    log_api!(emu, "processor group count: 1");
+    log_api!(emu, "group_count=1");
     Ok(ApiExit::Return(1))
 }
 pub(crate) use GetActiveProcessorGroupCount as GetMaximumProcessorGroupCount;
 
-// One package and one NUMA node, with one logical processor per core.
-fn topology(width: usize, filter: Option<u32>) -> Vec<u8> {
-    const RELATION_HEADER: usize = 2 * size_of::<u32>();
-    const GROUP_DATA: usize = 24;
-    const GROUP_MASK_OFFSET: usize = 40;
-    const CLASSIC_UNION: usize = 16;
-    let active = ACTIVE_PROCESSOR_MASK as u64;
-    let mut result = Vec::new();
-    let mut append = |relation: u32, mask: u64| {
-        if let Some(request) = filter {
-            if request != RELATION_ALL && request != relation {
-                return;
-            }
-            let group = relation == RELATION_GROUP;
-            let size =
-                RELATION_HEADER + GROUP_DATA + width + if group { GROUP_MASK_OFFSET } else { 8 };
-            result.extend(relation.to_le_bytes());
-            result.extend((size as u32).to_le_bytes());
-            let mut payload = [0u8; GROUP_DATA];
-            if group {
-                payload[..2].copy_from_slice(&1u16.to_le_bytes());
-                payload[2..4].copy_from_slice(&1u16.to_le_bytes());
-            } else {
-                payload[GROUP_DATA - 2..].copy_from_slice(&1u16.to_le_bytes());
-            }
-            result.extend(payload);
-            if group {
-                let mut info = [0u8; GROUP_MASK_OFFSET];
-                info[..2].fill(PROCESSORS as u8);
-                result.extend(info);
-            }
-            result.extend_from_slice(&mask.to_le_bytes()[..width]);
-            if !group {
-                // GROUP_AFFINITY has one group number and three reserved words.
-                result.extend([0; 8]);
-            }
-        } else {
-            result.extend_from_slice(&mask.to_le_bytes()[..width]);
-            result.extend(relation.to_le_bytes());
-            result.resize(
-                result.len().next_multiple_of(size_of::<u64>()) + CLASSIC_UNION,
-                0,
-            );
-        }
-    };
-    for index in 0..PROCESSORS {
-        append(RELATION_PROCESSOR_CORE, 1 << index);
+pub(crate) fn GetNumaHighestNodeNumber(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let output = call.arg(emu, 0)?;
+    log_api!(emu, "highest_node_number={output:#x}");
+    if output == 0 || !emu.maps.write_dword(output, 0) {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
     }
-    append(RELATION_NUMA_NODE, active);
-    append(RELATION_PROCESSOR_PACKAGE, active);
-    if filter.is_some() {
-        append(RELATION_GROUP, active);
-    }
-    result
+    Ok(ApiExit::Return(1))
 }
 
 pub(crate) fn logical_processors(emu: &mut Emu, call: WindowsAbi, extended: bool) -> ApiResult {
@@ -76,7 +29,7 @@ pub(crate) fn logical_processors(emu: &mut Emu, call: WindowsAbi, extended: bool
         let [buffer, length] = call.args(emu)?;
         (None, buffer, length)
     };
-    let bytes = topology(pointer_size(emu) as usize, filter);
+    let bytes = processor_topology(pointer_size(emu) as usize, filter);
     if bytes.is_empty() {
         return Ok(ApiExit::Unsupported);
     }

@@ -15,8 +15,10 @@ use crate::winapi::common::memory::{
 use crate::winapi::common::{crt, crt_environment};
 use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::crt::*;
-use crate::windows::peb::{command_line, peb64};
-use crate::windows::structures::{RtlUserProcessParameters64, UnicodeString64};
+use crate::windows::peb::{command_line, peb32, peb64};
+use crate::windows::structures::{
+    RtlUserProcessParameters32, RtlUserProcessParameters64, UnicodeString, UnicodeString64,
+};
 
 const TAB: u16 = b'\t' as u16;
 const SPACE: u16 = b' ' as u16;
@@ -224,9 +226,15 @@ pub(crate) fn command_string(emu: &mut Emu, wide: bool) -> Option<u64> {
             .and_then(|slot| emu.maps.read_qword(slot))
             .filter(|pointer| *pointer != 0)
     } else {
-        emu.maps
-            .get_map_by_name("command_line")
-            .map(|map| map.get_base())
+        peb32::current_parameters(&emu.maps)
+            .and_then(|params| {
+                params.checked_add(
+                    RtlUserProcessParameters32::COMMAND_LINE_OFFSET + UnicodeString::BUFFER_OFFSET,
+                )
+            })
+            .and_then(|slot| emu.maps.read_dword(slot))
+            .filter(|&ptr| ptr != 0)
+            .map(u64::from)
     };
     if wide && let Some(pointer) = guest_wide {
         return Some(pointer);

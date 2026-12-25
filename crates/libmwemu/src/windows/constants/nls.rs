@@ -12,6 +12,7 @@ pub const CP_JOHAB: u32 = 1361;
 pub const CP_UTF7: u64 = 65000;
 pub const CP_UTF8: u64 = 65001;
 
+pub const LANG_ENGLISH: u16 = 0x09;
 pub const EN_US_LOCALE: u32 = 0x0409;
 
 pub const LCID_INSTALLED: u32 = 1;
@@ -125,7 +126,9 @@ pub const LOCALE_RETURN_NUMBER: u64 = 0x20000000;
 
 pub const LCMAP_LOWERCASE: u32 = 0x0000_0100;
 pub const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+pub const LCMAP_HASH: u32 = 0x0004_0000;
 pub const LCMAP_LINGUISTIC_CASING: u32 = 0x0100_0000;
+pub const LCMAP_SORTHANDLE: u32 = 0x2000_0000;
 
 // Calendar identifiers, flags and information selectors.
 pub const CAL_GREGORIAN: u32 = 0x00000001;

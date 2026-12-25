@@ -9,7 +9,7 @@ pub struct UnicodeString {
 
 impl UnicodeString {
     const MAXIMUM_LENGTH_OFFSET: u64 = 0x02;
-    const BUFFER_OFFSET: u64 = 0x04;
+    pub(crate) const BUFFER_OFFSET: u64 = 0x04;
 
     pub fn size() -> u32 {
         8

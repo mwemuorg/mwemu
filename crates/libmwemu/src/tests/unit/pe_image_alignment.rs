@@ -876,6 +876,23 @@ fn main_image_placement_honors_aslr_relocations_and_address_conflicts() {
             let peb = emu.maps.get_mem("peb").get_base();
             let image_base_slot = peb + if loader.is_64() { 0x10 } else { 0x8 };
             assert_eq!(memory::read_pointer(&emu, image_base_slot), Some(base));
+            let mapped = emu.maps.try_read_bytes(base, PAGE as usize).unwrap();
+            let header = Header::parse(&mapped).unwrap().optional_header.unwrap();
+            assert_eq!(
+                header.windows_fields.image_base,
+                if dynamic { base } else { preferred },
+                "{loader:?}"
+            );
+            let disk = fs::read(&path).unwrap();
+            assert_eq!(
+                Header::parse(&disk)
+                    .unwrap()
+                    .optional_header
+                    .unwrap()
+                    .windows_fields
+                    .image_base,
+                preferred
+            );
             Some(base)
         };
 

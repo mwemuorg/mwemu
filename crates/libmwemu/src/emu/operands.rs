@@ -1,7 +1,7 @@
 use std::hint::cold_path;
 use std::sync::atomic::Ordering;
 
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use crate::arch::Arch;
 use crate::emu::Emu;
@@ -11,7 +11,7 @@ use crate::regs64;
 use crate::utils::helpers::{OP_KIND_BIT_WIDTH, unlikely};
 use crate::winapi::common::process;
 use crate::windows::constants::exceptions::WOW64_USER_CODE_SELECTOR;
-use crate::windows::structures::{self, MemoryOperation, TEB, TEB64};
+use crate::windows::structures::{MemoryOperation, TEB, TEB64};
 
 impl Emu {
     fn linux_i386_tls_segment(&self, segment: Register) -> bool {
@@ -186,7 +186,7 @@ impl Emu {
                     }
                     0
                 }
-                0x60 => {
+                TEB64::PROCESS_ENVIRONMENT_BLOCK_OFFSET => {
                     let peb = self.maps.get_map_by_name("peb")?;
                     if self.cfg.verbose >= 3 {
                         log::trace!("{} Reading PEB 0x{:x}", self.pos, peb.get_base());
@@ -197,40 +197,9 @@ impl Emu {
                 TEB64::CLIENT_ID_PROCESS_ID_OFFSET => process::current_process_id(self),
                 TEB64::CLIENT_ID_THREAD_ID_OFFSET => self.current_thread().id,
                 TEB64::LAST_ERROR_VALUE_OFFSET => self.get_last_error(),
-                0x10 => {
-                    let stack = self.maps.get_map_by_name("stack")?;
-                    if self.cfg.verbose >= 1 {
-                        log::trace!("{} Reading StackLimit 0x{:x}", self.pos, &stack.size());
-                    }
-                    stack.size() as u64
-                }
-                0x14 => {
-                    log::warn!("GS:[0x14] stack canary not implemented");
-                    0
-                }
-                0x1488 => {
-                    if self.cfg.verbose >= 1 {
-                        log::trace!("Reading SEH 0x{:x}", self.seh());
-                    }
-                    self.seh()
-                }
-                0x8 => {
-                    if self.cfg.verbose >= 1 {
-                        log::trace!("Reading SEH 0x{:x}", self.seh());
-                    }
-                    if self.cfg.is_x64() {
-                        self.maps.get_map_by_name("peb")?.get_base()
-                    } else {
-                        let teb = self.maps.get_map_by_name("teb")?;
-                        let teb_struct = structures::TEB::new(teb.get_base() as u32);
-                        teb_struct.thread_id as u64
-                    }
-                }
                 _ => {
-                    // Fall back to reading from actual TEB memory so that real ntdll code
-                    // can access arbitrary TEB fields without explicit special-casing.
-                    let teb_base = self.windows_teb()?;
-                    let teb_addr = teb_base.wrapping_add(mem_addr);
+                    // The stack bounds and inline TLS slots belong to the current thread.
+                    let teb_addr = self.windows_teb()?.checked_add(mem_addr)?;
                     let sz = self.get_operand_sz(ins, noperand);
                     let v = match sz {
                         8 => self.maps.read_byte(teb_addr).map(u64::from),
@@ -773,8 +742,14 @@ impl Emu {
         value: u128,
     ) -> bool {
         if ins.op_kind(noperand) == OpKind::Register {
-            self.regs_mut()
-                .set_xmm_reg(ins.op_register(noperand), value);
+            let register = ins.op_register(noperand);
+            if register.is_xmm() && ins.encoding() == EncodingKind::VEX {
+                // A VEX.128 register destination clears the high half. Legacy SSE preserves it.
+                let ymm = Register::YMM0 + register.number() as u32;
+                self.regs_mut().set_ymm_reg(ymm, regs64::U256::from(value));
+            } else {
+                self.regs_mut().set_xmm_reg(register, value);
+            }
             return true;
         }
         let Some(addr) = self.vector_memory_address(ins, noperand, true) else {

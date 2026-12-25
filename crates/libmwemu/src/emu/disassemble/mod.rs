@@ -7,6 +7,9 @@ use crate::maps::virtual_memory::{PAGE_SIZE, page_base};
 
 pub use crate::maps::virtual_memory::page_base as LPF_OF;
 
+#[cfg(test)]
+mod tests;
+
 const INSTRUCTION_ARRAY_SIZE: usize = 8192 * 64;
 
 // One line of MAX_CACHE_PER_LINE entries per page slot (NUM_LINES is a power of 2).
@@ -88,6 +91,16 @@ impl<T: Copy + Default> InstructionCache<T> {
             self.cache_entries = vec![CachedInstruction::default(); CACHE_SIZE];
             self.instructions.reserve_exact(INSTRUCTION_ARRAY_SIZE);
         }
+    }
+
+    // A flush changes the first free slot. Choose it only after the whole
+    // block fits so the caller can decode it immediately, even on rollover.
+    fn block_start(&mut self, max_instructions: usize) -> usize {
+        self.ensure_allocated();
+        if max_instructions > INSTRUCTION_ARRAY_SIZE - self.next_instruction_slot {
+            self.flush_cache();
+        }
+        self.next_instruction_slot
     }
 
     /// Store a decoded instruction in `slot`. Slots are handed out in order,
@@ -225,16 +238,9 @@ impl<T: Copy + Default> InstructionCache<T> {
     /// Insert a single instruction at the given address.
     /// Used by the aarch64 path which decodes one instruction at a time.
     pub fn insert_single(&mut self, addr: u64, instruction: T) {
-        self.ensure_allocated();
-        let lpf = page_base(addr);
-        let idx = self.get_index_of(lpf, 0);
-
-        let slot = self.next_instruction_slot;
-        if slot + 1 > INSTRUCTION_ARRAY_SIZE {
-            self.flush_cache();
-        }
-
-        self.store(self.next_instruction_slot, instruction);
+        let slot = self.block_start(1);
+        let idx = self.get_index_of(page_base(addr), 0);
+        self.store(slot, instruction);
         self.next_instruction_slot += 1;
 
         for i in 0..MAX_CACHE_PER_LINE {
@@ -273,16 +279,14 @@ impl InstructionCache<DecodedInstruction> {
         addition: usize,
         rip_addr: u64,
     ) {
-        self.ensure_allocated();
-        let lpf = page_base(rip_addr);
-        let idx = self.get_index_of(lpf, 0);
-        let slot = self.next_instruction_slot;
-        let mut count: usize = 0;
         let max_position = decoder.max_position();
-        if max_position + self.next_instruction_slot > INSTRUCTION_ARRAY_SIZE {
-            self.flush_cache();
-        }
-        while decoder.can_decode() && decoder.position() + addition <= max_position {
+        let slot = self.block_start(max_position - decoder.position());
+        let idx = self.get_index_of(page_base(rip_addr), 0);
+        let mut count = 0;
+        while decoder.can_decode()
+            && count < INSTRUCTION_ARRAY_SIZE
+            && addition <= max_position - decoder.position()
+        {
             let mut native = Instruction::default();
             decoder.decode_out(&mut native);
             let ins = DecodedInstruction::X86(native);
@@ -319,25 +323,17 @@ impl InstructionCache<DecodedInstruction> {
     /// Decode a basic block of aarch64 instructions from the given byte
     /// slice and insert them as `DecodedInstruction::AArch64(_)`.
     pub fn insert_aarch64_from_block(&mut self, block: &[u8], pc_addr: u64) {
-        self.ensure_allocated();
-        let lpf = page_base(pc_addr);
-        let idx = self.get_index_of(lpf, 0);
-        let slot = self.next_instruction_slot;
-        let mut count: usize = 0;
-        let mut offset: usize = 0;
-        while offset + 4 <= block.len() {
-            if slot + count >= INSTRUCTION_ARRAY_SIZE {
-                self.flush_cache();
-                return;
-            }
-            let chunk = &block[offset..offset + 4];
+        let (words, _) = block.as_chunks::<{ size_of::<u32>() }>();
+        let slot = self.block_start(words.len());
+        let idx = self.get_index_of(page_base(pc_addr), 0);
+        let mut count = 0;
+        for chunk in words.iter().take(INSTRUCTION_ARRAY_SIZE) {
             let native = match decode_instruction(chunk) {
                 Ok(ins) => ins,
                 Err(_) => break,
             };
             self.store(slot + count, DecodedInstruction::AArch64(native));
             count += 1;
-            offset += 4;
             use yaxpeax_arm::armv8::a64::Opcode;
             match native.opcode {
                 Opcode::RET

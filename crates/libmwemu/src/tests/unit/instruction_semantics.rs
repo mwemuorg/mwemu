@@ -1,5 +1,6 @@
 mod operand_sizes;
 
+use std::array;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -352,6 +353,113 @@ fn masked_vector_moves_access_only_lanes_with_the_sign_bit_set() {
         expected[length - lane..length].fill(0x42);
         assert_eq!(emu.maps.read_bytes(DATA, 32).as_ref(), expected);
     }
+}
+
+#[test]
+fn sad_uses_independent_sliding_and_fixed_offsets_per_half() {
+    let a: [u8; 32] = array::from_fn(|i| (i % 16) as u8);
+    let b: [u8; 32] = array::from_fn(|i| (i % 16 / 4 * 10) as u8);
+    // Verified against _mm256_mpsadbw_epu8::<0x27> on an AVX2 host.
+    let sums: [u16; 16] = [
+        98, 94, 90, 86, 82, 78, 74, 70, 22, 26, 30, 34, 38, 42, 46, 50,
+    ];
+    let expected: Vec<_> = sums.into_iter().flat_map(u16::to_le_bytes).collect();
+    for (code, size) in [
+        (&[0x66, 0x0f, 0x3a, 0x42, 0xc1, 0x27][..], 16), // mpsadbw xmm0, xmm1, 0x27
+        (&[0xc4, 0xe3, 0x7d, 0x42, 0xc1, 0x27][..], 32), // vmpsadbw ymm0, ymm0, ymm1, 0x27
+    ] {
+        let mut emu = prepare(true, code);
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM0, U256::from_little_endian(&a));
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM1, U256::from_little_endian(&b));
+        assert!(emu.step());
+        let actual = emu.regs().get_ymm_reg(Register::YMM0).to_little_endian();
+        assert_eq!(&actual[..size], &expected[..size]);
+    }
+}
+
+#[test]
+fn variable_blends_select_each_lane_by_its_mask_sign_bit() {
+    for opcode in [0x10, 0x14, 0x15] {
+        // Legacy PBLENDVB, BLENDVPS and BLENDVPD use XMM0 and preserve the high half.
+        let mut emu = prepare(true, &[0x66, 0x0f, 0x38, opcode, 0xca]);
+        let regs = emu.regs_mut();
+        regs.set_ymm_reg(Register::YMM0, U256([u64::MAX, 0, 0, 0]));
+        regs.set_ymm_reg(Register::YMM1, U256([1, 2, 3, 4]));
+        regs.set_ymm_reg(Register::YMM2, U256([5, 6, 7, 8]));
+        assert!(emu.step());
+        assert_eq!(emu.regs().get_ymm_reg(Register::YMM1), U256([5, 2, 3, 4]));
+    }
+
+    for (is_x64, (code, width)) in iproduct!(
+        [false, true],
+        [
+            (Code::VEX_Vpblendvb_ymm_ymm_ymmm256_ymm, 1),
+            (Code::VEX_Vblendvps_ymm_ymm_ymmm256_ymm, 4),
+            (Code::VEX_Vblendvpd_ymm_ymm_ymmm256_ymm, 8),
+            (Code::VEX_Vpblendvb_xmm_xmm_xmmm128_xmm, 1),
+            (Code::VEX_Vblendvps_xmm_xmm_xmmm128_xmm, 4),
+            (Code::VEX_Vblendvpd_xmm_xmm_xmmm128_xmm, 8),
+        ]
+    ) {
+        let wide = code.op_code().op0_kind() == OpCodeOperandKind::ymm_reg;
+        let (mask, first, second) = if wide {
+            (Register::YMM3, Register::YMM1, Register::YMM2)
+        } else {
+            (Register::XMM3, Register::XMM1, Register::XMM2)
+        };
+        let instruction = Instruction::with4(code, mask, first, second, mask).unwrap();
+        let mut emu = prepare_instruction(is_x64, instruction);
+        let mut selectors = [0x7f; 32];
+        let mut expected = [0; 32];
+        for (i, lane) in expected[..if wide { 32 } else { 16 }]
+            .chunks_exact_mut(width)
+            .enumerate()
+        {
+            if i % 3 == 1 {
+                selectors[(i + 1) * width - 1] = 0x80;
+                lane.fill(0xbb);
+            } else {
+                lane.fill(0xaa);
+            }
+        }
+        let regs = emu.regs_mut();
+        regs.set_ymm_reg(Register::YMM1, U256::from_little_endian(&[0xaa; 32]));
+        regs.set_ymm_reg(Register::YMM2, U256::from_little_endian(&[0xbb; 32]));
+        regs.set_ymm_reg(Register::YMM3, U256::from_little_endian(&selectors));
+        assert!(emu.step(), "{code:?}");
+        assert_eq!(
+            emu.regs().get_ymm_reg(Register::YMM3).to_little_endian(),
+            expected,
+            "{code:?}"
+        );
+    }
+}
+
+#[test]
+fn ymm_blends_and_shuffles_consume_high_immediate_bits() {
+    for (opcode, control, expected) in [
+        (0x02, 0xf0, [1, 2, 7, 8]), // vpblendd
+        (0x0c, 0x0f, [5, 6, 3, 4]), // vblendps
+        (0x0d, 0x0c, [1, 2, 7, 8]), // vblendpd
+        (0x0e, 0x0f, [5, 2, 7, 4]), // vpblendw repeats the same selection in both halves
+    ] {
+        let mut emu = prepare(true, &[0xc4, 0xe3, 0x75, opcode, 0xc2, control]);
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM1, U256([1, 2, 3, 4]));
+        emu.regs_mut()
+            .set_ymm_reg(Register::YMM2, U256([5, 6, 7, 8]));
+        assert!(emu.step());
+        assert_eq!(emu.regs().get_ymm_reg(Register::YMM0), U256(expected));
+    }
+    let mut emu = prepare(true, &[0xc5, 0xf5, 0xc6, 0xc2, 0x0c]); // vshufpd
+    emu.regs_mut()
+        .set_ymm_reg(Register::YMM1, U256([1, 2, 3, 4]));
+    emu.regs_mut()
+        .set_ymm_reg(Register::YMM2, U256([5, 6, 7, 8]));
+    assert!(emu.step());
+    assert_eq!(emu.regs().get_ymm_reg(Register::YMM0), U256([1, 5, 4, 8]));
 }
 
 #[test]
@@ -1551,6 +1659,33 @@ fn horizontal_packed_arithmetic_places_both_sources_in_the_destination() {
 }
 
 #[test]
+fn broadcast_128_reads_exactly_one_lane_and_repeats_all_its_bits() {
+    for (is_x64, code) in iproduct!(
+        [false, true],
+        [
+            Code::VEX_Vbroadcastf128_ymm_m128,
+            Code::VEX_Vbroadcasti128_ymm_m128
+        ]
+    ) {
+        let reg = if is_x64 { Register::RDI } else { Register::EDI };
+        let instruction =
+            Instruction::with2(code, Register::YMM0, MemoryOperand::with_base(reg)).unwrap();
+        let mut emu = prepare_instruction(is_x64, instruction);
+        let source = DATA + PAGE - size_of::<u128>() as u64;
+        emu.regs_mut().rdi = source;
+        let low = 0x1234_5678_aabb_ccdd;
+        let high = 0xff00_aa55_1188_7722;
+        assert!(emu.maps.write_qword(source, low));
+        assert!(emu.maps.write_qword(source + 8, high));
+        assert!(emu.step(), "{code:?}");
+        assert_eq!(
+            emu.regs().get_ymm_reg(Register::YMM0),
+            U256([low, high, low, high])
+        );
+    }
+}
+
+#[test]
 fn audited_simd_read_faults_preserve_registers_and_flags() {
     let memory = MemoryOperand::with_base(Register::RDI);
     let mut instructions = Vec::new();
@@ -1564,6 +1699,8 @@ fn audited_simd_read_faults_preserve_registers_and_flags() {
         Code::VEX_Vsqrtps_ymm_ymmm256,
         Code::VEX_Vpmovzxbw_ymm_xmmm128,
         Code::VEX_Vpbroadcastd_ymm_xmmm32,
+        Code::VEX_Vbroadcastf128_ymm_m128,
+        Code::VEX_Vbroadcasti128_ymm_m128,
     ] {
         let dest = if code.op_code().op0_kind() == OpCodeOperandKind::ymm_reg {
             Register::YMM0
@@ -1606,6 +1743,16 @@ fn audited_simd_read_faults_preserve_registers_and_flags() {
             Register::YMM1,
             memory,
             0x1bu32,
+        )
+        .unwrap(),
+    );
+    instructions.push(
+        Instruction::with4(
+            Code::VEX_Vpblendvb_ymm_ymm_ymmm256_ymm,
+            Register::YMM0,
+            Register::YMM1,
+            memory,
+            Register::YMM3,
         )
         .unwrap(),
     );
