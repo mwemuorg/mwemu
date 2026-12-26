@@ -57,8 +57,42 @@ fn volume(path: &[u16]) -> &[u16] {
     }
 }
 
+// Extended drive paths share a DLL identity with the ordinary DOS spelling.
+// Keep UNC and device namespaces distinct.
+pub(crate) fn drive_path(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\")
+        && let [drive, b':', b'\\', ..] = rest.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return rest;
+    }
+    path
+}
+
+pub(crate) fn wow64_directory(emu: &Emu) -> String {
+    format!(
+        r"{}\SysWOW64",
+        emu.cfg.windows_directory.trim_end_matches(['\\', '/'])
+    )
+}
+
+pub(crate) fn fully_qualified(path: &str) -> bool {
+    let path = path.replace('/', "\\");
+    match drive_path(&path).as_bytes() {
+        [letter, b':', b'\\', ..] => letter.is_ascii_alphabetic(),
+        [b'\\', b'\\', ..] => path[2..].split_once('\\').is_some_and(|(server, share)| {
+            !server.is_empty() && !share.is_empty() && !share.starts_with('\\')
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) fn absolute_text(emu: &Emu, path: &str) -> Result<String, u64> {
-    let units = absolute_path(&emu.cfg.cwd_path, path.encode_utf16().collect())?;
+    absolute_text_from(&emu.cfg.cwd_path, path)
+}
+
+pub(crate) fn absolute_text_from(cwd: &str, path: &str) -> Result<String, u64> {
+    let units = absolute_path(cwd, path.encode_utf16().collect())?;
     String::from_utf16(&units).map_err(|_| ERROR_INVALID_PARAMETER)
 }
 
@@ -147,6 +181,20 @@ fn dos_device_component(leaf: &[u16]) -> Option<&[u16]> {
     } else {
         None
     }
+}
+
+pub(crate) fn is_null_device(emu: &Emu, path: &[u16]) -> Result<bool, u64> {
+    let leaf = path
+        .rsplit(|&c| c == SEP || c == b'/' as u16)
+        .next()
+        .unwrap_or_default();
+    if !dos_device_component(leaf)
+        .is_some_and(|name| String::from_utf16_lossy(name).eq_ignore_ascii_case("NUL"))
+    {
+        return Ok(false);
+    }
+    let (native, _) = native_path(emu, path.to_vec())?;
+    Ok(String::from_utf16_lossy(&native).eq_ignore_ascii_case(r"\??\NUL"))
 }
 
 pub(crate) fn native_path(emu: &Emu, path: Vec<u16>) -> Result<(Vec<u16>, Option<usize>), u64> {

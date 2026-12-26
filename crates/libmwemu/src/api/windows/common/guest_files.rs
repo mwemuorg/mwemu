@@ -1,4 +1,4 @@
-//! Read-only NT file operations provided by guest code. Only an export that redirects
+//! NT file operations provided by guest code. Only an export that redirects
 //! into guest executable memory is eligible. Ordinary ntdll stubs use the usual file provider.
 
 use std::fs::File;
@@ -32,7 +32,7 @@ pub(crate) enum GuestFileRead {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Failure {
+pub(super) enum Failure {
     Status(u64),
     UnsupportedSection(u64),
     Stopped,
@@ -411,7 +411,14 @@ fn read_section(
             file,
         ],
     )
-    .map_err(Failure::section_operation)?;
+    .map_err(|error| match error {
+        // Some providers accept file reads but reject a read-only SEC_COMMIT
+        // data section. Only retry on the same open handle.
+        Failure::Status(STATUS_INVALID_PARAMETER) => {
+            Failure::UnsupportedSection(STATUS_INVALID_PARAMETER)
+        }
+        other => other.section_operation(),
+    })?;
     let section = read_pointer(emu, frame.section)
         .filter(|value| *value != 0)
         .ok_or(Failure::Status(STATUS_INVALID_HANDLE))?;
@@ -509,13 +516,56 @@ fn read(emu: &mut Emu, path: &str, share: u32, prefer_section: bool) -> GuestFil
         bytes
     })();
     match result {
-        Ok(bytes) => GuestFileRead::File(bytes),
+        Ok(bytes) => {
+            log::debug!("guest read for {path:?} returned {} bytes", bytes.len());
+            GuestFileRead::File(bytes)
+        }
         Err(Failure::Status(status) | Failure::UnsupportedSection(status)) => {
             log::debug!("guest read failed for {path:?} with status {status:#x}");
             GuestFileRead::Failed(status)
         }
         Err(Failure::Stopped) => GuestFileRead::Stopped,
     }
+}
+
+// A file opened directly by guest code can be unknown to the host-side
+// handle table. Offer synchronous writes to the same guest NT provider.
+pub(super) fn write_file(
+    emu: &mut Emu,
+    handle: u64,
+    buffer: u64,
+    length: usize,
+) -> Result<usize, Failure> {
+    if emu.cfg.arch.is_aarch64()
+        || handle == 0
+        || emu.handle_management.contains_handle(handle)
+        || emu.maps.get_map_by_name(IO_FRAME).is_some()
+    {
+        return Err(Failure::Status(STATUS_INVALID_HANDLE));
+    }
+    let target = redirect(emu, "NtWriteFile").ok_or(Failure::Status(STATUS_INVALID_HANDLE))?;
+    let width = pointer_size(emu);
+    let io = emu
+        .maps
+        .alloc_rw_pages(IO_FRAME, 2 * width)
+        .ok_or(Failure::Status(STATUS_NO_MEMORY))?
+        .get_base();
+    let result = invoke(
+        emu,
+        "NtWriteFile",
+        target,
+        [handle, 0, 0, 0, io, buffer, length as u64, 0, 0],
+    )
+    .and_then(|()| {
+        read_pointer(emu, io + width)
+            .filter(|&n| n <= length as u64)
+            .map(|n| n as usize)
+            .ok_or(Failure::Status(STATUS_FILE_INVALID))
+    });
+    if !matches!(result, Err(Failure::Stopped)) {
+        emu.maps.dealloc(io);
+    }
+    result
 }
 
 pub(crate) fn read_file(emu: &mut Emu, path: &str, share: u32) -> GuestFileRead {

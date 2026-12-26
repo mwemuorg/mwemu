@@ -1,3 +1,4 @@
+use super::{data_map, emu_with, step_ok};
 use crate::arch::OperatingSystem;
 use crate::emu_aarch64;
 use crate::maps::mem64::Permission;
@@ -224,8 +225,6 @@ fn aarch64_shellcode_sum_loop_run_to() {
 
 #[test]
 fn high_linux_mmap_branch_executes_guest_instructions() {
-    use super::{emu_with, step_ok};
-
     let mut emu = emu_with(&[0xd61f_0000]); // br x0
     let address = 0x7ff0_0000_0000;
     emu.os = OperatingSystem::Linux;
@@ -242,8 +241,6 @@ fn high_linux_mmap_branch_executes_guest_instructions() {
 
 #[test]
 fn thread_pointer_survives_system_register_roundtrip() {
-    use super::{emu_with, step_ok};
-
     let mut emu = emu_with(&[0xd51b_d053, 0xd53b_d044]); // msr tpidr_el0, x19; mrs x4, tpidr_el0
     emu.regs_aarch64_mut().x[19] = 0x1234_5000;
     step_ok(&mut emu);
@@ -252,9 +249,29 @@ fn thread_pointer_survives_system_register_roundtrip() {
 }
 
 #[test]
-fn generic_timer_counts_guest_nanoseconds() {
-    use super::{emu_with, step_ok};
+fn nzcv_roundtrip_preserves_comparison_flags_and_ignores_reserved_bits() {
+    let mut emu = emu_with(&[
+        0xeb00_001f, // cmp x0, x0
+        0xd53b_4211, // mrs x17, nzcv
+        0xd51b_4213, // msr nzcv, x19
+        0xd53b_4200, // mrs x0, nzcv
+        0xd51b_4211, // msr nzcv, x17
+    ]);
+    const EQUAL: u64 = 0x6000_0000;
+    const NEGATIVE_OVERFLOW: u64 = 0x9000_0000;
+    emu.regs_aarch64_mut().x[19] = NEGATIVE_OVERFLOW | !0xf000_0000u64;
+    step_ok(&mut emu);
+    step_ok(&mut emu);
+    assert_eq!(emu.regs_aarch64().x[17], EQUAL);
+    step_ok(&mut emu);
+    step_ok(&mut emu);
+    assert_eq!(emu.regs_aarch64().x[0], NEGATIVE_OVERFLOW);
+    step_ok(&mut emu);
+    assert_eq!(emu.regs_aarch64().nzcv.as_u64(), EQUAL);
+}
 
+#[test]
+fn generic_timer_counts_guest_nanoseconds() {
     // MRS X0, CNTFRQ_EL0; MRS X1, CNTPCT_EL0; MRS X2, CNTVCT_EL0.
     let mut emu = emu_with(&[0xd53b_e000, 0xd53b_e021, 0xd53b_e042]);
     step_ok(&mut emu);
@@ -265,14 +282,30 @@ fn generic_timer_counts_guest_nanoseconds() {
 
 #[test]
 fn cache_maintenance_observes_mapped_lines() {
-    use super::{data_map, emu_with, step_ok};
-
     let mut emu = emu_with(&[0xd53b_0021, 0xd50b_7b20, 0xd50b_7520, 0xd50b_7520]);
     emu.regs_aarch64_mut().x[0] = data_map(&mut emu) + 7;
     step_ok(&mut emu); // mrs x1, ctr_el0
     assert_eq!(emu.regs_aarch64().x[1], 0x0004_0004);
     step_ok(&mut emu); // dc cvau, x0
     step_ok(&mut emu); // ic ivau, x0
+    emu.regs_aarch64_mut().x[0] = 0;
+    assert!(!emu.step());
+}
+
+#[test]
+fn dc_zva_zeros_the_aligned_block_reported_by_dczid() {
+    let mut emu = emu_with(&[0xd53b_00e1, 0xd50b_7420, 0xd50b_7420]);
+    let data = data_map(&mut emu);
+    step_ok(&mut emu);
+    let block = 4 << emu.regs_aarch64().x[1];
+    assert_eq!(block, 64);
+    let line = data + block;
+    assert!(emu.maps.write_bytes(line - 1, &[0x55; 66]));
+    emu.regs_aarch64_mut().x[0] = line + 27;
+    step_ok(&mut emu);
+    assert_eq!(emu.maps.read_byte(line - 1), Some(0x55));
+    assert_eq!(emu.maps.read_bytes(line, 64).as_ref(), &[0; 64]);
+    assert_eq!(emu.maps.read_byte(line + block), Some(0x55));
     emu.regs_aarch64_mut().x[0] = 0;
     assert!(!emu.step());
 }

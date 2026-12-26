@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::mem;
 
 use super::{absolute_guest_path, file_names, guest_attributes, io_error, metadata_times};
 use crate::api::abi::windows::WindowsAbi;
@@ -15,7 +16,7 @@ const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
 const FIND_DATA_NAME_OFFSET: usize = 11 * size_of::<u32>();
 const ALTERNATE_NAME_LENGTH: usize = 14;
 
-fn matches(pattern: &str, name: &str, sensitive: bool) -> bool {
+pub(crate) fn matches(pattern: &str, name: &str, sensitive: bool) -> bool {
     let pattern = if pattern == "*.*" { "*" } else { pattern };
     let (pattern, name) = if sensitive {
         (pattern.to_owned(), name.to_owned())
@@ -46,6 +47,58 @@ fn matches(pattern: &str, name: &str, sensitive: bool) -> bool {
         }
     }
     pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// Native directory queries receive DOS expressions already translated by Win32.
+/// Track reachable UTF-16 offsets rather than backtracking over adjacent wildcards.
+pub(super) fn native_matches(pattern: &str, name: &str) -> bool {
+    const DOS_STAR: u16 = b'<' as u16;
+    const DOS_QM: u16 = b'>' as u16;
+    const DOS_DOT: u16 = b'"' as u16;
+    const DOT: u16 = b'.' as u16;
+    const STAR: u16 = b'*' as u16;
+    const QUESTION: u16 = b'?' as u16;
+
+    if !pattern.contains(['<', '>', '"']) {
+        return matches(pattern, name, false);
+    }
+    let name: Vec<_> = name.to_uppercase().encode_utf16().collect();
+    let after_dot = name
+        .iter()
+        .rposition(|&unit| unit == DOT)
+        .map(|pos| pos + 1);
+    let mut reachable = vec![false; name.len() + 1];
+    let mut next = vec![false; reachable.len()];
+    reachable[0] = true;
+    for token in pattern.to_uppercase().encode_utf16() {
+        next.fill(false);
+        for (i, &active) in reachable.iter().enumerate() {
+            if matches!(token, STAR | DOS_STAR) {
+                next[i] |= active;
+                // DOS_STAR can consume the last period, but cannot continue past it.
+                if i < name.len()
+                    && (active || (next[i] && (token == STAR || Some(i) != after_dot)))
+                {
+                    next[i + 1] = true;
+                }
+                continue;
+            }
+            if !active {
+                continue;
+            }
+            let unit = name.get(i).copied();
+            match token {
+                DOS_QM if unit.is_none() || unit == Some(DOT) => next[i] = true,
+                DOS_DOT if unit.is_none() => next[i] = true,
+                DOS_DOT if unit == Some(DOT) => next[i + 1] = true,
+                QUESTION | DOS_QM if unit.is_some() => next[i + 1] = true,
+                _ if unit == Some(token) => next[i + 1] = true,
+                _ => {}
+            }
+        }
+        mem::swap(&mut reachable, &mut next);
+    }
+    reachable[name.len()]
 }
 
 fn find_entries(

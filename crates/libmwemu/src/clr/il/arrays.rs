@@ -3,19 +3,19 @@
 use std::collections::BTreeMap;
 
 use super::{
-    ELEMENT_TYPE_BOOLEAN, ELEMENT_TYPE_CLASS, ELEMENT_TYPE_GENERICINST, Stack, Value, pop,
+    ELEMENT_TYPE_BOOLEAN, ELEMENT_TYPE_CLASS, ELEMENT_TYPE_GENERICINST, LDIND_I4, LDIND_U1,
+    LDIND_U2, ModuleId, STIND_I1, STIND_I4, Stack, Value, pop,
 };
 use crate::clr::metadata::{Member, Tables};
-use crate::clr::{CliResult, ELEMENT_TYPE_I4, ELEMENT_TYPE_VOID};
+use crate::clr::{
+    CliResult, ELEMENT_TYPE_I4, ELEMENT_TYPE_MVAR as METHOD_ARGUMENT, ELEMENT_TYPE_U1 as BYTE,
+    ELEMENT_TYPE_VOID, GENERIC_METHOD, INSTANTIATION,
+};
 
 const MAX_ARRAY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARRAYS: usize = 4096;
 const MAX_TRANSFER_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CALL_SITES: usize = 1024;
-const BYTE: u8 = 5;
-const GENERIC_METHOD: u8 = 0x10;
-const METHOD_ARGUMENT: u8 = 0x1e;
-const INSTANTIATION: u8 = 0x0a;
 
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
@@ -82,7 +82,8 @@ pub(super) struct ByteArrays {
     data: Vec<Vec<u8>>,
     allocated: usize,
     transferred: usize,
-    operations: BTreeMap<u32, Operation>,
+    operations: BTreeMap<(ModuleId, u32), Operation>,
+    retained: usize,
     pub comparisons: usize,
     pub matches: usize,
 }
@@ -99,14 +100,60 @@ fn array(stack: &mut Stack<'_>) -> CliResult<usize> {
 }
 
 impl ByteArrays {
+    pub(super) fn indirect(
+        &mut self,
+        opcode: u8,
+        stack: &mut Stack<'_>,
+        is64: bool,
+    ) -> CliResult<()> {
+        let store = matches!(opcode, STIND_I1 | STIND_I4);
+        let width = match opcode {
+            LDIND_U1 | STIND_I1 => 1,
+            LDIND_U2 => 2,
+            LDIND_I4 | STIND_I4 => 4,
+            _ => return Err("invalid indirect instruction"),
+        };
+        let mut bytes = [0; size_of::<i32>()];
+        if store {
+            bytes = pop(stack)?.integer()?.to_le_bytes();
+        }
+        let Value::Pointer(id, index) = pop(stack)? else {
+            return Err("expected byte array address");
+        };
+        if store {
+            self.range_mut(id, index, width)?
+                .copy_from_slice(&bytes[..width]);
+        } else {
+            // The GC rounds a pinned object's allocation to the guest pointer size.
+            // Only a load starting in the array can observe its zero-filled tail.
+            let data = self.bytes(id)?;
+            let alignment = if is64 {
+                size_of::<u64>()
+            } else {
+                size_of::<u32>()
+            };
+            if index >= data.len() || index + width > data.len().next_multiple_of(alignment) {
+                return Err("indirect read outside managed allocation");
+            }
+            let count = width.min(data.len() - index);
+            bytes[..count].copy_from_slice(&data[index..index + count]);
+            stack.push(Value::Int(i32::from_le_bytes(bytes)));
+        }
+        Ok(())
+    }
+
     pub fn mark(&self) -> usize {
         self.data.len()
     }
 
-    // Byte arrays cannot be returned. A callee can mutate its input
-    // arrays, but new arrays cannot escape via returns, fields or by-reference stores.
+    pub(super) fn retain(&mut self, id: usize) -> CliResult<()> {
+        self.bytes(id)?;
+        self.retained = self.retained.max(id + 1);
+        Ok(())
+    }
+
     pub fn release(&mut self, mark: usize) {
-        self.data.truncate(mark);
+        self.data.truncate(mark.max(self.retained));
     }
 
     pub fn allocate(&mut self, size: usize) -> CliResult<usize> {
@@ -143,7 +190,7 @@ impl ByteArrays {
             .ok_or("invalid managed byte range")
     }
 
-    fn charge(&mut self, n: usize) -> CliResult<()> {
+    pub(super) fn charge(&mut self, n: usize) -> CliResult<()> {
         if n > MAX_TRANSFER_BYTES - self.transferred {
             return Err("array operation limit");
         }
@@ -175,15 +222,21 @@ impl ByteArrays {
         Ok(())
     }
 
-    pub fn cached(&self, token: u32) -> Option<Operation> {
-        self.operations.get(&token).copied()
+    pub fn cached(&self, module: ModuleId, token: u32) -> Option<Operation> {
+        self.operations.get(&(module, token)).copied()
     }
 
-    pub fn bind(&mut self, token: u32, op: Operation, stack: &mut Stack<'_>) -> CliResult<()> {
+    pub fn bind(
+        &mut self,
+        module: ModuleId,
+        token: u32,
+        op: Operation,
+        stack: &mut Stack<'_>,
+    ) -> CliResult<()> {
         if self.operations.len() >= MAX_CALL_SITES {
             return Err("too many managed array call sites");
         }
-        self.operations.insert(token, op);
+        self.operations.insert((module, token), op);
         self.execute(op, stack)
     }
 

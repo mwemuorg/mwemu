@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::winapi::libraries::user32::paint::PaintState;
-use crate::windows::constants::controls::{CLR_DEFAULT, WS_POPUP};
+use crate::windows::constants::controls::{CLR_DEFAULT, HWND_BOTTOM, HWND_TOP, WS_POPUP};
 
 const FIRST_CLASS_ATOM: u16 = 0xc001;
 const FIRST_HWND: u64 = 0x0001_0010;
@@ -84,6 +84,7 @@ pub(crate) struct ListView {
     pub background: Option<u32>,
     pub text_color: Option<u32>,
     pub text_background: Option<u32>,
+    pub virtual_items: u32,
     pub columns: Vec<ListColumn>,
     pub text_units: usize,
     pub extended_style: u32,
@@ -163,16 +164,19 @@ pub(crate) struct UserState {
     pub active: BTreeMap<u64, u64>,
     pub foreground: u64,
     pub message_box_responses: VecDeque<u64>,
+    pub dialog_buttons: VecDeque<(u16, String)>,
     pub input_blocked_by: Option<u64>,
     pub cursor: u64,
     pub cursor_position: Option<[i32; 2]>,
     pub cursor_count: BTreeMap<u64, i32>,
+    pub process_ui_languages: Vec<u16>,
     pub dpi_aware: bool,
     pub gui_threads: BTreeSet<u64>,
     pub gdiplus_tokens: BTreeSet<u64>,
     pub images: BTreeMap<u64, GdiPlusImage>,
     pub progress_bars: BTreeMap<u64, ProgressBar>,
     pub list_views: BTreeMap<u64, ListView>,
+    pub control_fonts: BTreeMap<u64, u64>,
     pub window_icons: BTreeMap<u64, [u64; 2]>,
     pub edit_bold: BTreeMap<u64, bool>,
     pub edit_selection: BTreeMap<u64, [u32; 2]>,
@@ -383,8 +387,6 @@ impl WindowTable {
     }
 
     pub(crate) fn position_after(&mut self, hwnd: u64, after: u64) -> bool {
-        const HWND_TOP: u64 = 0;
-        const HWND_BOTTOM: u64 = 1;
         if after == hwnd {
             return true;
         }
@@ -468,6 +470,7 @@ impl WindowTable {
             self.user.paints.remove(&handle);
             self.user.progress_bars.remove(&handle);
             self.user.list_views.remove(&handle);
+            self.user.control_fonts.remove(&handle);
             self.user.window_icons.remove(&handle);
             self.user.static_images.remove(&handle);
             self.user.edit_bold.remove(&handle);

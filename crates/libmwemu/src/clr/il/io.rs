@@ -1,18 +1,22 @@
 //! Managed paths, streams and bounded file output within the Windows guest.
 
 use std::fs;
-use std::io::{ErrorKind, SeekFrom, Write};
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 
+use flate2::{Decompress, FlushDecompress, Status};
 use tempfile::NamedTempFile;
 
 use super::{
     CALL, CALLVIRT, ELEMENT_TYPE_BOOLEAN as BOOL, ELEMENT_TYPE_CLASS as CLASS,
     ELEMENT_TYPE_STRING as STRING, ELEMENT_TYPE_SZARRAY as ARRAY, MAX_STRING_UNITS, NEWOBJ,
-    Runtime, Stack, Value, pop,
+    ReaderSource, Runtime, Stack, Value, pop,
 };
 use crate::clr::metadata::Member;
+use crate::clr::resources;
 use crate::clr::{
-    CliResult, ELEMENT_TYPE_I4 as INT, ELEMENT_TYPE_I8 as LONG, ELEMENT_TYPE_VOID as VOID,
+    CliResult, ELEMENT_TYPE_I4 as INT, ELEMENT_TYPE_I8 as LONG, ELEMENT_TYPE_U1 as BYTE,
+    ELEMENT_TYPE_U2 as WORD, ELEMENT_TYPE_U4 as UINT, ELEMENT_TYPE_VALUETYPE as VALUE_TYPE,
+    ELEMENT_TYPE_VOID as VOID, INSTANCE, Image, utf16_units,
 };
 use crate::emu::Emu;
 use crate::emu::object_handle::FileHandle;
@@ -21,6 +25,7 @@ use crate::winapi::common::files::cleanup::{
     CreatedEntries, MAX_CREATED_ENTRIES, remove_created_tree,
 };
 use crate::winapi::common::files::information::path_identity;
+use crate::winapi::common::files::search;
 use crate::winapi::environment_store::{self, MAX_ENVIRONMENT_STRING};
 use crate::winapi::log_api;
 use crate::windows::constants::files::{
@@ -30,14 +35,13 @@ use crate::windows::constants::security::GENERIC_READ;
 
 const MAX_FILES: usize = 64;
 const MAX_IO_CALLS: usize = 262_144;
-const VALUE_TYPE: u8 = 0x11;
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 8 * 1024 * 1024;
-const BYTE: u8 = 5;
-const INSTANCE: u8 = 0x20;
 
 #[derive(Default)]
 pub(super) struct ManagedIo {
+    resources: Vec<Option<Cursor<Vec<u8>>>>,
+    buffers: Vec<Option<Cursor<Vec<u8>>>>,
     files: Vec<Option<u32>>,
     directory_calls: usize,
     created: CreatedEntries,
@@ -58,16 +62,7 @@ impl Drop for Runtime<'_, '_> {
 }
 
 pub(super) fn utf16(raw: &[u8]) -> CliResult<String> {
-    if !raw.len().is_multiple_of(2) {
-        return Err("invalid managed UTF-16 length");
-    }
-    let units: Vec<_> = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
-    String::from_utf16(&units).map_err(|_| "invalid managed UTF-16 text")
+    String::from_utf16(&utf16_units(raw)?).map_err(|_| "invalid managed UTF-16 text")
 }
 
 // GetTempPath does not check whether the directory exists or is writable.
@@ -419,13 +414,24 @@ impl ManagedIo {
         self.read
     }
 
-    fn read_byte(&mut self, emu: &mut Emu, id: usize) -> CliResult<i32> {
+    fn read_byte(&mut self, emu: &mut Emu, id: ReaderSource) -> CliResult<i32> {
         let mut byte = [0];
-        let count = read(emu, self.key(id)?, &mut byte, &mut self.read)?;
+        let count = self.fill(emu, id, &mut byte)?;
         Ok(if count == 0 { -1 } else { i32::from(byte[0]) })
     }
 
-    fn fill(&mut self, emu: &mut Emu, id: usize, bytes: &mut [u8]) -> CliResult<usize> {
+    fn fill(&mut self, emu: &mut Emu, source: ReaderSource, bytes: &mut [u8]) -> CliResult<usize> {
+        let ReaderSource::File(id) = source else {
+            if bytes.len() > MAX_READ_BYTES - self.read {
+                return Err("managed read limit");
+            }
+            let n = self
+                .memory(source.stream())?
+                .read(bytes)
+                .map_err(|_| "invalid reader stream")?;
+            self.read += n;
+            return Ok(n);
+        };
         let key = self.key(id)?;
         let mut done = 0;
         while done < bytes.len() {
@@ -438,7 +444,7 @@ impl ManagedIo {
         Ok(done)
     }
 
-    fn read_string(&mut self, emu: &mut Emu, id: usize) -> CliResult<Vec<u8>> {
+    fn read_string(&mut self, emu: &mut Emu, id: ReaderSource) -> CliResult<Vec<u8>> {
         // BinaryReader prefixes its UTF-8 data with the byte length as a 7-bit Int32.
         let mut length = 0usize;
         for shift in (0..=28).step_by(7) {
@@ -464,7 +470,7 @@ impl ManagedIo {
         Ok(value.encode_utf16().flat_map(u16::to_le_bytes).collect())
     }
 
-    fn read_int(&mut self, emu: &mut Emu, id: usize) -> CliResult<i32> {
+    fn read_int(&mut self, emu: &mut Emu, id: ReaderSource) -> CliResult<i32> {
         let mut bytes = [0; 4];
         if self.fill(emu, id, &mut bytes)? != bytes.len() {
             return Err("unexpected end of managed stream");
@@ -499,16 +505,220 @@ fn read(emu: &mut Emu, key: u32, buffer: &mut [u8], total: &mut usize) -> CliRes
     Ok(count)
 }
 
+impl ManagedIo {
+    pub(super) fn read_library(&mut self, emu: &mut Emu, path: &str) -> CliResult<Vec<u8>> {
+        let path: Vec<_> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let id = self.open(emu, &path)?;
+        let result = (|| {
+            let file = emu
+                .handle_management
+                .get_mut_file_handle(self.key(id)?)
+                .ok_or("missing managed DLL handle")?;
+            if file.file_size > (MAX_READ_BYTES - self.read) as u64 {
+                return Err("managed DLL size limit");
+            }
+            let mut bytes = vec![0; file.file_size as usize];
+            if self.fill(emu, ReaderSource::File(id), &mut bytes)? != bytes.len() {
+                return Err("short managed DLL read");
+            }
+            Ok(bytes)
+        })();
+        self.close(emu, id)?;
+        result
+    }
+
+    pub(super) fn open_resource(
+        &mut self,
+        emu: &Emu,
+        image: Image<'_>,
+        offset: u32,
+    ) -> CliResult<Value<'static>> {
+        if self.resources.len() >= MAX_FILES {
+            return Err("managed resource stream limit");
+        }
+        let bytes = image.resource(emu, offset, MAX_READ_BYTES - self.read)?;
+        self.read += bytes.len();
+        let id = self.resources.len();
+        self.resources.push(Some(Cursor::new(bytes)));
+        Ok(Value::Resource(id))
+    }
+
+    fn memory(&mut self, stream: Value<'_>) -> CliResult<&mut Cursor<Vec<u8>>> {
+        let handle = match stream {
+            Value::Resource(id) => self.resources.get_mut(id),
+            Value::MemoryStream(id) | Value::Deflate(id) => self.buffers.get_mut(id),
+            _ => return Err("expected in-memory stream"),
+        };
+        handle
+            .and_then(Option::as_mut)
+            .ok_or("closed managed stream")
+    }
+
+    fn buffer(&mut self, data: Vec<u8>) -> CliResult<usize> {
+        if self.buffers.len() >= MAX_FILES {
+            return Err("managed memory stream limit");
+        }
+        let id = self.buffers.len();
+        self.buffers.push(Some(Cursor::new(data)));
+        Ok(id)
+    }
+
+    fn write_buffer(&mut self, target: usize, data: &[u8]) -> CliResult<()> {
+        if data.len() > MAX_WRITE_BYTES - self.written {
+            return Err("managed stream write limit");
+        }
+        let stream = self.memory(Value::MemoryStream(target))?;
+        if stream.position() > stream.get_ref().len() as u64 {
+            return Err("unsupported sparse stream write");
+        }
+        stream
+            .write_all(data)
+            .map_err(|_| "managed stream write failed")?;
+        self.written += data.len();
+        Ok(())
+    }
+
+    fn copy_to(&mut self, source: Value<'_>, target: usize) -> CliResult<()> {
+        if matches!(source, Value::MemoryStream(id) if id == target) {
+            return Err("cannot copy a stream into itself");
+        }
+        let mut chunk = [0; 8192];
+        loop {
+            let count = self
+                .memory(source)?
+                .read(&mut chunk)
+                .map_err(|_| "stream read failed")?;
+            if count == 0 {
+                return Ok(());
+            }
+            self.write_buffer(target, &chunk[..count])?;
+        }
+    }
+
+    pub(super) fn inflater(&mut self, source: Value<'_>) -> CliResult<usize> {
+        self.decompress(source, Wrapper::Zlib)
+    }
+
+    fn decompress(&mut self, source: Value<'_>, wrapper: Wrapper) -> CliResult<usize> {
+        let limit = MAX_READ_BYTES - self.read;
+        let input = self.memory(source)?;
+        let bytes = input
+            .get_ref()
+            .get(input.position() as usize..)
+            .ok_or("invalid compressed stream position")?;
+        let (output, consumed) = inflate(bytes, limit, wrapper)?;
+        input.set_position(input.position() + consumed as u64);
+        self.read += output.len();
+        self.buffer(output)
+    }
+}
+
+enum Wrapper {
+    Raw,
+    Zlib,
+}
+
+// Read until the decoder confirms the end marker. A short read alone can
+// also mean that a manifest resource ended in the middle of a block.
+fn inflate(input: &[u8], limit: usize, wrapper: Wrapper) -> CliResult<(Vec<u8>, usize)> {
+    let mut decoder = Decompress::new(matches!(wrapper, Wrapper::Zlib));
+    let mut output = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let start = decoder.total_in() as usize;
+        let status = decoder
+            .decompress(&input[start..], &mut chunk, FlushDecompress::None)
+            .map_err(|_| "invalid compressed stream")?;
+        let end = decoder.total_in() as usize;
+        let count = decoder.total_out() as usize - output.len();
+        if count > limit - output.len() {
+            return Err("managed decompression limit");
+        }
+        output.extend_from_slice(&chunk[..count]);
+        if status == Status::StreamEnd {
+            return Ok((output, end));
+        }
+        if start == end && count == 0 {
+            return Err("truncated compressed stream");
+        }
+    }
+}
+
+impl ReaderSource {
+    fn stream(self) -> Value<'static> {
+        match self {
+            Self::File(id) => Value::File(id),
+            Self::Resource(id) => Value::Resource(id),
+            Self::Memory(id) => Value::MemoryStream(id),
+        }
+    }
+}
+
+fn reader(value: Value<'_>) -> CliResult<ReaderSource> {
+    match value {
+        Value::Reader(source) => Ok(source),
+        _ => Err("expected a binary reader"),
+    }
+}
+
 fn stream(value: Value<'_>, class: &str) -> CliResult<usize> {
     match (value, class) {
         (Value::File(id), "FileStream" | "Stream" | "IDisposable")
         | (Value::Buffered(id, _), "BufferedStream" | "Stream" | "IDisposable")
-        | (Value::Reader(id), "BinaryReader" | "IDisposable") => Ok(id),
+        | (Value::Reader(ReaderSource::File(id)), "BinaryReader" | "IDisposable") => Ok(id),
         _ => Err("invalid managed stream receiver"),
     }
 }
 
 impl<'a> Runtime<'_, 'a> {
+    pub(super) fn resource_object(&mut self, stack: &mut Stack<'a>) -> CliResult<()> {
+        let key = pop(stack)?.text()?;
+        let Value::ResourceSet(offset) = pop(stack)? else {
+            return Err("expected resource manager");
+        };
+        let raw = self
+            .module
+            .image
+            .resource(self.emu, offset, MAX_READ_BYTES - self.io.read)?;
+        self.io.read += raw.len();
+        if let Some(bytes) = resources::byte_array(&raw, key)? {
+            let id = self.arrays.allocate(bytes.len())?;
+            self.arrays
+                .range_mut(id, 0, bytes.len())?
+                .copy_from_slice(bytes);
+            stack.push(Value::Bytes(id));
+        } else {
+            stack.push(Value::Null);
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_files(&mut self, stack: &mut Stack<'a>) -> CliResult<()> {
+        let pattern = utf16(pop(stack)?.text()?)?;
+        let path = utf16(pop(stack)?.text()?)?;
+        if path.is_empty() || pattern.is_empty() || pattern.contains(['/', '\\', ':', '\0']) {
+            return Err("invalid managed search pattern");
+        }
+        let prefix = format!("{}\\", path.trim_end_matches(['/', '\\']));
+        let entries = self
+            .emu
+            .guest_directory_entries(&prefix)
+            .map_err(|_| "guest directory unavailable")?;
+        let mut names = Vec::new();
+        for (name, metadata) in entries {
+            if metadata.is_file() && search::matches(&pattern, &name, false) {
+                let text = format!("{prefix}{name}")
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                names.push(self.store_text(text)?);
+            }
+        }
+        stack.push(Value::Strings(self.string_arrays.len()));
+        self.string_arrays.push(names);
+        Ok(())
+    }
+
     pub(super) fn io_call(
         &mut self,
         opcode: u8,
@@ -521,6 +731,120 @@ impl<'a> Runtime<'_, 'a> {
         self.io.calls += 1;
         let class = member.class;
         match (opcode, class, member.name, member.signature) {
+            (NEWOBJ, "DeflateStream", ".ctor", [INSTANCE, 2, VOID, CLASS, stream_type @ ..]) => {
+                let [VALUE_TYPE, mode @ ..] =
+                    self.module
+                        .tables
+                        .class_prefix(stream_type, "System.IO", "Stream")?
+                else {
+                    return Err("invalid DeflateStream constructor");
+                };
+                self.module.tables.require_class(
+                    mode,
+                    "System.IO.Compression",
+                    "CompressionMode",
+                )?;
+                let (Value::Int(0), source @ (Value::Resource(_) | Value::MemoryStream(_))) =
+                    (pop(stack)?, pop(stack)?)
+                else {
+                    return Err("unsupported compression source or mode");
+                };
+                let stream = self.io.decompress(source, Wrapper::Raw)?;
+                stack.push(Value::Deflate(stream));
+            }
+            (NEWOBJ, "MemoryStream", ".ctor", [INSTANCE, 1, VOID, ARRAY, BYTE]) => {
+                let Value::Bytes(id) = pop(stack)? else {
+                    return Err("expected byte array");
+                };
+                let bytes = self.arrays.bytes(id)?;
+                if bytes.len() > MAX_READ_BYTES - self.io.read {
+                    return Err("managed stream size limit");
+                }
+                self.io.read += bytes.len();
+                stack.push(Value::MemoryStream(self.io.buffer(bytes.to_vec())?));
+            }
+            (
+                NEWOBJ,
+                "FileStream",
+                ".ctor",
+                [INSTANCE, 4, VOID, STRING, VALUE_TYPE, types @ ..],
+            ) => {
+                let [VALUE_TYPE, types @ ..] =
+                    self.module
+                        .tables
+                        .class_prefix(types, "System.IO", "FileMode")?
+                else {
+                    return Err("invalid file mode");
+                };
+                let [VALUE_TYPE, types @ ..] =
+                    self.module
+                        .tables
+                        .class_prefix(types, "System.IO", "FileAccess")?
+                else {
+                    return Err("invalid file access");
+                };
+                self.module
+                    .tables
+                    .require_class(types, "System.IO", "FileShare")?;
+                const OPEN: i32 = 3;
+                const READ: i32 = 1;
+                if !matches!(
+                    (pop(stack)?, pop(stack)?, pop(stack)?),
+                    (Value::Int(READ), Value::Int(READ), Value::Int(OPEN))
+                ) {
+                    return Err("unsupported managed file open mode");
+                }
+                let path = pop(stack)?.text()?;
+                stack.push(Value::File(self.io.open(self.emu, path)?));
+            }
+            (NEWOBJ, "MemoryStream", ".ctor", [INSTANCE, 0, VOID]) => {
+                stack.push(Value::MemoryStream(self.io.buffer(Vec::new())?));
+            }
+            (CALLVIRT, "Stream" | "MemoryStream", "Flush", [INSTANCE, 0, VOID]) => {
+                let receiver = pop(stack)?;
+                if !matches!(receiver, Value::MemoryStream(_)) {
+                    return Err("unsupported flush receiver");
+                }
+                self.io
+                    .memory(receiver)?
+                    .flush()
+                    .map_err(|_| "managed stream flush failed")?;
+            }
+            (CALLVIRT, "Stream", "CopyTo", [INSTANCE, 1, VOID, CLASS, ty @ ..]) => {
+                self.module
+                    .tables
+                    .require_class(ty, "System.IO", "Stream")?;
+                let (Value::MemoryStream(dest), src) = (pop(stack)?, pop(stack)?) else {
+                    return Err("unsupported CopyTo streams");
+                };
+                self.io.copy_to(src, dest)?;
+            }
+            (
+                CALLVIRT,
+                "Stream" | "MemoryStream",
+                "Write",
+                [INSTANCE, 3, VOID, ARRAY, BYTE, INT, INT],
+            ) => {
+                let count = pop(stack)?.integer()? as usize;
+                let offset = pop(stack)?.integer()? as usize;
+                let (Value::Bytes(array), Value::MemoryStream(target)) = (pop(stack)?, pop(stack)?)
+                else {
+                    return Err("expected writable memory stream");
+                };
+                self.io
+                    .write_buffer(target, self.arrays.range_mut(array, offset, count)?)?;
+            }
+            (CALLVIRT, "MemoryStream", "ToArray", [INSTANCE, 0, ARRAY, BYTE]) => {
+                let Value::MemoryStream(id) = pop(stack)? else {
+                    return Err("expected memory stream");
+                };
+                let bytes = self.io.memory(Value::MemoryStream(id))?.get_ref();
+                let array = self.arrays.allocate(bytes.len())?;
+                self.arrays
+                    .range_mut(array, 0, bytes.len())?
+                    .copy_from_slice(bytes);
+                stack.push(Value::Bytes(array));
+            }
             (CALL, "File", "WriteAllBytes", [0, 2, VOID, STRING, ARRAY, BYTE]) => {
                 let (Value::Bytes(id), Value::Text(path)) = (pop(stack)?, pop(stack)?) else {
                     return Err("expected file name and byte array");
@@ -528,22 +852,35 @@ impl<'a> Runtime<'_, 'a> {
                 self.io.write_all(self.emu, path, self.arrays.bytes(id)?)?;
             }
             (CALL, "File", "OpenRead", [0, 1, CLASS, ty @ .., STRING]) => {
-                self.tables.require_class(ty, "System.IO", "FileStream")?;
+                self.module
+                    .tables
+                    .require_class(ty, "System.IO", "FileStream")?;
                 let Value::Text(path) = pop(stack)? else {
                     return Err("expected file name");
                 };
                 stack.push(Value::File(self.io.open(self.emu, path)?));
             }
             (NEWOBJ, "BinaryReader", ".ctor", [INSTANCE, 1, VOID, CLASS, ty @ ..]) => {
-                self.tables.require_class(ty, "System.IO", "Stream")?;
-                let Value::File(id) = pop(stack)? else {
-                    return Err("expected file stream");
+                self.module
+                    .tables
+                    .require_class(ty, "System.IO", "Stream")?;
+                let source = match pop(stack)? {
+                    Value::File(id) => ReaderSource::File(id),
+                    Value::Resource(id) => ReaderSource::Resource(id),
+                    Value::MemoryStream(id) => ReaderSource::Memory(id),
+                    _ => return Err("unsupported reader source"),
                 };
-                self.io.key(id)?;
-                stack.push(Value::Reader(id));
+                if let ReaderSource::File(id) = source {
+                    self.io.key(id)?;
+                } else {
+                    self.io.memory(source.stream())?;
+                }
+                stack.push(Value::Reader(source));
             }
             (NEWOBJ, "BufferedStream", ".ctor", [INSTANCE, 2, VOID, CLASS, ty @ .., INT]) => {
-                self.tables.require_class(ty, "System.IO", "Stream")?;
+                self.module
+                    .tables
+                    .require_class(ty, "System.IO", "Stream")?;
                 let capacity = pop(stack)?.integer()?;
                 let Value::File(id) = pop(stack)? else {
                     return Err("expected file stream");
@@ -555,10 +892,16 @@ impl<'a> Runtime<'_, 'a> {
                 stack.push(Value::Buffered(id, capacity as usize));
             }
             (CALLVIRT, "BinaryReader", "get_BaseStream", [INSTANCE, 0, CLASS, ty @ ..]) => {
-                self.tables.require_class(ty, "System.IO", "Stream")?;
-                let id = stream(pop(stack)?, class)?;
-                self.io.key(id)?;
-                stack.push(Value::File(id));
+                self.module
+                    .tables
+                    .require_class(ty, "System.IO", "Stream")?;
+                let source = reader(pop(stack)?)?;
+                if let ReaderSource::File(id) = source {
+                    self.io.key(id)?;
+                } else {
+                    self.io.memory(source.stream())?;
+                }
+                stack.push(source.stream());
             }
             (
                 CALLVIRT,
@@ -566,7 +909,20 @@ impl<'a> Runtime<'_, 'a> {
                 "get_Length" | "get_Position",
                 [INSTANCE, 0, LONG],
             ) => {
-                let file = self.io.file(self.emu, stream(pop(stack)?, class)?)?;
+                let receiver = pop(stack)?;
+                if matches!(receiver, Value::Resource(_) | Value::MemoryStream(_)) {
+                    let cursor = self.io.memory(receiver)?;
+                    let n = if member.name == "get_Length" {
+                        cursor.get_ref().len() as u64
+                    } else {
+                        cursor.position()
+                    };
+                    stack.push(Value::Long(
+                        i64::try_from(n).map_err(|_| "managed stream position overflow")?,
+                    ));
+                    return Ok(());
+                }
+                let file = self.io.file(self.emu, stream(receiver, class)?)?;
                 let n = if member.name == "get_Length" {
                     file.length()
                         .map_err(|_| "managed stream length unavailable")?
@@ -583,13 +939,32 @@ impl<'a> Runtime<'_, 'a> {
                 "Seek",
                 [INSTANCE, 2, LONG, LONG, VALUE_TYPE, origin_type @ ..],
             ) => {
-                self.tables
+                self.module
+                    .tables
                     .require_class(origin_type, "System.IO", "SeekOrigin")?;
                 let origin = pop(stack)?.integer()?;
                 let Value::Long(offset) = pop(stack)? else {
                     return Err("expected Int64 offset");
                 };
-                let id = stream(pop(stack)?, class)?;
+                let receiver = pop(stack)?;
+                if matches!(receiver, Value::MemoryStream(_) | Value::Resource(_)) {
+                    let cursor = self.io.memory(receiver)?;
+                    let from = match origin {
+                        0 => SeekFrom::Start(
+                            u64::try_from(offset).map_err(|_| "negative managed seek")?,
+                        ),
+                        1 => SeekFrom::Current(offset),
+                        2 => SeekFrom::End(offset),
+                        _ => return Err("invalid managed seek origin"),
+                    };
+                    let pos = cursor.seek(from).map_err(|_| "invalid managed seek")?;
+                    if pos > i32::MAX as u64 {
+                        return Err("managed stream position overflow");
+                    }
+                    stack.push(Value::Long(pos as i64));
+                    return Ok(());
+                }
+                let id = stream(receiver, class)?;
                 let file = self.io.file(self.emu, id)?;
                 let base = match origin {
                     0 => 0,
@@ -627,8 +1002,13 @@ impl<'a> Runtime<'_, 'a> {
                 };
                 let offset =
                     u64::try_from(position).map_err(|_| "negative managed stream position")?;
+                let receiver = pop(stack)?;
+                if matches!(receiver, Value::MemoryStream(_) | Value::Resource(_)) {
+                    self.io.memory(receiver)?.set_position(offset);
+                    return Ok(());
+                }
                 self.io
-                    .file(self.emu, stream(pop(stack)?, class)?)?
+                    .file(self.emu, stream(receiver, class)?)?
                     .seek(SeekFrom::Start(offset))
                     .map_err(|_| "managed stream seek failed")?;
             }
@@ -651,8 +1031,20 @@ impl<'a> Runtime<'_, 'a> {
                 {
                     return Err("buffered read-ahead is unsupported");
                 }
-                let id = stream(receiver, class)?;
                 let buffer = self.arrays.range_mut(array, offset, count)?;
+                if matches!(
+                    receiver,
+                    Value::MemoryStream(_) | Value::Resource(_) | Value::Deflate(_)
+                ) {
+                    let n = self
+                        .io
+                        .memory(receiver)?
+                        .read(buffer)
+                        .map_err(|_| "stream read failed")?;
+                    stack.push(Value::Int(n as i32));
+                    return Ok(());
+                }
+                let id = stream(receiver, class)?;
                 let n = read(self.emu, self.io.key(id)?, buffer, &mut self.io.read)?;
                 stack.push(Value::Int(n as i32));
             }
@@ -660,12 +1052,14 @@ impl<'a> Runtime<'_, 'a> {
                 let Value::File(id) = pop(stack)? else {
                     return Err("expected file stream");
                 };
-                stack.push(Value::Int(self.io.read_byte(self.emu, id)?));
+                stack.push(Value::Int(
+                    self.io.read_byte(self.emu, ReaderSource::File(id))?,
+                ));
             }
             (CALLVIRT, "BinaryReader", "ReadBytes", [INSTANCE, 1, ARRAY, BYTE, INT]) => {
                 let count =
                     usize::try_from(pop(stack)?.integer()?).map_err(|_| "negative read count")?;
-                let id = stream(pop(stack)?, class)?;
+                let id = reader(pop(stack)?)?;
                 let array = self.arrays.allocate(count)?;
                 let raw = self.arrays.range_mut(array, 0, count)?;
                 let n = self.io.fill(self.emu, id, raw)?;
@@ -675,16 +1069,32 @@ impl<'a> Runtime<'_, 'a> {
                 log_api!(emu, "BinaryReader.ReadBytes requested={count} bytes={n}");
             }
             (CALLVIRT, "BinaryReader", "ReadString", [INSTANCE, 0, STRING]) => {
-                let id = stream(pop(stack)?, class)?;
+                let id = reader(pop(stack)?)?;
                 let text = self.io.read_string(self.emu, id)?;
                 stack.push(Value::Text(self.store_text(text)?));
             }
-            (CALLVIRT, "BinaryReader", "ReadInt32", [INSTANCE, 0, INT]) => {
-                let id = stream(pop(stack)?, class)?;
+            (CALLVIRT, "BinaryReader", "ReadUInt16", [INSTANCE, 0, WORD]) => {
+                let id = reader(pop(stack)?)?;
+                let mut bytes = [0; size_of::<u16>()];
+                if self.io.fill(self.emu, id, &mut bytes)? != bytes.len() {
+                    return Err("short UInt16 read");
+                }
+                stack.push(Value::Int(u16::from_le_bytes(bytes) as i32));
+            }
+            (CALLVIRT, "BinaryReader", "ReadUInt32", [INSTANCE, 0, UINT])
+            | (CALLVIRT, "BinaryReader", "ReadInt32", [INSTANCE, 0, INT]) => {
+                let id = reader(pop(stack)?)?;
                 stack.push(Value::Int(self.io.read_int(self.emu, id)?));
             }
+            (CALLVIRT, "BinaryReader", "ReadInt64", [INSTANCE, 0, LONG]) => {
+                let mut bytes = [0; size_of::<i64>()];
+                if self.io.fill(self.emu, reader(pop(stack)?)?, &mut bytes)? != bytes.len() {
+                    return Err("short Int64 read");
+                }
+                stack.push(Value::Long(i64::from_le_bytes(bytes)));
+            }
             (CALLVIRT, "BinaryReader", "ReadBoolean", [INSTANCE, 0, BOOL]) => {
-                let n = self.io.read_byte(self.emu, stream(pop(stack)?, class)?)?;
+                let n = self.io.read_byte(self.emu, reader(pop(stack)?)?)?;
                 if n < 0 {
                     return Err("unexpected end of managed stream");
                 }
@@ -701,22 +1111,61 @@ impl<'a> Runtime<'_, 'a> {
                 "Stream" | "FileStream" | "BufferedStream" | "BinaryReader",
                 "Close",
                 [INSTANCE, 0, VOID],
-            ) => {
-                self.io.close(self.emu, stream(pop(stack)?, class)?)?;
+            ) => match (pop(stack)?, class) {
+                (Value::Reader(ReaderSource::Resource(id)), "BinaryReader" | "IDisposable") => {
+                    self.io.resources[id] = None
+                }
+                (Value::Reader(ReaderSource::Memory(id)), "BinaryReader" | "IDisposable") => {
+                    self.io.buffers[id] = None
+                }
+                (Value::Resource(id), "Stream" | "IDisposable") => self.io.resources[id] = None,
+                (Value::MemoryStream(id) | Value::Deflate(id), "Stream" | "IDisposable") => {
+                    self.io.buffers[id] = None
+                }
+                (value, _) => self.io.close(self.emu, stream(value, class)?)?,
+            },
+            (CALL, "Encoding", "get_ASCII", [0, 0, CLASS, ty @ ..]) => {
+                self.module
+                    .tables
+                    .require_class(ty, "System.Text", "Encoding")?;
+                stack.push(Value::Ascii);
+            }
+            (CALL, "Encoding", "get_Unicode", [0, 0, CLASS, ty @ ..]) => {
+                self.module
+                    .tables
+                    .require_class(ty, "System.Text", "Encoding")?;
+                stack.push(Value::Unicode);
             }
             (CALL, "Encoding", "get_UTF8", [0, 0, CLASS, ty @ ..]) => {
-                self.tables.require_class(ty, "System.Text", "Encoding")?;
+                self.module
+                    .tables
+                    .require_class(ty, "System.Text", "Encoding")?;
                 stack.push(Value::Utf8);
             }
             (CALLVIRT, "Encoding", "GetBytes", [INSTANCE, 1, ARRAY, BYTE, STRING]) => {
-                let (Value::Text(raw), Value::Utf8) = (pop(stack)?, pop(stack)?) else {
-                    return Err("expected UTF-8 encoding and string");
+                let Value::Text(raw) = pop(stack)? else {
+                    return Err("expected managed string");
                 };
-                let text = utf16(raw)?;
-                let id = self.arrays.allocate(text.len())?;
+                let utf8;
+                let bytes = match pop(stack)? {
+                    Value::Unicode => raw,
+                    Value::Ascii => {
+                        utf8 = utf16(raw)?
+                            .chars()
+                            .map(|ch| if ch.is_ascii() { ch } else { '?' })
+                            .collect::<String>();
+                        utf8.as_bytes()
+                    }
+                    Value::Utf8 => {
+                        utf8 = utf16(raw)?;
+                        utf8.as_bytes()
+                    }
+                    _ => return Err("expected text encoding"),
+                };
+                let id = self.arrays.allocate(bytes.len())?;
                 self.arrays
-                    .range_mut(id, 0, text.len())?
-                    .copy_from_slice(text.as_bytes());
+                    .range_mut(id, 0, bytes.len())?
+                    .copy_from_slice(bytes);
                 stack.push(Value::Bytes(id));
             }
             _ => {

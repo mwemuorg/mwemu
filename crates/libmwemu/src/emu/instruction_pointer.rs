@@ -302,6 +302,17 @@ impl Emu {
                 .export_indexes
                 .resolve_address_module(library, addr)
                 .map(|symbol| self.api_policy.take_names(library, symbol));
+            // Once inside the mapped CRT, branches to private code have no export to dispatch.
+            if direct.is_none()
+                && winapi64::msvcrt::is_native_section(name)
+                && self
+                    .maps
+                    .get_addr_name(self.regs().rip)
+                    .is_some_and(winapi64::msvcrt::is_native_section)
+            {
+                self.set_rip_without_check(addr);
+                return true;
+            }
             let addr = if name.ends_with(".text")
                 && direct.is_none()
                 && winapi64::kernel32::guess_api_name(self, addr).is_empty()
@@ -400,8 +411,24 @@ impl Emu {
             return self.kernel_set_pc(addr);
         }
 
-        // If in user code range, just set PC
-        if addr < LIBS64_MIN {
+        if unlikely(addr == RETURN_THREAD as u64) && self.os.is_windows() {
+            let code = self.regs_aarch64().x[0] as u32;
+            threads::finish_thread(self, code);
+            return true;
+        }
+
+        // An unresolved PE thunk can be a low name RVA or a high ordinal.
+        // Mapped code always takes precedence over an import with the same value.
+        if self.os.is_windows()
+            && let Some(import) = self.pe64.as_ref().and_then(|pe| pe.iat_names.get(&addr))
+            && self.maps.get_addr_name(addr).is_none()
+            && let Some((library, api)) = import.clone().split_once('!')
+        {
+            return self.arm64_windows_call(addr, library, Some(api));
+        }
+
+        // A guest DLL can occupy the same address range as intercepted system libraries.
+        if addr < LIBS64_MIN || (self.os.is_windows() && self.is_guest_dll_address(addr)) {
             self.regs_aarch64_mut().pc = addr;
             return true;
         }
@@ -458,33 +485,47 @@ impl Emu {
                 return true;
             }
 
-            if self.skip_apicall {
-                self.its_apicall = Some(addr);
-                return false;
-            }
-
-            let library = policy::library_from_map(&name);
-            policy::begin_call(self, library, "", addr, ApiRoute::Address);
-            if !policy::consume_return(self) {
-                return true;
-            }
-
-            let handle_winapi: bool =
-                if let Some(mut hook_fn) = self.hooks.hook_on_winapi_call.take() {
-                    let pc = self.regs_aarch64().pc;
-                    let result = hook_fn(self, pc, addr);
-                    self.hooks.hook_on_winapi_call = Some(hook_fn);
-                    result
-                } else {
-                    true
-                };
-
-            if handle_winapi {
-                winapi64::gateway(addr, &name, self);
-            }
-            self.api_policy.entry = None;
+            return self.arm64_windows_call(addr, &name, None);
         }
 
+        self.force_break = true;
+        true
+    }
+
+    fn arm64_windows_call(&mut self, addr: u64, module: &str, import: Option<&str>) -> bool {
+        if self.skip_apicall {
+            self.its_apicall = Some(addr);
+            return false;
+        }
+        if let Some(api) = import {
+            policy::begin_call(self, module, api, addr, ApiRoute::Import);
+        } else {
+            policy::begin_call(
+                self,
+                policy::library_from_map(module),
+                "",
+                addr,
+                ApiRoute::Address,
+            );
+        }
+        if !policy::consume_return(self) {
+            return true;
+        }
+        let dispatch = if let Some(mut hook) = self.hooks.hook_on_winapi_call.take() {
+            let result = hook(self, self.pc(), addr);
+            self.hooks.hook_on_winapi_call = Some(hook);
+            result
+        } else {
+            true
+        };
+        if dispatch {
+            if let Some(api) = import {
+                winapi64::gateway_by_import(self, module, api, addr);
+            } else {
+                winapi64::gateway(addr, module, self);
+            }
+        }
+        self.api_policy.entry = None;
         self.force_break = true;
         true
     }

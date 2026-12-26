@@ -39,6 +39,12 @@ windows_exports! {
 }
 
 windows_exports! {
+    Msvcrt, X86, {
+        _EH_prolog => runtime::eh_prolog(),
+    }
+}
+
+windows_exports! {
     Msvcrt, X87, {
         _ftol => crt::float_to_integer(),
         _ftol2 => crt::float_to_integer(),

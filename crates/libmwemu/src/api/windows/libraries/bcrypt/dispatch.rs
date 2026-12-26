@@ -2,7 +2,8 @@ use crate::winapi::catalog::windows_exports;
 use crate::winapi::libraries::bcrypt::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDeriveKeyPBKDF2, BCryptDestroyHash,
     BCryptDestroyKey, BCryptFinishHash, BCryptGenRandom, BCryptGenerateSymmetricKey,
-    BCryptGetProperty, BCryptHash, BCryptHashData, BCryptOpenAlgorithmProvider, ProcessPrng,
+    BCryptGetProperty, BCryptHash, BCryptHashData, BCryptOpenAlgorithmProvider, BCryptSetProperty,
+    ProcessPrng, cipher,
 };
 
 windows_exports! {
@@ -15,15 +16,15 @@ windows_exports! {
         BCryptFinishHash => BCryptFinishHash(),
         BCryptDestroyHash => BCryptDestroyHash(),
         BCryptGetProperty => BCryptGetProperty(),
+        BCryptSetProperty => BCryptSetProperty(),
         BCryptDeriveKeyPBKDF2 => BCryptDeriveKeyPBKDF2(),
         BCryptGenerateSymmetricKey => BCryptGenerateSymmetricKey(),
         BCryptDestroyKey => BCryptDestroyKey(),
         BCryptHash => BCryptHash(),
-        BCryptEncrypt => super::cipher(false),
-        BCryptDecrypt => super::cipher(true),
+        BCryptEncrypt => cipher(false),
+        BCryptDecrypt => cipher(true),
         ProcessPrng => ProcessPrng(),
     } unsupported {
-        "BCryptSetProperty",
         "BCryptImportKeyPair",
         "BCryptExportKey",
         "BCryptSignHash",

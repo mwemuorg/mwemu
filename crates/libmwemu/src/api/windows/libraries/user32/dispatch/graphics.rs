@@ -52,6 +52,8 @@ windows_exports! {
         OffsetRect => rectangles::adjust(false),
         SubtractRect => rectangles::combine(rectangles::Rect::subtract),
         UnionRect => rectangles::combine(rectangles::Rect::union),
+        DrawTextA => paint::draw_text(false),
+        DrawTextW => paint::draw_text(true),
         LoadBitmapA => bitmaps::load(false),
         LoadBitmapW => bitmaps::load(true),
         LoadIconA => user_objects::load_image(Some(IMAGE_ICON), false),
@@ -60,8 +62,6 @@ windows_exports! {
         LoadImageW => user_objects::load_image(None, true),
     } unsupported {
         "FillRect",
-        "DrawTextA",
-        "DrawTextW",
         "AddVisualIdentifier",
         "AdjustWindowRectExForDpi",
         "AlignRects",

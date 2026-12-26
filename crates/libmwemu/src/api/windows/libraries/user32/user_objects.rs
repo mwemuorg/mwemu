@@ -5,11 +5,11 @@ use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::read_array;
 use crate::winapi::common::resources::{numeric_payload, resource_payload};
-use crate::winapi::common::strings;
+use crate::winapi::common::{process, strings};
 use crate::winapi::window_table::MenuItem;
 use crate::windows::constants::controls::{
     MF_BYPOSITION, MF_DISABLED, MF_ENABLED, MF_GRAYED, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE,
-    SC_RESTORE, SC_SIZE, WS_SYSMENU,
+    SC_RESTORE, SC_SIZE, UOI_TIMERPROC_EXCEPTION_SUPPRESSION, WS_SYSMENU,
 };
 use crate::windows::constants::errors::*;
 
@@ -46,6 +46,28 @@ fn allocate(emu: &mut Emu, kind: String, shared: bool) -> u64 {
         emu.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         0
     }
+}
+
+pub(crate) fn set_system_object(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [object, index, info, size] = call.args(emu)?;
+    log_api!(
+        emu,
+        "user_object={object:#x} index={index} info={info:#x} size={size}"
+    );
+    if index as u32 != UOI_TIMERPROC_EXCEPTION_SUPPRESSION {
+        return Ok(ApiExit::Unsupported);
+    }
+    if !process::query_current_process(emu, object) || size as u32 != size_of::<u32>() as u32 {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    // TimerProc already propagates callback failures. Suppressing guest
+    // exceptions would need a handler around the callback itself.
+    Ok(match emu.maps.read_dword(info) {
+        Some(0) => ApiExit::Return(1),
+        Some(_) => ApiExit::Unsupported,
+        None => ApiExit::bad_address(emu),
+    })
 }
 
 pub(crate) fn system_object(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {

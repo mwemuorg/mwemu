@@ -16,6 +16,8 @@ enum NumberFormat {
     Decimal,
     Signed,
     Unsigned,
+    Signed64,
+    Unsigned64,
 }
 
 fn number(
@@ -27,6 +29,9 @@ fn number(
 ) -> ApiResult {
     let start = call.arg(emu, 0)?;
     let explicit_base = format != NumberFormat::Decimal;
+    let unsigned = matches!(format, NumberFormat::Unsigned | NumberFormat::Unsigned64);
+    let long_long = matches!(format, NumberFormat::Signed64 | NumberFormat::Unsigned64);
+    let max = if long_long { u64::MAX } else { u32::MAX as u64 };
     let (end, base) = if explicit_base {
         (call.arg(emu, 1)?, call.arg_u32(emu, 2)?)
     } else {
@@ -49,12 +54,7 @@ fn number(
                 .map(|v| u8::try_from(v).unwrap_or(0))
                 .map_err(|fault| fault.0)
         };
-        match parse_integer_with_limit(
-            read_unit,
-            base,
-            format == NumberFormat::Unsigned,
-            u32::MAX as u64,
-        ) {
+        match parse_integer_with_limit(read_unit, base, unsigned, max) {
             Ok(integer) => integer,
             Err(address) => {
                 emu.memory_exception(
@@ -70,10 +70,14 @@ fn number(
     if end != 0 && !write_pointer(emu, end, start + value.consumed * width as u64) {
         return Ok(ApiExit::bad_address(emu));
     }
-    if !value.overflow || record_errno(emu, runtime, ERANGE) {
-        return Ok(ApiExit::Return(u64::from(value.bits as u32)));
+    if value.overflow && !record_errno(emu, runtime, ERANGE) {
+        return Ok(ApiExit::after_exception(emu));
     }
-    Ok(ApiExit::after_exception(emu))
+    Ok(if long_long {
+        ApiExit::Return64(value.bits)
+    } else {
+        ApiExit::Return(value.bits & max)
+    })
 }
 
 fn digits(emu: &mut Emu, call: WindowsAbi, wide: bool, runtime: Runtime) -> ApiResult {
@@ -132,6 +136,10 @@ windows_exports! {
         strtoul => number(NumberFormat::Unsigned, false, Runtime::from(library)),
         wcstol => number(NumberFormat::Signed, true, Runtime::from(library)),
         wcstoul => number(NumberFormat::Unsigned, true, Runtime::from(library)),
+        _strtoi64 => number(NumberFormat::Signed64, false, Runtime::from(library)),
+        _strtoui64 => number(NumberFormat::Unsigned64, false, Runtime::from(library)),
+        _wcstoi64 => number(NumberFormat::Signed64, true, Runtime::from(library)),
+        _wcstoui64 => number(NumberFormat::Unsigned64, true, Runtime::from(library)),
         _itoa => digits(false, Runtime::from(library)),
         _itow => digits(true, Runtime::from(library)),
     }

@@ -1,3 +1,4 @@
+use crate::api::abi::windows::WindowsAbi;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
@@ -114,8 +115,7 @@ fn provider_reply(
     STATUS_SUCCESS
 }
 
-pub(super) fn trace_event(emu: &mut Emu) {
-    let call = WinSyscall;
+pub(crate) fn trace_event(emu: &mut Emu, call: WindowsAbi) {
     let [_trace_handle, flags, size, event] = api_try!(emu, call.args(emu));
     if flags as u32 != ETW_NT_FLAGS_TRACE_EVENT_NOREG {
         return policy::unsupported_with_abi(emu, "ntdll", "NtTraceEvent", emu.pc(), call);

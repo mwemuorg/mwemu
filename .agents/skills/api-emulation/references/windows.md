@@ -38,6 +38,13 @@ Declare each export in `windows_exports!` and include its group in the library c
 - Check size-query results, signed lengths, zero/one capacity, terminators, embedded NULs, and truncation. An unsuffixed export, an SDK macro, and an A variant are not interchangeable without evidence.
 - Preserve the invoked A/W name in tracing, including aliases. Do not make a W call appear as A merely because both use a common implementation.
 
+## Loader and runtime checks
+
+- Check the PE machine, CLR flags and entry point before selecting guest DLLs. Cover both automatic selection and an explicit guest for AnyCPU images.
+- For synthetic DLLs, resolve names and ordinals through both the emulator and the export table in guest memory. Keep name pointers sorted and preserve ordinal mappings.
+- Compare shared Win32 and NT results in the same guest. Exercise API interception and guest DLL startup through SSDT separately when both paths change.
+- Verify what the guest did after loading. Check EXE output and exit status, or DLL attachment and a call to an export. For managed code, distinguish loading an assembly from invoking its entry point.
+
 ## References
 
 - [Argument passing and naming conventions](https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions)

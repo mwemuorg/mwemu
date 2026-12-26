@@ -13,9 +13,12 @@ use crate::winapi::libraries::kernel32::file_time::native_delay;
 use crate::winapi::signatures::Layout;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::process::*;
-use crate::windows::constants::security::{GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED};
+use crate::windows::constants::security::{
+    GENERIC_ALL, GENERIC_WRITE, MAXIMUM_ALLOWED, SYNCHRONIZE,
+};
 use crate::windows::constants::system::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_IR_TIMER,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_MEMORY_RESOURCE_NOTIFICATION,
+    LOW_MEMORY_RESOURCE_NOTIFICATION, TIMER_MODIFY_STATE, TIMER2_ATTRIBUTE_IR_TIMER,
     TIMER2_ATTRIBUTE_KNOWN_MASK, TIMER2_ATTRIBUTE_NOTIFICATION,
 };
 use crate::windows::constants::time::FILETIME_TICKS_PER_MILLISECOND;
@@ -43,11 +46,24 @@ pub(crate) struct WaitObject {
 
 #[derive(Clone, Serialize, Deserialize)]
 enum State {
-    Event { manual: bool, signaled: bool },
-    Mutex { owner: Option<u64>, depth: u32 },
-    Semaphore { count: i32, limit: i32 },
+    Event {
+        manual: bool,
+        signaled: bool,
+        cng_notify: bool,
+    },
+    Mutex {
+        owner: Option<u64>,
+        depth: u32,
+    },
+    Semaphore {
+        count: i32,
+        limit: i32,
+    },
     Timer(Timer),
     Timer2(Timer),
+    MemoryNotification {
+        high: bool,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -106,6 +122,7 @@ impl State {
     fn ready(&mut self, tid: u64, now: u64) -> bool {
         match self {
             Self::Event { signaled, .. } => *signaled,
+            Self::MemoryNotification { high } => *high,
             Self::Mutex { owner, .. } => owner.is_none_or(|id| id == tid),
             Self::Semaphore { count, .. } => *count > 0,
             Self::Timer(timer) | Self::Timer2(timer) => {
@@ -120,6 +137,7 @@ impl State {
             Self::Event {
                 manual: false,
                 signaled,
+                ..
             } => *signaled = false,
             Self::Timer(timer) | Self::Timer2(timer) if !timer.manual => timer.signaled = false,
             Self::Mutex { owner, depth } => {
@@ -143,7 +161,7 @@ enum Kind {
 impl State {
     fn kind(&self) -> Kind {
         match self {
-            Self::Event { .. } => Kind::Event,
+            Self::Event { .. } | Self::MemoryNotification { .. } => Kind::Event,
             Self::Mutex { .. } => Kind::Mutex,
             Self::Semaphore { .. } => Kind::Semaphore,
             Self::Timer(_) => Kind::Timer,
@@ -253,6 +271,7 @@ fn create_or_open_object(
                     return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0);
                 }
                 State::Event {
+                    cng_notify: false,
                     manual: if ex {
                         flags & MANUAL_RESET != 0
                     } else {
@@ -329,6 +348,34 @@ fn mutable_state(emu: &mut Emu, handle: u64) -> Result<&mut State, u64> {
         .waitable(id)
         .ok_or(ERROR_INVALID_HANDLE)?
         .state)
+}
+
+pub(crate) fn create_memory_notification(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let condition = call.arg_u32(emu, 0)?;
+    log_api!(emu, "condition={condition}");
+    // GlobalMemoryStatusEx reports a fixed 2 GiB available out of 4 GiB.
+    let high = match condition {
+        LOW_MEMORY_RESOURCE_NOTIFICATION => false,
+        HIGH_MEMORY_RESOURCE_NOTIFICATION => true,
+        _ => return return_win(emu, Err(ERROR_INVALID_PARAMETER), 0),
+    };
+    let state = State::MemoryNotification { high };
+    let result =
+        object(emu, None, Kind::Event, Some(state), SYNCHRONIZE, 0).map(|(handle, _)| handle);
+    return_win(emu, result, 0)
+}
+
+pub(crate) fn query_memory_notification(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, out] = call.args(emu)?;
+    log_api!(emu, "handle={handle:#x} output={out:#x}");
+    let signaled = match mutable_state(emu, handle) {
+        Ok(State::MemoryNotification { high }) => *high,
+        _ => return return_win(emu, Err(ERROR_INVALID_HANDLE), 0),
+    };
+    if out == 0 || !emu.maps.write_dword(out, u32::from(signaled)) {
+        return return_win(emu, Err(ERROR_NOACCESS), 0);
+    }
+    Ok(ApiExit::Return(1))
 }
 
 fn can_modify_timer(access: u32) -> bool {
@@ -628,6 +675,7 @@ pub(crate) fn win_wait(
 
 pub fn WSACreateEvent(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let state = State::Event {
+        cng_notify: false,
         manual: true,
         signaled: false,
     };
@@ -772,6 +820,7 @@ fn native_object(
                     return Err(STATUS_INVALID_PARAMETER);
                 }
                 Kind::Event => State::Event {
+                    cng_notify: false,
                     manual: args[3] == 0,
                     signaled: args[4] as u8 != 0,
                 },
@@ -983,6 +1032,22 @@ fn native_wait_operation(
     Ok(ApiExit::Return(status))
 }
 
+/// CNG configuration is fixed for the lifetime of the guest. Registering a
+/// notification retains the event's state and never wakes a waiter by itself.
+pub(crate) fn configure_cng_notification(emu: &mut Emu, handle: u64, register: bool) -> u64 {
+    match mutable_state(emu, handle) {
+        Ok(State::Event { cng_notify, .. }) => {
+            if *cng_notify == register {
+                return STATUS_INVALID_PARAMETER;
+            }
+            *cng_notify = register;
+            STATUS_SUCCESS
+        }
+        Ok(_) => STATUS_OBJECT_TYPE_MISMATCH,
+        Err(_) => STATUS_INVALID_HANDLE,
+    }
+}
+
 pub(crate) fn is_notification_event(emu: &mut Emu, handle: u64) -> bool {
     matches!(mutable_state(emu, handle), Ok(State::Event { .. }))
 }
@@ -1122,7 +1187,8 @@ pub(crate) fn address_wait(emu: &mut Emu, call: WindowsAbi, operation: AddressAc
 
 windows_exports! {
     Kernel32, EXPORTS, |_library, _api, slots| {
-        QueueUserAPC => apc::queue(),
+        QueueUserAPC => apc::queue(false),
+        QueueUserAPC2 => apc::queue(true),
         OpenEventA => create_or_open_object(Encoding::Ansi, Kind::Event, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
         OpenEventW => create_or_open_object(Encoding::Wide, Kind::Event, false, false, ObjectArguments { name_index: 2, count: slots }) trace(),
         CreateEventA => create_or_open_object(Encoding::Ansi, Kind::Event, true, false, ObjectArguments { name_index: 3, count: slots }) trace(),

@@ -1,7 +1,6 @@
-use std::{env, fs};
-
 use itertools::iproduct;
 use serde_json::{from_value, to_value};
+use tempfile::tempdir;
 
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
@@ -252,6 +251,49 @@ fn query_reports_page_state_in_the_guest_layout() {
 }
 
 #[test]
+fn private_reservations_charge_only_backed_pages_and_still_exclude_other_mappings() {
+    const SIZE: u64 = 32 << 30;
+    let mut emu = prepare(true);
+    let initial = emu.maps.backing_bytes_used();
+    emu.maps
+        .set_guest_memory_limit(Some(initial + PAGE_SIZE))
+        .unwrap();
+    let base = 1u64 << 36;
+    let last = base + SIZE - PAGE_SIZE;
+    emu.maps
+        .reserve_private(base, SIZE, PAGE_READWRITE, Permission::READ_WRITE, false)
+        .unwrap();
+    assert_eq!(emu.maps.backing_bytes_used(), initial);
+    assert_eq!(
+        emu.maps.query_memory(last).state,
+        Some(PageState::reserved())
+    );
+    assert!(!emu.maps.is_range_free(last, PAGE_SIZE));
+    assert!(emu.maps.read_byte(last).is_none());
+    assert!(
+        emu.maps
+            .create_map("overlap", last, PAGE_SIZE, Permission::READ_WRITE)
+            .is_err()
+    );
+    emu.maps
+        .commit_memory(last, PAGE_SIZE, PAGE_READWRITE, Permission::READ_WRITE)
+        .unwrap();
+    assert_eq!(emu.maps.backing_bytes_used(), initial + PAGE_SIZE);
+    assert_eq!(emu.maps.read_byte(last), Some(0));
+    assert!(emu.maps.write_byte(last, 42));
+    assert!(
+        emu.maps
+            .commit_memory(base, PAGE_SIZE, PAGE_READWRITE, Permission::READ_WRITE)
+            .is_err()
+    );
+    assert!(emu.maps.guest_memory_limit_exceeded().is_some());
+    assert_eq!(emu.maps.read_byte(last), Some(42));
+    emu.maps.release_memory(base).unwrap();
+    assert!(emu.maps.is_range_free(base, SIZE));
+    assert_eq!(emu.maps.backing_bytes_used(), initial);
+}
+
+#[test]
 fn protection_rejects_reserved_pages_and_cross_allocation_ranges_atomically() {
     let mut emu = prepare(false);
     emu.maps
@@ -399,15 +441,12 @@ fn minidump_restores_reservation_boundaries_and_page_state() {
         )
         .unwrap();
     emu.maps.write_dword(BASE + PAGE_SIZE, 0x12345678);
-    let dir = env::temp_dir().join("mwemu_reservation_state");
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.mdmp");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.mdmp");
     Serialization::dump_to_minidump(&emu, path.to_str().unwrap()).unwrap();
     let mut restored =
         Serialization::load_from_minidump(path.to_str().unwrap()).expect("restore test snapshot");
-    fs::remove_file(path).unwrap();
-    fs::remove_file(dir.join(format!("{BASE:08x}-alloc_{BASE:x}.bin"))).unwrap();
-    fs::remove_dir(dir).unwrap();
+
     assert_eq!(
         restored.maps.allocation_at(BASE).unwrap().size,
         3 * PAGE_SIZE

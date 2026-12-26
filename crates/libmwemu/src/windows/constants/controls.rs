@@ -1,3 +1,10 @@
+pub const TDCBF_OK_BUTTON: u32 = 0x0001;
+pub const TDCBF_YES_BUTTON: u32 = 0x0002;
+pub const TDCBF_NO_BUTTON: u32 = 0x0004;
+pub const TDCBF_CANCEL_BUTTON: u32 = 0x0008;
+pub const TDCBF_RETRY_BUTTON: u32 = 0x0010;
+pub const TDCBF_CLOSE_BUTTON: u32 = 0x0020;
+
 pub const ICC_LISTVIEW_CLASSES: u32 = 0x0001;
 pub const ICC_TREEVIEW_CLASSES: u32 = 0x0002;
 pub const ICC_BAR_CLASSES: u32 = 0x0004;
@@ -32,6 +39,9 @@ pub const GW_ENABLEDPOPUP: u32 = 6;
 pub const GA_PARENT: u32 = 1;
 pub const GA_ROOT: u32 = 2;
 pub const GA_ROOTOWNER: u32 = 3;
+
+pub const HWND_TOP: u64 = 0;
+pub const HWND_BOTTOM: u64 = 1;
 
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
@@ -71,6 +81,7 @@ pub const BS_MULTILINE: u32 = 0x2000;
 pub const BS_FLAT: u32 = 0x4000;
 
 pub const LVS_REPORT: u32 = 1;
+pub const LVS_OWNERDATA: u32 = 0x1000;
 pub const LVS_EX_GRIDLINES: u32 = 1;
 pub const LVS_EX_FULLROWSELECT: u32 = 0x20;
 
@@ -79,6 +90,7 @@ pub const CLR_DEFAULT: u32 = 0xff00_0000;
 pub const LVM_FIRST: u32 = 0x1000;
 pub const LVM_GETBKCOLOR: u32 = LVM_FIRST;
 pub const LVM_SETBKCOLOR: u32 = LVM_FIRST + 1;
+pub const LVM_GETITEMCOUNT: u32 = LVM_FIRST + 4;
 pub const LVM_GETCOLUMNA: u32 = LVM_FIRST + 25;
 pub const LVM_INSERTCOLUMNA: u32 = LVM_FIRST + 27;
 pub const LVM_DELETECOLUMN: u32 = LVM_FIRST + 28;
@@ -87,6 +99,7 @@ pub const LVM_GETTEXTCOLOR: u32 = LVM_FIRST + 35;
 pub const LVM_SETTEXTCOLOR: u32 = LVM_FIRST + 36;
 pub const LVM_GETTEXTBKCOLOR: u32 = LVM_FIRST + 37;
 pub const LVM_SETTEXTBKCOLOR: u32 = LVM_FIRST + 38;
+pub const LVM_SETITEMCOUNT: u32 = LVM_FIRST + 47;
 pub const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 54;
 pub const LVM_GETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 55;
 pub const LVM_GETCOLUMNW: u32 = LVM_FIRST + 95;
@@ -150,18 +163,30 @@ pub const RDW_ERASENOW: u32 = 0x0200;
 pub const RDW_FRAME: u32 = 0x0400;
 pub const RDW_NOFRAME: u32 = 0x0800;
 
+pub const UOI_TIMERPROC_EXCEPTION_SUPPRESSION: u32 = 7;
+
 pub const WM_PAINT: u32 = 0x000f;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_NEXTDLGCTL: u32 = 0x0028;
+pub const WM_SETFONT: u32 = 0x0030;
+pub const WM_GETFONT: u32 = 0x0031;
 pub const WM_GETICON: u32 = 0x007f;
 pub const WM_SETICON: u32 = 0x0080;
 pub const WM_NCPAINT: u32 = 0x0085;
 pub const WM_KEYFIRST: u32 = 0x0100;
 pub const WM_KEYLAST: u32 = 0x0109;
+pub const WM_INITDIALOG: u32 = 0x0110;
+pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_USER: u32 = 0x0400;
 pub const WM_APP: u32 = 0x8000;
+
+pub const DT_WORDBREAK: u32 = 0x0010;
+pub const DT_SINGLELINE: u32 = 0x0020;
+pub const DT_EXPANDTABS: u32 = 0x0040;
+pub const DT_CALCRECT: u32 = 0x0400;
+pub const DT_NOPREFIX: u32 = 0x0800;
 
 pub const ETO_OPAQUE: u32 = 0x02;
 pub const ETO_CLIPPED: u32 = 0x04;

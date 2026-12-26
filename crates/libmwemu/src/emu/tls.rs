@@ -15,18 +15,19 @@ impl Emu {
         let current_filter = self.current_thread().windows.top_level_filter;
         let mut other_filter = 0;
         for (index, thread) in self.threads.iter_mut().enumerate() {
-            if let ArchThreadState::X86 {
-                tls32, tls64, veh, ..
-            } = &mut thread.arch
+            slots = slots.max(if is64 {
+                thread.windows.tls64.len()
+            } else {
+                thread.windows.tls32.len()
+            });
+            if index != 0
+                && let ArchThreadState::X86 { veh, .. } = &mut thread.arch
             {
-                slots = slots.max(if is64 { tls64.len() } else { tls32.len() });
-                if index != 0 {
-                    callbacks.append(veh);
-                    if other_filter == 0 {
-                        other_filter = thread.windows.top_level_filter;
-                    }
-                    thread.windows.top_level_filter = 0;
+                callbacks.append(veh);
+                if other_filter == 0 {
+                    other_filter = thread.windows.top_level_filter;
                 }
+                thread.windows.top_level_filter = 0;
             }
         }
         self.windows_tls_slots
@@ -293,36 +294,20 @@ impl Emu {
     }
 }
 
-#[expect(
-    clippy::unreachable,
-    reason = "These fields only exist in the x86 thread state"
-)]
 impl Emu {
     pub fn tls32(&self) -> &Vec<u32> {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls32, .. } => tls32,
-            _ => unreachable!("tls32() called on aarch64 emu"),
-        }
+        &self.current_thread().windows.tls32
     }
 
     pub fn tls32_mut(&mut self) -> &mut Vec<u32> {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls32, .. } => tls32,
-            _ => unreachable!("tls32_mut() called on aarch64 emu"),
-        }
+        &mut self.current_thread_mut().windows.tls32
     }
 
     pub fn tls64(&self) -> &Vec<u64> {
-        match &self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls64, .. } => tls64,
-            _ => unreachable!("tls64() called on aarch64 emu"),
-        }
+        &self.current_thread().windows.tls64
     }
 
     pub fn tls64_mut(&mut self) -> &mut Vec<u64> {
-        match &mut self.threads[self.current_thread_id].arch {
-            ArchThreadState::X86 { tls64, .. } => tls64,
-            _ => unreachable!("tls64_mut() called on aarch64 emu"),
-        }
+        &mut self.current_thread_mut().windows.tls64
     }
 }

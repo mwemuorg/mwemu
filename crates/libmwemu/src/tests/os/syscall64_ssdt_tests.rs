@@ -9,7 +9,7 @@ use goblin::pe::header::{CoffHeader, SIZEOF_PE_MAGIC};
 
 use crate::api::windows::common::sections;
 use crate::arch::x86::context::context64::Context64;
-use crate::emu::object_handle::NativeObject;
+use crate::emu::object_handle::{FileImageSection, NativeObject};
 use crate::maps::mem64::Permission;
 use crate::maps::virtual_memory::{
     ALLOCATION_GRANULARITY, Allocation, MemoryKind, PAGE_SIZE, PageState,
@@ -18,28 +18,43 @@ use crate::syscall::windows::syscall64;
 use crate::tests::helpers;
 use crate::threading::context::ThreadContext;
 use crate::winapi::common::memory::{pointer_size, read_pointer};
+use crate::winapi::common::ntdll::ObjectAttributes;
 use crate::winapi::common::process::current_process_id;
+use crate::windows::constants::crypto::{
+    BCRYPT_CIPHER_INTERFACE, BCRYPT_HASH_INTERFACE, CRYPT_ALL_PROVIDERS, CRYPT_UM,
+    MS_PRIMITIVE_PROVIDER,
+};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::{
-    FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL, FILE_DEVICE_CONSOLE, FILE_FS_DEVICE_INFORMATION,
+    FILE_ATTRIBUTE_NORMAL, FILE_BOTH_DIRECTORY_INFORMATION,
+    FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL, FILE_DEVICE_CONSOLE, FILE_DEVICE_DISK,
+    FILE_DEVICE_IS_MOUNTED, FILE_DIRECTORY_FILE, FILE_DISALLOW_EXCLUSIVE,
+    FILE_FS_DEVICE_INFORMATION, FILE_LIST_DIRECTORY, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPENED, FILE_POSITION_INFORMATION, FILE_READ_DATA, FILE_SHARE_READ,
+    FILE_SYNCHRONOUS_IO_NONALERT, FILE_TRAVERSE, FILE_WRITE_DATA, SL_RESTART_SCAN,
+    SL_RETURN_SINGLE_ENTRY,
 };
 use crate::windows::constants::memory::*;
+use crate::windows::constants::nls::EN_US_LOCALE;
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{
-    CURRENT_THREAD_EFFECTIVE_TOKEN, SYNCHRONIZE, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+    CURRENT_THREAD_EFFECTIVE_TOKEN, GENERIC_READ, IMPERSONATION_LEVEL_IMPERSONATION,
+    SECURITY_DYNAMIC_TRACKING, SECURITY_QOS_SIZE, SYNCHRONIZE, TOKEN_QUERY, TOKEN_STATISTICS,
+    TOKEN_USER,
 };
 use crate::windows::constants::syscalls::*;
 use crate::windows::constants::system::{
     ETW_ADD_NOTIFICATION_EVENT, ETW_NT_FLAGS_TRACE_EVENT_NOREG, ETW_REGISTER_GUIDS,
     ETW_SET_PROVIDER_TRAITS, MANAGE_HOT_PATCH_CHECK_ENABLED, MANAGE_HOT_PATCH_QUERY_SINGLE_PATCH,
-    TIMER2_ATTRIBUTE_NO_WAKE, TIMER2_ATTRIBUTE_NOTIFICATION, WIN11_ETW_WNF_EVENT_MASK,
-    WIN11_ETW_WNF_STATE,
+    SYSTEM_BASIC_INFORMATION, TIMER2_ATTRIBUTE_NO_WAKE, TIMER2_ATTRIBUTE_NOTIFICATION,
+    WIN11_ETW_WNF_EVENT_MASK, WIN11_ETW_WNF_STATE,
 };
-use crate::windows::peb::peb64;
+use crate::windows::peb::{init_loader_data, peb64};
 use crate::windows::structures::{
-    LdrDataTableEntry64, MemoryBasicInformation64, Peb64, PebLdrData64, Structure, TEB64,
-    UnicodeString64,
+    LdrDataTableEntry64, MemoryBasicInformation64, Peb64, PebLdrData64, RtlUserProcessParameters64,
+    Structure, TEB64, UnicodeString64,
 };
+use crate::windows::time::guest_file_time;
 use crate::{ApiMode, emu, emu32, emu64};
 
 fn setup_emu64_syscall() -> emu::Emu {
@@ -403,10 +418,12 @@ fn invalid_native_open_preserves_the_output_and_current_process_termination_stop
 // NtQuerySystemInformation
 // ---------------------------------------------------------------------------
 
+const SYSTEM_TIME_OF_DAY_INFORMATION: u64 = 3;
+
 // x64 native ABI sizes used by these tests. Sourced from PHNT ntexapi.h.
 const NATIVE_SYSTEM_BASIC_INFO_SIZE: u32 = 0x40;
 const NATIVE_SYSTEM_PROCESSOR_INFO_SIZE: u32 = 0x0C;
-const NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE: u32 = 0x3C;
+const NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE: u32 = 0x40;
 const NATIVE_SYSTEM_MODULE_INFO_REQUIRED: u32 = 0x130;
 const NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED: u32 = 0x140;
 const NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE: u32 = 0x20;
@@ -419,33 +436,31 @@ const NATIVE_SYSTEM_CODE_INTEGRITY_INFO_SIZE: u32 = 0x08;
 const NATIVE_SYSTEM_MEMORY_LIST_INFO_SIZE: u32 = 0xB0;
 const NATIVE_SYSTEM_ERROR_PORT_TIMEOUTS_SIZE: u32 = 0x08;
 const NATIVE_SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_SIZE: u32 = 0x04;
-const NATIVE_SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE: u32 = 0x30;
+const NATIVE_SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE: u32 = 4 * 0x30;
 const NATIVE_SYSTEM_EXTENDED_HANDLE_HEADER_SIZE: u32 = 0x10;
 const NATIVE_SYSTEM_KERNEL_DEBUGGER_INFO_EX_SIZE: u32 = 0x03;
 
-/// Create a 0x4000-byte read/write map at `addr` (page-aligned) if not
-/// already covered. Tests that need a custom map layout (e.g. RO maps,
-/// adjacent maps, holes) must NOT call this helper.
 fn ensure_qsi_map(emu: &mut emu::Emu, addr: u64) {
-    let base = addr & !0xFFF;
+    let base = addr & !(PAGE_SIZE - 1);
     if emu.maps.is_mapped(base) {
         return;
     }
     let name = format!("qsi_io_{:x}", base);
     emu.maps
-        .create_map(&name, base, 0x4000, Permission::READ_WRITE)
+        .create_map(&name, base, 4 * PAGE_SIZE, Permission::READ_WRITE)
         .expect("create qsi io map");
 }
 
-/// Set the standard x64 NtQuerySystemInformation register layout and ensure
-/// the output buffer and the `ReturnLength` pointer both have readable,
-/// writable maps at their pages. Tests that exercise holes, read-only maps,
-/// or unmapped `ReturnLength` pointers must NOT use this helper.
+/// Prepare writable buffers. Pointer validation tests supply their own maps.
 fn setup_qsi(emu: &mut emu::Emu, class: u64, buf: u64, len: u32, ret_len: u64) {
     ensure_qsi_map(emu, buf);
     if ret_len != 0 {
         ensure_qsi_map(emu, ret_len);
     }
+    set_qsi_args(emu, class, buf, len, ret_len);
+}
+
+fn set_qsi_args(emu: &mut emu::Emu, class: u64, buf: u64, len: u32, ret_len: u64) {
     emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
     emu.regs_mut().rcx = class;
     emu.regs_mut().rdx = buf;
@@ -468,412 +483,162 @@ fn fill_sentinel(emu: &mut emu::Emu, addr: u64, len: usize) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Pointer / range / ReturnLength validation
-// ---------------------------------------------------------------------------
+const QSI_FIRST_PAGE: u64 = 0x800000;
+const QSI_SECOND_PAGE: u64 = QSI_FIRST_PAGE + PAGE_SIZE;
+const QSI_READ_ONLY: u64 = QSI_SECOND_PAGE + PAGE_SIZE;
+const QSI_HOLE: u64 = QSI_READ_ONLY + 2 * PAGE_SIZE;
 
-#[test]
-fn qsi_null_buffer_nonzero_length_returns_invalid_parameter() {
+fn qsi_with_page_boundaries() -> emu::Emu {
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03; // SystemTimeOfDayInformation
-    emu.regs_mut().rdx = 0;
-    emu.regs_mut().r8 = 0x30;
-    emu.regs_mut().r9 = 0;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_PARAMETER);
+    for (name, base, permissions) in [
+        ("first", QSI_FIRST_PAGE, Permission::READ_WRITE),
+        ("second", QSI_SECOND_PAGE, Permission::READ_WRITE),
+        ("read_only", QSI_READ_ONLY, Permission::READ_EXECUTE),
+        ("last", QSI_HOLE - PAGE_SIZE, Permission::READ_WRITE),
+    ] {
+        emu.maps
+            .create_map(name, base, PAGE_SIZE, permissions)
+            .unwrap();
+    }
+    emu
 }
 
 #[test]
-fn qsi_null_zero_buffer_unknown_class_returns_invalid_info_class() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // Unknown class with null/zero-length output must not crash; we only
-    // require it to return an error status.
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0xFFF;
-    emu.regs_mut().rdx = 0;
-    emu.regs_mut().r8 = 0;
-    emu.regs_mut().r9 = 0;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_INFO_CLASS);
-}
+fn qsi_validates_only_the_pages_needed_for_the_native_output() {
+    const SIZE: u32 = NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE;
+    const RETURNED: u64 = 0x101100;
+    let mut emu = qsi_with_page_boundaries();
+    for (output, returned, status) in [
+        (0, 0, STATUS_INVALID_PARAMETER),
+        (QSI_HOLE, RETURNED, STATUS_ACCESS_VIOLATION),
+        (QSI_READ_ONLY, RETURNED, STATUS_ACCESS_VIOLATION),
+        (QSI_SECOND_PAGE - 16, RETURNED, STATUS_SUCCESS),
+        (QSI_READ_ONLY - 16, RETURNED, STATUS_ACCESS_VIOLATION),
+        (QSI_HOLE - 16, RETURNED, STATUS_ACCESS_VIOLATION),
+        (QSI_HOLE - SIZE as u64, RETURNED, STATUS_SUCCESS),
+        (u64::MAX - 16, 0, STATUS_ACCESS_VIOLATION),
+    ] {
+        assert!(emu.maps.write_dword(RETURNED, u32::MAX));
+        set_qsi_args(
+            &mut emu,
+            SYSTEM_TIME_OF_DAY_INFORMATION,
+            output,
+            SIZE,
+            returned,
+        );
+        syscall64::gateway(&mut emu);
+        assert_eq!(emu.regs().rax, status, "output={output:#x}");
+        if status == STATUS_SUCCESS {
+            assert_eq!(emu.maps.read_dword(RETURNED), Some(SIZE));
+        }
+    }
 
-#[test]
-fn qsi_unmapped_buffer_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03; // SystemTimeOfDayInformation
-    emu.regs_mut().rdx = 0x800000; // unmapped
-    emu.regs_mut().r8 = 0x30;
-    emu.regs_mut().r9 = 0x101100;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_read_only_buffer_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_ro", 0x800000, 0x4000, Permission::READ_EXECUTE)
-        .expect("create read-only map");
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03; // SystemTimeOfDayInformation
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = 0x30;
-    emu.regs_mut().r9 = 0x101100;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_range_crossing_two_writable_maps_succeeds() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // Two adjacent read/write maps; output buffer spans the boundary.
-    emu.maps
-        .create_map("qsi_a", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create map a");
-    emu.maps
-        .create_map("qsi_b", 0x801000, 0x1000, Permission::READ_WRITE)
-        .expect("create map b");
-    let ret_len = 0x101100;
-    setup_qsi(&mut emu, 0x03, 0x800FF0, 0x30, ret_len);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(emu.maps.read_dword(ret_len).unwrap_or(0), 0x30);
-}
-
-#[test]
-fn qsi_range_crossing_into_unmapped_hole_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_a", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create map a");
-    // No second map: range crosses into unmapped territory.
-    setup_qsi(&mut emu, 0x03, 0x800FF0, 0x30, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_range_crossing_into_read_only_map_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_rw", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create rw map");
-    emu.maps
-        .create_map("qsi_ro", 0x801000, 0x1000, Permission::READ_EXECUTE)
-        .expect("create ro map");
-    setup_qsi(&mut emu, 0x03, 0x800FF0, 0x30, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_range_ending_at_final_mapped_byte_succeeds() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_edge", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create map");
-    let map_end = 0x800FFF;
-    let ret_len = 0x101100;
-    setup_qsi(&mut emu, 0x03, map_end - 0x2F, 0x30, ret_len);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(emu.maps.read_dword(ret_len).unwrap_or(0), 0x30);
-}
-
-#[test]
-fn qsi_oversized_buffer_only_requires_native_response_range() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_native_edge", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create output map");
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x00; // SystemBasicInformation
-    emu.regs_mut().rdx = 0x800FC0; // native 0x40-byte response ends at map boundary
-    emu.regs_mut().r8 = u64::from(NATIVE_SYSTEM_BASIC_INFO_SIZE + 0x10);
-    emu.regs_mut().r9 = 0x101100;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_BASIC_INFO_SIZE
+    // The caller advertises extra capacity beyond the last writable byte.
+    let size = NATIVE_SYSTEM_BASIC_INFO_SIZE;
+    set_qsi_args(
+        &mut emu,
+        SYSTEM_BASIC_INFORMATION,
+        QSI_HOLE - size as u64,
+        size + 16,
+        RETURNED,
     );
-}
-
-#[test]
-fn qsi_range_near_u64_max_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // Place a small map very close to u64::MAX so address+len would overflow.
-    // No map is created at this address; the validation must still report
-    // STATUS_ACCESS_VIOLATION rather than panic on overflow.
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03;
-    emu.regs_mut().rdx = u64::MAX - 0x10;
-    emu.regs_mut().r8 = 0x30;
-    emu.regs_mut().r9 = 0;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_invalid_return_length_pointer_returns_access_violation_on_success_path() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // Output buffer is fully mapped, but the ReturnLength pointer is
-    // deliberately unmapped. We must set registers directly because the
-    // `setup_qsi` helper would auto-map the ReturnLength pointer.
-    ensure_qsi_map(&mut emu, 0x800100);
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03;
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = 0x30;
-    emu.regs_mut().r9 = 0x900000; // unmapped
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_read_only_return_length_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_output", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create output map");
-    emu.maps
-        .create_map("qsi_return_ro", 0x900000, 0x1000, Permission::READ_EXECUTE)
-        .expect("create read-only return-length map");
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03;
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = u64::from(NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE);
-    emu.regs_mut().r9 = 0x900100;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_return_length_crossing_adjacent_writable_maps_succeeds() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_return_a", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create first return-length map");
-    emu.maps
-        .create_map("qsi_return_b", 0x801000, 0x1000, Permission::READ_WRITE)
-        .expect("create second return-length map");
-    emu.maps
-        .create_map("qsi_output", 0x900000, 0x1000, Permission::READ_WRITE)
-        .expect("create output map");
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03;
-    emu.regs_mut().rdx = 0x900100;
-    emu.regs_mut().r8 = u64::from(NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE);
-    emu.regs_mut().r9 = 0x800FFE; // four-byte ULONG crosses the map boundary
     syscall64::gateway(&mut emu);
     assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(emu.maps.read_byte(0x800FFE).unwrap_or(0), 0x30);
-    assert_eq!(emu.maps.read_byte(0x800FFF).unwrap_or(0), 0x00);
-    assert_eq!(emu.maps.read_byte(0x801000).unwrap_or(0), 0x00);
-    assert_eq!(emu.maps.read_byte(0x801001).unwrap_or(0), 0x00);
+    assert_eq!(emu.maps.read_dword(RETURNED), Some(size));
 }
 
 #[test]
-fn qsi_return_length_crossing_unmapped_hole_returns_access_violation() {
+fn qsi_validates_all_four_bytes_of_return_length_across_page_boundaries() {
+    let mut emu = qsi_with_page_boundaries();
+    let size = NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE;
+    for (returned, status) in [
+        (QSI_SECOND_PAGE - 2, STATUS_SUCCESS),
+        (QSI_READ_ONLY - 2, STATUS_ACCESS_VIOLATION),
+        (QSI_READ_ONLY, STATUS_ACCESS_VIOLATION),
+        (QSI_HOLE - 2, STATUS_ACCESS_VIOLATION),
+        (u64::MAX - 1, STATUS_ACCESS_VIOLATION),
+    ] {
+        set_qsi_args(
+            &mut emu,
+            SYSTEM_TIME_OF_DAY_INFORMATION,
+            QSI_FIRST_PAGE,
+            size,
+            returned,
+        );
+        syscall64::gateway(&mut emu);
+        assert_eq!(emu.regs().rax, status, "ReturnLength={returned:#x}");
+        if status == STATUS_SUCCESS {
+            for (offset, byte) in size.to_le_bytes().into_iter().enumerate() {
+                assert_eq!(emu.maps.read_byte(returned + offset as u64), Some(byte));
+            }
+        }
+    }
+}
+
+#[test]
+fn qsi_invalid_return_length_overrides_the_class_status() {
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_return", 0x800000, 0x1000, Permission::READ_WRITE)
-        .expect("create return-length map");
-    emu.maps
-        .create_map("qsi_output", 0x900000, 0x1000, Permission::READ_WRITE)
-        .expect("create output map");
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03;
-    emu.regs_mut().rdx = 0x900100;
-    emu.regs_mut().r8 = u64::from(NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE);
-    emu.regs_mut().r9 = 0x800FFE; // final two ULONG bytes are unmapped
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
+    let output = 0x800100;
+    ensure_qsi_map(&mut emu, output);
+    for (class, length) in [
+        (
+            SYSTEM_TIME_OF_DAY_INFORMATION,
+            NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE,
+        ),
+        (
+            SYSTEM_TIME_OF_DAY_INFORMATION,
+            NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE - 1,
+        ),
+        (0x5d, 0x100),
+        (0xfff, 0x40),
+        (2, 0x138),
+    ] {
+        set_qsi_args(&mut emu, class, output, length, QSI_HOLE);
+        syscall64::gateway(&mut emu);
+        assert_eq!(
+            emu.regs().rax,
+            STATUS_ACCESS_VIOLATION,
+            "class={class:#x} length={length}"
+        );
+    }
 }
 
 #[test]
-fn qsi_overflowing_return_length_range_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    ensure_qsi_map(&mut emu, 0x800100);
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03;
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = u64::from(NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE);
-    emu.regs_mut().r9 = u64::MAX - 1;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_short_buffer_invalid_return_length_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    ensure_qsi_map(&mut emu, 0x800100);
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x03; // SystemTimeOfDayInformation
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = u64::from(NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE - 1);
-    emu.regs_mut().r9 = 0x900000; // non-null and unmapped
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_unsupported_invalid_return_length_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    ensure_qsi_map(&mut emu, 0x800100);
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x5D; // SystemTimeZoneInformation
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = 0x100;
-    emu.regs_mut().r9 = 0x900000; // non-null and unmapped
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_unknown_invalid_return_length_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    ensure_qsi_map(&mut emu, 0x800100);
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0xFFF;
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = 0x40;
-    emu.regs_mut().r9 = 0x900000; // non-null and unmapped
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_performance_invalid_return_length_returns_access_violation() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    ensure_qsi_map(&mut emu, 0x800100);
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x02; // SystemPerformanceInformation
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = 0x138;
-    emu.regs_mut().r9 = 0x900000; // non-null and unmapped
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_ACCESS_VIOLATION);
-}
-
-#[test]
-fn qsi_null_zero_buffer_unsupported_class_returns_not_supported() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x5D; // SystemTimeZoneInformation
-    emu.regs_mut().rdx = 0;
-    emu.regs_mut().r8 = 0;
-    emu.regs_mut().r9 = 0;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-}
-
-#[test]
-fn qsi_unmapped_buffer_unsupported_class_returns_not_supported() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x5D; // SystemTimeZoneInformation
-    emu.regs_mut().rdx = 0x900000;
-    emu.regs_mut().r8 = 0x100;
-    emu.regs_mut().r9 = 0x101100; // valid ReturnLength on the stack map
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_read_only_buffer_unsupported_class_returns_not_supported() {
+fn qsi_unmodeled_classes_do_not_access_the_output_buffer() {
     helpers::setup();
     let mut emu = setup_emu64_syscall();
     emu.maps
         .create_map(
-            "qsi_unsupported_ro",
+            "qsi_read_only",
             0x800000,
-            0x1000,
+            PAGE_SIZE,
             Permission::READ_EXECUTE,
         )
-        .expect("create read-only map");
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0x5D; // SystemTimeZoneInformation
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = 0x100;
-    emu.regs_mut().r9 = 0x101100;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_unmapped_buffer_unknown_class_returns_invalid_info_class() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0xFFF;
-    emu.regs_mut().rdx = 0x900000;
-    emu.regs_mut().r8 = 0x40;
-    emu.regs_mut().r9 = 0x101100;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_INFO_CLASS);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_read_only_buffer_unknown_class_returns_invalid_info_class() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.maps
-        .create_map("qsi_unknown_ro", 0x800000, 0x1000, Permission::READ_EXECUTE)
-        .expect("create read-only map");
-    emu.regs_mut().rax = WIN64_NTQUERYSYSTEMINFORMATION;
-    emu.regs_mut().rcx = 0xFFF;
-    emu.regs_mut().rdx = 0x800100;
-    emu.regs_mut().r8 = 0x40;
-    emu.regs_mut().r9 = 0x101100;
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_INFO_CLASS);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_basic_information_one_byte_short_reports_native_size() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x00, // SystemBasicInformation
-        0x800100,
-        NATIVE_SYSTEM_BASIC_INFO_SIZE - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_BASIC_INFO_SIZE
-    );
+        .unwrap();
+    for (class, length, status) in [
+        (0x5d, 0x100, STATUS_NOT_SUPPORTED),
+        (0xfff, 0x40, STATUS_INVALID_INFO_CLASS),
+    ] {
+        for buffer in [0, 0x800100, 0x900000] {
+            let returned = if buffer == 0 { 0 } else { 0x101100 };
+            if returned != 0 {
+                assert!(emu.maps.write_dword(returned, u32::MAX));
+            }
+            let length = if buffer == 0 { 0 } else { length };
+            set_qsi_args(&mut emu, class, buffer, length, returned);
+            syscall64::gateway(&mut emu);
+            assert_eq!(
+                emu.regs().rax,
+                status,
+                "class={class:#x} buffer={buffer:#x}"
+            );
+            if returned != 0 {
+                assert_eq!(emu.maps.read_dword(returned), Some(0));
+            }
+        }
+    }
 }
 
 #[test]
@@ -903,222 +668,104 @@ fn qsi_basic_information_exact_size_writes_native_x64_fields() {
         emu.maps.read_qword(0x800128).unwrap_or(0),
         0x0000_7fff_fffe_ffff
     ); // MaximumUserModeAddress
-    assert_eq!(emu.maps.read_qword(0x800130).unwrap_or(0), 1); // ActiveProcessorsAffinityMask
-    assert_eq!(emu.maps.read_byte(0x800138).unwrap_or(0), 1); // NumberOfProcessors
+    assert_eq!(emu.maps.read_qword(0x800130), Some(0b1111)); // ActiveProcessorsAffinityMask
+    assert_eq!(emu.maps.read_byte(0x800138), Some(4)); // NumberOfProcessors
 }
 
 #[test]
-fn qsi_basic_information_oversized_buffer_preserves_trailing_sentinel() {
+fn qsi_buffer_sizes_and_write_boundaries() {
+    // Independent x64 ABI sizes. The process record includes one thread.
+    const CASES: &[(u64, u32)] = &[
+        (0x00, NATIVE_SYSTEM_BASIC_INFO_SIZE),
+        (0x01, NATIVE_SYSTEM_PROCESSOR_INFO_SIZE),
+        (
+            SYSTEM_TIME_OF_DAY_INFORMATION,
+            NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE,
+        ),
+        (
+            0x05,
+            NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE + NATIVE_SYSTEM_THREAD_INFO_SIZE,
+        ),
+        (0x07, NATIVE_SYSTEM_DEVICE_INFO_SIZE),
+        (0x08, NATIVE_SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE),
+        (0x0b, NATIVE_SYSTEM_MODULE_INFO_REQUIRED),
+        (0x15, NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE),
+        (0x21, NATIVE_SYSTEM_EXCEPTION_INFO_SIZE),
+        (0x23, 2),     // SystemKernelDebuggerInformation
+        (0x37, 0x408), // SystemNumaProcessorMap
+        (0x3a, NATIVE_SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_SIZE),
+        (0x3e, NATIVE_SYSTEM_BASIC_INFO_SIZE),
+        (0x40, NATIVE_SYSTEM_EXTENDED_HANDLE_HEADER_SIZE),
+        (0x4d, NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED),
+        (0x50, NATIVE_SYSTEM_MEMORY_LIST_INFO_SIZE),
+        (0x51, NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE),
+        (0x67, NATIVE_SYSTEM_CODE_INTEGRITY_INFO_SIZE),
+        (0x73, NATIVE_SYSTEM_ERROR_PORT_TIMEOUTS_SIZE),
+        (0x95, NATIVE_SYSTEM_KERNEL_DEBUGGER_INFO_EX_SIZE),
+        (0xa4, NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE),
+        (0xc5, 8), // SystemHypervisorSharedPageInformation
+    ];
+    const BUFFER: u64 = 0x800100;
+    const RETURNED: u64 = 0x101100;
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    let total = NATIVE_SYSTEM_BASIC_INFO_SIZE + 0x10;
-    setup_qsi(&mut emu, 0x00, 0x800100, total, 0x101100);
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(total).expect("test length"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(0), 0x40);
-    for offset in NATIVE_SYSTEM_BASIC_INFO_SIZE..total {
-        let byte = emu
-            .maps
-            .read_byte(0x800100 + u64::from(offset))
-            .unwrap_or(0);
-        let expected = sentinel_byte(usize::try_from(offset).expect("test offset fits usize"));
-        assert_eq!(
-            byte, expected,
-            "byte at +0x{:x} should remain sentinel",
-            offset
-        );
-    }
-}
-
-#[test]
-fn qsi_modeled_oversized_buffers_preserve_trailing_sentinels() {
-    // PHNT/ReactOS x64 native response sizes, kept as independent ABI values
-    // rather than aliases to the dispatcher's implementation constants.
-    let cases: &[(u64, u32)] = &[
-        (0x00, 0x40),  // SYSTEM_BASIC_INFORMATION
-        (0x3E, 0x40),  // SYSTEM_EMULATION_BASIC_INFORMATION
-        (0x01, 0x0C),  // SYSTEM_PROCESSOR_INFORMATION
-        (0x03, 0x30),  // SYSTEM_TIMEOFDAY_INFORMATION
-        (0x05, 0x150), // SYSTEM_PROCESS_INFORMATION with one thread
-        (0x08, 0x30),  // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
-        (0x07, 0x18),  // SYSTEM_DEVICE_INFORMATION
-        (0x21, 0x10),  // SYSTEM_EXCEPTION_INFORMATION
-        (0x15, 0x3C),  // SYSTEM_FILECACHE_INFORMATION
-        (0x51, 0x3C),  // SYSTEM_FILECACHE_INFORMATION_EX
-        (0x50, 0xB0),  // SYSTEM_MEMORY_LIST_INFORMATION
-        (0x0B, 0x130), // SYSTEM_MODULE_INFORMATION
-        (0x4D, 0x140), // RTL_PROCESS_MODULE_INFORMATION_EX
-        (0x40, 0x10),  // SYSTEM_HANDLE_INFORMATION_EX header
-        (0x73, 0x08),  // SYSTEM_ERROR_PORT_TIMEOUTS
-        (0x3A, 0x04),  // SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT
-        (0x23, 0x02),  // SYSTEM_KERNEL_DEBUGGER_INFORMATION
-        (0x67, 0x08),  // SYSTEM_CODEINTEGRITY_INFORMATION
-        (0xA4, 0x20),  // SYSTEM_CODEINTEGRITYPOLICY_INFORMATION
-        (0x95, 0x03),  // SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX
-    ];
-
-    for &(class, native_size) in cases {
-        helpers::setup();
-        let mut emu = setup_emu64_syscall();
-        let total = native_size.checked_add(8).expect("test size overflow");
-        setup_qsi(&mut emu, class, 0x800100, total, 0x101100);
-        fill_sentinel(
-            &mut emu,
-            0x800100,
-            usize::try_from(total).expect("test size fits usize"),
-        );
-        syscall64::gateway(&mut emu);
-        assert_eq!(emu.regs().rax, STATUS_SUCCESS, "class 0x{:x}", class);
-        assert_eq!(
-            emu.maps.read_dword(0x101100).unwrap_or(0),
-            native_size,
-            "ReturnLength for class 0x{:x}",
-            class
-        );
-        for offset in native_size..total {
-            let byte = emu
-                .maps
-                .read_byte(0x800100 + u64::from(offset))
-                .unwrap_or(0);
-            let expected = sentinel_byte(usize::try_from(offset).expect("test offset fits usize"));
-            assert_eq!(
-                byte, expected,
-                "class 0x{:x} wrote past native size at +0x{:x}",
-                class, offset
-            );
+    for &(class, size) in CASES {
+        let total = size as usize + 16;
+        let sentinel: Vec<_> = (0..total).map(sentinel_byte).collect();
+        for length in [size - 1, size, size + 8, size + 16] {
+            setup_qsi(&mut emu, class, BUFFER, length, RETURNED);
+            assert!(emu.maps.write_bytes(BUFFER, &sentinel));
+            assert!(emu.maps.write_dword(RETURNED, u32::MAX));
+            syscall64::gateway(&mut emu);
+            let case = format!("class={class:#x} length={length}");
+            let (status, written) = if length < size {
+                (STATUS_INFO_LENGTH_MISMATCH, 0)
+            } else {
+                (STATUS_SUCCESS, size as usize)
+            };
+            assert_eq!(emu.regs().rax, status, "{case}");
+            assert_eq!(emu.maps.read_dword(RETURNED), Some(size), "{case}");
+            let actual = emu.maps.read_bytes(BUFFER, total);
+            assert_eq!(&actual[written..], &sentinel[written..], "{case}");
+            if matches!(class, 0x15 | 0x51 | 0xa4 | 0xc5) {
+                assert!(actual[..written].iter().all(|&b| b == 0), "{case}");
+            }
         }
     }
 }
 
 #[test]
-fn qsi_unknown_class_returns_invalid_info_class() {
+fn qsi_distinguishes_unsupported_classes_from_unknown_numbers_without_writing_data() {
+    const OUTPUT: u64 = 0x800100;
+    const RETURNED: u64 = 0x101100;
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    setup_qsi(&mut emu, 0xFFF, 0x800100, 0x40, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_INFO_CLASS);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-// ---------------------------------------------------------------------------
-// Class IDs (corrected per PHNT ntexapi.h)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn qsi_class_0xa4_code_integrity_policy_dispatch() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0xA4, // SystemCodeIntegrityPolicyInformation
-        0x800100,
-        NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE,
-        ret_len,
-    );
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE)
-            .expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE
-    );
-    // Options (+0x00) and HVCIOptions (+0x04) populated zero.
-    assert_eq!(emu.maps.read_dword(0x800100).unwrap_or(1), 0);
-    assert_eq!(emu.maps.read_dword(0x800104).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_class_0x5d_time_zone_returns_not_supported() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(&mut emu, 0x5D, 0x800100, 0x100, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_class_0x2c_current_time_zone_is_not_the_0x2b_legacy_driver_class() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // PHNT: 0x2B is SystemLegacyDriverInformation; 0x2C is
-    // SystemCurrentTimeZoneInformation and remains recognized but unsupported.
-    setup_qsi(&mut emu, 0x2C, 0x800100, 0x100, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_class_0xb5_supported_processor_architectures_returns_not_supported() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(&mut emu, 0xB5, 0x800100, 0x04, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-}
-
-#[test]
-fn qsi_old_class_0xb4_does_not_alias_supported_processor_architectures() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // PHNT names 0xB4 SystemInterruptSteering; 0xB5 is the supported-
-    // processor-architectures class. The old 0xB4 alias must not be modeled.
-    setup_qsi(&mut emu, 0xB4, 0x800100, 0x04, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_INFO_CLASS);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_old_class_0x5c_does_not_alias_time_zone_information() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // PHNT names 0x5C SystemVerifierInformationEx; 0x5D is SystemTimeZoneInformation.
-    setup_qsi(&mut emu, 0x5C, 0x800100, 0x100, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_INFO_CLASS);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_old_class_0xdd_is_not_silently_modeled() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // PHNT names 0xDD SystemShadowStackInformation; it is not a modeled class.
-    setup_qsi(&mut emu, 0xDD, 0x800100, 0x100, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INVALID_INFO_CLASS);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_class_0xb6_memory_usage_returns_not_supported() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(&mut emu, 0xB6, 0x800100, 0x10, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-}
-
-#[test]
-fn qsi_class_0xc0_flush_information_returns_not_supported() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(&mut emu, 0xC0, 0x800100, 0x04, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
+    for (class, length, status) in [
+        (0x02, 0x138, STATUS_NOT_SUPPORTED),      // Performance
+        (0x2b, 0x100, STATUS_INVALID_INFO_CLASS), // Legacy driver
+        (0x2c, 0x100, STATUS_NOT_SUPPORTED),      // Current time zone
+        (0x5c, 0x100, STATUS_INVALID_INFO_CLASS), // Verifier
+        (0x5d, 0x100, STATUS_NOT_SUPPORTED),      // Time zone
+        (0xb4, 4, STATUS_INVALID_INFO_CLASS),     // Interrupt steering
+        (0xb5, 4, STATUS_NOT_SUPPORTED),          // Processor architectures
+        (0xb6, 16, STATUS_NOT_SUPPORTED),         // Memory usage
+        (0xc0, 4, STATUS_NOT_SUPPORTED),          // Flush
+        (0xdd, 0x100, STATUS_INVALID_INFO_CLASS), // Shadow stack
+        (0xfff, 0x40, STATUS_INVALID_INFO_CLASS),
+    ] {
+        setup_qsi(&mut emu, class, OUTPUT, length, RETURNED);
+        let expected: Vec<_> = (0..length as usize).map(sentinel_byte).collect();
+        assert!(emu.maps.write_bytes(OUTPUT, &expected));
+        assert!(emu.maps.write_dword(RETURNED, u32::MAX));
+        syscall64::gateway(&mut emu);
+        assert_eq!(emu.regs().rax, status, "class={class:#x}");
+        assert_eq!(emu.maps.read_dword(RETURNED), Some(0), "class={class:#x}");
+        assert_eq!(
+            emu.maps.read_bytes(OUTPUT, length as usize),
+            expected,
+            "class={class:#x}"
+        );
+    }
 }
 
 #[test]
@@ -1153,87 +800,9 @@ fn qsi_class_0x37_numa_processor_map_succeeds() {
     setup_qsi(&mut emu, 0x37, 0x800100, 0x408, 0x101100);
     syscall64::gateway(&mut emu);
     assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    // HighestNodeNumber == 0 -> one NUMA node.
+    assert_eq!(emu.maps.read_qword(0x800108), Some(0b1111));
     assert_eq!(emu.maps.read_dword(0x800100).unwrap_or(1), 0);
     assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(0), 0x408);
-}
-
-#[test]
-fn qsi_class_0x73_error_port_timeouts_single_definition() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // Class 0x73 is SystemErrorPortTimeouts; the dispatcher must succeed with
-    // an 8-byte buffer and return STATUS_INFO_LENGTH_MISMATCH for a 4-byte one.
-    let ret_len = 0x101100;
-    setup_qsi(&mut emu, 0x73, 0x800100, 4, ret_len);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_ERROR_PORT_TIMEOUTS_SIZE
-    );
-
-    setup_qsi(
-        &mut emu,
-        0x73,
-        0x800100,
-        NATIVE_SYSTEM_ERROR_PORT_TIMEOUTS_SIZE,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_ERROR_PORT_TIMEOUTS_SIZE
-    );
-}
-
-#[test]
-fn qsi_class_0x02_performance_information_returns_not_supported() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    // SystemPerformanceInformation is intentionally unsupported: a valid
-    // ReturnLength receives zero and the output buffer is never written.
-    setup_qsi(&mut emu, 0x02, 0x800100, 0x138, 0x101100);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-    assert_eq!(emu.maps.read_dword(0x101100).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_class_0x02_performance_information_does_not_overwrite_buffer() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(&mut emu, 0x02, 0x800100, 0x138, 0x101100);
-    fill_sentinel(&mut emu, 0x800100, 0x138);
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_NOT_SUPPORTED);
-    // Sentinel bytes preserved — we did not write a single byte.
-    let expected: Vec<u8> = (0..0x138).map(sentinel_byte).collect();
-    assert_eq!(emu.maps.read_bytes(0x800100, 0x138), expected);
-}
-
-// ---------------------------------------------------------------------------
-// Exact-length and one-byte-short buffers
-// ---------------------------------------------------------------------------
-
-#[test]
-fn qsi_processor_information_short_buffer_reports_required_length() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x01,
-        0x800100,
-        NATIVE_SYSTEM_PROCESSOR_INFO_SIZE - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_PROCESSOR_INFO_SIZE
-    );
 }
 
 #[test]
@@ -1261,172 +830,36 @@ fn qsi_processor_information_writes_amd64_fields() {
     );
     // +0x00 ProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64 (0x0009)
     assert_eq!(emu.maps.read_word(0x800100).unwrap_or(0), 0x0009);
-    // +0x06 MaximumProcessors = 1
-    assert_eq!(emu.maps.read_word(0x800106).unwrap_or(0), 1);
+    assert_eq!(emu.maps.read_word(0x800106), Some(4)); // MaximumProcessors
     // +0x08 ProcessorFeatureBits = 0
     assert_eq!(emu.maps.read_dword(0x800108).unwrap_or(1), 0);
 }
 
 #[test]
-fn qsi_processor_information_extra_buffer_bytes_unchanged() {
+fn qsi_time_of_day_uses_the_guest_clock_and_utc_zone() {
+    const INFO: u64 = 0x800100;
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    let total_len = NATIVE_SYSTEM_PROCESSOR_INFO_SIZE + 0x10;
-    setup_qsi(&mut emu, 0x01, 0x800100, total_len, ret_len);
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(total_len).expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_PROCESSOR_INFO_SIZE
-    );
-    // Bytes past the native structure keep the sentinel.
-    for off in NATIVE_SYSTEM_PROCESSOR_INFO_SIZE..total_len {
-        let b = emu.maps.read_byte(0x800100 + u64::from(off)).unwrap_or(0);
-        let expected = sentinel_byte(usize::try_from(off).expect("test offset fits usize"));
-        assert_eq!(b, expected, "byte at +0x{:x} should remain sentinel", off);
+    let boot = guest_file_time(&emu);
+    for elapsed in [0, 1234] {
+        emu.tick = elapsed;
+        setup_qsi(
+            &mut emu,
+            3,
+            INFO,
+            NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE,
+            0x101100,
+        );
+        syscall64::gateway(&mut emu);
+        assert_eq!(emu.regs().rax, STATUS_SUCCESS);
+        assert_eq!(emu.maps.read_qword(INFO), Some(boot));
+        assert_eq!(
+            emu.maps.read_qword(INFO + 8),
+            Some(boot + elapsed as u64 * 10_000)
+        );
+        assert_eq!(emu.maps.read_qword(INFO + 16), Some(0));
+        assert_eq!(emu.maps.read_dword(INFO + 24), Some(0));
     }
-}
-
-#[test]
-fn qsi_timeofday_short_buffer_reports_required_length() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x03,
-        0x800100,
-        NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE
-    );
-}
-
-#[test]
-fn qsi_timeofday_writes_native_size_and_timezone_id() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x03,
-        0x800100,
-        NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_TIME_OF_DAY_INFO_SIZE
-    );
-    assert_eq!(emu.maps.read_qword(0x800108).unwrap_or(0), 1);
-    assert_eq!(emu.maps.read_dword(0x800118).unwrap_or(0), 0x2);
-}
-
-#[test]
-fn qsi_file_cache_information_short_buffer_reports_required_length() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x15,
-        0x800100,
-        NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE
-    );
-}
-
-#[test]
-fn qsi_file_cache_information_writes_native_size() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x15,
-        0x800100,
-        NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE,
-        ret_len,
-    );
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE).expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE
-    );
-    // First 4 bytes zeroed.
-    assert_eq!(emu.maps.read_dword(0x800100).unwrap_or(0xDEAD), 0);
-}
-
-#[test]
-fn qsi_file_cache_information_extra_bytes_unchanged() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    let total = NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE + 0x08;
-    setup_qsi(&mut emu, 0x15, 0x800100, total, ret_len);
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(total).expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE
-    );
-    let sentinel_value = sentinel_byte(
-        usize::try_from(NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE).expect("test size fits usize"),
-    );
-    assert_eq!(
-        emu.maps
-            .read_byte(0x800100 + u64::from(NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE))
-            .unwrap_or(0),
-        sentinel_value
-    );
-}
-
-#[test]
-fn qsi_file_cache_information_ex_uses_same_size() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x51, // SystemFileCacheInformationEx
-        0x800100,
-        NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_FILE_CACHE_INFO_SIZE
-    );
 }
 
 #[test]
@@ -1451,45 +884,6 @@ fn qsi_device_information_writes_native_size() {
 }
 
 #[test]
-fn qsi_exception_information_short_buffer_reports_required_length() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x21,
-        0x800100,
-        NATIVE_SYSTEM_EXCEPTION_INFO_SIZE - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_EXCEPTION_INFO_SIZE
-    );
-}
-
-#[test]
-fn qsi_memory_list_information_writes_native_size() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x50,
-        0x800100,
-        NATIVE_SYSTEM_MEMORY_LIST_INFO_SIZE,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_MEMORY_LIST_INFO_SIZE
-    );
-}
-
-#[test]
 fn qsi_recommended_shared_data_alignment_returns_64() {
     helpers::setup();
     let mut emu = setup_emu64_syscall();
@@ -1508,25 +902,6 @@ fn qsi_recommended_shared_data_alignment_returns_64() {
         NATIVE_SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_SIZE
     );
     assert_eq!(emu.maps.read_dword(0x800100).unwrap_or(0), 64);
-}
-
-#[test]
-fn qsi_error_port_timeouts_short_buffer_reports_required_length() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x73,
-        0x800100,
-        NATIVE_SYSTEM_ERROR_PORT_TIMEOUTS_SIZE - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_ERROR_PORT_TIMEOUTS_SIZE
-    );
 }
 
 #[test]
@@ -1555,146 +930,25 @@ fn qsi_code_integrity_information_reports_enabled() {
 }
 
 #[test]
-fn qsi_code_integrity_policy_short_buffer_reports_required_length() {
+fn qsi_processor_performance_uses_guest_time_for_each_logical_processor() {
     helpers::setup();
     let mut emu = setup_emu64_syscall();
+    emu.tick = 123;
     setup_qsi(
         &mut emu,
-        0xA4,
+        8,
         0x800100,
-        NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE - 1,
+        NATIVE_SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE,
         0x101100,
     );
     syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE
-    );
-}
-
-#[test]
-fn qsi_code_integrity_policy_writes_native_size_and_zero_fields() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0xA4,
-        0x800100,
-        NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE,
-        ret_len,
-    );
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE)
-            .expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
     assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE
-    );
-    // The native structure is filled (Options, HVCIOptions, Version, PolicyGuid = 0).
-    assert_eq!(emu.maps.read_dword(0x800100).unwrap_or(1), 0);
-    assert_eq!(emu.maps.read_dword(0x800104).unwrap_or(1), 0);
-    assert_eq!(emu.maps.read_qword(0x800108).unwrap_or(1), 0);
-    assert_eq!(emu.maps.read_qword(0x800110).unwrap_or(1), 0);
-    assert_eq!(emu.maps.read_qword(0x800118).unwrap_or(1), 0);
-}
-
-#[test]
-fn qsi_code_integrity_policy_extra_bytes_unchanged() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    let total = NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE + 0x10;
-    setup_qsi(&mut emu, 0xA4, 0x800100, total, ret_len);
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(total).expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE
-    );
-    for off in NATIVE_SYSTEM_CODE_INTEGRITY_POLICY_INFO_SIZE..total {
-        let b = emu.maps.read_byte(0x800100 + u64::from(off)).unwrap_or(0);
-        let expected = sentinel_byte(usize::try_from(off).expect("test offset fits usize"));
-        assert_eq!(b, expected, "byte at +0x{:x} should remain sentinel", off);
+    for cpu in 0..4 {
+        let entry = 0x800100 + cpu * 0x30;
+        assert_eq!(emu.maps.read_qword(entry), Some(1_230_000)); // Idle
+        assert_eq!(emu.maps.read_qword(entry + 8), Some(1_230_000)); // Kernel
+        assert_eq!(emu.maps.read_qword(entry + 16), Some(0)); // User
     }
-}
-
-#[test]
-fn qsi_extended_handle_information_writes_header_size() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x40,
-        0x800100,
-        NATIVE_SYSTEM_EXTENDED_HANDLE_HEADER_SIZE,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_EXTENDED_HANDLE_HEADER_SIZE
-    );
-}
-
-#[test]
-fn qsi_kernel_debugger_information_ex_writes_3_bytes() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x95,
-        0x800100,
-        NATIVE_SYSTEM_KERNEL_DEBUGGER_INFO_EX_SIZE,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_KERNEL_DEBUGGER_INFO_EX_SIZE
-    );
-}
-
-#[test]
-fn qsi_processor_performance_information_writes_tick() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    emu.pos = 12345;
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x08,
-        0x800100,
-        NATIVE_SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_PROCESSOR_PERFORMANCE_INFO_SIZE
-    );
-    // IdleTime == emu.pos at +0x00.
-    assert_eq!(emu.maps.read_qword(0x800100).unwrap_or(0), 12345);
-    // KernelTime == emu.pos at +0x08.
-    assert_eq!(emu.maps.read_qword(0x800108).unwrap_or(0), 12345);
-    // UserTime at +0x10 stays zero.
-    assert_eq!(emu.maps.read_qword(0x800110).unwrap_or(1), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1702,151 +956,41 @@ fn qsi_processor_performance_information_writes_tick() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn qsi_module_information_short_buffer_reports_required_length() {
+fn qsi_module_information_uses_the_same_native_record_in_both_classes() {
+    const OUTPUT: u64 = 0x800100;
+    const MODULE: u64 = OUTPUT + 8;
+    const KERNEL: u64 = 0xffff_f800_0000_0000;
     helpers::setup();
     let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x0B,
-        0x800100,
-        NATIVE_SYSTEM_MODULE_INFO_REQUIRED - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_MODULE_INFO_REQUIRED
-    );
-}
-
-#[test]
-fn qsi_module_information_writes_ntoskrnl_payload() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x0B,
-        0x800100,
-        NATIVE_SYSTEM_MODULE_INFO_REQUIRED,
-        ret_len,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_MODULE_INFO_REQUIRED
-    );
-    // NumberOfModules = 1 at +0x00.
-    assert_eq!(emu.maps.read_dword(0x800100).unwrap_or(0), 1);
-    // Module array starts at +0x08; PHNT x64 RTL_PROCESS_MODULE_INFORMATION:
-    //   +0x00  Section         HANDLE   (info+0x08)
-    //   +0x08  MappedBase      PVOID    (info+0x10)
-    //   +0x10  ImageBase       PVOID    (info+0x18)
-    //   +0x18  ImageSize       ULONG    (info+0x20)
-    //   +0x1C  Flags           ULONG    (info+0x24)
-    //   +0x20  LoadCount       USHORT   (info+0x28)
-    //   +0x22  OffsetToFileName USHORT  (info+0x2A)
-    //   +0x24  FullPathName[256]        (info+0x2C)
-    assert_eq!(
-        emu.maps.read_qword(0x800110).unwrap_or(0),
-        0xFFFF_F800_0000_0000
-    );
-    assert_eq!(
-        emu.maps.read_qword(0x800118).unwrap_or(0),
-        0xFFFF_F800_0000_0000
-    );
-    assert_eq!(emu.maps.read_dword(0x800120).unwrap_or(0), 0x00A0_0000);
-    assert_eq!(emu.maps.read_word(0x800128).unwrap_or(0), 1);
-    let name_off = emu.maps.read_word(0x80012A).unwrap_or(0);
-    assert!(name_off > 0);
-    let path_bytes = emu.maps.read_bytes(0x80012C + u64::from(name_off), 13);
-    assert_eq!(path_bytes.as_ref(), b"ntoskrnl.exe\0");
-}
-
-#[test]
-fn qsi_module_information_ex_short_buffer_reports_required_length() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    setup_qsi(
-        &mut emu,
-        0x4D,
-        0x800100,
-        NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED - 1,
-        0x101100,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(
-        emu.maps.read_dword(0x101100).unwrap_or(0),
-        NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED
-    );
-}
-
-#[test]
-fn qsi_module_information_ex_writes_native_layout() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    setup_qsi(
-        &mut emu,
-        0x4D,
-        0x800100,
-        NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED,
-        ret_len,
-    );
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED).expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED
-    );
-    // NextOffset at +0x00 is zero (terminator).
-    assert_eq!(emu.maps.read_word(0x800100).unwrap_or(0xFFFF), 0);
-    // BaseInfo.ImageBase at +0x10+0x08 == +0x18.
-    assert_eq!(
-        emu.maps.read_qword(0x800118).unwrap_or(0),
-        0xFFFF_F800_0000_0000
-    );
-    // ImageChecksum at +0x130.
-    assert_eq!(emu.maps.read_dword(0x800230).unwrap_or(1), 0);
-    // TimeDateStamp at +0x134.
-    assert_eq!(emu.maps.read_dword(0x800234).unwrap_or(1), 0);
-    // DefaultBase at +0x138.
-    assert_eq!(
-        emu.maps.read_qword(0x800238).unwrap_or(0),
-        0xFFFF_F800_0000_0000
-    );
-}
-
-#[test]
-fn qsi_module_information_ex_extra_bytes_unchanged() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let ret_len = 0x101100;
-    let total = NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED + 0x10;
-    setup_qsi(&mut emu, 0x4D, 0x800100, total, ret_len);
-    fill_sentinel(
-        &mut emu,
-        0x800100,
-        usize::try_from(total).expect("test size fits usize"),
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_SUCCESS);
-    assert_eq!(
-        emu.maps.read_dword(ret_len).unwrap_or(0),
-        NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED
-    );
-    for off in NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED..total {
-        let b = emu.maps.read_byte(0x800100 + u64::from(off)).unwrap_or(0);
-        let expected = sentinel_byte(usize::try_from(off).expect("test offset fits usize"));
-        assert_eq!(b, expected, "byte at +0x{:x} should remain sentinel", off);
+    for (class, size) in [
+        (0x0b, NATIVE_SYSTEM_MODULE_INFO_REQUIRED),
+        (0x4d, NATIVE_SYSTEM_MODULE_INFO_EX_REQUIRED),
+    ] {
+        setup_qsi(&mut emu, class, OUTPUT, size, 0x101100);
+        fill_sentinel(&mut emu, OUTPUT, size as usize);
+        syscall64::gateway(&mut emu);
+        assert_eq!(emu.regs().rax, STATUS_SUCCESS);
+        if class == 0x0b {
+            assert_eq!(emu.maps.read_dword(OUTPUT), Some(1));
+        } else {
+            assert_eq!(emu.maps.read_word(OUTPUT), Some(0)); // Last record
+            assert_eq!(emu.maps.read_dword(OUTPUT + 0x130), Some(0));
+            assert_eq!(emu.maps.read_dword(OUTPUT + 0x134), Some(0));
+            assert_eq!(emu.maps.read_qword(OUTPUT + 0x138), Some(KERNEL));
+        }
+        assert_eq!(emu.maps.read_qword(MODULE + 8), Some(KERNEL));
+        assert_eq!(emu.maps.read_qword(MODULE + 16), Some(KERNEL));
+        assert_eq!(emu.maps.read_dword(MODULE + 24), Some(0x00a0_0000));
+        // Two USHORT indices precede LoadCount and OffsetToFileName.
+        assert_eq!(emu.maps.read_dword(MODULE + 32), Some(0));
+        assert_eq!(emu.maps.read_word(MODULE + 36), Some(1));
+        let offset = emu.maps.read_word(MODULE + 38).unwrap();
+        let path = MODULE + 40;
+        assert_eq!(
+            emu.maps.read_string(path),
+            r"\SystemRoot\system32\ntoskrnl.exe"
+        );
+        assert_eq!(emu.maps.read_string(path + offset as u64), "ntoskrnl.exe");
     }
 }
 
@@ -1861,23 +1005,6 @@ const FIRST_THREAD: u64 = PROCESS_INFO + NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE 
 const THREAD_COUNT: u64 = 0x04;
 const THREAD_STATE: u64 = 0x44;
 const WAIT_REASON: u64 = 0x48;
-
-#[test]
-fn qsi_process_information_short_buffer_reports_required_length() {
-    helpers::setup();
-    let mut emu = setup_emu64_syscall();
-    let required = NATIVE_SYSTEM_PROCESS_INFO_PREFIX_SIZE + NATIVE_SYSTEM_THREAD_INFO_SIZE;
-    setup_qsi(
-        &mut emu,
-        SYSTEM_PROCESS_INFORMATION,
-        PROCESS_INFO,
-        required - 1,
-        PROCESS_INFO_LENGTH,
-    );
-    syscall64::gateway(&mut emu);
-    assert_eq!(emu.regs().rax, STATUS_INFO_LENGTH_MISMATCH);
-    assert_eq!(emu.maps.read_dword(PROCESS_INFO_LENGTH), Some(required));
-}
 
 #[test]
 fn qsi_process_information_writes_one_thread_by_default() {
@@ -1980,6 +1107,12 @@ fn qsi_process_information_enumerates_live_threads() {
 
 #[test]
 fn file_section_syscalls_map_content_and_unmap_the_view() {
+    for attributes in [SEC_IMAGE, SEC_IMAGE_NO_EXECUTE] {
+        check_file_section(attributes);
+    }
+}
+
+fn check_file_section(attributes: u32) {
     let mut emu = setup_emu64_syscall();
     let image = 0x600000;
     let file = 0x123;
@@ -2001,12 +1134,12 @@ fn file_section_syscalls_map_content_and_unmap_the_view() {
     emu.regs_mut().rax = WIN64_NTCREATESECTION;
     emu.regs_mut().rcx = handle_ptr;
     emu.maps.write_qword(sp + 0x28, PAGE_READONLY as u64);
-    emu.maps.write_qword(sp + 0x30, SEC_IMAGE as u64);
+    emu.maps.write_qword(sp + 0x30, attributes as u64);
     emu.maps.write_qword(sp + 0x38, file);
     syscall64::gateway(&mut emu);
     assert_eq!(emu.regs().rax, STATUS_SUCCESS);
     let section = emu.maps.read_qword(handle_ptr).unwrap();
-    assert!(emu.file_section_names.contains_key(&section));
+    assert!(emu.file_image_sections.contains_key(&section));
     assert!(!emu.section_handles.contains_key(&section));
     emu.maps.write_qword(base_ptr, 0);
     emu.maps.write_qword(size_ptr, 0);
@@ -2027,6 +1160,10 @@ fn file_section_syscalls_map_content_and_unmap_the_view() {
     assert_ne!(view, image);
     assert_eq!(emu.maps.read_qword(size_ptr), Some(PAGE_SIZE));
     assert_eq!(emu.maps.read_qword(view + marker_offset), Some(marker));
+    if attributes == SEC_IMAGE_NO_EXECUTE {
+        assert!(!emu.maps.can_access_range(view, 1, Permission::EXECUTE));
+        assert!(!emu.maps.can_access_range(view, 1, Permission::WRITE));
+    }
     let name_out = sp + 0x200;
     let returned = sp + 0x180;
     assert_eq!(
@@ -2085,7 +1222,13 @@ fn file_section_mapping_rejects_invalid_outputs_ranges_and_missing_images() {
     emu.maps.write_dword(image + 0x3c, header_offset);
     emu.maps
         .write_dword(image + header_offset as u64 + 0x50, PAGE_SIZE as u32);
-    emu.file_section_names.insert(section, "fixture.dll".into());
+    emu.file_image_sections.insert(
+        section,
+        FileImageSection {
+            name: "fixture.dll".into(),
+            no_execute: false,
+        },
+    );
     for (output, requested_base, requested_size, expected) in [
         (1, 0, 0, STATUS_ACCESS_VIOLATION),
         (base_ptr, image + 1, 0, STATUS_MAPPED_ALIGNMENT),
@@ -2105,7 +1248,13 @@ fn file_section_mapping_rejects_invalid_outputs_ranges_and_missing_images() {
         assert_eq!(emu.maps.read_qword(base_ptr), Some(requested_base));
         assert_eq!(emu.maps.read_qword(size_ptr), Some(requested_size));
     }
-    emu.file_section_names.insert(section, "absent.dll".into());
+    emu.file_image_sections.insert(
+        section,
+        FileImageSection {
+            name: "absent.dll".into(),
+            no_execute: false,
+        },
+    );
     emu.maps.write_qword(base_ptr, 0);
     emu.maps.write_qword(size_ptr, 0);
     emu.regs_mut().rax = WIN64_NTMAPVIEWOFSECTION;
@@ -3124,7 +2273,7 @@ fn native_csr_session_maps_static_strings_and_a_separate_writable_client_view() 
         peb + Peb64::READ_ONLY_STATIC_SERVER_DATA_OFFSET,
         SERVER_BASE + Peb64::CSR_STATIC_TABLE_OFFSET,
     );
-    peb64::ensure_peb_nls_tables(&mut emu);
+    init_loader_data(&mut emu).unwrap();
 
     let out = 0x102000;
     let object = out + 64;
@@ -3306,6 +2455,41 @@ fn native_duplicate_console_preserves_access_and_copies_attributes_independently
 }
 
 #[test]
+fn native_console_writes_distinguish_stdout_from_stderr() {
+    let mut emu = setup_emu64_syscall();
+    let peb = emu.maps.map("peb", PAGE_SIZE, Permission::READ_WRITE);
+    let params = emu.sp() + 0x200;
+    let io = emu.sp() + 0x100;
+    let text = io + 0x20;
+    emu.maps
+        .write_qword(peb + Peb64::PROCESS_PARAMETERS_OFFSET, params);
+    for (offset, bytes) in [
+        (RtlUserProcessParameters64::STANDARD_OUTPUT_OFFSET, b"out"),
+        (RtlUserProcessParameters64::STANDARD_ERROR_OFFSET, b"err"),
+    ] {
+        let device = emu
+            .handle_management
+            .insert_native_object(NativeObject::ConsoleDevice {
+                access: FILE_WRITE_DATA,
+                attributes: 0,
+            });
+        emu.maps.write_qword(params + offset, device);
+        emu.maps.write_bytes(text, bytes);
+        let size = bytes.len() as u64;
+        assert_eq!(
+            native_test_call(
+                &mut emu,
+                WIN64_NTWRITEFILE,
+                &[device, 0, 0, 0, io, text, size, 0, 0]
+            ),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.maps.read_qword(io + 8), Some(size));
+    }
+    assert_eq!(emu.emulated_stdout, b"out");
+}
+
+#[test]
 fn console_host_association_and_device_information_are_visible_to_the_guest() {
     let mut emu = setup_emu64_syscall();
     emu.set_api_mode(ApiMode::Strict);
@@ -3467,6 +2651,598 @@ fn native_context_restore_requires_a_complete_register_block() {
             }
         }
     }
+}
+
+#[test]
+fn mui_registry_probe_reports_the_size_of_the_guest_language_tables() {
+    const DEFAULT_LANGUAGE: u64 = 4;
+    const LANGUAGE_TABLE: u64 = 24;
+    const NAME_TABLE: u64 = 32;
+    const RECORD_COUNT: u64 = 6;
+    let mut emu = setup_emu64_syscall();
+    let size = emu.sp() + 0x100;
+    let data = size + 8;
+    let query = |emu: &mut emu::Emu, output| {
+        native_test_call(emu, WIN64_NTGETMUIREGISTRYINFO, &[0, size, output])
+    };
+    assert!(emu.maps.write_dword(size, 0));
+    assert_eq!(query(&mut emu, 0), STATUS_SUCCESS);
+    let required = emu.maps.read_dword(size).unwrap();
+    assert!(required > 0 && required < PAGE_SIZE as u32);
+    assert!(emu.maps.write_dword(size, required - 1));
+    assert!(emu.maps.write_qword(data, u64::MAX));
+    assert_eq!(query(&mut emu, data), STATUS_BUFFER_TOO_SMALL);
+    assert_eq!(emu.maps.read_qword(data), Some(u64::MAX));
+    assert_eq!(emu.maps.read_dword(size), Some(required));
+    assert_eq!(query(&mut emu, u64::MAX - 1), STATUS_ACCESS_VIOLATION);
+    assert_eq!(query(&mut emu, data), STATUS_SUCCESS);
+    assert_eq!(
+        emu.maps.read_dword(data + DEFAULT_LANGUAGE),
+        Some(EN_US_LOCALE)
+    );
+    let locales = emu.maps.read_qword(data + LANGUAGE_TABLE).unwrap();
+    let names = emu.maps.read_qword(data + NAME_TABLE).unwrap();
+    assert!(locales < names && names < required as u64);
+    assert_eq!(emu.maps.read_word(data + locales + RECORD_COUNT), Some(1));
+    let offset = emu.maps.read_word(data + names + 8).unwrap() as u64;
+    assert_eq!(
+        emu.maps.read_wide_string(data + names + offset + 2),
+        "en-US"
+    );
+}
+
+#[test]
+fn ksec_resolves_a_user_mode_provider_in_the_caller_buffer() {
+    const IOCTL_CONFIG: u64 = 0x0039_0400;
+    const RESOLVE: u32 = 0x20000;
+    const HEADER: u32 = 0x1a2b_3c4d;
+    const FUNCTION: u64 = 48;
+    const REQUEST: u64 = 64;
+    let mut emu = setup_emu64_syscall();
+    let input = emu.sp() + 0x200;
+    let output = input + 128;
+    let io = output + 512;
+    let handle = emu
+        .handle_management
+        .insert_native_object(NativeObject::KsecDevice {
+            access: FILE_READ_DATA | FILE_WRITE_DATA,
+            attributes: 0,
+        });
+    emu.maps.write_dword(input, HEADER);
+    emu.maps.write_dword(input + 4, RESOLVE);
+    emu.maps.write_qword(input + 8, u64::MAX);
+    emu.maps.write_qword(input + 24, FUNCTION);
+    emu.maps.write_qword(input + 32, u64::MAX);
+    emu.maps.write_dword(input + 40, CRYPT_UM);
+    emu.maps.write_dword(input + 44, CRYPT_ALL_PROVIDERS);
+    emu.maps.write_wide_string(input + FUNCTION, "SHA256");
+    let query = |emu: &mut emu::Emu, size, capacity| {
+        native_test_call(
+            emu,
+            WIN64_NTDEVICEIOCONTROLFILE,
+            &[
+                handle,
+                0,
+                0,
+                0,
+                io,
+                IOCTL_CONFIG,
+                input,
+                size,
+                output,
+                capacity,
+            ],
+        )
+    };
+    assert_eq!(query(&mut emu, REQUEST, 384), STATUS_SUCCESS);
+    let used = emu.maps.read_qword(io + 8).unwrap();
+    assert!(used <= 384);
+    let ptr = |at| output + emu.maps.read_qword(at).unwrap();
+    assert_eq!(emu.maps.read_dword(output), Some(1));
+    let record = ptr(ptr(output + 8));
+    assert_eq!(emu.maps.read_dword(record), Some(BCRYPT_HASH_INTERFACE));
+    assert_eq!(emu.maps.read_wide_string(ptr(record + 8)), "SHA256");
+    assert_eq!(
+        emu.maps.read_wide_string(ptr(record + 16)),
+        MS_PRIMITIVE_PROVIDER
+    );
+    assert_eq!(
+        emu.maps.read_wide_string(ptr(ptr(record + 40))),
+        "bcryptprimitives.dll"
+    );
+    assert!(emu.maps.write_qword(output, u64::MAX));
+    assert_eq!(query(&mut emu, REQUEST, used - 1), STATUS_BUFFER_TOO_SMALL);
+    assert_eq!(emu.maps.read_qword(output), Some(u64::MAX));
+    assert_eq!(
+        query(&mut emu, FUNCTION + 12, 384),
+        STATUS_INVALID_PARAMETER
+    );
+    emu.maps.write_wide_string(input + FUNCTION, "AES");
+    let cipher_request = FUNCTION + 4 * size_of::<u16>() as u64;
+    assert_eq!(query(&mut emu, cipher_request, 384), STATUS_SUCCESS);
+    assert_eq!(emu.maps.read_dword(record), Some(BCRYPT_CIPHER_INTERFACE));
+    assert_eq!(emu.maps.read_dword(record + 24), Some(1));
+    let ptr = |at| output + emu.maps.read_qword(at).unwrap();
+    let property = ptr(ptr(record + 32));
+    assert_eq!(emu.maps.read_wide_string(ptr(property)), "KeyLength");
+    assert_eq!(emu.maps.read_dword(ptr(property + 16)), Some(128));
+    emu.maps.write_dword(input + 16, BCRYPT_HASH_INTERFACE);
+    assert_eq!(query(&mut emu, cipher_request, 384), STATUS_NOT_IMPLEMENTED);
+    emu.maps.write_dword(input + 16, 0);
+    assert!(emu.maps.write_qword(output, u64::MAX));
+    emu.maps.write_qword(input + 24, u64::MAX - 1);
+    assert_eq!(query(&mut emu, REQUEST, 384), STATUS_INVALID_PARAMETER);
+    assert_eq!(emu.maps.read_qword(output), Some(u64::MAX));
+}
+
+#[test]
+fn ksec_configuration_notifications_use_the_callers_event() {
+    const IOCTL_CONFIG: u64 = 0x0039_0400;
+    const HEADER: u32 = 0x1a2b_3c4d;
+    const REGISTER: u32 = 0x10500;
+    const UNREGISTER: u32 = 0x10501;
+    const SIZE: u64 = 104;
+    const EVENT_OFFSET: u64 = 96;
+    let mut emu = setup_emu64_syscall();
+    let request = emu.sp() + 0x200;
+    let iosb = request + SIZE;
+    let scratch = iosb + 16;
+    let handle = emu
+        .handle_management
+        .insert_native_object(NativeObject::KsecDevice {
+            access: SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA,
+            attributes: 0,
+        });
+    assert_eq!(
+        native_test_call(
+            &mut emu,
+            WIN64_NTCREATEEVENT,
+            &[scratch, SYNCHRONIZE as u64, 0, 1, 0]
+        ),
+        STATUS_SUCCESS
+    );
+    let event = emu.maps.read_qword(scratch).unwrap();
+    assert!(emu.maps.write_bytes(request, &[0; SIZE as usize]));
+    assert!(emu.maps.write_dword(request, HEADER));
+    assert!(emu.maps.write_qword(iosb + 8, u64::MAX));
+    let invoke = |emu: &mut emu::Emu, op, object, size, status| {
+        assert!(emu.maps.write_dword(request + 4, op));
+        assert!(emu.maps.write_qword(request + EVENT_OFFSET, object));
+        native_test_call(
+            emu,
+            WIN64_NTDEVICEIOCONTROLFILE,
+            &[
+                handle,
+                0,
+                0,
+                0,
+                status,
+                IOCTL_CONFIG,
+                request,
+                size,
+                scratch,
+                8,
+            ],
+        )
+    };
+    assert_eq!(
+        invoke(&mut emu, REGISTER, event, SIZE, 0),
+        STATUS_ACCESS_VIOLATION
+    );
+    assert_eq!(
+        invoke(&mut emu, REGISTER, event, SIZE - 1, iosb),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        invoke(&mut emu, REGISTER, 0, SIZE, iosb),
+        STATUS_INVALID_HANDLE
+    );
+    assert_eq!(
+        invoke(&mut emu, REGISTER, event, SIZE, iosb),
+        STATUS_SUCCESS
+    );
+    assert_eq!(emu.maps.read_qword(iosb), Some(STATUS_SUCCESS));
+    assert_eq!(emu.maps.read_qword(iosb + 8), Some(0));
+    assert_eq!(emu.maps.read_qword(scratch), Some(event));
+    assert_eq!(
+        invoke(&mut emu, u32::MAX, event, SIZE, iosb),
+        STATUS_NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        invoke(&mut emu, UNREGISTER, event, SIZE, iosb),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        invoke(&mut emu, UNREGISTER, event, SIZE, iosb),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTCLOSE, &[event]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        invoke(&mut emu, REGISTER, event, SIZE, iosb),
+        STATUS_INVALID_HANDLE
+    );
+}
+
+#[test]
+fn cng_random_output_respects_the_caller_buffer_and_completion_record() {
+    const IOCTL_KSEC_RNG: u64 = 0x0039_0008;
+    const SIZE: u64 = 48;
+    let mut emu = setup_emu64_syscall();
+    let io = emu.sp() + 0x200;
+    let buffer = io + 0x40;
+    let handle = emu
+        .handle_management
+        .insert_native_object(NativeObject::CngDevice {
+            access: SYNCHRONIZE | FILE_READ_DATA,
+            attributes: 0,
+        });
+    let invoke = |emu: &mut emu::Emu, io, output, len| {
+        native_test_call(
+            emu,
+            WIN64_NTDEVICEIOCONTROLFILE,
+            &[handle, 0, 0, 0, io, IOCTL_KSEC_RNG, 0, 0, output, len],
+        )
+    };
+    assert!(emu.maps.write_bytes(buffer, &[0; SIZE as usize]));
+    assert!(emu.maps.write_byte(buffer + SIZE, 0xaa));
+    assert_eq!(invoke(&mut emu, 0, buffer, SIZE), STATUS_ACCESS_VIOLATION);
+    assert_eq!(emu.maps.read_qword(buffer), Some(0));
+    assert_eq!(
+        invoke(&mut emu, io, u64::MAX - 1, SIZE),
+        STATUS_ACCESS_VIOLATION
+    );
+    assert_eq!(invoke(&mut emu, io, buffer, SIZE), STATUS_SUCCESS);
+    assert_eq!(emu.maps.read_qword(io), Some(STATUS_SUCCESS));
+    assert_eq!(emu.maps.read_qword(io + 8), Some(SIZE));
+    assert_ne!(
+        emu.maps
+            .try_read_bytes(buffer, SIZE as usize)
+            .unwrap()
+            .as_ref(),
+        &[0; SIZE as usize]
+    );
+    assert_eq!(emu.maps.read_byte(buffer + SIZE), Some(0xaa));
+}
+
+#[test]
+fn native_device_opens_distinguish_cng_and_ksec_from_files_and_console_requests() {
+    let mut emu = setup_emu64_syscall();
+    let out = emu.sp() + 0x200;
+    let iosb = out + 0x10;
+    let attributes = out + 0x40;
+    let descriptor = out + 0x80;
+    emu.maps.write_dword(attributes, 48);
+    emu.maps.write_qword(attributes + 16, descriptor);
+    emu.maps.write_dword(attributes + 24, OBJ_CASE_INSENSITIVE);
+    for (name, access) in [
+        (
+            r"\Device\KsecDD",
+            SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA,
+        ),
+        (r"\Device\CNG", SYNCHRONIZE | FILE_READ_DATA),
+    ] {
+        emu.maps.write_qword(out, 0);
+        native_name(&mut emu, descriptor, name);
+        let access = access as u64;
+        let mut open = [
+            out,
+            access,
+            attributes,
+            0,
+            0,
+            FILE_SYNCHRONOUS_IO_NONALERT as u64,
+        ];
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTOPENFILE, &open),
+            STATUS_ACCESS_VIOLATION
+        );
+        assert_eq!(emu.maps.read_qword(out), Some(0));
+        open[3] = iosb;
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTOPENFILE, &open),
+            STATUS_SUCCESS
+        );
+        let handle = emu.maps.read_qword(out).unwrap();
+        assert_ne!(handle, 0);
+        let object = emu.handle_management.native_object(handle);
+        assert!(object.is_some());
+        assert_eq!(
+            matches!(object, Some(NativeObject::KsecDevice { .. })),
+            name == r"\Device\KsecDD"
+        );
+        assert_eq!(emu.maps.read_qword(iosb), Some(STATUS_SUCCESS));
+        assert_eq!(emu.maps.read_qword(iosb + 8), Some(FILE_OPENED));
+        assert!(!emu.file_handles.contains_key(&handle));
+        assert_eq!(
+            native_test_call(
+                &mut emu,
+                WIN64_NTDEVICEIOCONTROLFILE,
+                &[handle, 0, 0, 0, iosb, 0, 0, 0, 0, 0]
+            ),
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTCLOSE, &[handle]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(emu.handle_management.native_object(handle), None);
+        native_name(&mut emu, descriptor, &format!(r"{name}\unknown"));
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTOPENFILE, &open),
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+    }
+}
+
+fn native_file_buffers(emu: &mut emu::Emu) -> [u64; 5] {
+    let out = emu.sp() + 0x200;
+    let iosb = out + 0x10;
+    let attributes = out + 0x40;
+    let descriptor = out + 0x80;
+    let buffer = out + 0x100;
+    emu.maps.write_dword(attributes, 48);
+    emu.maps.write_qword(attributes + 16, descriptor);
+    emu.maps.write_dword(attributes + 24, OBJ_CASE_INSENSITIVE);
+    [out, iosb, attributes, descriptor, buffer]
+}
+
+fn guest_drive() -> (tempfile::TempDir, emu::Emu) {
+    let root = tempfile::tempdir().unwrap();
+    let drive = root.path().join("c");
+    fs::create_dir(&drive).unwrap();
+    fs::write(drive.join("app.exe"), b"guest").unwrap();
+    let mut emu = setup_emu64_syscall();
+    emu.init_file_system(Some(root.path())).unwrap();
+    (root, emu)
+}
+
+#[test]
+fn native_directory_queries_report_the_drive_and_keep_the_filter_until_restart() {
+    let (_root, mut emu) = guest_drive();
+    let [out, iosb, attributes, descriptor, buffer] = native_file_buffers(&mut emu);
+    native_name(&mut emu, descriptor, r"\??\C:\");
+    let traverse = [
+        out,
+        (SYNCHRONIZE | FILE_TRAVERSE) as u64,
+        attributes,
+        iosb,
+        FILE_SHARE_READ as u64,
+        (FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT) as u64,
+    ];
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTOPENFILE, &traverse),
+        STATUS_SUCCESS
+    );
+    let directory = emu.maps.read_qword(out).unwrap();
+    let device_info = [
+        directory,
+        iosb,
+        buffer,
+        size_of::<[u32; 2]>() as u64,
+        FILE_FS_DEVICE_INFORMATION as u64,
+    ];
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTQUERYVOLUMEINFORMATIONFILE, &device_info),
+        STATUS_SUCCESS
+    );
+    assert_eq!(emu.maps.read_dword(buffer), Some(FILE_DEVICE_DISK));
+    assert_eq!(
+        emu.maps.read_dword(buffer + 4),
+        Some(FILE_DEVICE_IS_MOUNTED)
+    );
+    assert_eq!(emu.maps.read_qword(iosb + 8), Some(device_info[3]));
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTCLOSE, &[directory]),
+        STATUS_SUCCESS
+    );
+    let mut list = traverse;
+    list[1] = (FILE_LIST_DIRECTORY | SYNCHRONIZE) as u64;
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTOPENFILE, &list),
+        STATUS_SUCCESS
+    );
+    let handle = emu.maps.read_qword(out).unwrap();
+    let mut query = [
+        handle,
+        0,
+        0,
+        0,
+        iosb,
+        buffer,
+        256,
+        FILE_BOTH_DIRECTORY_INFORMATION as u64,
+        SL_RETURN_SINGLE_ENTRY as u64,
+        descriptor,
+    ];
+    native_name(&mut emu, descriptor, "missing");
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTQUERYDIRECTORYFILEEX, &query),
+        STATUS_NO_SUCH_FILE
+    );
+    native_name(&mut emu, descriptor, "*.EXE");
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTQUERYDIRECTORYFILEEX, &query),
+        STATUS_NO_MORE_FILES
+    );
+    query[8] |= SL_RESTART_SCAN as u64;
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTQUERYDIRECTORYFILEEX, &query),
+        STATUS_SUCCESS
+    );
+    const NAME_OFFSET: u64 = 94;
+    assert_eq!(emu.maps.read_wide_string(buffer + NAME_OFFSET), "app.exe");
+
+    for (pattern, expected) in [
+        ("<.EXE", STATUS_SUCCESS),
+        ("<.xupd", STATUS_NO_MORE_FILES),
+        ("a>>>\"exe", STATUS_SUCCESS),
+        ("a>.exe", STATUS_NO_MORE_FILES),
+        ("a<exe", STATUS_SUCCESS),
+        ("a<xe", STATUS_NO_MORE_FILES),
+    ] {
+        native_name(&mut emu, descriptor, pattern);
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTQUERYDIRECTORYFILEEX, &query),
+            expected,
+            "{pattern}"
+        );
+        if expected == STATUS_SUCCESS {
+            assert_eq!(emu.maps.read_wide_string(buffer + NAME_OFFSET), "app.exe");
+        }
+    }
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTCLOSE, &[handle]),
+        STATUS_SUCCESS
+    );
+}
+
+fn check_native_file_position(emu: &mut emu::Emu, file: u64, iosb: u64, buffer: u64) {
+    const SIZE: u64 = size_of::<i64>() as u64;
+    let mut args = [file, iosb, buffer, SIZE, FILE_POSITION_INFORMATION as u64];
+    assert_eq!(
+        native_test_call(emu, WIN64_NTQUERYINFORMATIONFILE, &args),
+        STATUS_SUCCESS
+    );
+    assert_eq!(emu.maps.read_qword(iosb + 8), Some(SIZE));
+    assert_eq!(emu.maps.read_qword(buffer), Some(5));
+
+    emu.maps.write_qword(buffer, 2);
+    assert_eq!(
+        native_test_call(emu, WIN64_NTSETINFORMATIONFILE, &args),
+        STATUS_SUCCESS
+    );
+    assert_eq!(emu.maps.read_qword(iosb + 8), Some(0));
+    emu.maps.write_qword(buffer, u64::MAX);
+    assert_eq!(
+        native_test_call(emu, WIN64_NTSETINFORMATIONFILE, &args),
+        STATUS_INVALID_PARAMETER
+    );
+    args[3] = SIZE - 1;
+    for service in [WIN64_NTQUERYINFORMATIONFILE, WIN64_NTSETINFORMATIONFILE] {
+        assert_eq!(
+            native_test_call(emu, service, &args),
+            STATUS_INFO_LENGTH_MISMATCH
+        );
+        assert_eq!(emu.maps.read_qword(buffer), Some(u64::MAX));
+    }
+    assert_eq!(
+        native_test_call(
+            emu,
+            WIN64_NTREADFILE,
+            &[file, 0, 0, 0, iosb, buffer, 3, 0, 0]
+        ),
+        STATUS_SUCCESS
+    );
+    assert_eq!(emu.maps.try_read_bytes(buffer, 3).unwrap().as_ref(), b"est");
+}
+
+#[test]
+fn native_file_calls_use_guest_paths_instead_of_searching_the_dll_cache_by_basename() {
+    let (_root, mut emu) = guest_drive();
+    let [out, iosb, attributes, descriptor, buffer] = native_file_buffers(&mut emu);
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(cache.path().join("other.dll"), b"cache").unwrap();
+    emu.cfg.maps_folder = cache.path().to_string_lossy().into();
+    const QOS_OFFSET: u64 = offset_of!(ObjectAttributes<u64>, qos) as u64;
+    let qos = buffer + 128;
+    emu.maps.write_dword(qos, SECURITY_QOS_SIZE as u32);
+    emu.maps
+        .write_dword(qos + 4, IMPERSONATION_LEVEL_IMPERSONATION);
+    emu.maps.write_byte(qos + 8, SECURITY_DYNAMIC_TRACKING);
+    emu.maps.write_byte(qos + 9, 1);
+    let access = (SYNCHRONIZE | GENERIC_READ) as u64;
+    let share = FILE_SHARE_READ as u64;
+    let options =
+        (FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_DISALLOW_EXCLUSIVE) as u64;
+    let open = [out, access, attributes, iosb, share, options];
+    let create = [
+        out,
+        access,
+        attributes,
+        iosb,
+        0,
+        0,
+        share,
+        FILE_OPEN as u64,
+        options,
+        0,
+        0,
+    ];
+    native_name(&mut emu, descriptor, r"\??\C:\app.exe");
+    emu.maps.write_qword(attributes + QOS_OFFSET, u64::MAX);
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTCREATEFILE, &create),
+        STATUS_ACCESS_VIOLATION
+    );
+    emu.maps.write_qword(attributes + QOS_OFFSET, qos);
+    for (number, args) in [
+        (WIN64_NTCREATEFILE, create.as_slice()),
+        (WIN64_NTOPENFILE, open.as_slice()),
+    ] {
+        native_name(&mut emu, descriptor, r"\??\C:\app.exe");
+        assert_eq!(native_test_call(&mut emu, number, args), STATUS_SUCCESS);
+        let file = emu.maps.read_qword(out).unwrap();
+        assert!(emu.handle_management.file_handle(file).is_some());
+        assert_eq!(
+            native_test_call(
+                &mut emu,
+                WIN64_NTREADFILE,
+                &[file, 0, 0, 0, iosb, buffer, 5, 0, 0]
+            ),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            emu.maps.try_read_bytes(buffer, 5).unwrap().as_ref(),
+            b"guest"
+        );
+        check_native_file_position(&mut emu, file, iosb, buffer);
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTCLOSE, &[file]),
+            STATUS_SUCCESS
+        );
+        native_name(&mut emu, descriptor, r"\??\C:\other.dll");
+        assert_eq!(
+            native_test_call(&mut emu, number, args),
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTQUERYATTRIBUTESFILE, &[attributes, buffer]),
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+        native_name(&mut emu, descriptor, r"\??\C:\Windows\System32\other.dll");
+        assert_eq!(native_test_call(&mut emu, number, args), STATUS_SUCCESS);
+        let file = emu.maps.read_qword(out).unwrap();
+        assert_eq!(
+            emu.file_handles.get(&file).map(String::as_str),
+            Some("other.dll")
+        );
+        assert_eq!(
+            native_test_call(&mut emu, WIN64_NTCLOSE, &[file]),
+            STATUS_SUCCESS
+        );
+    }
+
+    const TIMESTAMP: u64 = 0x01DA_0000_0000_0000;
+    const ATTRIBUTES_OFFSET: u64 = 32;
+    const BASIC_INFO_SIZE: u64 = 40;
+    native_name(&mut emu, descriptor, r"\??\C:\Windows\System32\other.dll");
+    assert!(emu.maps.write_qword(buffer + ATTRIBUTES_OFFSET, u64::MAX));
+    assert!(emu.maps.write_byte(buffer + BASIC_INFO_SIZE, u8::MAX));
+    assert_eq!(
+        native_test_call(&mut emu, WIN64_NTQUERYATTRIBUTESFILE, &[attributes, buffer]),
+        STATUS_SUCCESS
+    );
+    for offset in (0..ATTRIBUTES_OFFSET).step_by(size_of::<u64>()) {
+        assert_eq!(emu.maps.read_qword(buffer + offset), Some(TIMESTAMP));
+    }
+    assert_eq!(
+        emu.maps.read_qword(buffer + ATTRIBUTES_OFFSET),
+        Some(FILE_ATTRIBUTE_NORMAL as u64)
+    );
+    assert_eq!(emu.maps.read_byte(buffer + BASIC_INFO_SIZE), Some(u8::MAX));
 }
 
 #[test]

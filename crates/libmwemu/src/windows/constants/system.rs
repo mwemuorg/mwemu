@@ -43,6 +43,7 @@ pub const IDRETRY: u64 = 4;
 pub const IDIGNORE: u64 = 5;
 pub const IDYES: u64 = 6;
 pub const IDNO: u64 = 7;
+pub const IDCLOSE: u64 = 8;
 pub const IDTRYAGAIN: u64 = 10;
 pub const IDCONTINUE: u64 = 11;
 
@@ -136,6 +137,9 @@ pub const INIT_ONCE_CHECK_ONLY: u32 = 1;
 pub const INIT_ONCE_ASYNC: u32 = 2;
 pub const INIT_ONCE_INIT_FAILED: u32 = 4;
 pub const INIT_ONCE_CTX_RESERVED_BITS: u32 = 2;
+
+pub const LOW_MEMORY_RESOURCE_NOTIFICATION: u32 = 0;
+pub const HIGH_MEMORY_RESOURCE_NOTIFICATION: u32 = 1;
 
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
 pub const TIMER_MODIFY_STATE: u32 = 2;

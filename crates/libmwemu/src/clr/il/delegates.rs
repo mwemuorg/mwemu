@@ -1,14 +1,12 @@
-//! Restricted stateless guest objects and lazy string projections.
+//! Managed delegates and lazy string projections.
 
 use super::{
     CliResult, ELEMENT_TYPE_CLASS as CLASS, ELEMENT_TYPE_GENERICINST as GENERIC,
-    ELEMENT_TYPE_STRING as STRING, ELEMENT_TYPE_SZARRAY as ARRAY, ELEMENT_TYPE_VOID as VOID,
-    Instance, MAX_STRING_UNITS, Member, Runtime, Selector, Stack, Tables, Value, pop,
+    ELEMENT_TYPE_STRING as STRING, ELEMENT_TYPE_SZARRAY as ARRAY, MAX_STRING_UNITS, Member,
+    Runtime, Selector, Stack, Tables, Value, pop,
 };
+use crate::clr::{ELEMENT_TYPE_MVAR as METHOD_ARGUMENT, GENERIC_METHOD, INSTANCE, INSTANTIATION};
 use crate::winapi::log_api;
-
-const INSTANCE: u8 = 0x20;
-const MAX_INSTANCES: usize = 256;
 
 pub(super) fn check_selector(tables: &Tables<'_>, ty: &[u8]) -> CliResult<()> {
     if tables.class_prefix(ty, "System", "Func`2")? != [2, STRING, STRING] {
@@ -25,56 +23,15 @@ fn enumerable<'s>(tables: &Tables<'_>, ty: &'s [u8]) -> CliResult<&'s [u8]> {
 }
 
 impl<'a> Runtime<'_, 'a> {
-    pub(super) fn construct(
-        &mut self,
-        token: u32,
-        depth: usize,
-        stack: &mut Stack<'a>,
-    ) -> CliResult<()> {
-        let method = self.tables.definition(token)?;
-        if method.name != ".ctor" || method.signature != [INSTANCE, 0, VOID] {
-            return Err("unsupported guest constructor");
-        }
-        let owner = method.owner;
-        self.tables.check_stateless_class(owner)?;
-        self.initialize(owner, depth)?;
-        let id = self.instances.len();
-        if id >= MAX_INSTANCES {
-            return Err("managed instance limit");
-        }
-        self.instances.push(false);
-        let object = Value::Instance(Instance { owner, id });
-        self.execute(token, depth + 1, Some(&mut vec![object]))?;
-        if !self.instances[id] {
-            return Err("missing base object initialization");
-        }
-        stack.push(object);
-        Ok(())
-    }
-
-    pub(super) fn initialize_instance(&mut self, object: Value<'a>) -> CliResult<()> {
-        let Value::Instance(instance) = object else {
-            return Err("expected guest instance");
-        };
-        let initialized = self
-            .instances
-            .get_mut(instance.id)
-            .ok_or("invalid instance")?;
-        if *initialized {
-            return Err("duplicate base object initialization");
-        }
-        *initialized = true;
-        Ok(())
-    }
-
     pub(super) fn bind_selector(&self, stack: &mut Stack<'a>) -> CliResult<()> {
         let (Value::Function(method), Value::Instance(target)) = (pop(stack)?, pop(stack)?) else {
             return Err("expected closed instance delegate");
         };
-        let definition = self.tables.definition(method)?;
+        let definition = self.module.tables.definition(method)?;
         if definition.owner != target.owner
             || definition.signature != [INSTANCE, 1, STRING, STRING]
-            || self.instances.get(target.id) != Some(&true)
+            || target.assembly != self.module.id
+            || !self.instances.get(target.id).is_some_and(|o| o.initialized)
         {
             return Err("incompatible string selector");
         }
@@ -88,17 +45,17 @@ impl<'a> Runtime<'_, 'a> {
         arguments: &[u8],
         stack: &mut Stack<'a>,
     ) -> CliResult<()> {
-        const METHOD_ARGUMENT: u8 = 0x1e;
         self.charge_call()?;
-        if !member.parameters.is_empty() || arguments != [0x0a, 2, STRING, STRING] {
+        if !member.parameters.is_empty() || arguments != [INSTANTIATION, 2, STRING, STRING] {
             return Err("unsupported Select instantiation");
         }
-        let [0x10, 2, 2, parameters @ ..] = member.signature else {
+        let [GENERIC_METHOD, 2, 2, parameters @ ..] = member.signature else {
             return Err("unsupported Select overload");
         };
         let mut tail = parameters;
         for expected in [1, 0] {
-            let [1, METHOD_ARGUMENT, index, rest @ ..] = enumerable(&self.tables, tail)? else {
+            let [1, METHOD_ARGUMENT, index, rest @ ..] = enumerable(&self.module.tables, tail)?
+            else {
                 return Err("expected method argument in Select");
             };
             if *index != expected {
@@ -109,7 +66,7 @@ impl<'a> Runtime<'_, 'a> {
         let [GENERIC, CLASS, ty @ ..] = tail else {
             return Err("expected generic selector");
         };
-        if self.tables.class_prefix(ty, "System", "Func`2")?
+        if self.module.tables.class_prefix(ty, "System", "Func`2")?
             != [2, METHOD_ARGUMENT, 0, METHOD_ARGUMENT, 1]
         {
             return Err("invalid Select delegate signature");
@@ -132,7 +89,7 @@ impl<'a> Runtime<'_, 'a> {
         let projection = match (signature, source) {
             ([0, 2, STRING, STRING, ARRAY, STRING], Value::Arguments) => None,
             ([0, 2, STRING, STRING, ty @ ..], source)
-                if enumerable(&self.tables, ty)? == [1, STRING] =>
+                if enumerable(&self.module.tables, ty)? == [1, STRING] =>
             {
                 match source {
                     Value::Projection(projection) => Some(projection),

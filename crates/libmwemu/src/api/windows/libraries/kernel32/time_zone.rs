@@ -96,12 +96,18 @@ pub(crate) fn year(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(u64::from(success)))
 }
 
-pub(crate) fn local_system_time(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+pub(crate) enum Conversion {
+    ToLocal,
+    ToUtc,
+}
+
+pub(crate) fn convert_system_time(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    direction: Conversion,
+) -> ApiResult {
     let [zone, input, output] = call.args(emu)?;
-    log_api!(
-        emu,
-        "zone={zone:#x} universal_time={input:#x} local_time={output:#x}"
-    );
+    log_api!(emu, "zone={zone:#x} input={input:#x} output={output:#x}");
     let mut bias = 0;
     if zone != 0 {
         let Some(bytes) = read_array::<TIME_ZONE_INFORMATION_BYTES>(emu, zone) else {
@@ -125,16 +131,20 @@ pub(crate) fn local_system_time(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         if input == 0 || output == 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let utc = SystemTime::load(input, &emu.maps).map_err(|_| ERROR_NOACCESS)?;
-        let date = utc
+        let source = SystemTime::load(input, &emu.maps).map_err(|_| ERROR_NOACCESS)?;
+        let offset = TimeDelta::minutes(bias as i64);
+        let date = source
             .datetime()
-            .and_then(|dt| dt.checked_sub_signed(TimeDelta::minutes(i64::from(bias))))
+            .and_then(|dt| match direction {
+                Conversion::ToUtc => dt.checked_add_signed(offset),
+                Conversion::ToLocal => dt.checked_sub_signed(offset),
+            })
             .ok_or(ERROR_INVALID_PARAMETER)?;
-        let local = SystemTime::from_datetime(date);
-        if local.file_time().is_none() {
+        let result = SystemTime::from_datetime(date);
+        if result.file_time().is_none() {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        local
+        result
             .save(output, &mut emu.maps)
             .map_err(|_| ERROR_NOACCESS)?;
         Ok(())

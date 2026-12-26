@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::f64::consts::LN_2;
 use std::fs;
 use std::rc::Rc;
 
@@ -14,7 +15,9 @@ use crate::winapi::common::memory::{pointer_size, read_pointer, write_pointer};
 use crate::winapi::environment_store::Encoding;
 use crate::winapi::policy::ApiDisposition;
 use crate::windows::constants::crt::*;
-use crate::windows::constants::errors::STATUS_ACCESS_VIOLATION;
+use crate::windows::constants::errors::{
+    STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION,
+};
 use crate::windows::constants::exceptions::{
     EXCEPTION_CONTINUE_EXECUTION32, EXCEPTION_CONTINUE_SEARCH,
 };
@@ -31,6 +34,45 @@ struct MathCase {
 }
 
 #[test]
+fn arm64_controlfp_maps_crt_rounding_to_fpcr_and_preserves_status() {
+    const OUT: u64 = 0x2100_0000;
+    const FLUSH_TO_ZERO: u64 = 1 << 24;
+    const ROUNDING_SHIFT: u32 = 22;
+    let mut emu = emu_aarch64();
+    emu.maps
+        .create_map("result", OUT, 4096, Permission::READ_WRITE)
+        .unwrap();
+    emu.regs_aarch64_mut().fpcr = FLUSH_TO_ZERO;
+    emu.regs_aarch64_mut().fpsr = 9;
+    for (mode, hardware) in [(_RC_UP, 1), (_RC_DOWN, 2), (_RC_CHOP, 3), (_RC_NEAR, 0)] {
+        assert_eq!(
+            helpers::call_winapi_export(
+                &mut emu,
+                "ucrtbase.dll",
+                "_controlfp_s",
+                &[OUT, mode as u64, _MCW_RC as u64]
+            ),
+            0
+        );
+        assert_eq!(emu.maps.read_dword(OUT), Some(_MCW_EM | mode));
+        assert_eq!(
+            emu.regs_aarch64().fpcr,
+            FLUSH_TO_ZERO | (hardware << ROUNDING_SHIFT)
+        );
+        assert_eq!(emu.regs_aarch64().fpsr, 9);
+    }
+    assert_eq!(
+        helpers::call_winapi_export(
+            &mut emu,
+            "ucrtbase.dll",
+            "_controlfp_s",
+            &[0, _RC_NEAR as u64, _MCW_RC as u64]
+        ),
+        0
+    );
+}
+
+#[test]
 fn arm64_fpreset_clears_control_and_status() {
     let mut emu = emu_aarch64();
     emu.regs_aarch64_mut().fpcr = u32::MAX as u64;
@@ -39,6 +81,90 @@ fn arm64_fpreset_clears_control_and_status() {
     assert!(!emu.api_stopped());
     assert_eq!(emu.regs_aarch64().fpcr, 0);
     assert_eq!(emu.regs_aarch64().fpsr, 0);
+}
+
+#[test]
+fn crt_integer_conversions_return_both_halves_and_advance_in_input_units() {
+    for is64 in [false, true] {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        let end = data + 128;
+        for (api, text, expected, wide) in [
+            ("_wcstoui64", "0x100000002", 0x1_0000_0002, true),
+            ("_strtoui64", "18446744073709551616", u64::MAX, false),
+            (
+                "_wcstoi64",
+                "-4294967297",
+                (-4_294_967_297_i64) as u64,
+                true,
+            ),
+            ("_strtoi64", "9223372036854775808", i64::MAX as u64, false),
+        ] {
+            let input = format!("{text}!");
+            let width = if wide {
+                emu.maps.write_wide_string(data, &input);
+                size_of::<u16>()
+            } else {
+                emu.maps.write_string(data, &input);
+                size_of::<u8>()
+            };
+            let low = call_crt(&mut emu, "ucrtbase.dll", api, &[data, end, 0]);
+            let result = if is64 {
+                low
+            } else {
+                low | (emu.regs().rdx << u32::BITS)
+            };
+            assert_eq!(result, expected, "{api}");
+            assert_eq!(
+                read_pointer(&emu, end),
+                Some(data + (text.len() * width) as u64)
+            );
+        }
+    }
+}
+
+#[test]
+fn crt_single_precision_math_preserves_the_return_width() {
+    let input = 2.25f32.to_bits();
+    let mut arm = emu_aarch64();
+    arm.regs_aarch64_mut().v[0] = input as u128;
+    helpers::invoke_winapi_export(&mut arm, "ucrtbase.dll", "ceilf");
+    assert_eq!(arm.regs_aarch64().v[0], 3.0f32.to_bits() as u128);
+    for is64 in [false, true] {
+        let (mut emu, _) = helpers::prepare_winapi(is64);
+        if is64 {
+            emu.regs_mut().xmm0 = input as u128;
+        }
+        call_crt(&mut emu, "ucrtbase.dll", "ceilf", &[input as u64]);
+        if is64 {
+            assert_eq!(emu.regs().xmm0, 3.0f32.to_bits() as u128);
+        } else {
+            assert_eq!(emu.fpu_mut().pop_f64(), 3.0);
+        }
+    }
+}
+
+#[test]
+fn x86_precise_math_uses_xmm0_and_leaves_the_x87_stack_alone() {
+    for library in CRT_LIBRARIES {
+        let (mut emu, _) = helpers::prepare_winapi(false);
+        emu.fpu_mut().push_f64(42.0);
+        let errno = call_crt(&mut emu, library, "_errno", &[]);
+        for (api, input, expected, error) in [
+            ("_libm_sse2_log_precise", 2.0_f64, LN_2, 0),
+            ("_libm_sse2_log10_precise", 100.0, 2.0, 0),
+            ("_libm_sse2_exp_precise", 0.0, 1.0, 0),
+            ("_libm_sse2_exp_precise", 1024.0, f64::INFINITY, ERANGE),
+            ("_libm_sse2_log_precise", 0.0, f64::NEG_INFINITY, ERANGE),
+            ("_libm_sse2_log_precise", -1.0, f64::NAN, EDOM),
+        ] {
+            emu.regs_mut().xmm0 = input.to_bits() as u128;
+            call_crt(&mut emu, library, api, &[]);
+            let result = f64::from_bits(emu.regs().xmm0 as u64);
+            assert!(result == expected || (expected.is_nan() && result.is_nan()));
+            assert_eq!(emu.maps.read_dword(errno), Some(error as u32));
+            assert_eq!(emu.fpu_mut().peek_st_logical_f64(0), 42.0);
+        }
+    }
 }
 
 #[test]
@@ -1411,6 +1537,16 @@ fn crt_named_text_functions_share_cdecl_storage_and_return_width() {
                 Some(expected.as_bytes()[2])
             );
         }
+        if !wide {
+            let bytes = [0x82, 0xa0, 0];
+            emu.maps.write_bytes(text, &bytes);
+            let mb = call_crt_route(&mut emu, dll, "_mbsdup", &[text], true);
+            assert_ne!(mb, 0);
+            assert_ne!(mb, text);
+            assert_eq!(emu.maps.read_bytes(mb, bytes.len()).as_ref(), bytes);
+            call_crt_route(&mut emu, dll, "free", &[mb], true);
+            emu.maps.write_bytes(text, &encode("ABC"));
+        }
         let copy = call_crt_route(&mut emu, dll, dup, &[text], true);
         assert_ne!(copy, 0);
         assert_ne!(copy, text);
@@ -1461,6 +1597,17 @@ fn ucrt_imports_and_exports_preserve_crt_widths_state_and_caller_owned_arguments
         assert_eq!(invoke(&mut emu, "_set_fmode", &[_O_BINARY as _]), 0);
         assert_eq!(invoke(&mut emu, "__p__fmode", &[]), pointer);
         assert_eq!(emu.maps.read_dword(pointer), Some(_O_BINARY as _));
+        let decorated = if is64 {
+            "?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z"
+        } else {
+            "?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z"
+        };
+        let crt = |emu: &mut Emu, name, args: &[u64]| {
+            call_crt_route(emu, "msvcrt.dll", name, args, import)
+        };
+        assert_eq!(crt(&mut emu, decorated, &[data]), 0);
+        assert_eq!(crt(&mut emu, "_query_new_handler", &[]), data);
+        assert_eq!(crt(&mut emu, "_set_new_handler", &[0]), data);
         assert_eq!(
             invoke(&mut emu, "_set_invalid_parameter_handler", &[data]),
             0
@@ -1649,6 +1796,48 @@ fn crt_integer_base_zero_and_token_state_use_guest_pointer_width() {
 }
 
 #[test]
+fn qsort_calls_the_guest_comparator_on_whole_records() {
+    const COMPARE: u64 = 0x2800_0000;
+    for (is64, library) in iproduct!([false, true], CRT_LIBRARIES) {
+        let (mut emu, data) = helpers::prepare_winapi(is64);
+        emu.maps
+            .create_map("crt_compare", COMPARE, 4096, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+        let mut code = Vec::new();
+        if !is64 {
+            // x86 cdecl passes both element addresses on the stack.
+            code.extend([0x8b, 0x4c, 0x24, 4, 0x8b, 0x54, 0x24, 8]);
+        }
+        // Return the signed difference of the keys at [ecx] and [edx].
+        code.extend([0x8b, 0x01, 0x2b, 0x02, 0xc3]);
+        assert!(emu.maps.write_bytes(COMPARE, &code));
+        emu.set_pc(COMPARE + 64);
+        let width = size_of::<u64>() as u64;
+        let values = [5u32, 1, 3, 5, 2, 9];
+        for (i, key) in values.iter().enumerate() {
+            let item = data + width * i as u64;
+            assert!(emu.maps.write_dword(item, *key));
+            assert!(emu.maps.write_dword(item + 4, !key));
+        }
+        for count in [0, 1, values.len()] {
+            call_crt(
+                &mut emu,
+                library,
+                "qsort",
+                &[data, count as u64, width, COMPARE],
+            );
+            let mut sorted = values;
+            sorted[..count].sort_unstable();
+            for (i, key) in sorted.iter().enumerate() {
+                let item = data + width * i as u64;
+                assert_eq!(emu.maps.read_dword(item), Some(*key));
+                assert_eq!(emu.maps.read_dword(item + 4), Some(!key));
+            }
+        }
+    }
+}
+
+#[test]
 fn crt_termination_runs_callbacks_in_reverse_order_and_keeps_the_runtimes_separate() {
     const CODE: u64 = 0x2800_0000;
     const COUNT: u32 = CODE as u32 + 0x100;
@@ -1657,11 +1846,16 @@ fn crt_termination_runs_callbacks_in_reverse_order_and_keeps_the_runtimes_separa
         emu.maps
             .create_map("crt_callbacks", CODE, 4096, Permission::READ_WRITE_EXECUTE)
             .unwrap();
-        for (offset, digit) in [(0, 1u8), (32, 2)] {
+        for (offset, digit) in [(0, 1u8), (32, 2), (96, 3)] {
             // mov eax, COUNT; shl dword ptr [eax], 4; or byte ptr [eax], digit; ret
             let mut body = vec![0xb8];
             body.extend(COUNT.to_le_bytes());
-            body.extend([0xc1, 0x20, 4, 0x80, 0x08, digit, 0xc3]);
+            body.extend([0xc1, 0x20, 4, 0x80, 0x08, digit]);
+            if !is64 && offset == 96 {
+                body.extend([0xc2, 12, 0]); // TLS callback, ret 12
+            } else {
+                body.push(0xc3);
+            }
             emu.maps.write_bytes(CODE + offset, &body);
         }
         emu.regs_mut().rip = CODE + 64;
@@ -1670,14 +1864,20 @@ fn crt_termination_runs_callbacks_in_reverse_order_and_keeps_the_runtimes_separa
             assert_eq!(call_crt(&mut emu, dll, "_crt_atexit", &[CODE]), 0);
             assert_eq!(call_crt(&mut emu, dll, "_onexit", &[CODE + 32]), CODE + 32);
         }
+        call_crt(
+            &mut emu,
+            "ucrtbase.dll",
+            "_register_thread_local_exe_atexit_callback",
+            &[CODE + 96],
+        );
         call_crt(&mut emu, "ucrtbase.dll", "_c_exit", &[]);
         assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0));
         call_crt(&mut emu, "ucrtbase.dll", "_cexit", &[]);
-        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x21));
+        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x321));
         call_crt(&mut emu, "ucrtbase.dll", "_cexit", &[]);
-        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x21));
+        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x321));
         call_crt(&mut emu, "msvcrt.dll", "_cexit", &[]);
-        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x2121));
+        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x32121));
         assert_eq!(
             call_crt(
                 &mut emu,
@@ -1700,7 +1900,7 @@ fn crt_termination_runs_callbacks_in_reverse_order_and_keeps_the_runtimes_separa
             call_crt(&mut emu, "ucrtbase.dll", "_execute_onexit_table", &[table]),
             0
         );
-        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x21211));
+        assert_eq!(emu.maps.read_dword(COUNT.into()), Some(0x321211));
     }
 }
 
@@ -1845,6 +2045,158 @@ fn crt_strftime_uses_guest_time_and_bounds_the_output() {
 }
 
 #[test]
+fn ucrt_narrow_format_reads_the_va_list_after_the_options_and_locale() {
+    let options =
+        _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS | _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING;
+    for is64 in [false, true] {
+        let (mut emu, fmt) = helpers::prepare_winapi(is64);
+        let list = fmt + 128;
+        let output = fmt + 256;
+
+        let mut args = vec![options];
+        if !is64 {
+            args.push(0);
+        }
+        args.extend([output, 10, fmt, 0, list]);
+        for api in ["__stdio_common_vsprintf_s", "__stdio_common_vsprintf"] {
+            for (format, value, expected) in [
+                ("thread-%d", 42, "thread-42"),
+                ("%08x", 42, "0000002a"),
+                ("%05d", u32::MAX as u64, "-0001"),
+                ("%4X", 42, "  2A"),
+                ("%02u", 123, "123"),
+            ] {
+                emu.maps.write_string(fmt, format);
+                assert!(write_pointer(&mut emu, list, value));
+                emu.maps.fill_range(output, 0x7f, 11);
+                assert_eq!(
+                    call_crt(&mut emu, "ucrtbase.dll", api, &args),
+                    expected.len() as u64
+                );
+                assert_eq!(emu.maps.read_string(output), expected);
+                assert_eq!(emu.maps.read_byte(output + 10), Some(0x7f));
+            }
+        }
+    }
+}
+
+#[test]
+fn ucrt_wide_format_counts_utf16_units_and_terminates_short_buffers() {
+    let options =
+        _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS | _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING;
+    for is64 in [false, true] {
+        let (mut emu, fmt) = helpers::prepare_winapi(is64);
+        let list = fmt + 128;
+        let output = fmt + 256;
+        let text = fmt + 384;
+        emu.maps.write_wide_string(fmt, "%s %u of %u");
+        emu.maps.write_wide_string(text, "Extracting");
+        let slot = pointer_size(&emu);
+        for (i, value) in [text, 2, 10].into_iter().enumerate() {
+            assert!(write_pointer(&mut emu, list + i as u64 * slot, value));
+        }
+        let print = |emu: &mut Emu, capacity| {
+            let mut args = vec![options];
+            if !is64 {
+                args.push(0);
+            }
+            args.extend([output, capacity, fmt, 0, list]);
+            call_crt(emu, "ucrtbase.dll", "__stdio_common_vswprintf", &args) as i32
+        };
+        let expected = "Extracting 2 of 10";
+        let units = expected.encode_utf16().count();
+        assert_eq!(print(&mut emu, units as u64 + 1), units as i32);
+        assert_eq!(emu.maps.read_wide_string(output), expected);
+        emu.maps.write_wide_string(fmt, r"%ls\%ls");
+        assert!(write_pointer(&mut emu, list + slot, text));
+        let path = r"Extracting\Extracting";
+        assert_eq!(print(&mut emu, 32), path.len() as i32);
+        assert_eq!(emu.maps.read_wide_string(output), path);
+        emu.maps.write_wide_string(fmt, "\u{1f4c1}%u");
+        assert!(write_pointer(&mut emu, list, 5));
+        assert_eq!(print(&mut emu, 4), 3);
+        assert_eq!(emu.maps.read_wide_string(output), "\u{1f4c1}5");
+        emu.maps.write_word(output + 6, 0x1234);
+        assert_eq!(print(&mut emu, 3), -2);
+        assert_eq!(emu.maps.read_wide_string(output), "\u{1f4c1}");
+        assert_eq!(emu.maps.read_word(output + 6), Some(0x1234));
+    }
+}
+
+#[test]
+fn wide_printf_measures_pointer_sized_numbers_without_an_output_buffer() {
+    for is64 in [false, true] {
+        let (mut emu, fmt) = helpers::prepare_winapi(is64);
+        let list = fmt + 128;
+        let output = fmt + 256;
+        emu.maps.write_wide_string(fmt, "0x%zx");
+        let value = if is64 { 0x1_0000_0001 } else { 0xff };
+        assert!(write_pointer(&mut emu, list, value));
+        let options = _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS
+            | _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR;
+        let mut args = vec![options];
+        if !is64 {
+            args.push(0);
+        }
+        let start = args.len();
+        args.extend([0, 0, fmt, 0, list]);
+        let expected = format!("0x{value:x}");
+        let mut print =
+            |args: &[u64]| call_crt(&mut emu, "ucrtbase.dll", "__stdio_common_vswprintf", args);
+        assert_eq!(print(&args), expected.len() as u64);
+        args[start] = output;
+        args[start + 1] = 4;
+        assert_eq!(print(&args), expected.len() as u64);
+        assert_eq!(emu.maps.read_wide_string(output), &expected[..3]);
+    }
+}
+
+#[test]
+fn secure_printf_counts_the_limit_separately_from_capacity() {
+    for (is64, wide) in iproduct!([false, true], [false, true]) {
+        let (mut emu, fmt) = helpers::prepare_winapi(is64);
+        let list = fmt + 128;
+        let output = fmt + 256;
+        let text = fmt + 384;
+        let (api, width) = if wide {
+            emu.maps.write_wide_string(fmt, "app_%s");
+            emu.maps.write_wide_string(text, "path");
+            ("__stdio_common_vsnwprintf_s", size_of::<u16>())
+        } else {
+            emu.maps.write_string(fmt, "app_%s");
+            emu.maps.write_string(text, "path");
+            ("__stdio_common_vsnprintf_s", size_of::<u8>())
+        };
+        assert!(write_pointer(&mut emu, list, text));
+        let options =
+            _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS | _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING;
+        for (capacity, count, result, expected) in [
+            (9, _TRUNCATE, 8, "app_path"),
+            (6, _TRUNCATE, -1, "app_p"),
+            (9, 3, -1, "app"),
+            (9, 8, 8, "app_path"),
+        ] {
+            let mut args = vec![options];
+            if !is64 {
+                args.push(0);
+            }
+            args.extend([output, capacity, count, fmt, 0, list]);
+            let guard = output + capacity * width as u64;
+            emu.maps.write_word(guard, 0x5555);
+            let written = call_crt(&mut emu, "ucrtbase.dll", api, &args);
+            assert_eq!(written as i32, result);
+            let actual = if wide {
+                emu.maps.read_wide_string(output)
+            } else {
+                emu.maps.read_string(output)
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(emu.maps.read_word(guard), Some(0x5555));
+        }
+    }
+}
+
+#[test]
 fn counted_printf_respects_c_and_msvcrt_truncation_rules() {
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
@@ -1870,42 +2222,50 @@ fn counted_printf_respects_c_and_msvcrt_truncation_rules() {
 }
 
 #[test]
-fn vcruntime_memory_exports_share_the_cdecl_handlers() {
+fn versioned_crt_memory_exports_share_the_cdecl_handlers() {
     for is64 in [false, true] {
         let (mut emu, data) = helpers::prepare_winapi(is64);
-        for import in [false, true] {
-            assert_eq!(
-                call_crt_route(
-                    &mut emu,
-                    "vcruntime140.dll",
-                    "memset",
-                    &[data, 0x5a, 4],
-                    import
-                ),
-                data
-            );
-            let string = data + 32;
-            emu.maps.write_string(string, "a/b/c");
-            for (character, expected) in [(b'/', string + 3), (0, string + 5), (b'x', 0)] {
+        for library in ["vcruntime140.dll", "msvcr110.dll", "ntdll.dll"] {
+            for import in [false, true] {
                 assert_eq!(
-                    call_crt_route(
-                        &mut emu,
-                        "vcruntime140.dll",
-                        "strrchr",
-                        &[string, character.into()],
-                        import
-                    ),
-                    expected
+                    call_crt_route(&mut emu, library, "memset", &[data, 0x5a, 4], import),
+                    data
                 );
-            }
-            for api in ["memcpy", "memmove"] {
-                let dest = data + 16;
-                emu.maps.write_dword(dest, 0);
+                let other = data + 8;
+                emu.maps.write_bytes(data, &[0, 0x80]);
+                emu.maps.write_bytes(other, &[0, 0x7f]);
                 assert_eq!(
-                    call_crt_route(&mut emu, "vcruntime140.dll", api, &[dest, data, 4], import),
-                    dest
+                    call_crt_route(&mut emu, library, "memcmp", &[data, other, 1], import),
+                    0
                 );
-                assert_eq!(emu.maps.read_dword(dest), Some(0x5a5a5a5a));
+                assert!(
+                    (call_crt_route(&mut emu, library, "memcmp", &[data, other, 2], import) as i32)
+                        > 0
+                );
+                emu.maps.write_dword(data, 0x5a5a5a5a);
+                let string = data + 32;
+                emu.maps.write_string(string, "a/b/c");
+                for (character, expected) in [(b'/', string + 3), (0, string + 5), (b'x', 0)] {
+                    assert_eq!(
+                        call_crt_route(
+                            &mut emu,
+                            library,
+                            "strrchr",
+                            &[string, character.into()],
+                            import
+                        ),
+                        expected
+                    );
+                }
+                for api in ["memcpy", "memmove"] {
+                    let dest = data + 16;
+                    emu.maps.write_dword(dest, 0);
+                    assert_eq!(
+                        call_crt_route(&mut emu, library, api, &[dest, data, 4], import),
+                        dest
+                    );
+                    assert_eq!(emu.maps.read_dword(dest), Some(0x5a5a5a5a));
+                }
             }
         }
     }
@@ -1966,6 +2326,16 @@ fn ucrt_access_violation_filter_observes_the_threads_signal_action() {
         };
         assert_eq!(run(&mut emu), EXCEPTION_CONTINUE_SEARCH);
         assert_eq!(reg(&mut emu, SIG_IGN), SIG_DFL);
+        for code in [STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION] {
+            let result = call_crt_route(
+                &mut emu,
+                "ucrtbase.dll",
+                "_seh_filter_exe",
+                &[code as u64, data],
+                true,
+            );
+            assert_eq!(result as u32, EXCEPTION_CONTINUE_SEARCH);
+        }
         assert_eq!(run(&mut emu), EXCEPTION_CONTINUE_EXECUTION32);
         assert_eq!(reg(&mut emu, HANDLER), SIG_IGN);
         assert_eq!(reg(&mut emu, SIG_GET), HANDLER);
@@ -2165,5 +2535,32 @@ fn split_path_uses_character_capacities_and_clears_all_outputs_on_range_error() 
             args[4] = 1;
             assert_eq!(call_crt(&mut emu, library, api, &args), EINVAL as u64);
         }
+    }
+}
+
+#[test]
+fn msvcrt_eh_prolog_chains_the_x86_registration_and_saves_ebp() {
+    let (mut emu, data) = helpers::prepare_winapi(false);
+    let initial = emu.sp();
+    let previous = data + 128;
+    let handler = data + 256;
+    let caller = data + 384;
+    emu.set_seh(previous);
+    emu.gateway_return = caller;
+    emu.regs_mut().set_ebp(initial);
+    emu.regs_mut().set_eax(handler);
+    helpers::invoke_winapi_export(&mut emu, "msvcrt.dll", "_EH_prolog");
+    assert_eq!(emu.sp(), initial - 16);
+    assert_eq!(emu.seh(), emu.sp());
+    assert_eq!(emu.regs().get_ebp(), initial - 4);
+    assert_eq!(emu.regs().get_eax(), caller);
+    for (i, value) in [previous, handler, u32::MAX as u64, initial]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            emu.maps.read_dword(emu.sp() + i as u64 * 4),
+            Some(value as u32)
+        );
     }
 }

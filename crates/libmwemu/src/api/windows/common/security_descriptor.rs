@@ -93,6 +93,36 @@ impl Field {
         }
     }
 }
+
+pub(super) fn set_waitable_security(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let [handle, information, descriptor] = call.args(emu)?;
+    log_api!(
+        emu,
+        "handle={handle:#x} information={information:#x} descriptor={descriptor:#x}"
+    );
+    if information as u32 != DACL_SECURITY_INFORMATION {
+        return Ok(ApiExit::Unsupported);
+    }
+    let Some((_, access)) = emu.handle_management.waitable_handle(handle) else {
+        return Ok(ApiExit::Unsupported);
+    };
+    if access & (WRITE_DAC | GENERIC_ALL | MAXIMUM_ALLOWED) == 0 {
+        return Ok(ApiExit::Return(STATUS_ACCESS_DENIED));
+    }
+    let flags = match control(emu, descriptor) {
+        Ok(flags) if flags & SE_DACL_PRESENT != 0 => flags,
+        Err(ERROR_NOACCESS) => return Ok(ApiExit::Return(STATUS_ACCESS_VIOLATION)),
+        _ => return Ok(ApiExit::Return(STATUS_INVALID_SECURITY_DESCR)),
+    };
+    // Guest waitables already allow unrestricted opens. A present null DACL
+    // preserves that policy. An empty or populated ACL would change it.
+    match Field::Dacl.read(emu, descriptor, flags) {
+        Ok(0) => Ok(ApiExit::Return(STATUS_SUCCESS)),
+        Ok(_) => Ok(ApiExit::Unsupported),
+        Err(_) => Ok(ApiExit::Return(STATUS_ACCESS_VIOLATION)),
+    }
+}
+
 /// Recognize the one-ACE descriptor built by RtlCheckTokenMembershipEx.
 pub(super) fn membership_sid(emu: &Emu, sd: u64, desired: u32) -> Result<Option<Vec<u8>>, u64> {
     const ACL_HEADER_SIZE: u64 = 8;

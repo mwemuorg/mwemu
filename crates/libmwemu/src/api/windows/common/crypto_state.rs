@@ -4,6 +4,8 @@ use des::{Des, TdesEde3};
 use md5_digest::Md5;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
+use sha2::digest::block_api::{Block, BlockSizeUser};
+use sha2::digest::common::hazmat::SerializableState;
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -24,6 +26,57 @@ enum HashState {
     Md5(#[serde(with = "digest_state")] Md5),
     Sha1(#[serde(with = "digest_state")] Sha1),
     Sha256(#[serde(with = "digest_state")] Sha256),
+    HmacMd5(HmacState<Md5>),
+    HmacSha1(HmacState<Sha1>),
+    HmacSha256(HmacState<Sha256>),
+}
+
+// Keep both RustCrypto contexts so snapshots can resume a streamed HMAC
+// without retaining the message or the original key.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(bound = "")]
+struct HmacState<D: SerializableState> {
+    #[serde(with = "digest_state")]
+    inner: D,
+    #[serde(with = "digest_state")]
+    outer: D,
+}
+
+impl<D> HmacState<D>
+where
+    D: Sha2Digest + Clone + SerializableState + BlockSizeUser,
+{
+    fn new(key: &[u8]) -> Self {
+        // RFC 2104, section 2.
+        const IPAD: u8 = 0x36;
+        const OPAD: u8 = 0x5c;
+        let mut block = Block::<D>::default();
+        let digest;
+        let key = if key.len() > block.len() {
+            digest = D::digest(key);
+            digest.as_slice()
+        } else {
+            key
+        };
+        block[..key.len()].copy_from_slice(key);
+        for byte in &mut block {
+            *byte ^= IPAD;
+        }
+        let inner = D::new_with_prefix(&block);
+        for byte in &mut block {
+            *byte ^= IPAD ^ OPAD;
+        }
+        let outer = D::new_with_prefix(&block);
+        Self { inner, outer }
+    }
+
+    fn digest(&self) -> Vec<u8> {
+        self.outer
+            .clone()
+            .chain_update(self.inner.clone().finalize())
+            .finalize()
+            .to_vec()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -101,10 +154,17 @@ impl CryptoStore {
     }
 
     pub(crate) fn create_hash(&mut self, handle: u64, alg_id: u32) -> bool {
-        let state = match alg_id {
-            CALG_MD5 => HashState::Md5(Md5::new()),
-            CALG_SHA1 => HashState::Sha1(Sha1::new()),
-            CALG_SHA_256 => HashState::Sha256(Sha256::new()),
+        self.create_digest(handle, alg_id, None)
+    }
+
+    pub(crate) fn create_digest(&mut self, handle: u64, alg_id: u32, key: Option<&[u8]>) -> bool {
+        let state = match (alg_id, key) {
+            (CALG_MD5, None) => HashState::Md5(Md5::new()),
+            (CALG_SHA1, None) => HashState::Sha1(Sha1::new()),
+            (CALG_SHA_256, None) => HashState::Sha256(Sha256::new()),
+            (CALG_MD5, Some(key)) => HashState::HmacMd5(HmacState::new(key)),
+            (CALG_SHA1, Some(key)) => HashState::HmacSha1(HmacState::new(key)),
+            (CALG_SHA_256, Some(key)) => HashState::HmacSha256(HmacState::new(key)),
             _ => return false,
         };
         self.hashes.insert(
@@ -127,6 +187,9 @@ impl CryptoStore {
                 HashState::Md5(ctx) => ctx.update(data),
                 HashState::Sha1(hasher) => hasher.update(data),
                 HashState::Sha256(hasher) => hasher.update(data),
+                HashState::HmacMd5(ctx) => ctx.inner.update(data),
+                HashState::HmacSha1(ctx) => ctx.inner.update(data),
+                HashState::HmacSha256(ctx) => ctx.inner.update(data),
             }
             true
         } else {
@@ -143,6 +206,9 @@ impl CryptoStore {
                         HashState::Md5(ctx) => ctx.clone().finalize().to_vec(),
                         HashState::Sha1(hasher) => hasher.clone().finalize().to_vec(),
                         HashState::Sha256(hasher) => hasher.clone().finalize().to_vec(),
+                        HashState::HmacMd5(ctx) => ctx.digest(),
+                        HashState::HmacSha1(ctx) => ctx.digest(),
+                        HashState::HmacSha256(ctx) => ctx.digest(),
                     };
                     h.finalized = Some(digest);
                 }

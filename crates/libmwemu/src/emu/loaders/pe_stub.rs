@@ -1,369 +1,337 @@
+//! Synthetic guest DLLs use identity-mapped sections and a shared export index.
+
+use std::mem::offset_of;
+
+use goblin::pe::characteristic::{
+    IMAGE_FILE_32BIT_MACHINE, IMAGE_FILE_DLL, IMAGE_FILE_EXECUTABLE_IMAGE,
+    IMAGE_FILE_LARGE_ADDRESS_AWARE,
+};
+use goblin::pe::data_directories::SIZEOF_DATA_DIRECTORY;
+use goblin::pe::export::{ExportDirectoryTable, SIZEOF_EXPORT_DIRECTORY_TABLE};
+use goblin::pe::header::{
+    COFF_MACHINE_X86, COFF_MACHINE_X86_64, CoffHeader, DOS_MAGIC, PE_MAGIC, PE_POINTER_OFFSET,
+    SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
+};
+use goblin::pe::optional_header::{
+    MAGIC_32, MAGIC_64, SIZEOF_STANDARD_FIELDS_32, SIZEOF_STANDARD_FIELDS_64,
+    SIZEOF_WINDOWS_FIELDS_32, SIZEOF_WINDOWS_FIELDS_64, StandardFields32, WindowsFields32,
+};
+use goblin::pe::section_table::{
+    IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+    SIZEOF_SECTION_TABLE,
+};
+use goblin::pe::subsystem::IMAGE_SUBSYSTEM_WINDOWS_CUI;
+use rs_header::pe::IMAGE_FILE_MACHINE_ARM64;
+use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
+use rs_header::pe::shared::IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+
 use crate::api::windows::common::modules::module_stem;
 use crate::api::windows::export_index::ModuleExportIndex;
 use crate::emu::Emu;
 use crate::maps::image::ImageRegion;
 use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::winapi::winapi64::msvcrt;
-use crate::windows::constants::memory::*;
-use goblin::pe::header::{COFF_MACHINE_X86, COFF_MACHINE_X86_64, PE_MAGIC};
-use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
+use crate::windows::constants::memory::{LIBS32_MAX, LIBS32_MIN, LIBS64_MAX, LIBS64_MIN};
 
-use rs_header::pe::export_index::{ExportIndexData, ExportTarget, NamedExport};
-
-const PAGE: u32 = 0x1000;
-const HEADERS_RVA: u32 = 0;
+const PAGE: u32 = PAGE_SIZE as u32;
+const FILE_ALIGNMENT: u32 = 0x200;
+const HEADERS_RVA: u64 = 0;
 const TEXT_RVA: u32 = PAGE;
 const FUNC_SLOT: u32 = 4;
-const RET_OPCODE: u8 = 0xc3;
+const ORDINAL_BASE: u32 = 1;
+const X86_RET: u8 = 0xc3;
+const ARM64_RET: u32 = 0xd65f_03c0;
 
-fn align_page(sz: u32) -> u32 {
-    (sz + PAGE - 1) & !(PAGE - 1)
+struct StubImage {
+    machine: u16,
+    base: u64,
+    text_size: u32,
+    edata_raw: u32,
+    edata_size: u32,
+}
+
+impl StubImage {
+    fn headers(&self) -> Vec<u8> {
+        const NT: usize = 0x80;
+        const COFF: usize = NT + SIZEOF_PE_MAGIC;
+        const OPTIONAL: usize = COFF + SIZEOF_COFF_HEADER;
+        const DIRECTORY_BYTES: usize = IMAGE_NUMBEROF_DIRECTORY_ENTRIES * SIZEOF_DATA_DIRECTORY;
+        // The image base ends at the same offset in PE32 and PE32+.
+        const WINDOWS32: usize = OPTIONAL + SIZEOF_STANDARD_FIELDS_32;
+
+        let mut hdr = vec![0; PAGE as usize];
+        w16(&mut hdr, 0, DOS_MAGIC);
+        w32(&mut hdr, PE_POINTER_OFFSET as usize, NT as u32);
+        w32(&mut hdr, NT, PE_MAGIC);
+
+        let edata_rva = TEXT_RVA + self.text_size;
+        let (magic, flag, fields) = if self.machine == COFF_MACHINE_X86 {
+            w32(
+                &mut hdr,
+                OPTIONAL + offset_of!(StandardFields32, base_of_data),
+                edata_rva,
+            );
+            w32(&mut hdr, WINDOWS32, self.base as u32);
+            (
+                MAGIC_32,
+                IMAGE_FILE_32BIT_MACHINE,
+                SIZEOF_STANDARD_FIELDS_32 + SIZEOF_WINDOWS_FIELDS_32,
+            )
+        } else {
+            let at = OPTIONAL + SIZEOF_STANDARD_FIELDS_64;
+            hdr[at..at + size_of::<u64>()].copy_from_slice(&self.base.to_le_bytes());
+            (
+                MAGIC_64,
+                IMAGE_FILE_LARGE_ADDRESS_AWARE,
+                SIZEOF_STANDARD_FIELDS_64 + SIZEOF_WINDOWS_FIELDS_64,
+            )
+        };
+        let optional_size = fields + DIRECTORY_BYTES;
+        w16(
+            &mut hdr,
+            COFF + offset_of!(CoffHeader, machine),
+            self.machine,
+        );
+        w16(
+            &mut hdr,
+            COFF + offset_of!(CoffHeader, number_of_sections),
+            2,
+        );
+        w16(
+            &mut hdr,
+            COFF + offset_of!(CoffHeader, size_of_optional_header),
+            optional_size as u16,
+        );
+        w16(
+            &mut hdr,
+            COFF + offset_of!(CoffHeader, characteristics),
+            IMAGE_FILE_DLL | IMAGE_FILE_EXECUTABLE_IMAGE | flag,
+        );
+
+        w16(&mut hdr, OPTIONAL, magic);
+        w32(
+            &mut hdr,
+            OPTIONAL + offset_of!(StandardFields32, size_of_code),
+            self.text_size,
+        );
+        w32(
+            &mut hdr,
+            OPTIONAL + offset_of!(StandardFields32, size_of_initialized_data),
+            self.edata_size,
+        );
+        w32(
+            &mut hdr,
+            OPTIONAL + offset_of!(StandardFields32, base_of_code),
+            TEXT_RVA,
+        );
+        w32(
+            &mut hdr,
+            WINDOWS32 + offset_of!(WindowsFields32, section_alignment),
+            PAGE,
+        );
+        w32(
+            &mut hdr,
+            WINDOWS32 + offset_of!(WindowsFields32, file_alignment),
+            FILE_ALIGNMENT,
+        );
+        w32(
+            &mut hdr,
+            WINDOWS32 + offset_of!(WindowsFields32, size_of_image),
+            edata_rva + self.edata_size,
+        );
+        w32(
+            &mut hdr,
+            WINDOWS32 + offset_of!(WindowsFields32, size_of_headers),
+            FILE_ALIGNMENT,
+        );
+        w16(
+            &mut hdr,
+            WINDOWS32 + offset_of!(WindowsFields32, subsystem),
+            IMAGE_SUBSYSTEM_WINDOWS_CUI,
+        );
+
+        let directories = OPTIONAL + fields;
+        w32(
+            &mut hdr,
+            directories - size_of::<u32>(),
+            IMAGE_NUMBEROF_DIRECTORY_ENTRIES as u32,
+        );
+        w32(&mut hdr, directories, edata_rva);
+        w32(&mut hdr, directories + size_of::<u32>(), self.edata_raw);
+
+        let first = OPTIONAL + optional_size;
+        section(
+            &mut hdr[first..],
+            b".text",
+            TEXT_RVA,
+            self.text_size,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE,
+        );
+        section(
+            &mut hdr[first + SIZEOF_SECTION_TABLE..],
+            b".edata",
+            edata_rva,
+            self.edata_size,
+            IMAGE_SCN_CNT_INITIALIZED_DATA,
+        );
+        hdr
+    }
+}
+
+fn section(header: &mut [u8], name: &[u8], rva: u32, size: u32, flags: u32) {
+    const VIRTUAL_SIZE: usize = 8;
+    const VIRTUAL_ADDRESS: usize = 12;
+    const RAW_SIZE: usize = 16;
+    const RAW_OFFSET: usize = 20;
+    const CHARACTERISTICS: usize = 36;
+
+    header[..name.len()].copy_from_slice(name);
+    w32(header, VIRTUAL_SIZE, size);
+    w32(header, VIRTUAL_ADDRESS, rva);
+    w32(header, RAW_SIZE, size);
+    w32(header, RAW_OFFSET, rva);
+    w32(header, CHARACTERISTICS, IMAGE_SCN_MEM_READ | flags);
 }
 
 impl Emu {
-    /// Create a minimal in-memory PE32 stub for a system DLL that is missing
-    /// from disk. The stub has valid PE headers and an export directory so that
-    /// PEB-walking shellcode (ReflectiveLoader, etc.) can resolve API names by
-    /// hash against it. The .text section addresses are in lib32 space so
-    /// mwemu's WinAPI gateway intercepts calls to them.
-    ///
-    /// Returns the base address of the stub (0 on failure).
+    /// Map an in-memory PE32 DLL. Return zero if no image was registered.
     pub fn create_stub_pe32(&mut self, dll_name: &str, exports: &[&str]) -> u32 {
-        let n = exports.len() as u32;
-
-        let map_name = module_stem(dll_name).to_string();
-
-        // Compute sizes: .text needs FUNC_SLOT bytes per export,
-        // .edata needs the export directory (40 bytes), three tables
-        // (N*4 + N*4 + N*2 = N*10), plus all name strings.
-        let text_size = align_page(n * FUNC_SLOT);
-        let edata_rva = TEXT_RVA + text_size;
-
-        let dll_name_str = format!("{}.dll", map_name);
-        let strings_len: u32 =
-            dll_name_str.len() as u32 + 1 + exports.iter().map(|s| s.len() as u32 + 1).sum::<u32>();
-        let edata_raw = 40 + n * 10 + strings_len;
-        let edata_size = align_page(edata_raw);
-
-        let size_of_image = PAGE + text_size + edata_size; // headers + .text + .edata
-        let base = match self.alloc_pe_image(size_of_image as u64, LIBS32_MIN, LIBS32_MAX) {
-            Some(b) => b as u32,
-            None => {
-                log::error!("create_stub_pe32: out of lib32 space for {}", dll_name);
-                return 0;
-            }
-        };
-
-        // --- 1. PE headers (.pe map) ---
-
-        let mut hdr = vec![0u8; PAGE as usize];
-        // DOS header
-        hdr[0] = 0x4d;
-        hdr[1] = 0x5a;
-        w32(&mut hdr, 0x3c, 0x80); // e_lfanew
-
-        // PE signature
-        w32(&mut hdr, 0x80, PE_MAGIC);
-
-        // IMAGE_FILE_HEADER
-        w16(&mut hdr, 0x84, COFF_MACHINE_X86); // Machine = i386
-        w16(&mut hdr, 0x86, 2); // NumberOfSections
-        w16(&mut hdr, 0x94, 0xe0); // SizeOfOptionalHeader
-        w16(&mut hdr, 0x96, 0x2102); // DLL | EXEC | 32BIT
-
-        // IMAGE_OPTIONAL_HEADER32
-        w16(&mut hdr, 0x98, MAGIC_32); // Magic = PE32
-        w32(&mut hdr, 0x9c, text_size); // SizeOfCode
-        w32(&mut hdr, 0xac, TEXT_RVA); // BaseOfCode
-        w32(&mut hdr, 0xb0, edata_rva); // BaseOfData
-        w32(&mut hdr, 0xb4, base); // ImageBase
-        w32(&mut hdr, 0xb8, PAGE); // SectionAlignment
-        w32(&mut hdr, 0xbc, 0x200); // FileAlignment
-        w32(&mut hdr, 0xd0, size_of_image); // SizeOfImage
-        w32(&mut hdr, 0xd4, 0x200); // SizeOfHeaders
-        w16(&mut hdr, 0xdc, 3); // Subsystem = CONSOLE
-        w32(&mut hdr, 0xf4, 16); // NumberOfRvaAndSizes
-
-        // DataDirectory[0] = Export
-        w32(&mut hdr, 0xf8, edata_rva);
-        w32(&mut hdr, 0xfc, edata_raw);
-
-        // Section header 0: .text
-        let s0 = 0x178;
-        copy_name(&mut hdr, s0, b".text\0\0\0");
-        w32(&mut hdr, s0 + 8, text_size); // VirtualSize
-        w32(&mut hdr, s0 + 12, TEXT_RVA); // VirtualAddress
-        w32(&mut hdr, s0 + 16, text_size); // SizeOfRawData
-        w32(&mut hdr, s0 + 20, TEXT_RVA); // PointerToRawData (identity-mapped)
-        w32(&mut hdr, s0 + 36, 0x6000_0020); // CODE|EXEC|READ
-
-        // Section header 1: .edata
-        let s1 = s0 + 40;
-        copy_name(&mut hdr, s1, b".edata\0\0");
-        w32(&mut hdr, s1 + 8, edata_size); // VirtualSize
-        w32(&mut hdr, s1 + 12, edata_rva); // VirtualAddress
-        w32(&mut hdr, s1 + 16, edata_size); // SizeOfRawData
-        w32(&mut hdr, s1 + 20, edata_rva); // PointerToRawData
-        w32(&mut hdr, s1 + 36, 0x4000_0040); // INIT_DATA|READ
-
-        // --- 2. .text map: RET stub at each function slot ---
-        let mut text = vec![0u8; text_size as usize];
-        for i in 0..n {
-            text[(i * FUNC_SLOT) as usize] = RET_OPCODE;
-        }
-
-        // --- 3. .edata map: export directory ---
-
-        let mut ed = vec![0u8; edata_size as usize];
-
-        let func_tbl_rva = edata_rva + 40;
-        let name_tbl_rva = func_tbl_rva + n * 4;
-        let ord_tbl_rva = name_tbl_rva + n * 4;
-        let str_base_rva = ord_tbl_rva + n * 2;
-
-        // DLL name string
-        let mut str_off = (str_base_rva - edata_rva) as usize;
-        let dll_name_rva = edata_rva + str_off as u32;
-        for b in dll_name_str.bytes() {
-            ed[str_off] = b;
-            str_off += 1;
-        }
-        ed[str_off] = 0;
-        str_off += 1;
-
-        // Export name strings
-        let mut name_rvas = Vec::with_capacity(exports.len());
-        for name in exports {
-            name_rvas.push(edata_rva + str_off as u32);
-            for b in name.bytes() {
-                ed[str_off] = b;
-                str_off += 1;
-            }
-            ed[str_off] = 0;
-            str_off += 1;
-        }
-
-        // Export directory header
-        w32(&mut ed, 0x0c, dll_name_rva); // Name
-        w32(&mut ed, 0x10, 1); // Base
-        w32(&mut ed, 0x14, n); // NumberOfFunctions
-        w32(&mut ed, 0x18, n); // NumberOfNames
-        w32(&mut ed, 0x1c, func_tbl_rva); // AddressOfFunctions
-        w32(&mut ed, 0x20, name_tbl_rva); // AddressOfNames
-        w32(&mut ed, 0x24, ord_tbl_rva); // AddressOfNameOrdinals
-
-        // Function RVA table
-        let fo = (func_tbl_rva - edata_rva) as usize;
-        for i in 0..n as usize {
-            w32(&mut ed, fo + i * 4, TEXT_RVA + (i as u32) * FUNC_SLOT);
-        }
-
-        // Name RVA table
-        let no = (name_tbl_rva - edata_rva) as usize;
-        for (i, &rva) in name_rvas.iter().enumerate().take(n as usize) {
-            w32(&mut ed, no + i * 4, rva);
-        }
-
-        // Ordinal table
-        let oo = (ord_tbl_rva - edata_rva) as usize;
-        for i in 0..n as usize {
-            w16(&mut ed, oo + i * 2, i as u16);
-        }
-
-        let regions = [
-            ImageRegion {
-                name: format!("{map_name}.pe"),
-                offset: 0,
-                size: PAGE as u64,
-                permission: Permission::READ_WRITE,
-                data: &hdr,
-            },
-            ImageRegion {
-                name: format!("{map_name}.text"),
-                offset: TEXT_RVA as u64,
-                size: text_size as u64,
-                permission: Permission::READ_WRITE_EXECUTE,
-                data: &text,
-            },
-            ImageRegion {
-                name: format!("{map_name}.edata"),
-                offset: edata_rva as u64,
-                size: edata_size as u64,
-                permission: Permission::READ_WRITE,
-                data: &ed,
-            },
-        ];
-        if let Err(error) = self
-            .maps
-            .map_image(base as u64, size_of_image as u64, &regions)
-        {
-            log::error!("cannot map stub image {}: {}", dll_name, error);
-            return 0;
-        }
-
-        // --- 4. Host-side export index for gateway dispatch ---
-        let mut ordinal_targets = Vec::with_capacity(exports.len());
-        let mut named_exports = Vec::with_capacity(exports.len());
-        for (i, name) in exports.iter().enumerate() {
-            ordinal_targets.push(Some(ExportTarget::Direct {
-                rva: TEXT_RVA + (i as u32) * FUNC_SLOT,
-            }));
-            named_exports.push(NamedExport {
-                name: name.to_string(),
-                ordinal_index: i as u32,
-            });
-        }
-        let parsed = ExportIndexData {
-            export_base: 1,
-            number_of_functions: exports.len() as u32,
-            ordinal_targets,
-            named_exports,
-        };
-        let index = ModuleExportIndex::from_parsed(map_name, base as u64, parsed);
-        self.export_indexes.register(index);
-
-        log::info!(
-            "created PE32 stub for {} at 0x{:x} ({} exports)",
-            dll_name,
-            base,
-            exports.len()
-        );
-
-        base
+        self.create_stub_image(dll_name, exports, COFF_MACHINE_X86)
+            .unwrap_or(0) as u32
     }
 
+    /// Map an in-memory PE32+ DLL with guest-native return instructions.
     pub fn create_stub_pe64(&mut self, dll_name: &str, exports: &[&str]) -> u64 {
-        let n = exports.len() as u32;
-
-        let map_name = module_stem(dll_name).to_string();
-
-        let text_size = align_page(n * FUNC_SLOT);
-        let edata_rva = TEXT_RVA + text_size;
-
-        let dll_name_str = format!("{}.dll", map_name);
-        let strings_len: u32 =
-            dll_name_str.len() as u32 + 1 + exports.iter().map(|s| s.len() as u32 + 1).sum::<u32>();
-        let edata_raw = 40 + n * 10 + strings_len;
-        let edata_size = align_page(edata_raw);
-
-        let size_of_image = PAGE + text_size + edata_size;
-        let base = match self.alloc_pe_image(size_of_image as u64, LIBS64_MIN, LIBS64_MAX) {
-            Some(b) => b,
-            None => {
-                log::error!("create_stub_pe64: out of lib64 space for {}", dll_name);
-                return 0;
-            }
+        let machine = if self.cfg.arch.is_aarch64() {
+            IMAGE_FILE_MACHINE_ARM64
+        } else {
+            COFF_MACHINE_X86_64
         };
+        self.create_stub_image(dll_name, exports, machine)
+            .unwrap_or(0)
+    }
 
-        let mut hdr = vec![0u8; PAGE as usize];
-        hdr[0] = 0x4d;
-        hdr[1] = 0x5a;
-        w32(&mut hdr, 0x3c, 0x80);
-        w32(&mut hdr, 0x80, PE_MAGIC);
+    fn create_stub_image(&mut self, dll_name: &str, exports: &[&str], machine: u16) -> Option<u64> {
+        // Each entry in the name ordinal table is a zero-based WORD.
+        u16::try_from(exports.len().checked_sub(1)?).ok()?;
+        let n = exports.len() as u32;
+        let map_name = module_stem(dll_name).to_string();
+        let name = format!("{map_name}.dll");
 
-        w16(&mut hdr, 0x84, COFF_MACHINE_X86_64); // Machine = AMD64
-        w16(&mut hdr, 0x86, 2);
-        w16(&mut hdr, 0x94, 0xf0); // SizeOfOptionalHeader (PE32+)
-        w16(&mut hdr, 0x96, 0x2022); // DLL | EXEC | LARGE_ADDRESS_AWARE
-
-        w16(&mut hdr, 0x98, MAGIC_64); // Magic = PE32+
-        w32(&mut hdr, 0x9c, text_size);
-        w32(&mut hdr, 0xac, TEXT_RVA);
-        // PE32+ has ImageBase at 0xb0 as u64
-        let ib_off = 0xb0;
-        hdr[ib_off..ib_off + 8].copy_from_slice(&base.to_le_bytes());
-        w32(&mut hdr, 0xb8, PAGE); // SectionAlignment
-        w32(&mut hdr, 0xbc, 0x200); // FileAlignment
-        w32(&mut hdr, 0xd0, size_of_image); // SizeOfImage
-        w32(&mut hdr, 0xd4, 0x200); // SizeOfHeaders
-        w16(&mut hdr, 0xdc, 3); // Subsystem = CONSOLE
-        w32(&mut hdr, 0x104, 16); // NumberOfRvaAndSizes
-
-        w32(&mut hdr, 0x108, edata_rva); // DataDirectory[0] Export RVA
-        w32(&mut hdr, 0x10c, edata_raw); // Export Size
-
-        let s0 = 0x188;
-        copy_name(&mut hdr, s0, b".text\0\0\0");
-        w32(&mut hdr, s0 + 8, text_size);
-        w32(&mut hdr, s0 + 12, TEXT_RVA);
-        w32(&mut hdr, s0 + 16, text_size);
-        w32(&mut hdr, s0 + 20, TEXT_RVA);
-        w32(&mut hdr, s0 + 36, 0x6000_0020);
-
-        let s1 = s0 + 40;
-        copy_name(&mut hdr, s1, b".edata\0\0");
-        w32(&mut hdr, s1 + 8, edata_size);
-        w32(&mut hdr, s1 + 12, edata_rva);
-        w32(&mut hdr, s1 + 16, edata_size);
-        w32(&mut hdr, s1 + 20, edata_rva);
-        w32(&mut hdr, s1 + 36, 0x4000_0040);
-
-        let mut text = vec![0u8; text_size as usize];
-        for i in 0..n {
-            text[(i * FUNC_SLOT) as usize] = RET_OPCODE;
+        let text_size = (n * FUNC_SLOT).next_multiple_of(PAGE);
+        let edata_rva = TEXT_RVA + text_size;
+        let functions = SIZEOF_EXPORT_DIRECTORY_TABLE;
+        let names = functions + exports.len() * size_of::<u32>();
+        let ordinals = names + exports.len() * size_of::<u32>();
+        let strings = ordinals + exports.len() * size_of::<u16>();
+        let end = exports
+            .iter()
+            .try_fold(strings.checked_add(name.len() + 1)?, |at, s| {
+                at.checked_add(s.len() + 1)
+            })?;
+        let edata_raw = u32::try_from(end).ok()?;
+        let edata_size = edata_raw.checked_next_multiple_of(PAGE)?;
+        let size_of_image = edata_rva.checked_add(edata_size)?;
+        let is64 = machine != COFF_MACHINE_X86;
+        let (low, high) = if is64 {
+            (LIBS64_MIN, LIBS64_MAX)
+        } else {
+            (LIBS32_MIN, LIBS32_MAX)
+        };
+        let base = self.alloc_pe_image(size_of_image as u64, low, high)?;
+        let hdr = StubImage {
+            machine,
+            base,
+            text_size,
+            edata_raw,
+            edata_size,
         }
-
-        let mut ed = vec![0u8; edata_size as usize];
-
-        let func_tbl_rva = edata_rva + 40;
-        let name_tbl_rva = func_tbl_rva + n * 4;
-        let ord_tbl_rva = name_tbl_rva + n * 4;
-        let str_base_rva = ord_tbl_rva + n * 2;
-
-        let mut str_off = (str_base_rva - edata_rva) as usize;
-        let dll_name_rva = edata_rva + str_off as u32;
-        for b in dll_name_str.bytes() {
-            ed[str_off] = b;
-            str_off += 1;
+        .headers();
+        let mut text = vec![0; text_size as usize];
+        let mut ed = vec![0; edata_size as usize];
+        w32(
+            &mut ed,
+            offset_of!(ExportDirectoryTable, name_rva),
+            edata_rva + strings as u32,
+        );
+        w32(
+            &mut ed,
+            offset_of!(ExportDirectoryTable, ordinal_base),
+            ORDINAL_BASE,
+        );
+        w32(
+            &mut ed,
+            offset_of!(ExportDirectoryTable, address_table_entries),
+            n,
+        );
+        w32(
+            &mut ed,
+            offset_of!(ExportDirectoryTable, number_of_name_pointers),
+            n,
+        );
+        w32(
+            &mut ed,
+            offset_of!(ExportDirectoryTable, export_address_table_rva),
+            edata_rva + functions as u32,
+        );
+        w32(
+            &mut ed,
+            offset_of!(ExportDirectoryTable, name_pointer_rva),
+            edata_rva + names as u32,
+        );
+        w32(
+            &mut ed,
+            offset_of!(ExportDirectoryTable, ordinal_table_rva),
+            edata_rva + ordinals as u32,
+        );
+        ed[strings..strings + name.len()].copy_from_slice(name.as_bytes());
+        let mut at = strings + name.len() + 1;
+        let mut ordinal_targets = Vec::with_capacity(exports.len());
+        let mut named_exports = Vec::with_capacity(exports.len());
+        let ret = if machine == IMAGE_FILE_MACHINE_ARM64 {
+            ARM64_RET
+        } else {
+            X86_RET as u32
+        };
+        for (index, export) in exports.iter().enumerate() {
+            let offset = index as u32 * FUNC_SLOT;
+            let rva = TEXT_RVA + offset;
+            w32(&mut text, offset as usize, ret);
+            w32(&mut ed, functions + index * size_of::<u32>(), rva);
+            ordinal_targets.push(Some(ExportTarget::Direct { rva }));
+            named_exports.push(NamedExport {
+                name: export.to_string(),
+                ordinal_index: index as u32,
+            });
         }
-        ed[str_off] = 0;
-        str_off += 1;
-
-        let mut name_rvas = Vec::with_capacity(exports.len());
-        for name in exports {
-            name_rvas.push(edata_rva + str_off as u32);
-            for b in name.bytes() {
-                ed[str_off] = b;
-                str_off += 1;
-            }
-            ed[str_off] = 0;
-            str_off += 1;
+        // The guest searches a sorted name table. Ordinals still index the original slots.
+        named_exports.sort_by(|a, b| a.name.cmp(&b.name));
+        for (index, export) in named_exports.iter().enumerate() {
+            w32(
+                &mut ed,
+                names + index * size_of::<u32>(),
+                edata_rva + at as u32,
+            );
+            w16(
+                &mut ed,
+                ordinals + index * size_of::<u16>(),
+                export.ordinal_index as u16,
+            );
+            ed[at..at + export.name.len()].copy_from_slice(export.name.as_bytes());
+            at += export.name.len() + 1;
         }
-
-        w32(&mut ed, 0x0c, dll_name_rva);
-        w32(&mut ed, 0x10, 1);
-        w32(&mut ed, 0x14, n);
-        w32(&mut ed, 0x18, n);
-        w32(&mut ed, 0x1c, func_tbl_rva);
-        w32(&mut ed, 0x20, name_tbl_rva);
-        w32(&mut ed, 0x24, ord_tbl_rva);
-
-        let fo = (func_tbl_rva - edata_rva) as usize;
-        for i in 0..n as usize {
-            w32(&mut ed, fo + i * 4, TEXT_RVA + (i as u32) * FUNC_SLOT);
-        }
-
-        let no = (name_tbl_rva - edata_rva) as usize;
-        for (i, &rva) in name_rvas.iter().enumerate().take(n as usize) {
-            w32(&mut ed, no + i * 4, rva);
-        }
-
-        let oo = (ord_tbl_rva - edata_rva) as usize;
-        for i in 0..n as usize {
-            w16(&mut ed, oo + i * 2, i as u16);
-        }
-
         let regions = [
             ImageRegion {
                 name: format!("{map_name}.pe"),
-                offset: 0,
-                size: PAGE as u64,
+                offset: HEADERS_RVA,
+                size: PAGE_SIZE,
                 permission: Permission::READ_WRITE,
                 data: &hdr,
             },
             ImageRegion {
                 // The native MSVCRT execution path only applies to file-backed code.
-                name: if map_name.eq_ignore_ascii_case("msvcrt") {
+                name: if is64 && map_name.eq_ignore_ascii_case("msvcrt") {
                     msvcrt::SYNTHETIC_TEXT.into()
                 } else {
                     format!("{map_name}.text")
@@ -383,37 +351,19 @@ impl Emu {
         ];
         if let Err(error) = self.maps.map_image(base, size_of_image as u64, &regions) {
             log::error!("cannot map stub image {}: {}", dll_name, error);
-            return 0;
+            return None;
         }
 
-        let mut ordinal_targets = Vec::with_capacity(exports.len());
-        let mut named_exports_vec = Vec::with_capacity(exports.len());
-        for (i, name) in exports.iter().enumerate() {
-            ordinal_targets.push(Some(ExportTarget::Direct {
-                rva: TEXT_RVA + (i as u32) * FUNC_SLOT,
-            }));
-            named_exports_vec.push(NamedExport {
-                name: name.to_string(),
-                ordinal_index: i as u32,
-            });
-        }
         let parsed = ExportIndexData {
-            export_base: 1,
-            number_of_functions: exports.len() as u32,
+            export_base: ORDINAL_BASE,
+            number_of_functions: n,
             ordinal_targets,
-            named_exports: named_exports_vec,
+            named_exports,
         };
         let index = ModuleExportIndex::from_parsed(map_name, base, parsed);
         self.export_indexes.register(index);
-
-        log::info!(
-            "created PE64 stub for {} at 0x{:x} ({} exports)",
-            dll_name,
-            base,
-            exports.len()
-        );
-
-        base
+        log::info!("created stub for {dll_name} at {base:#x} ({n} exports)");
+        Some(base)
     }
 }
 
@@ -423,8 +373,4 @@ fn w32(buf: &mut [u8], off: usize, val: u32) {
 
 fn w16(buf: &mut [u8], off: usize, val: u16) {
     buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
-}
-
-fn copy_name(buf: &mut [u8], off: usize, name: &[u8; 8]) {
-    buf[off..off + 8].copy_from_slice(name);
 }

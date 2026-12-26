@@ -1,4 +1,4 @@
-//! The `ntdll!LdrInitializeThunk` bootstrap for 64-bit Windows processes.
+//! The `ntdll!LdrInitializeThunk` bootstrap for Windows processes.
 //!
 //! A real Windows process does not jump straight to its entry point: the
 //! loader initializes the module lists, the PEB and the process heap first.
@@ -6,22 +6,173 @@
 //! that points at the entry point, so ntdll runs its own init and then
 //! continues there.
 
-use std::sync::atomic::Ordering;
-
 use goblin::pe::header::PE_POINTER_OFFSET;
 
+use crate::context::context32::Context32;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
+use crate::emu::object_handle::NativeObject;
 use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
+use crate::syscall::windows::index_syscall_names;
+use crate::winapi::common::handles::{has_console, standard_console};
 use crate::winapi::winapi64;
-use crate::windows::peb::peb64;
+use crate::windows::constants::exceptions::{WOW64_CONTEXT_CONTROL, WOW64_CONTEXT_INTEGER};
+use crate::windows::constants::files::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use crate::windows::constants::process::STARTF_USESTDHANDLES;
+use crate::windows::constants::security::{GENERIC_READ, GENERIC_WRITE};
+use crate::windows::peb::{init_loader_data, peb32, peb64};
+use crate::windows::structures::RtlUserProcessParameters32 as Params32;
+use crate::windows::structures::TEB;
 use crate::windows::structures::{LdrDataTableEntry64, Peb64, PebLdrData64, UnicodeString64};
 
 // Mask used by the ntdll bootstrap context.
 const BOOTSTRAP_CONTEXT_FLAGS: u32 = 0x0010_007f;
 
 impl Emu {
+    pub(super) fn prepare_loader32(&mut self, executable: bool) -> Result<Option<u64>, MwemuError> {
+        if executable
+            && self.cfg.emulate_winapi
+            && let Some(path) = self.ensure_maps_dll("ntdll.dll")
+        {
+            self.map_dll_pe32(&path.to_string_lossy())?;
+            let thunk = self
+                .export_indexes
+                .resolve_name_in_module("ntdll", "LdrInitializeThunk");
+            if thunk == 0 {
+                return Err(MwemuError::new(
+                    "x86 ntdll has no LdrInitializeThunk export",
+                ));
+            }
+            let wow64 = self
+                .export_indexes
+                .resolve_name_in_module("ntdll", "Wow64Transition")
+                != 0;
+            peb32::init_peb_teb_empty(self, wow64)?;
+            self.syscall_name_by_real = index_syscall_names(self);
+            self.library_loaded = true;
+            return Ok(Some(thunk));
+        }
+        self.init_win32_process_maps()?;
+        Ok(None)
+    }
+
+    pub(crate) fn bootstrap_loader_init32(&mut self, thunk: u64) -> Result<(), MwemuError> {
+        let peb = self
+            .maps
+            .get_map_by_name("peb")
+            .ok_or_else(|| MwemuError::new("missing x86 PEB"))?
+            .get_base();
+        init_loader_data(self)?;
+        self.inherit_console32()?;
+        let ntdll = self
+            .maps
+            .get_map_by_name("ntdll.pe")
+            .ok_or_else(|| MwemuError::new("missing x86 ntdll"))?
+            .get_base();
+        let transition = self
+            .export_indexes
+            .resolve_name_in_module("ntdll", "Wow64Transition");
+        if transition != 0 {
+            self.install_wow64_transition(transition, peb)?;
+        }
+        let ctx = self
+            .maps
+            .lib32_alloc(Context32::GUEST_SIZE)
+            .ok_or_else(|| MwemuError::new("cannot allocate x86 CONTEXT"))?;
+        self.maps
+            .create_map(
+                "ldr_context",
+                ctx,
+                Context32::GUEST_SIZE,
+                Permission::READ_WRITE,
+            )
+            .map_err(|error| MwemuError::new(&error))?;
+        let parts = WOW64_CONTEXT_CONTROL | WOW64_CONTEXT_INTEGER;
+        if !self.maps.write_dword(ctx + Context32::FLAGS_OFFSET, parts) {
+            return Err(MwemuError::new("cannot write x86 loader context"));
+        }
+        let flags = self.flags_snapshot().dump();
+        Context32::new(self.regs()).save_selected(ctx, &mut self.maps, parts, flags);
+        self.call32(thunk, &[ctx as u32, ntdll as u32, 0, 0])?;
+        self.ldr_init_done = true;
+        Ok(())
+    }
+
+    fn inherit_console32(&mut self) -> Result<(), MwemuError> {
+        let params = self
+            .maps
+            .get_map_by_name("RtlUserProcessParameters32")
+            .ok_or_else(|| MwemuError::new("missing x86 process parameters"))?
+            .get_base();
+        let console = if !has_console(self) {
+            u32::MAX
+        } else {
+            self.handle_management
+                .insert_native_object(NativeObject::ConsoleDevice {
+                    access: GENERIC_READ | GENERIC_WRITE,
+                    attributes: 0,
+                }) as u32
+        };
+        if !self
+            .maps
+            .write_dword(params + Params32::CONSOLE_HANDLE_OFFSET, console)
+            || !self
+                .maps
+                .write_dword(params + Params32::WINDOW_FLAGS_OFFSET, STARTF_USESTDHANDLES)
+        {
+            return Err(MwemuError::new("cannot initialize the x86 console"));
+        }
+        for (i, selector) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .enumerate()
+        {
+            let stream = standard_console(self, selector)
+                .ok_or_else(|| MwemuError::new("missing standard stream"))?;
+            let slot = params + Params32::STANDARD_INPUT_OFFSET + (i * size_of::<u32>()) as u64;
+            if !self.maps.write_dword(slot, stream as u32) {
+                return Err(MwemuError::new("cannot initialize a standard stream"));
+            }
+        }
+        Ok(())
+    }
+
+    fn install_wow64_transition(&mut self, slot: u64, peb: u64) -> Result<(), MwemuError> {
+        // Replace the cross-architecture transition with the native x86 syscall ABI.
+        // mov edx, esp / sysenter / ret. The caller in ntdll owns argument cleanup.
+        const GATE: &[u8] = &[0x8b, 0xd4, 0x0f, 0x34, 0xc3];
+        let teb = self
+            .maps
+            .get_map_by_name("teb")
+            .ok_or_else(|| MwemuError::new("missing x86 TEB"))?
+            .get_base();
+        let addr = self
+            .maps
+            .lib32_alloc(GATE.len() as u64)
+            .ok_or_else(|| MwemuError::new("cannot allocate WoW64 transition"))?;
+        self.maps
+            .create_map(
+                "wow64_transition",
+                addr,
+                GATE.len() as u64,
+                Permission::READ_WRITE,
+            )
+            .map_err(|error| MwemuError::new(&error))?;
+        peb32::init_wow64(self, teb, peb)?;
+        if !self.maps.write_bytes(addr, GATE)
+            || !self.maps.write_dword(slot, addr as u32)
+            || !self
+                .maps
+                .write_dword(teb + TEB::WOW32_RESERVED_OFFSET, addr as u32)
+        {
+            return Err(MwemuError::new("cannot install WoW64 transition"));
+        }
+        self.maps
+            .get_mem_mut("wow64_transition")
+            .set_permission(Permission::READ_EXECUTE);
+        Ok(())
+    }
+
     /// Run the loader bootstrap and leave the CPU at `entry_point`.
     ///
     /// `LdrInitializeThunk(PCONTEXT Context, PVOID NtdllBase, PVOID Unused)`
@@ -63,50 +214,24 @@ impl Emu {
             log::error!("cannot create ldr_context map");
             return Err(MwemuError::new("cannot create ldr_context map"));
         }
-        // ContextFlags
-        let _ = self
+        if !self
             .maps
-            .write_dword(ctx_addr + Context64::FLAGS_OFFSET, BOOTSTRAP_CONTEXT_FLAGS);
-        // Rsp: current stack pointer
-        let _ = self
-            .maps
-            .write_qword(ctx_addr + Context64::RSP_OFFSET, self.regs().rsp);
-        // Rip: entry point — NtContinue will redirect execution here
-        let _ = self
-            .maps
-            .write_qword(ctx_addr + Context64::RIP_OFFSET, entry_point);
-
-        let _ = self.call64(ldr_init, &[ctx_addr, ntdll_base, 0]);
-        self.check_api_stop()?;
-        self.ldr_init_done = true;
-        if self.process_terminated {
-            log::trace!(
-                "ntdll!LdrInitializeThunk DID NOT complete — bailed out mid-init (process_terminated set). pos={}",
-                self.pos,
-            );
-            // The loader terminated because a DLL dependency could not be
-            // loaded or initialised (missing gdi32full.dll, etc.).  Reset
-            // the flag and redirect RIP to the entry point so run() can
-            // still execute the EXE — the binary may never call the missing
-            // APIs, and the emulator already has stubs for the most common ones.
-            self.process_terminated = false;
-            self.is_running.store(1, Ordering::Relaxed);
-            self.regs_mut().rip = entry_point;
-        } else if self.regs().rip == entry_point {
-            log::trace!(
-                "ntdll!LdrInitializeThunk emulated completely. pos={} rip=ep=0x{:x}",
-                self.pos,
-                entry_point,
-            );
-        } else {
-            log::trace!(
-                "ntdll!LdrInitializeThunk returned but rip=0x{:x} (expected ep=0x{:x}). pos={}",
-                self.regs().rip,
-                entry_point,
-                self.pos,
-            );
+            .write_dword(ctx_addr + Context64::FLAGS_OFFSET, BOOTSTRAP_CONTEXT_FLAGS)
+            || !self
+                .maps
+                .write_qword(ctx_addr + Context64::RSP_OFFSET, self.regs().rsp)
+            || !self
+                .maps
+                .write_qword(ctx_addr + Context64::RIP_OFFSET, entry_point)
+        {
+            return Err(MwemuError::new(
+                "cannot initialize CONTEXT for LdrInitializeThunk",
+            ));
         }
 
+        // NtContinue must reach the requested PC. Preserve a stopped or terminated guest.
+        self.call64(ldr_init, &[ctx_addr, ntdll_base, 0])?;
+        self.ldr_init_done = true;
         self.repopulate_ldr_module_list();
 
         // Some ntdll versions allocate the EXE module's name buffer

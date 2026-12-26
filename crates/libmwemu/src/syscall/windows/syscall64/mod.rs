@@ -1,31 +1,25 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use super::ntapi::{nls, system};
 use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::api::dispatch_api;
-use crate::api::windows::common::{handles, ntdll, wait};
-use crate::api::windows::policy::{self, api_try};
+use crate::api::windows::common::{handles, wait};
+use crate::api::windows::policy;
 use crate::emu::Emu;
-use crate::emu::object_handle::NativeObject;
-use crate::syscall::windows;
-use crate::syscall::windows::syscall64::sync::next_handle;
+use crate::syscall::windows::{self, ntapi, win32k};
 use crate::winapi::common::nt_api::NtApi;
 use crate::winapi::registry::native;
 use crate::windows::constants::errors::*;
-use crate::windows::constants::files::*;
-use crate::windows::constants::process::{OBJ_CASE_INSENSITIVE, OBJ_INHERIT, OBJ_OPENIF};
 use crate::windows::constants::syscalls::*;
+pub(super) use sync::next_handle;
 
 mod alpc;
 pub(crate) mod memory;
-mod nls;
-mod process;
-mod registry;
+pub(crate) mod process;
 mod sync;
-mod system;
-mod win32k;
-pub(crate) mod wnf;
-pub(crate) use system::query_system_information;
+
+pub(crate) use sync::trace_event;
 
 /// Translate loaded ntdll service numbers to the static x64 handler identifiers.
 pub fn build_syscall_translation_table(emu: &mut Emu) {
@@ -55,7 +49,7 @@ pub fn build_syscall_translation_table(emu: &mut Emu) {
 pub fn gateway(emu: &mut Emu) {
     let number = emu.regs().get_eax();
     if win32k::is_gui_service(number) {
-        return win32k::gateway(emu, number);
+        return win32k::gateway(emu, number, WinSyscall);
     }
     let name = emu.syscall_name_by_real.get(&number).cloned();
     let canonical = emu.syscall_number_map.get(&number).copied().or_else(|| {
@@ -85,133 +79,31 @@ pub fn gateway(emu: &mut Emu) {
     windows::dispatch(emu, "ntdll", number, &name, |emu| {
         if let Some(api) = native
             && (handles::dispatch_nt(api, emu, WinSyscall)
-                || wait::dispatch_nt(api, emu, WinSyscall))
+                || wait::dispatch_nt(api, emu, WinSyscall)
+                || ntapi::dispatch(api, emu, WinSyscall))
         {
             return;
         }
         if let Some(canonical) = canonical {
-            dispatch(emu, canonical, number);
+            dispatch(emu, canonical);
         } else {
             policy::unsupported_with_abi(emu, "ntdll", &name, emu.pc(), WinSyscall);
         }
     });
 }
 
-fn query_system_information_ex(emu: &mut Emu) {
-    const SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION: u32 = 0x6b;
-    const RELATION_GROUP: u32 = 4;
-    const SIZE: usize = 0x50;
-    const SIZE_OFFSET: usize = 4;
-    const MAX_GROUPS: usize = 8;
-    const ACTIVE_GROUPS: usize = 10;
-    const MAX_PROCESSORS: usize = 0x20;
-    const ACTIVE_PROCESSORS: usize = 0x21;
-    const ACTIVE_MASK: usize = 0x48;
-
-    let call = WinSyscall;
-    let class = api_try!(emu, call.arg_u32(emu, 0));
-    let input = api_try!(emu, call.arg(emu, 1));
-    let output = api_try!(emu, call.arg(emu, 3));
-    let length = api_try!(emu, call.arg_u32(emu, 4));
-    let returned = api_try!(emu, call.arg(emu, 5));
-    log_orange!(
-        emu,
-        "NtQuerySystemInformationEx class={class:#x} input={input:#x} output={output:#x} length={length}"
-    );
-    let group = if class == SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION && input != 0 {
-        let Some(relationship) = emu.maps.read_dword(input) else {
-            call.set_return(emu, STATUS_ACCESS_VIOLATION);
-            return;
-        };
-        relationship == RELATION_GROUP
-    } else {
-        false
-    };
-    let required = if group { SIZE as u32 } else { 0 };
-    if returned != 0 && !emu.maps.write_dword(returned, required) {
-        call.set_return(emu, STATUS_ACCESS_VIOLATION);
-        return;
-    }
-    if !group {
-        // Other loader probes expect an empty answer. Leave the caller's buffer intact.
-        call.set_return(emu, STATUS_SUCCESS);
-        return;
-    }
-    if output == 0 || length < required {
-        call.set_return(emu, STATUS_INFO_LENGTH_MISMATCH);
-        return;
-    }
-
-    // One active processor in a single group.
-    let mut info = [0; SIZE];
-    info[..SIZE_OFFSET].copy_from_slice(&RELATION_GROUP.to_le_bytes());
-    info[SIZE_OFFSET..MAX_GROUPS].copy_from_slice(&required.to_le_bytes());
-    for offset in [
-        MAX_GROUPS,
-        ACTIVE_GROUPS,
-        MAX_PROCESSORS,
-        ACTIVE_PROCESSORS,
-        ACTIVE_MASK,
-    ] {
-        info[offset] = 1;
-    }
-    let status = if emu.maps.write_bytes(output, &info) {
-        STATUS_SUCCESS
-    } else {
-        STATUS_ACCESS_VIOLATION
-    };
-    call.set_return(emu, status);
-}
-
-fn device_io_control_file(emu: &mut Emu) {
-    let call = WinSyscall;
-    let handle = api_try!(emu, call.arg(emu, 0));
-    let io_status = api_try!(emu, call.arg(emu, 4));
-    let code = api_try!(emu, call.arg_u32(emu, 5));
-    let output = api_try!(emu, call.arg(emu, 8));
-    let length = api_try!(emu, call.arg_u32(emu, 9));
-    log_orange!(
-        emu,
-        "NtDeviceIoControlFile handle={handle:#x} code={code:#x} output={output:#x} length={length}"
-    );
-
-    // ConDrv startup only needs a successful completion with no output bytes.
-    let status = if !emu.handle_management.is_console_device(handle) {
-        STATUS_NOT_IMPLEMENTED
-    } else if io_status != 0 && !emu.maps.write_bytes(io_status, &[0; 2 * size_of::<u64>()]) {
-        STATUS_ACCESS_VIOLATION
-    } else {
-        STATUS_SUCCESS
-    };
-    call.set_return(emu, status);
-}
-
-fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
+fn dispatch(emu: &mut Emu, nr: u64) {
     match nr {
-        WIN64_NTMANAGEHOTPATCH => {
-            dispatch_api!(emu, NtApi::NtManageHotPatch.layout(WinSyscall) => ntdll::manage_hot_patch())
-        }
-        WIN64_NTQUERYLICENSEVALUE => system::query_license_value(emu),
-        // User APC queueing is unsupported. No APC is pending on this thread.
-        WIN64_NTTESTALERT => WinSyscall.set_return(emu, STATUS_SUCCESS),
         WIN64_NTALLOCATEVIRTUALMEMORY => memory::nt_allocate_virtual_memory(emu),
         WIN64_NTALLOCATEVIRTUALMEMORYEX => memory::nt_allocate_virtual_memory_ex(emu),
         WIN64_NTFREEVIRTUALMEMORY => memory::nt_free_virtual_memory(emu),
         WIN64_NTPROTECTVIRTUALMEMORY => memory::nt_protect_virtual_memory(emu),
-        WIN64_NTQUERYVIRTUALMEMORY => memory::nt_query_virtual_memory(emu),
         WIN64_NTREADVIRTUALMEMORY => memory::nt_read_virtual_memory(emu),
         WIN64_NTWRITEVIRTUALMEMORY => memory::nt_write_virtual_memory(emu),
         WIN64_NTCREATESECTION => memory::nt_create_section(emu),
-        WIN64_NTOPENSECTION => memory::nt_open_section(emu),
-        WIN64_NTMAPVIEWOFSECTION => memory::nt_map_view_of_section(emu),
         WIN64_NTUNMAPVIEWOFSECTION => memory::nt_unmap_view_of_section(emu),
-        WIN64_NTQUERYSYSTEMINFORMATION => {
-            dispatch_api!(emu, NtApi::NtQuerySystemInformation.layout(WinSyscall) => system::query_system_information())
-        }
         WIN64_NTQUERYINFORMATIONPROCESS => process::nt_query_information_process(emu),
         WIN64_NTQUERYINFORMATIONTHREAD => process::nt_query_information_thread(emu),
-        WIN64_NTTERMINATEPROCESS => process::nt_terminate_process(emu),
-        WIN64_NTQUERYPERFORMANCECOUNTER => process::nt_query_performance_counter(emu),
         WIN64_NTOPENKEY => {
             dispatch_api!(emu, NtApi::NtOpenKey.layout(WinSyscall) => native::open_key(false))
         }
@@ -230,13 +122,9 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
         WIN64_NTQUERYVALUEKEY => {
             dispatch_api!(emu, NtApi::NtQueryValueKey.layout(WinSyscall) => native::query_value())
         }
-        WIN64_NTOPENDIRECTORYOBJECT => registry::nt_open_directory_object(emu),
-        WIN64_NTOPENSYMBOLICLINKOBJECT => registry::nt_open_symbolic_link_object(emu),
-        WIN64_NTQUERYSYMBOLICLINKOBJECT => registry::nt_query_symbolic_link_object(emu),
-        WIN64_NTQUERYDEBUGFILTERSTATE => system::nt_query_debug_filter_state(emu),
+        WIN64_NTQUERYDEBUGFILTERSTATE => system::nt_query_debug_filter_state(emu, WinSyscall),
         WIN64_NTRAISEEXCEPTION => process::nt_raise_exception(emu),
         WIN64_NTRAISEHARDERROR => process::nt_raise_hard_error(emu),
-        WIN64_NTQUERYSECURITYATTRIBUTESTOKEN => process::nt_query_security_attributes_token(emu),
         WIN64_NTCONTINUE => process::nt_continue(emu),
         WIN64_NTCREATEPROFILEEX => process::nt_create_profile_ex(emu),
         WIN64_NTALPCCONNECTPORT => alpc::nt_alpc_connect_port(emu),
@@ -245,91 +133,7 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
         // `RtlInitNlsTables` gets the real Unicode upcase/casing tables.
         // Without this, every byte→wide conversion in the loader yields zeros
         // and dependency lookups fail with `STATUS_DLL_NOT_FOUND`.
-        WIN64_NTINITIALIZENLSFILES => nls::nt_initialize_nls_files(emu),
-        // `NtGetNlsSectionPtr`: map `C_<n>.NLS` for the requested
-        // codepage (1252 ANSI, 437 OEM, etc.). Same purpose as above —
-        // populates the byte→wide / wide→byte tables consumed by
-        // `RtlAnsiStringToUnicodeString`.
-        WIN64_NTGETNLSSECTIONPTR => nls::nt_get_nls_section_ptr(emu),
-        // `NtQueryAttributesFile`: ntdll's loader stats DLL files on disk
-        // to validate the module cache after mapping them via KnownDlls. For real
-        // DLLs (kernelbase.dll, kernel32.dll, …) returning OBJECT_NAME_NOT_FOUND
-        // makes the loader treat the module as corrupt and call
-        // `NtTerminateProcess(STATUS_DLL_NOT_FOUND)`. Resolve the NT path against
-        // `cfg.maps_folder` and fill a FILE_BASIC_INFORMATION when the file
-        // exists; only fall back to NOT_FOUND for genuinely missing files
-        // (manifests, .local, policy probes).
-        WIN64_NTQUERYATTRIBUTESFILE => {
-            let obj_attr = emu.regs().rcx;
-            let file_info_ptr = emu.regs().rdx;
-            let (_, nt_name) = match memory::file_attributes(emu, obj_attr) {
-                Ok(value) => value,
-                Err(status) => return WinSyscall.set_return(emu, status),
-            };
-            // Extract the filename (last path segment) from the NT path.
-            let basename = nt_name
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .to_lowercase();
-
-            let resolved = emu.ensure_maps_dll(&basename);
-            if let Some(path) = resolved {
-                if file_info_ptr != 0 && emu.maps.is_mapped(file_info_ptr) {
-                    // FILE_BASIC_INFORMATION: 4× LARGE_INTEGER + ULONG FileAttributes.
-                    // Real timestamps would require unix→FILETIME conversion; the
-                    // loader only checks them against its own cache, so a fixed
-                    // recent value is good enough for any single emulation.
-                    const FAKE_FILETIME: u64 = 0x01DA_0000_0000_0000; // ~2023
-                    let _ = emu.maps.write_qword(file_info_ptr, FAKE_FILETIME);
-                    let _ = emu.maps.write_qword(file_info_ptr + 0x08, FAKE_FILETIME);
-                    let _ = emu.maps.write_qword(file_info_ptr + 0x10, FAKE_FILETIME);
-                    let _ = emu.maps.write_qword(file_info_ptr + 0x18, FAKE_FILETIME);
-                    let _ = emu
-                        .maps
-                        .write_dword(file_info_ptr + 0x20, FILE_ATTRIBUTE_NORMAL as u32);
-                }
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtQueryAttributesFile name={:?} → resolved {:?} (SUCCESS)",
-                    WIN64_NTQUERYATTRIBUTESFILE,
-                    nt_name,
-                    path,
-                );
-                emu.regs_mut().rax = STATUS_SUCCESS;
-            } else if basename.ends_with(".dll")
-                && nt_name.to_ascii_lowercase().contains("system32")
-            {
-                // Virtual SYSTEM32 DLL: not in maps_folder but under
-                // SYSTEM32.  Return SUCCESS so the loader proceeds to
-                // map it (map_file_section will produce a stub PE).
-                if file_info_ptr != 0 && emu.maps.is_mapped(file_info_ptr) {
-                    const FAKE_FILETIME: u64 = 0x01DA_0000_0000_0000;
-                    let _ = emu.maps.write_qword(file_info_ptr, FAKE_FILETIME);
-                    let _ = emu.maps.write_qword(file_info_ptr + 0x08, FAKE_FILETIME);
-                    let _ = emu.maps.write_qword(file_info_ptr + 0x10, FAKE_FILETIME);
-                    let _ = emu.maps.write_qword(file_info_ptr + 0x18, FAKE_FILETIME);
-                    let _ = emu
-                        .maps
-                        .write_dword(file_info_ptr + 0x20, FILE_ATTRIBUTE_NORMAL as u32);
-                }
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtQueryAttributesFile name={:?} → virtual SYSTEM32 DLL",
-                    WIN64_NTQUERYATTRIBUTESFILE,
-                    nt_name,
-                );
-                emu.regs_mut().rax = STATUS_SUCCESS;
-            } else {
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtQueryAttributesFile name={:?} → OBJECT_NAME_NOT_FOUND",
-                    WIN64_NTQUERYATTRIBUTESFILE,
-                    nt_name,
-                );
-                emu.regs_mut().rax = STATUS_OBJECT_NAME_NOT_FOUND;
-            }
-        }
+        WIN64_NTINITIALIZENLSFILES => nls::nt_initialize_nls_files(emu, WinSyscall),
         WIN64_NTAREMAPPEDFILESTHESAME => memory::nt_are_mapped_files_the_same(emu),
         WIN64_NTCONNECTPORT => alpc::nt_connect_port(emu),
         // `NtQuerySystemEnvironmentValueEx`: newer ntdll enumerates
@@ -351,7 +155,6 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
             );
             emu.regs_mut().rax = STATUS_SUCCESS;
         }
-        WIN64_NTQUERYSYSTEMINFORMATIONEX => query_system_information_ex(emu),
         // `NtQueryQuotaInformationFile`: kernelbase's TLS-callback /
         // process-init path queries this for each loaded module. Returning
         // STATUS_NOT_IMPLEMENTED here causes ntdll to retry indefinitely
@@ -366,175 +169,6 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
             );
             emu.regs_mut().rax = STATUS_NOT_SUPPORTED;
         }
-        // `NtOpenFile`: ntdll's loader opens KnownDll files on disk to
-        // verify them after mapping (timestamps, share-mode locks, …). For real
-        // DLLs returning OBJECT_NAME_NOT_FOUND makes the loader treat them as
-        // missing and terminate with STATUS_DLL_NOT_FOUND. Resolve the NT path
-        // against `cfg.maps_folder` and hand out a fake handle when the file
-        // exists; only return NOT_FOUND for genuinely absent paths.
-        WIN64_NTOPENFILE => {
-            let file_handle_out = emu.regs().rcx;
-            let obj_attr = emu.regs().r8;
-            let io_status_block = emu.regs().r9;
-            let (_, nt_name) = match memory::file_attributes(emu, obj_attr) {
-                Ok(value) => value,
-                Err(status) => return WinSyscall.set_return(emu, status),
-            };
-            let basename = nt_name
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .to_lowercase();
-            let resolved = emu.ensure_maps_dll(&basename).is_some();
-            let is_virtual_dll = !resolved
-                && basename.ends_with(".dll")
-                && nt_name.to_ascii_lowercase().contains("system32");
-            if resolved || is_virtual_dll {
-                let h = next_handle();
-                if file_handle_out != 0 && emu.maps.is_mapped(file_handle_out) {
-                    let _ = emu.maps.write_qword(file_handle_out, h);
-                }
-                if io_status_block != 0 && emu.maps.is_mapped(io_status_block) {
-                    // IO_STATUS_BLOCK: Status (NTSTATUS, 4) + pad(4) + Information (ULONG_PTR, 8).
-                    // Information = FILE_OPENED (1).
-                    let _ = emu.maps.write_dword(io_status_block, STATUS_SUCCESS as u32);
-                    let _ = emu.maps.write_qword(io_status_block + 0x08, 1);
-                }
-                // Track the handle → basename so a follow-up NtCreateSection(file: h)
-                // can mark the new section as backed by this DLL and NtMapViewOfSection
-                // will load the real PE (or build a stub for virtual DLLs).
-                emu.file_handles.insert(h, basename.clone());
-                if is_virtual_dll {
-                    emu.virtual_system32_dlls.insert(basename.clone());
-                }
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtOpenFile name={:?} → handle 0x{:x} (SUCCESS{})",
-                    nr,
-                    nt_name,
-                    h,
-                    if is_virtual_dll { ", virtual" } else { "" },
-                );
-                emu.regs_mut().rax = STATUS_SUCCESS;
-            } else {
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtOpenFile name={:?} → OBJECT_NAME_NOT_FOUND",
-                    nr,
-                    nt_name,
-                );
-                emu.regs_mut().rax = STATUS_OBJECT_NAME_NOT_FOUND;
-            }
-        }
-        // `NtCreateFile`: ntdll's loader opens DLL files on disk with
-        // NtCreateFile (FILE_OPEN disposition) to back a section before mapping.
-        // Same arg layout as NtOpenFile for the handles we care about:
-        // FileHandle=rcx, ObjectAttributes=r8, IoStatusBlock=r9. Resolve the NT
-        // path against `cfg.maps_folder`; hand out a fake handle when the file
-        // exists and only return OBJECT_NAME_NOT_FOUND for genuinely absent paths.
-        WIN64_NTCREATEFILE => {
-            let file_handle_out = emu.regs().rcx;
-            let obj_attr = emu.regs().r8;
-            let io_status_block = emu.regs().r9;
-            let (root_dir, nt_name) = match memory::file_attributes(emu, obj_attr) {
-                Ok(value) => value,
-                Err(status) => return WinSyscall.set_return(emu, status),
-            };
-            let basename = nt_name
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .to_lowercase();
-            // ConDrv opens Input and Output relative to an existing console device handle.
-            let components = nt_name.trim_start_matches('\\');
-            let is_console = (root_dir == 0
-                && components
-                    .split('\\')
-                    .take(2)
-                    .map(str::to_ascii_lowercase)
-                    .eq(["device", "condrv"]))
-                || emu.handle_management.is_console_device(root_dir);
-            let resolved = emu.ensure_maps_dll(&basename).is_some();
-            let is_virtual_dll = !is_console
-                && !resolved
-                && basename.ends_with(".dll")
-                && nt_name.to_ascii_lowercase().contains("system32");
-            let exists = is_console || resolved || is_virtual_dll;
-            if exists {
-                let h = if is_console {
-                    const OBJECT_ATTRIBUTES_FLAGS64: u64 = 24;
-                    let Some(flags) = obj_attr
-                        .checked_add(OBJECT_ATTRIBUTES_FLAGS64)
-                        .and_then(|p| emu.maps.read_dword(p))
-                    else {
-                        return WinSyscall.set_return(emu, STATUS_ACCESS_VIOLATION);
-                    };
-                    if flags & !(OBJ_INHERIT | OBJ_CASE_INSENSITIVE | OBJ_OPENIF) != 0 {
-                        return policy::unsupported_with_abi(
-                            emu,
-                            "ntdll",
-                            "NtCreateFile",
-                            emu.pc(),
-                            WinSyscall,
-                        );
-                    }
-                    if !emu.maps.validate_write_range(file_handle_out, 8)
-                        || !emu.maps.validate_write_range(io_status_block, 16)
-                    {
-                        return WinSyscall.set_return(emu, STATUS_ACCESS_VIOLATION);
-                    }
-                    let access = emu.regs().rdx as u32;
-                    emu.handle_management
-                        .insert_native_object(NativeObject::ConsoleDevice {
-                            access,
-                            attributes: flags & OBJ_INHERIT,
-                        })
-                } else {
-                    next_handle()
-                };
-                if file_handle_out != 0 && emu.maps.is_mapped(file_handle_out) {
-                    let _ = emu.maps.write_qword(file_handle_out, h);
-                }
-                if io_status_block != 0 && emu.maps.is_mapped(io_status_block) {
-                    // IO_STATUS_BLOCK: Status (4) + pad(4) + Information (8).
-                    // Information = FILE_OPENED (1).
-                    let _ = emu.maps.write_dword(io_status_block, STATUS_SUCCESS as u32);
-                    let _ = emu.maps.write_qword(io_status_block + 0x08, 1);
-                }
-                if !is_console {
-                    emu.file_handles.insert(h, basename.clone());
-                    if is_virtual_dll {
-                        emu.virtual_system32_dlls.insert(basename.clone());
-                    }
-                }
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtCreateFile name={:?} → handle 0x{:x} (SUCCESS)",
-                    nr,
-                    nt_name,
-                    h,
-                );
-                emu.regs_mut().rax = STATUS_SUCCESS;
-            } else {
-                log_orange!(
-                    emu,
-                    "syscall 0x{:x}: NtCreateFile name={:?} → OBJECT_NAME_NOT_FOUND",
-                    nr,
-                    nt_name,
-                );
-                emu.regs_mut().rax = STATUS_OBJECT_NAME_NOT_FOUND;
-            }
-        }
-        // `NtDeviceIoControlFile`: kernel32's console client driver issues
-        // the CONDRV IOCTLs (BIND_HANDLE / SET_SERVER_INFORMATION / GET_HANDLE …)
-        // against the console object handles opened above during process init
-        // (`ConsoleClientConnectToServer`). Without an answer the console DLL
-        // init returns FALSE → ntdll raises DLL_INIT_FAILED → NtTerminateProcess.
-        // We don't model the real console protocol; for a console handle, report
-        // success with an empty (zeroed) output so the client treats the console
-        // as connected and continues. Non-console handles keep the previous
-        // unimplemented behaviour.
-        WIN64_NTDEVICEIOCONTROLFILE => device_io_control_file(emu),
         WIN64_NTCREATEWORKERFACTORY => {
             let handle_out = emu.regs().rcx;
             if handle_out == 0 || !emu.maps.is_mapped(handle_out) {
@@ -568,58 +202,7 @@ fn dispatch(emu: &mut Emu, nr: u64, real_nr: u64) {
             );
             emu.regs_mut().rax = STATUS_SUCCESS;
         }
-        WIN64_NTQUERYWNFSTATEDATA => wnf::query_state_data(emu),
-        WIN64_NTSUBSCRIBEWNFSTATECHANGE => wnf::subscribe(emu),
-        WIN64_NTUNSUBSCRIBEWNFSTATECHANGE => wnf::unsubscribe(emu),
         WIN64_NTTRACECONTROL => sync::trace_control(emu),
-        WIN64_NTTRACEEVENT => sync::trace_event(emu),
-        WIN64_NTSETINFORMATIONPROCESS => process::set_information_process(emu),
-        // `NtApphelpCacheControl`: kernel32/kernelbase consult the
-        // app-compat shim cache during process start (`BasepCheckBadapp`,
-        // `BasepCheckAppCompat`, etc.). STATUS_NOT_SUPPORTED tells callers
-        // "no shim infrastructure available" so they skip compat-fixup work
-        // and continue with the normal load
-        // `handle_NtApphelpCacheControl`.
-        WIN64_NTAPPHELPCACHECONTROL => {
-            log_orange!(
-                emu,
-                "syscall 0x{:x}: NtApphelpCacheControl (stub → NOT_SUPPORTED)",
-                nr,
-            );
-            emu.regs_mut().rax = STATUS_NOT_SUPPORTED;
-        }
-        // `NtOpenThreadToken`: kernel32/kernelbase open a thread's primary
-        // token during `BasepCheckAppCompat`, `BasepCheckWebBlockedFileType`,
-        // and several user32/uxtheme init paths. Returning STATUS_NOT_IMPLEMENTED
-        // makes callers treat the failure as "this thread has no token attached"
-        // and retry against `NtOpenProcessToken` — but the retry doesn't always
-        // happen (e.g. user32!CreateWindowExW init), and the unhandled fail
-        // propagates back as a DllMain `BOOL FALSE`, which makes ntdll roll
-        // back the user32 load and `LoadLibraryA` returns 0. STATUS_NO_TOKEN
-        // is the documented "no impersonation token on this thread" answer
-        // that callers handle gracefully (skip the token-based check and
-        // continue init).
-        WIN64_NTOPENTHREADTOKEN => {
-            let thread_handle = emu.regs().rcx;
-            let access = emu.regs().rdx;
-            let open_as_self = emu.regs().r8 as u8;
-            let handle_out = emu.regs().r9;
-            log_orange!(
-                emu,
-                "syscall 0x{:x}: NtOpenThreadToken thread=0x{:x} access=0x{:x} self={} out=0x{:x} (stub → NO_TOKEN)",
-                real_nr,
-                thread_handle,
-                access,
-                open_as_self,
-                handle_out,
-            );
-            // Zero the out-handle so callers don't accidentally re-use a
-            // stale pointer value.
-            if handle_out != 0 && emu.maps.is_mapped(handle_out) {
-                let _ = emu.maps.write_qword(handle_out, 0);
-            }
-            emu.regs_mut().rax = STATUS_NO_TOKEN;
-        }
         _ => {
             policy::unsupported_with_abi(emu, "ntdll", "", emu.pc(), WinSyscall);
         }

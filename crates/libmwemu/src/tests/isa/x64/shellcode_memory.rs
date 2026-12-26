@@ -4,6 +4,7 @@
 use super::shellcode_helpers::{BUF, data, prepare, run_with_data};
 use crate::arch::OperatingSystem;
 use crate::maps::mem64::Permission;
+use crate::windows::structures::TEB64;
 use crate::{emu32, emu64};
 
 const ADDRESSING_MODES: &[u8] = &[
@@ -424,6 +425,45 @@ fn descriptor_tables_use_guest_operand_widths() {
         };
         assert_eq!(emu.maps.read_qword(BUF + 2), Some(stored));
     }
+}
+
+#[test]
+fn windows_gs_reads_the_stack_bounds_and_inline_tls_from_the_current_teb() {
+    const SLOT_ONE: u64 = TEB64::TLS_SLOTS_OFFSET + size_of::<u64>() as u64;
+    let code = [
+        0x65, 0x48, 0x89, 0x39, // mov gs:[rcx], rdi
+        0x65, 0x48, 0x8b, 0x19, // mov rbx, gs:[rcx]
+        0x65, 0x48, 0x8b, 0x02, // mov rax, gs:[rdx]
+        0x65, 0x48, 0x8b, 0x36, // mov rsi, gs:[rsi]
+    ];
+    let mut emu = prepare(&code, |emu| {
+        emu.os = OperatingSystem::Windows;
+        if emu.windows_teb().is_none() {
+            emu.maps
+                .create_map("teb", BUF, TEB64::map_size() as u64, Permission::READ_WRITE)
+                .unwrap();
+        }
+        let teb = emu.windows_teb().unwrap();
+        assert!(
+            emu.maps
+                .write_qword(teb + TEB64::NT_TIB_STACK_BASE_OFFSET, 0x400000)
+        );
+        assert!(
+            emu.maps
+                .write_qword(teb + TEB64::NT_TIB_STACK_LIMIT_OFFSET, 0x300000)
+        );
+        let regs = emu.regs_mut();
+        regs.rcx = SLOT_ONE;
+        regs.rdi = 0x1_0000_1234;
+        regs.rdx = TEB64::NT_TIB_STACK_BASE_OFFSET;
+        regs.rsi = TEB64::NT_TIB_STACK_LIMIT_OFFSET;
+    });
+    for _ in 0..4 {
+        assert!(emu.step());
+    }
+    assert_eq!(emu.regs().rbx, emu.regs().rdi);
+    assert_eq!(emu.regs().rax, 0x400000);
+    assert_eq!(emu.regs().rsi, 0x300000);
 }
 
 #[test]

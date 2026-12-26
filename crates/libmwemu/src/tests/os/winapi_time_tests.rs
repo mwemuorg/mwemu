@@ -813,6 +813,14 @@ fn logical_processor_queries_report_one_package_with_all_guest_cores() {
         let length = out + 512;
         let width = pointer_size(&emu);
         let package = RELATION_PROCESSOR_PACKAGE as u64;
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            emu.maps.fill_range(out, 0xff, 5);
+            assert_eq!(call(&mut emu, dll, "GetNumaHighestNodeNumber", &[out]), 1);
+            assert_eq!(emu.maps.read_dword(out), Some(0));
+            assert_eq!(emu.maps.read_byte(out + 4), Some(0xff));
+            assert_eq!(call(&mut emu, dll, "GetNumaHighestNodeNumber", &[0]), 0);
+            assert_eq!(emu.get_last_error(), ERROR_NOACCESS);
+        }
         let classic = "GetLogicalProcessorInformation";
         let ex = "GetLogicalProcessorInformationEx";
         let kernel = "kernel32.dll";
@@ -1005,5 +1013,47 @@ fn multimedia_period_requests_balance_across_providers_and_snapshots() {
             call_winapi_export(&mut emu, winmm, end, &[min]),
             TIMERR_NOCANDO
         );
+    }
+}
+
+#[test]
+fn fixed_time_zone_round_trips_across_midnight() {
+    for is64 in [false, true] {
+        let (mut emu, zone) = helpers::prepare_winapi(is64);
+        let local = zone + 256;
+        let utc = local + 16;
+        let result = utc + 16;
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            helpers::call_winapi_export(&mut emu, dll, "GetTimeZoneInformation", &[zone]);
+            emu.maps.write_dword(zone, 90);
+            for (i, value) in [2024, 12, 2, 31, 23, 45, 59, 123].into_iter().enumerate() {
+                emu.maps.write_word(local + i as u64 * 2, value);
+            }
+            assert_eq!(
+                helpers::call_winapi_export(
+                    &mut emu,
+                    dll,
+                    "TzSpecificLocalTimeToSystemTime",
+                    &[zone, local, utc]
+                ),
+                1
+            );
+            for (i, value) in [2025, 1, 3, 1, 1, 15, 59, 123].into_iter().enumerate() {
+                assert_eq!(emu.maps.read_word(utc + i as u64 * 2), Some(value));
+            }
+            assert_eq!(
+                helpers::call_winapi_export(
+                    &mut emu,
+                    dll,
+                    "SystemTimeToTzSpecificLocalTime",
+                    &[zone, utc, result]
+                ),
+                1
+            );
+            assert_eq!(
+                emu.maps.read_bytes(result, 16),
+                emu.maps.read_bytes(local, 16)
+            );
+        }
     }
 }

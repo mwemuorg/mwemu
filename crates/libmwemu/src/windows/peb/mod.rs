@@ -1,22 +1,108 @@
+use std::io::Read;
 use std::mem::offset_of;
 
+use flate2::read::ZlibDecoder;
 use goblin::pe::header::{SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
 use goblin::pe::optional_header::{
     SIZEOF_STANDARD_FIELDS_32, SIZEOF_STANDARD_FIELDS_64, SIZEOF_WINDOWS_FIELDS_32,
     SIZEOF_WINDOWS_FIELDS_64, StandardFields64,
 };
+use memchr::memmem;
 
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::Maps;
+use crate::maps::mem64::Permission;
+use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::winapi::common::memory::{pointer_size, read_pointer, writable_pointer, write_pointer};
 use crate::windows::hash_unicode_string;
 use crate::windows::structures::{
-    ImageExportDirectory, LdrDataTableEntry, LdrDataTableEntry64, OrdinalTable, Peb, PebLdrData,
+    ImageExportDirectory, LdrDataTableEntry, LdrDataTableEntry64, OrdinalTable, Peb, Peb64,
+    PebLdrData, TEB, TEB64,
 };
 
 pub mod peb32;
 pub mod peb64;
+mod shared;
+
+pub(crate) use shared::init_loader_data;
+
+/// Each thread owns an empty ACTIVATION_CONTEXT_STACK inside its TEB.
+/// The frame cache is a circular list and the first cookie sequence is one.
+pub(crate) fn init_activation_stack(emu: &mut Emu, teb: u64) -> Result<(), MwemuError> {
+    let (stack, slot) = if emu.cfg.arch.is_64bits() {
+        (
+            TEB64::ACTIVATION_STACK_OFFSET,
+            TEB64::ACTIVATION_CONTEXT_STACK_POINTER_OFFSET,
+        )
+    } else {
+        (
+            TEB::ACTIVATION_STACK_OFFSET,
+            TEB::ACTIVATION_CONTEXT_STACK_POINTER_OFFSET,
+        )
+    };
+    let stack = teb + stack;
+    let width = pointer_size(emu);
+    let head = stack + width;
+    let flags = head + 2 * width;
+    let next_cookie = flags + size_of::<u32>() as u64;
+    let stack_id = next_cookie + size_of::<u32>() as u64;
+    if !write_pointer(emu, stack, 0)
+        || !write_pointer(emu, head, head)
+        || !write_pointer(emu, head + width, head)
+        || !emu.maps.write_dword(flags, 0)
+        || !emu.maps.write_dword(next_cookie, 1)
+        || !emu.maps.write_dword(stack_id, 0)
+        || !write_pointer(emu, teb + slot, stack)
+    {
+        return Err(MwemuError::new(
+            "cannot initialize the thread activation context stack",
+        ));
+    }
+    Ok(())
+}
+
+/// The embedded Win11 24H2 namespace from sogen's default_apiset.hpp uses
+/// relative offsets, so both guest pointer widths can share the schema.
+fn init_api_set_map(emu: &mut Emu) -> Result<(), MwemuError> {
+    const SCHEMA: &[u8] = include_bytes!("../../../data/apiset_w11.zlib");
+    const MAP_NAME: &str = "peb_apiset_map";
+    let offset = if emu.cfg.arch.is_64bits() {
+        Peb64::API_SET_MAP_OFFSET
+    } else {
+        Peb::API_SET_MAP_OFFSET
+    };
+    let slot = emu
+        .maps
+        .get_map_by_name("peb")
+        .ok_or_else(|| MwemuError::new("missing PEB for API set mapping"))?
+        .get_base()
+        + offset;
+    let base = if let Some(map) = emu.maps.get_map_by_name(MAP_NAME) {
+        map.get_base()
+    } else {
+        let mut bytes = Vec::new();
+        ZlibDecoder::new(SCHEMA)
+            .read_to_end(&mut bytes)
+            .map_err(|error| MwemuError::new(&format!("cannot decode API set schema: {error}")))?;
+        let size = (bytes.len() as u64).next_multiple_of(PAGE_SIZE);
+        let base = emu
+            .maps
+            .alloc(size)
+            .ok_or_else(|| MwemuError::new("cannot allocate API set schema"))?;
+        let map = emu
+            .maps
+            .create_map(MAP_NAME, base, size, Permission::READ_WRITE)
+            .map_err(|error| MwemuError::new(&error))?;
+        map.memcpy(&bytes, bytes.len());
+        map.set_permission(Permission::READ);
+        base
+    };
+    if !write_pointer(emu, slot, base) {
+        return Err(MwemuError::new("cannot write PEB.ApiSetMap"));
+    }
+    Ok(())
+}
 
 const OPTIONAL_HEADER_OFFSET: usize = SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER;
 const ENTRY_POINT_RVA_OFFSET: u64 =
@@ -105,7 +191,41 @@ impl<'a> LdrNames<'a> {
     }
 
     fn storage_size(&self) -> u64 {
-        u64::from(self.full_capacity) + u64::from(self.base_capacity)
+        self.full_capacity as u64
+    }
+
+    fn basename_offset(&self) -> u16 {
+        self.full_capacity - self.base_capacity
+    }
+
+    // Windows keeps ntdll's base name in the DLL itself. Other modules
+    // normally point at the final component of FullDllName.
+    fn image_basename(&self, emu: &Emu, base: u64) -> Option<u64> {
+        if base == 0
+            || !self.base.eq_ignore_ascii_case("ntdll.dll")
+            || emu.maps.get_map_by_name("ntdll.pe")?.get_base() != base
+        {
+            return None;
+        }
+        let literal: Vec<_> = "ntdll.dll"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for section in ["ntdll.rdata", "ntdll.text"] {
+            let Some(map) = emu.maps.get_map_by_name(section) else {
+                continue;
+            };
+            let bytes = map.get_bytes();
+            let mut offsets = memmem::find_iter(&bytes, &literal)
+                .filter(|offset| offset.is_multiple_of(size_of::<u16>()));
+            if let Some(offset) = offsets.next()
+                && offsets.next().is_none()
+            {
+                return map.get_base().checked_add(offset as u64);
+            }
+        }
+        None
     }
 }
 
@@ -153,10 +273,14 @@ fn link_ldr_hash(emu: &mut Emu, entry: u64, name: &str) -> Result<(), MwemuError
     let width = pointer_size(emu);
     let bucket = hash_unicode_string(&name.to_uppercase()) as u64 % LDR_HASH_BUCKETS;
     let head = table.get_base() + bucket * 2 * width;
+    append_ldr_node(emu, head, entry + hash_links_offset(emu))
+}
+
+fn append_ldr_node(emu: &mut Emu, head: u64, node: u64) -> Result<(), MwemuError> {
+    let width = pointer_size(emu);
     let tail = read_pointer(emu, head + width)
         .filter(|&tail| tail != 0 && read_pointer(emu, tail) == Some(head))
-        .ok_or_else(|| MwemuError::new("invalid loader hash chain"))?;
-    let node = entry + hash_links_offset(emu);
+        .ok_or_else(|| MwemuError::new("invalid loader list tail"))?;
     let links = [
         (node, head),
         (node + width, tail),
@@ -165,11 +289,11 @@ fn link_ldr_hash(emu: &mut Emu, entry: u64, name: &str) -> Result<(), MwemuError
     ];
     // Check both neighbors before changing either side of the list.
     if links.iter().any(|&(addr, _)| !writable_pointer(emu, addr)) {
-        return Err(MwemuError::new("loader hash chain is not writable"));
+        return Err(MwemuError::new("loader list is not writable"));
     }
     for (addr, value) in links {
         if !write_pointer(emu, addr, value) {
-            return Err(MwemuError::new("cannot link the loader hash entry"));
+            return Err(MwemuError::new("cannot append a loader entry"));
         }
     }
     Ok(())
@@ -234,22 +358,6 @@ pub(crate) fn unlink_dynamic_entry(emu: &mut Emu, entry: u64) {
 fn unicode_capacity(text: &str) -> Result<u16, MwemuError> {
     let bytes = (text.encode_utf16().count() + 1) * size_of::<u16>();
     u16::try_from(bytes).map_err(|_| MwemuError::new("string exceeds UNICODE_STRING capacity"))
-}
-
-fn map_wide_string(
-    maps: &mut Maps,
-    name: &str,
-    text: &str,
-    capacity: u16,
-) -> Result<u32, MwemuError> {
-    let map = maps
-        .alloc_rw_pages(name, capacity as u64)
-        .ok_or_else(|| MwemuError::new(&format!("cannot allocate process parameter {name}")))?;
-    let base = map.get_base();
-    let address = u32::try_from(base)
-        .map_err(|_| MwemuError::new("process parameter exceeds x86 address space"))?;
-    map.write_wide_string(base, text);
-    Ok(address)
 }
 
 /// Build the guest command line from its image path and the configured raw arguments.

@@ -2,8 +2,6 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use flate2::read::ZlibDecoder;
-
 use crate::emu;
 use crate::err::MwemuError;
 use crate::maps::Maps;
@@ -12,7 +10,10 @@ use crate::maps::virtual_memory::PAGE_SIZE;
 use crate::winapi::common::modules::main_module_path;
 use crate::winapi::environment_store;
 use crate::windows::peb::peb64::ldr::create_ldr_entry;
-use crate::windows::peb::{command_line, init_ldr_hash_table, unicode_capacity};
+use crate::windows::peb::{
+    command_line, init_activation_stack, init_api_set_map, init_ldr_hash_table, init_loader_data,
+    unicode_capacity,
+};
 use crate::windows::structures::{
     LdrDataTableEntry64, Peb64, PebLdrData64, RtlUserProcessParameters64, Structure, TEB64,
     UnicodeString64, heap64,
@@ -51,264 +52,6 @@ pub fn ensure_peb_system_dependent_07(emu: &mut emu::Emu) {
         .write_qword(peb_base + Peb64::SYSTEM_DEPENDENT_07_OFFSET, sd07);
 }
 
-/// `TEB+0x2C8` points at the thread activation-context stack.
-fn ensure_teb_activation_context_stack(emu: &mut emu::Emu) {
-    if !emu.cfg.arch.is_64bits() {
-        return;
-    }
-    let teb_base = match emu.maps.get_map_by_name("teb") {
-        Some(m) => m.get_base(),
-        None => return,
-    };
-    let stack_pointer = teb_base + TEB64::ACTIVATION_CONTEXT_STACK_POINTER_OFFSET;
-    let Some(current) = emu.maps.read_qword(stack_pointer) else {
-        return;
-    };
-    if current != 0 && emu.maps.is_mapped(current) {
-        return;
-    }
-
-    const ACTCTX_NAME: &str = "teb_activation_context_stack";
-    const FRAME_LIST_CACHE: u64 = size_of::<u64>() as u64;
-    let actctx = if let Some(m) = emu.maps.get_map_by_name(ACTCTX_NAME) {
-        m.get_base()
-    } else {
-        let base = emu.maps.map(ACTCTX_NAME, PAGE_SIZE, Permission::READ_WRITE);
-        emu.maps.memset(base, 0, PAGE_SIZE as usize);
-        let head = base + FRAME_LIST_CACHE;
-        emu.maps.write_qword(head, head);
-        emu.maps.write_qword(head + size_of::<u64>() as u64, head);
-        base
-    };
-    emu.maps.write_qword(stack_pointer, actctx);
-}
-
-/// Compressed Win11 (24H2) `API_SET_NAMESPACE` blob, sourced from sogen's
-/// `default_apiset.hpp`. Decompresses to ~128 KB containing the full
-/// virtual-DLL → host-DLL redirect schema for hundreds of `api-ms-*` and
-/// `ext-ms-*` names. Embedding this avoids shipping the ~115 individual
-/// stub DLLs that would otherwise be needed to satisfy ntdll's loader.
-const APISET_W11_ZLIB: &[u8] = include_bytes!("../../../../data/apiset_w11.zlib"); // TODO: rebuild
-
-/// `PEB+0x68` = `ApiSetMap` on x64 Windows 10+ ntdll. The loader reads it
-/// during `LdrpInitializeProcess` to redirect virtual API-set names
-/// (`api-ms-*`, `ext-ms-*`) to real DLLs. Without a real schema every
-/// dependency lookup fails: KnownDll has no entry, disk lookup fails, and
-/// the loader terminates with `STATUS_DLL_NOT_FOUND`.
-///
-/// Decompress the embedded Win11 schema and map it at a stable virtual
-/// address; the schema's `EntryOffset`, `HashOffset`, and per-entry name
-/// offsets are all *relative* to the namespace base, so we can map the raw
-/// blob unchanged and ntdll's resolver walks it correctly.
-fn ensure_peb_system_dependent_06(emu: &mut emu::Emu) {
-    if !emu.cfg.arch.is_64bits() {
-        return;
-    }
-    let peb_base = match emu.maps.get_map_by_name("peb") {
-        Some(m) => m.get_base(),
-        None => return,
-    };
-    let cur = emu
-        .maps
-        .read_qword(peb_base + Peb64::SYSTEM_DEPENDENT_06_OFFSET)
-        .unwrap_or(0);
-    if cur != 0 && emu.maps.is_mapped(cur) {
-        return;
-    }
-
-    const SD06_NAME: &str = "peb_apiset_map";
-    let sd06 = if let Some(m) = emu.maps.get_map_by_name(SD06_NAME) {
-        m.get_base()
-    } else {
-        // Decompress the zlib-compressed schema from the embedded blob.
-        let mut decoder = ZlibDecoder::new(APISET_W11_ZLIB);
-        let mut decompressed = Vec::with_capacity(0x20000);
-        if decoder.read_to_end(&mut decompressed).is_err() {
-            log::warn!(
-                "ensure_peb_system_dependent_06: failed to decompress embedded apiset, falling back to empty schema"
-            );
-            return;
-        }
-
-        let sz = ((decompressed.len() + 0xFFF) & !0xFFF) as u64;
-        let base = emu.maps.map(SD06_NAME, sz, Permission::READ_WRITE);
-        emu.maps.memset(base, 0, sz as usize);
-        if let Some(mem) = emu.maps.get_mem_by_addr_mut(base) {
-            mem.memcpy(&decompressed, decompressed.len());
-            mem.set_permission(Permission::READ);
-        }
-        log::trace!(
-            "ensure_peb_system_dependent_06: ApiSetMap (Win11 schema, {} bytes) mapped at 0x{:x}",
-            decompressed.len(),
-            base
-        );
-        base
-    };
-    emu.maps
-        .write_qword(peb_base + Peb64::SYSTEM_DEPENDENT_06_OFFSET, sd06);
-}
-
-/// Map the three NLS code-page sections that `RtlInitNlsTables` reads via
-/// `PEB.AnsiCodePageData` / `OemCodePageData` / `UnicodeCaseTableData`. In
-/// real Windows the kernel hands ntdll already-populated section views from
-/// `C:\Windows\System32\C_1252.NLS`, `C_437.NLS` and `locale.nls`; we mirror
-/// that by reading those files from `cfg.maps_folder`. Without real NLS
-/// content every byte→wide conversion in the loader produces zeros and DLL
-/// dependency lookups fail with `STATUS_DLL_NOT_FOUND`.
-pub fn ensure_peb_nls_tables(emu: &mut emu::Emu) {
-    if !emu.cfg.arch.is_64bits() {
-        return;
-    }
-    let peb_base = match emu.maps.get_map_by_name("peb") {
-        Some(m) => m.get_base(),
-        None => return,
-    };
-
-    // Fallback size if the file is missing — ntdll then sees a zero buffer
-    // (same as before this fix), but at least it's mapped so reads don't crash.
-    const FALLBACK_SZ: u64 = PAGE_SIZE;
-    // (PEB slot, map name, NLS filename)
-    let slots: &[(&str, u64, &str)] = &[
-        (
-            "peb_nls_ansi",
-            peb_base + Peb64::ANSI_CODE_PAGE_DATA_OFFSET,
-            "C_1252.NLS",
-        ),
-        (
-            "peb_nls_oem",
-            peb_base + Peb64::OEM_CODE_PAGE_DATA_OFFSET,
-            "C_437.NLS",
-        ),
-        (
-            "peb_nls_unicode",
-            peb_base + Peb64::UNICODE_CASE_TABLE_DATA_OFFSET,
-            "locale.nls",
-        ),
-    ];
-    for (name, slot_addr, nls_filename) in slots {
-        let cur = emu.maps.read_qword(*slot_addr).unwrap_or(0);
-        let page = cur & !0xFFF;
-        if cur != 0 && page != 0 && emu.maps.is_mapped(page) {
-            continue;
-        }
-        let base = if let Some(m) = emu.maps.get_map_by_name(name) {
-            m.get_base()
-        } else {
-            let path = emu.cfg.get_maps_folder(nls_filename);
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    let sz = ((bytes.len() + 0xFFF) & !0xFFF) as u64;
-                    let b = emu.maps.map(name, sz, Permission::READ_WRITE);
-                    emu.maps.memset(b, 0, sz as usize);
-                    if let Some(mem) = emu.maps.get_mem_by_addr_mut(b) {
-                        mem.memcpy(&bytes, bytes.len());
-                    }
-                    log::trace!(
-                        "ensure_peb_nls_tables: loaded {} ({} bytes) at 0x{:x}",
-                        nls_filename,
-                        bytes.len(),
-                        b
-                    );
-                    b
-                }
-                Err(_) => {
-                    log::warn!(
-                        "ensure_peb_nls_tables: missing {} — leaving {} zeroed",
-                        path,
-                        name
-                    );
-                    let b = emu.maps.map(name, FALLBACK_SZ, Permission::READ_WRITE);
-                    emu.maps.memset(b, 0, FALLBACK_SZ as usize);
-                    b
-                }
-            }
-        };
-        emu.maps.write_qword(*slot_addr, base);
-    }
-
-    ensure_peb_readonly_shared_memory(emu, peb_base);
-}
-
-/// Seed the server view that the Win11 Base client uses for directory strings.
-fn ensure_peb_readonly_shared_memory(emu: &mut emu::Emu, peb_base: u64) {
-    let ro_base = emu
-        .maps
-        .read_qword(peb_base + Peb64::READ_ONLY_SHARED_MEMORY_BASE_OFFSET)
-        .unwrap_or(0x7efe0000);
-    if ro_base == 0 {
-        return;
-    }
-    if emu.maps.is_mapped(ro_base) {
-        return;
-    }
-    let sz: u64 = 0x2000;
-    if let Err(e) = emu
-        .maps
-        .create_map("peb_ro_shared", ro_base, sz, Permission::READ_WRITE)
-    {
-        log::warn!("ensure_peb_readonly_shared_memory: {}", e);
-        return;
-    }
-    emu.maps.memset(ro_base, 0, sz as usize);
-
-    // The Base server occupies slot 1. Embedded addresses use the server's view;
-    // kernelbase rebases them after mapping the section into the client.
-    let srv_data = emu
-        .maps
-        .read_qword(peb_base + Peb64::READ_ONLY_STATIC_SERVER_DATA_OFFSET)
-        .unwrap_or(0);
-    if srv_data >= ro_base && srv_data <= ro_base + sz - 16 {
-        let bssd = ro_base;
-        // BASE_STATIC_SERVER_DATA layout (64-bit):
-        //   +0x00  UNICODE_STRING WindowsDirectory       (16 bytes)
-        //   +0x10  UNICODE_STRING WindowsSystemDirectory  (16 bytes)
-        //   +0x20  UNICODE_STRING NamedObjectDirectory    (16 bytes)
-        //   +0x30  USHORT WindowsMajorVersion
-        //   +0x32  USHORT WindowsMinorVersion
-        //   +0x34  USHORT BuildNumber
-        //   +0x36  USHORT CSDVersion
-        //   +0x38  USHORT RCNumber
-        //   +0x3A  WCHAR  CSDVersionString[128]
-        let sys_dir = b"C:\\Windows\\System32\0";
-        let win_dir = b"C:\\Windows\0";
-        let sys_wide_off = bssd + 0x200;
-        let win_wide_off = bssd + 0x300;
-        for (i, &b) in sys_dir.iter().enumerate() {
-            emu.maps.write_word(sys_wide_off + i as u64 * 2, b as u16);
-        }
-        for (i, &b) in win_dir.iter().enumerate() {
-            emu.maps.write_word(win_wide_off + i as u64 * 2, b as u16);
-        }
-        let sys_len = ((sys_dir.len() - 1) * 2) as u16;
-        let win_len = ((win_dir.len() - 1) * 2) as u16;
-        // WindowsDirectory
-        emu.maps.write_word(bssd, win_len);
-        emu.maps.write_word(bssd + 2, win_len + 2);
-        emu.maps.write_qword(bssd + 8, win_wide_off);
-        // WindowsSystemDirectory
-        emu.maps.write_word(bssd + 0x10, sys_len);
-        emu.maps.write_word(bssd + 0x12, sys_len + 2);
-        emu.maps.write_qword(bssd + 0x18, sys_wide_off);
-        // Version info
-        emu.maps.write_word(bssd + 0x30, 10);
-        emu.maps.write_word(bssd + 0x32, 0);
-        emu.maps.write_word(bssd + 0x34, 26100);
-        emu.maps.write_word(bssd + 0x36, 0);
-        emu.maps.write_word(bssd + 0x38, 0);
-        // CSDVersionString at +0x3A: empty (null terminator)
-        emu.maps.write_word(bssd + 0x3A, 0);
-
-        const BASE_SERVER_SLOT: u64 = 1;
-        const WIN11_BASE_STATIC_SERVER_DATA_SELF: u64 = 0x9e8;
-        emu.maps.write_qword(srv_data + BASE_SERVER_SLOT * 8, bssd);
-        emu.maps
-            .write_qword(bssd + WIN11_BASE_STATIC_SERVER_DATA_SELF, bssd);
-        if let Some(map) = emu.maps.get_mem_by_addr_mut(ro_base) {
-            map.set_permission(Permission::READ);
-        }
-    }
-}
-
 pub fn init_ldr(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
     let ldr_sz = PebLdrData64::size() + 100;
     let ldr_addr = emu
@@ -328,12 +71,10 @@ pub fn init_ldr(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
         module_entry + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET;
     ldr.in_memory_order_module_list.blink =
         module_entry + LdrDataTableEntry64::IN_MEMORY_ORDER_LINKS_OFFSET;
-    ldr.in_initialization_order_module_list.flink =
-        module_entry + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
-    ldr.in_initialization_order_module_list.blink =
-        module_entry + LdrDataTableEntry64::IN_INITIALIZATION_ORDER_LINKS_OFFSET;
-    ldr.entry_in_progress.flink = module_entry;
-    ldr.entry_in_progress.blink = module_entry;
+    // Only DLLs participate in initialization order. The EXE remains in load and memory order.
+    let init_head = ldr_addr + PebLdrData64::IN_INITIALIZATION_ORDER_MODULE_LIST_OFFSET;
+    ldr.in_initialization_order_module_list.flink = init_head;
+    ldr.in_initialization_order_module_list.blink = init_head;
     ldr.save(ldr_addr, &mut emu.maps)?;
     init_ldr_hash_table(emu, module_entry, &image_path)?;
 
@@ -488,8 +229,7 @@ fn init_process_blocks(emu: &mut emu::Emu, bootstrap_heap: bool) -> Result<(), M
     teb.thread_id = emu.current_thread().id;
     teb.save(teb_addr, &mut emu.maps)?;
 
-    ensure_teb_activation_context_stack(emu);
-    Ok(())
+    init_activation_stack(emu, teb_addr)
 }
 
 pub fn init_peb(emu: &mut emu::Emu) -> Result<(), MwemuError> {
@@ -516,10 +256,9 @@ fn init_process_heap(emu: &mut emu::Emu) -> Result<u64, MwemuError> {
 /// Minimal PEB/TEB for `--init` / `ssdt_use_ldr_initialize_thunk`.
 pub fn init_peb_teb_empty(emu: &mut emu::Emu) -> Result<(), MwemuError> {
     init_process_blocks(emu, true)?;
-    ensure_peb_system_dependent_06(emu);
+    init_api_set_map(emu)?;
     ensure_peb_system_dependent_07(emu);
-    ensure_peb_nls_tables(emu);
-    Ok(())
+    init_loader_data(emu)
 }
 
 pub fn update_peb_image_base(emu: &mut emu::Emu, base: u64) {

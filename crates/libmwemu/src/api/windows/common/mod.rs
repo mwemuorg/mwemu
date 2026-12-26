@@ -25,6 +25,7 @@ pub(crate) mod modules;
 pub(crate) mod nt_api;
 pub(crate) mod nt_status;
 pub(crate) mod ntdll;
+pub(crate) mod object_manager;
 pub(crate) mod paths;
 pub(crate) mod process;
 pub(crate) mod resources;

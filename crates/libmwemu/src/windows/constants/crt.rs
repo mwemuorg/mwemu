@@ -9,6 +9,7 @@ pub const EACCES: i32 = 13;
 pub const EEXIST: i32 = 17;
 pub const EINVAL: i32 = 22;
 pub const EMFILE: i32 = 24;
+pub const EDOM: i32 = 33;
 pub const ERANGE: i32 = 34;
 pub const ENOSYS: i32 = 40;
 pub const EILSEQ: i32 = 42;
@@ -30,6 +31,7 @@ pub const _IOLBF: i32 = 0x0040;
 pub const EOF: u64 = 0xffff_ffff;
 pub const RAND_MAX: u32 = 0x7fff;
 
+pub const _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR: u64 = 1 << 1;
 pub const _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS: u64 = 1 << 2;
 pub const _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING: u64 = 1 << 5;
 

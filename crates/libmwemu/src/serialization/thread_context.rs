@@ -62,8 +62,6 @@ impl From<&ThreadContext> for SerializableThreadContext {
                 seh,
                 veh,
                 eh_ctx,
-                tls32,
-                tls64,
                 fs,
                 call_stack,
                 x86_trace,
@@ -97,8 +95,8 @@ impl From<&ThreadContext> for SerializableThreadContext {
                         veh: veh.clone(),
                         uef: thread.windows.top_level_filter,
                         eh_ctx: *eh_ctx,
-                        tls32: tls32.clone(),
-                        tls64: tls64.clone(),
+                        tls32: thread.windows.tls32.clone(),
+                        tls64: thread.windows.tls64.clone(),
                         fls: thread.windows.fls.clone(),
                         fs: fs.clone(),
                         call_stack: call_stack.clone(),
@@ -172,6 +170,8 @@ impl From<SerializableThreadContext> for ThreadContext {
                     uef,
                 } => {
                     windows.top_level_filter = uef;
+                    windows.tls32 = tls32;
+                    windows.tls64 = tls64;
                     windows.fls = fls;
                     ArchThreadState::X86 {
                         regs,
@@ -181,8 +181,6 @@ impl From<SerializableThreadContext> for ThreadContext {
                         seh,
                         veh,
                         eh_ctx,
-                        tls32,
-                        tls64,
                         fs,
                         call_stack,
                         x86_trace: Some(Box::new(X86TraceSnapshot {

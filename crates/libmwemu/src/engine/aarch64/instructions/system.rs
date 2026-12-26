@@ -3,8 +3,10 @@ use crate::emu::Emu;
 use crate::windows::constants::memory::BLOCK_LEN;
 use yaxpeax_arm::armv8::a64::{Instruction, Operand, SysOps};
 
-const TPIDR_EL0: u16 = 0x5e82;
 const CTR_EL0: u16 = 0x5801;
+const DCZID_EL0: u16 = 0x5807;
+const NZCV: u16 = 0x5a10;
+const TPIDR_EL0: u16 = 0x5e82;
 const CNTFRQ_EL0: u16 = 0x5f00;
 const CNTPCT_EL0: u16 = 0x5f01;
 const CNTVCT_EL0: u16 = 0x5f02;
@@ -16,8 +18,10 @@ const CACHE_TYPE: u64 = (LOG2_CACHE_LINE_WORDS as u64) << 16 | LOG2_CACHE_LINE_W
 
 pub fn read(emu: &mut Emu, ins: &Instruction) -> bool {
     let value = match ins.operands[1] {
+        Operand::SystemReg(NZCV) => emu.regs_aarch64().nzcv.as_u64(),
         Operand::SystemReg(TPIDR_EL0) => emu.regs_aarch64().tpidr_el0,
         Operand::SystemReg(CTR_EL0) => CACHE_TYPE,
+        Operand::SystemReg(DCZID_EL0) => LOG2_CACHE_LINE_WORDS as u64,
         Operand::SystemReg(CNTFRQ_EL0) => Emu::GUEST_COUNTER_HZ,
         Operand::SystemReg(CNTPCT_EL0 | CNTVCT_EL0) => emu.guest_counter(),
         _ => 0,
@@ -27,8 +31,11 @@ pub fn read(emu: &mut Emu, ins: &Instruction) -> bool {
 }
 
 pub fn write(emu: &mut Emu, ins: &Instruction) -> bool {
-    if ins.operands[0] == Operand::SystemReg(TPIDR_EL0) {
-        emu.regs_aarch64_mut().tpidr_el0 = read_operand_value(emu, &ins.operands[1]);
+    let value = read_operand_value(emu, &ins.operands[1]);
+    match ins.operands[0] {
+        Operand::SystemReg(NZCV) => emu.regs_aarch64_mut().nzcv.from_u64(value),
+        Operand::SystemReg(TPIDR_EL0) => emu.regs_aarch64_mut().tpidr_el0 = value,
+        _ => {}
     }
     true
 }
@@ -45,6 +52,12 @@ pub fn cache_maintenance(emu: &mut Emu, ins: &Instruction, ops: SysOps) -> bool 
         return false;
     }
     match cache {
+        4 => {
+            // DC ZVA clears the entire aligned block containing the supplied address.
+            let line = addr & !(CACHE_LINE_BYTES - 1);
+            emu.maps.validate_write_range(line, CACHE_LINE_BYTES)
+                && emu.maps.write_bytes(line, &[0; CACHE_LINE_BYTES as usize])
+        }
         11 => true, // DC CVAU: guest memory is already coherent.
         5 => {
             // IC IVAU

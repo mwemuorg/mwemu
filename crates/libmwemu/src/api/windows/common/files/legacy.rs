@@ -10,12 +10,48 @@ use crate::windows::constants::{errors::*, files::*, security::*};
 const HFILE_ERROR: u64 = u32::MAX as u64;
 const OF_WRITE: u32 = 1;
 const OF_READWRITE: u32 = 2;
-const OF_ACCESS_MASK: u32 = 3;
-const OF_SHARE_MASK: u32 = 0x70;
+pub(super) const OF_ACCESS_MASK: u32 = 3;
+pub(super) const OF_SHARE_MASK: u32 = 0x70;
 const OF_SHARE_EXCLUSIVE: u32 = 0x10;
 const OF_SHARE_DENY_WRITE: u32 = 0x20;
 const OF_SHARE_DENY_READ: u32 = 0x30;
 const OF_SHARE_DENY_NONE: u32 = 0x40;
+
+pub(super) fn open_path(emu: &mut Emu, name: String, mode: u32, create: bool) -> Result<u64, u64> {
+    let access = if create {
+        GENERIC_READ | GENERIC_WRITE
+    } else {
+        match mode & OF_ACCESS_MASK {
+            0 => GENERIC_READ,
+            OF_WRITE => GENERIC_WRITE,
+            OF_READWRITE => GENERIC_READ | GENERIC_WRITE,
+            _ => return Err(ERROR_INVALID_PARAMETER),
+        }
+    };
+    let share = match mode & OF_SHARE_MASK {
+        OF_SHARE_EXCLUSIVE => 0,
+        OF_SHARE_DENY_WRITE => FILE_SHARE_READ,
+        OF_SHARE_DENY_READ => FILE_SHARE_WRITE,
+        0 | OF_SHARE_DENY_NONE => FILE_SHARE_READ | FILE_SHARE_WRITE,
+        _ => return Err(ERROR_INVALID_PARAMETER),
+    };
+    let disposition = if create { CREATE_ALWAYS } else { OPEN_EXISTING };
+    let file = FileHandle::new(
+        emu,
+        name,
+        access,
+        disposition as u32,
+        FILE_ATTRIBUTE_NORMAL as u32,
+        share,
+    )
+    .map_err(|e| {
+        e.downcast_ref::<io::Error>()
+            .map_or(ERROR_INVALID_PARAMETER, |e| {
+                io_error(e, ERROR_ACCESS_DENIED)
+            })
+    })?;
+    Ok(u64::from(emu.handle_management.insert_file_handle(file)))
+}
 
 fn open(emu: &mut Emu, call: WindowsAbi, create: bool) -> ApiResult {
     let pointer = call.arg(emu, 0)?;
@@ -23,42 +59,8 @@ fn open(emu: &mut Emu, call: WindowsAbi, create: bool) -> ApiResult {
     if create && mode != 0 {
         return Ok(ApiExit::Unsupported);
     }
-    let result = (|| {
-        let access = if create {
-            GENERIC_READ | GENERIC_WRITE
-        } else {
-            match mode & OF_ACCESS_MASK {
-                0 => GENERIC_READ,
-                OF_WRITE => GENERIC_WRITE,
-                OF_READWRITE => GENERIC_READ | GENERIC_WRITE,
-                _ => return Err(ERROR_INVALID_PARAMETER),
-            }
-        };
-        let share = match mode & OF_SHARE_MASK {
-            OF_SHARE_EXCLUSIVE => 0,
-            OF_SHARE_DENY_WRITE => FILE_SHARE_READ,
-            OF_SHARE_DENY_READ => FILE_SHARE_WRITE,
-            0 | OF_SHARE_DENY_NONE => FILE_SHARE_READ | FILE_SHARE_WRITE,
-            _ => return Err(ERROR_INVALID_PARAMETER),
-        };
-        let name = absolute_guest_path(emu, pointer, false)?;
-        let disposition = if create { CREATE_ALWAYS } else { OPEN_EXISTING };
-        let file = FileHandle::new(
-            emu,
-            name,
-            access,
-            disposition as u32,
-            FILE_ATTRIBUTE_NORMAL as u32,
-            share,
-        )
-        .map_err(|e| {
-            e.downcast_ref::<io::Error>()
-                .map_or(ERROR_INVALID_PARAMETER, |e| {
-                    io_error(e, ERROR_ACCESS_DENIED)
-                })
-        })?;
-        Ok(u64::from(emu.handle_management.insert_file_handle(file)))
-    })();
+    let result = absolute_guest_path(emu, pointer, false)
+        .and_then(|path| open_path(emu, path, mode, create));
     log_api!(emu, "=> {result:?}");
     let value = result.unwrap_or_else(|e| {
         emu.set_last_error(e);

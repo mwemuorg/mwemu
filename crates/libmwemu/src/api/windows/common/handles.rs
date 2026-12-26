@@ -11,13 +11,16 @@ use crate::winapi::common::memory::{
     pointer_size, read_array, read_guest_bytes, writable_pointer, write_pointer,
 };
 use crate::winapi::common::nt_api::NtApi;
-use crate::winapi::common::{files, ipc, process, sections, security, threads};
+use crate::winapi::common::{
+    files, ipc, process, sections, security, security_descriptor, threads,
+};
 use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::*;
 use crate::windows::constants::nls::{CP_IBM437, CP_UTF8, CP_WINDOWS_1252};
 use crate::windows::constants::process::*;
 use crate::windows::constants::security::{CURRENT_THREAD_EFFECTIVE_TOKEN, GENERIC_ALL};
+use crate::windows::time::guest_file_time;
 
 const DEFAULT_INPUT_MODE: u32 = 0x7; // Processed, line and echo input.
 const DEFAULT_OUTPUT_MODE: u32 = 0x3; // Processed output and wrapping.
@@ -94,6 +97,49 @@ fn standard_handle(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(handle))
 }
 
+fn handle_information(emu: &mut Emu, call: WindowsAbi, set: bool) -> ApiResult {
+    let [handle, argument] = call.args(emu)?;
+    let flags = if set { call.arg_u32(emu, 2)? } else { 0 };
+    let Some(attributes) = emu.handle_management.handle_attributes(handle) else {
+        if emu.handle_management.contains_handle(handle) || type_name(emu, handle).is_some() {
+            return Ok(ApiExit::Unsupported);
+        }
+        emu.set_last_error(ERROR_INVALID_HANDLE);
+        return Ok(ApiExit::Return(0));
+    };
+    if set {
+        let mask = argument as u32;
+        log_api!(emu, "handle={handle:#x} mask={mask:#x} flags={flags:#x}");
+        if mask & !(HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0
+            || mask & flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0
+        {
+            return Ok(ApiExit::Unsupported);
+        }
+        if mask & HANDLE_FLAG_INHERIT != 0
+            && emu
+                .handle_management
+                .set_handle_inherit(handle, flags & HANDLE_FLAG_INHERIT != 0)
+                .is_none()
+        {
+            return Ok(ApiExit::Unsupported);
+        }
+    } else {
+        let flags = if attributes & OBJ_INHERIT != 0 {
+            HANDLE_FLAG_INHERIT
+        } else {
+            0
+        };
+        log_api!(
+            emu,
+            "handle={handle:#x} output={argument:#x} flags={flags:#x}"
+        );
+        if argument == 0 || !emu.maps.write_dword(argument, flags) {
+            return Ok(ApiExit::bad_address(emu));
+        }
+    }
+    Ok(ApiExit::Return(1))
+}
+
 fn close(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiResult {
     let handle = call.arg(emu, 0)?;
     log_api!(emu, "handle={handle:#x}");
@@ -124,10 +170,20 @@ pub(crate) fn close_object(emu: &mut Emu, handle: u64) -> bool {
         emu.last_closed_section_dll = Some(name);
         return true;
     }
+    if let Some(job) = emu.handle_management.completions.jobs.get(&handle)
+        && job.kill_on_close
+    {
+        let pids: Vec<_> = job.members.iter().copied().collect();
+        let now = guest_file_time(emu);
+        for pid in pids {
+            emu.handle_management.terminate_child(pid, 0, now, 0);
+            emu.handle_management.release_child(pid);
+        }
+    }
     files::information::unlink_on_close(emu, handle);
     let bootstrap_file = emu.file_handles.remove(&handle).is_some();
     bootstrap_file
-        || emu.file_section_names.remove(&handle).is_some()
+        || emu.file_image_sections.remove(&handle).is_some()
         || emu.known_dll_dir_handles.remove(&handle)
         || emu.symbolic_link_targets.remove(&handle).is_some()
         || ipc::close(emu, handle)
@@ -153,6 +209,9 @@ pub(crate) fn dispatch_nt(service: NtApi, emu: &mut Emu, call: WindowsAbi) -> bo
         NtApi::NtOpenProcessToken => security::native_open_process_token(emu, call),
         NtApi::NtQueryInformationToken => {
             dispatch_api!(emu, NtApi::NtQueryInformationToken.layout(call) => security::native_query_token())
+        }
+        NtApi::NtSetSecurityObject => {
+            dispatch_api!(emu, NtApi::NtSetSecurityObject.layout(call) => security_descriptor::set_waitable_security())
         }
         NtApi::NtAccessCheck => {
             dispatch_api!(emu, NtApi::NtAccessCheck.layout(call) => security::native_access_check())
@@ -191,7 +250,7 @@ pub(super) fn type_name(emu: &Emu, handle: u64) -> Option<&'static str> {
     if emu.file_handles.contains_key(&handle) {
         Some("File")
     } else if emu.section_handles.contains_key(&handle)
-        || emu.file_section_names.contains_key(&handle)
+        || emu.file_image_sections.contains_key(&handle)
     {
         Some("Section")
     } else if emu.known_dll_dir_handles.contains(&handle) {
@@ -319,7 +378,7 @@ fn native_query_object(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ConsoleState {
     attached: Option<bool>,
-    ignore_ctrl_c: bool,
+    pub(super) ignore_ctrl_c: bool,
     control_handlers: Vec<u64>,
     input_cp: u32,
     output_cp: u32,
@@ -339,6 +398,31 @@ impl Default for ConsoleState {
             visible: true,
         }
     }
+}
+
+pub(crate) fn generate_console_ctrl_event(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
+    let event = call.arg_u32(emu, 0)?;
+    let group = call.arg_u32(emu, 1)?;
+    log_api!(emu, "event={event} process_group={group}");
+    let error = if !matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+        ERROR_INVALID_PARAMETER
+    } else if !has_console(emu) {
+        ERROR_INVALID_HANDLE
+    } else if group == 0 || group as u64 == process::current_process_id(emu) {
+        return Ok(ApiExit::Unsupported);
+    } else if let Some(child) = emu.handle_management.child(group)
+        && child.new_process_group
+    {
+        // A retained process handle can outlive the last recipient in the group.
+        if child.exit_code.is_some() || event == CTRL_C_EVENT {
+            return Ok(ApiExit::Return(1));
+        }
+        return Ok(ApiExit::Unsupported);
+    } else {
+        ERROR_INVALID_PARAMETER
+    };
+    emu.set_last_error(error);
+    Ok(ApiExit::Return(0))
 }
 
 pub(crate) fn set_console_ctrl_handler(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
@@ -487,7 +571,7 @@ pub(crate) enum ConsoleAction {
     Free,
 }
 
-fn has_console(emu: &Emu) -> bool {
+pub(crate) fn has_console(emu: &Emu) -> bool {
     emu.console_state.attached.unwrap_or_else(|| {
         let subsystem = emu
             .pe64
@@ -619,6 +703,15 @@ pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiRes
     } else {
         0
     };
+    // With no target process the caller asks only to close its temporary copy.
+    if options == DUPLICATE_CLOSE_SOURCE && target_process == 0 && output == 0 {
+        let status = match process::require_memory_access(emu, source_process, PROCESS_DUP_HANDLE) {
+            Err(status) => status,
+            Ok(()) if close_object(emu, source) => STATUS_SUCCESS,
+            Ok(()) => STATUS_INVALID_HANDLE,
+        };
+        return duplicate_result(emu, native, status);
+    }
     if options & DUPLICATE_CLOSE_SOURCE != 0 || output == 0 || attributes & !OBJ_INHERIT != 0 {
         return Ok(ApiExit::Unsupported);
     }
@@ -737,7 +830,7 @@ pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiRes
     } else if emu.handle_management.contains_handle(source)
         || emu.file_handles.contains_key(&source)
         || emu.section_handles.contains_key(&source)
-        || emu.file_section_names.contains_key(&source)
+        || emu.file_image_sections.contains_key(&source)
         || emu.known_dll_dir_handles.contains(&source)
         || emu.symbolic_link_targets.contains_key(&source)
     {
@@ -748,22 +841,30 @@ pub(crate) fn duplicate(emu: &mut Emu, call: WindowsAbi, native: bool) -> ApiRes
     if valid_output {
         write_pointer(emu, output, result.unwrap_or_default());
     }
-    if native {
-        Ok(ApiExit::Return(if result.is_some() {
+    duplicate_result(
+        emu,
+        native,
+        if result.is_some() {
             STATUS_SUCCESS
         } else {
             error
-        }))
+        },
+    )
+}
+
+fn duplicate_result(emu: &mut Emu, native: bool, status: u64) -> ApiResult {
+    if native {
+        Ok(ApiExit::Return(status))
     } else {
-        if result.is_none() {
-            emu.set_last_error(match error {
+        if status != STATUS_SUCCESS {
+            emu.set_last_error(match status {
                 STATUS_ACCESS_VIOLATION => ERROR_NOACCESS,
                 STATUS_INVALID_PARAMETER => ERROR_INVALID_PARAMETER,
                 STATUS_ACCESS_DENIED => ERROR_ACCESS_DENIED,
                 _ => ERROR_INVALID_HANDLE,
             });
         }
-        Ok(ApiExit::Return(u64::from(result.is_some())))
+        Ok(ApiExit::Return((status == STATUS_SUCCESS) as u64))
     }
 }
 
@@ -786,6 +887,8 @@ windows_exports! {
         GetCurrentThread => current_handle(true),
         GetStdHandle => standard_handle(),
         CloseHandle => close(false),
+        GetHandleInformation => handle_information(false),
+        SetHandleInformation => handle_information(true),
         DuplicateHandle => duplicate(false),
     }
 }

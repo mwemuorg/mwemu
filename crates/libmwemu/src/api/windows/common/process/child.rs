@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use goblin::pe::characteristic::{IMAGE_FILE_DLL, IMAGE_FILE_EXECUTABLE_IMAGE};
 use goblin::pe::header::Header;
 
-use super::current_process_id;
+use super::{attributes, current_process_id};
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
@@ -13,10 +13,12 @@ use crate::emu::object_handle::ChildProcess;
 use crate::winapi::common::crt_arguments::MAX_COMMAND_LINE_UNITS;
 use crate::winapi::common::memory::{pointer_size, read_guest_bytes, read_pointer, write_pointer};
 use crate::winapi::common::{file_names, files, guest_files};
-use crate::winapi::environment_store::{Encoding, Environment};
+use crate::winapi::environment_store::{self, Encoding, Environment};
 use crate::windows::constants::errors::*;
 use crate::windows::constants::files::MAX_PATH;
 use crate::windows::constants::process::*;
+use crate::windows::constants::shell::SE_ERR_NOASSOC;
+use crate::windows::time::guest_file_time;
 
 const STARTUPINFO32_SIZE: usize = 68;
 const STARTUPINFO64_SIZE: usize = 104;
@@ -187,12 +189,18 @@ fn build_child(
         tid: pid + 1,
         image,
         pending_image: Some(bytes),
+        suspend_count: 0,
+        new_process_group: false,
+        ignore_ctrl_c: emu.console_state.ignore_ctrl_c,
         depth,
         command_line,
         directory,
         environment,
         standard_handles: None,
-        consoles: Default::default(),
+        inherited: Default::default(),
+        created_at: guest_file_time(emu),
+        exited_at: 0,
+        user_ticks: 0,
         exit_code: None,
     })
 }
@@ -203,12 +211,13 @@ fn inherit_handles(
     startup: u64,
     inherit: bool,
     options: u32,
+    selected: Option<&[u64]>,
 ) -> bool {
     if inherit {
-        let Some(consoles) = emu.handle_management.inheritable_consoles() else {
+        let Some(handles) = emu.handle_management.inherited_handles(selected) else {
             return false;
         };
-        child.consoles = consoles;
+        child.inherited = handles;
     }
     if options & STARTF_USESTDHANDLES != 0 {
         let mut streams = [0; 3];
@@ -218,7 +227,7 @@ fn inherit_handles(
             let Some(handle) = read_pointer(emu, first + index as u64 * width) else {
                 return false;
             };
-            if handle != 0 && !child.consoles.contains_key(&handle) {
+            if handle != 0 && !child.inherited.contains_key(&handle) {
                 return false;
             }
             *slot = handle;
@@ -247,7 +256,14 @@ pub(super) fn create(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     };
     if process_security != 0
         || thread_security != 0
-        || flags as u32 & !(CREATE_DEFAULT_ERROR_MODE | CREATE_UNICODE_ENVIRONMENT) != 0
+        || flags as u32
+            & !(NORMAL_PRIORITY_CLASS
+                | CREATE_SUSPENDED as u32
+                | CREATE_NEW_PROCESS_GROUP
+                | CREATE_DEFAULT_ERROR_MODE
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT)
+            != 0
     {
         return Ok(ApiExit::Unsupported);
     }
@@ -262,6 +278,33 @@ pub(super) fn create(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
             .validate_write_range(info, 2 * width + 2 * id_bytes)
     {
         return fail(emu, ERROR_NOACCESS);
+    }
+    let selected = if flags as u32 & EXTENDED_STARTUPINFO_PRESENT != 0 {
+        if emu.maps.read_dword(startup) != Some(size as u32 + width as u32) {
+            return fail(emu, ERROR_INVALID_PARAMETER);
+        }
+        let Some(list) = read_pointer(emu, startup + size as u64) else {
+            return fail(emu, ERROR_NOACCESS);
+        };
+        match attributes::handles(emu, list) {
+            Ok(selection) => selection,
+            Err(ERROR_NOT_SUPPORTED) => return Ok(ApiExit::Unsupported),
+            Err(error) => return fail(emu, error),
+        }
+    } else {
+        None
+    };
+    if let Some(handles) = &selected {
+        if inherit as u32 == 0 {
+            return fail(emu, ERROR_INVALID_PARAMETER);
+        }
+        if handles.iter().any(|&handle| {
+            emu.handle_management
+                .handle_attributes(handle)
+                .is_none_or(|attributes| attributes & OBJ_INHERIT == 0)
+        }) {
+            return fail(emu, ERROR_INVALID_HANDLE);
+        }
     }
     // Ordinary STARTUPINFO consumers read the fixed layout even if cb is zero.
     let offset = if emu.cfg.arch.is_64bits() {
@@ -279,7 +322,17 @@ pub(super) fn create(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
         Ok(child) => child,
         Err(error) => return fail(emu, error),
     };
-    if !inherit_handles(emu, &mut child, startup, inherit as u32 != 0, options) {
+    child.suspend_count = u32::from(flags & CREATE_SUSPENDED != 0);
+    child.new_process_group = flags as u32 & CREATE_NEW_PROCESS_GROUP != 0;
+    child.ignore_ctrl_c |= child.new_process_group;
+    if !inherit_handles(
+        emu,
+        &mut child,
+        startup,
+        inherit as u32 != 0,
+        options,
+        selected.as_deref(),
+    ) {
         return Ok(ApiExit::Unsupported);
     }
     let process = emu
@@ -307,6 +360,34 @@ pub(super) fn create(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     );
     emu.handle_management.register_child(child);
     Ok(ApiExit::Return(1))
+}
+
+pub(crate) fn shell_open(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [window, verb, file, parameters, directory, show] = call.args(emu)?;
+    let Ok(target) = file_names::read_path(emu, file, wide) else {
+        return Ok(ApiExit::bad_address(emu));
+    };
+    log_api!(
+        emu,
+        "window={window:#x} verb={verb:#x} target={target:?} parameters={parameters:#x} directory={directory:#x} show={show}"
+    );
+    if verb != 0 {
+        let Ok(action) = file_names::read_path(emu, verb, wide) else {
+            return Ok(ApiExit::bad_address(emu));
+        };
+        if !action.is_empty() && !action.eq_ignore_ascii_case("open") {
+            return Ok(ApiExit::Unsupported);
+        }
+    }
+    // The guest has no default browser. Never consult the host's URL associations.
+    if target.split_once("://").is_some_and(|(scheme, rest)| {
+        !rest.is_empty()
+            && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    }) {
+        emu.set_last_error(ERROR_NO_ASSOCIATION);
+        return Ok(ApiExit::Return(SE_ERR_NOASSOC));
+    }
+    Ok(ApiExit::Unsupported)
 }
 
 pub(crate) fn shell_execute(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
@@ -343,7 +424,8 @@ pub(crate) fn shell_execute(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiR
             & !(SEE_MASK_NOCLOSEPROCESS
                 | SEE_MASK_FLAG_NO_UI
                 | SEE_MASK_CONNECTNETDRV
-                | SEE_MASK_NOASYNC)
+                | SEE_MASK_NOASYNC
+                | SEE_MASK_DOENVSUBST)
             != 0
     {
         return Ok(ApiExit::Unsupported);
@@ -373,6 +455,22 @@ pub(crate) fn shell_execute(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiR
         Ok(fields) => fields,
         Err(error) => return fail(emu, error),
     };
+    let (name, directory) = if flags & SEE_MASK_DOENVSUBST != 0 {
+        let environment = environment_store::process(emu);
+        let expand = |text: &str| {
+            let path = text.encode_utf16().collect::<Vec<_>>();
+            let expanded = environment
+                .expand(&path, MAX_COMMAND_LINE_UNITS - 1)
+                .ok_or(ERROR_FILENAME_EXCED_RANGE)?;
+            String::from_utf16(&expanded).map_err(|_| ERROR_NO_UNICODE_TRANSLATION)
+        };
+        match (expand(&name), expand(&directory)) {
+            (Ok(name), Ok(directory)) => (name, directory),
+            (Err(error), _) | (_, Err(error)) => return fail(emu, error),
+        }
+    } else {
+        (name, directory)
+    };
     // Local guest EXEs need no network reconnection or asynchronous shell work.
     if name.starts_with(r"\\")
         || name.starts_with("//")
@@ -383,6 +481,13 @@ pub(crate) fn shell_execute(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiR
     {
         return Ok(ApiExit::Unsupported);
     }
+    let cwd = (!directory.is_empty()).then_some(directory.as_str());
+    let name = match working_directory(emu, cwd)
+        .and_then(|base| file_names::absolute_text_from(&base, &name))
+    {
+        Ok(path) => path,
+        Err(error) => return fail(emu, error),
+    };
     let instance = field(INSTANCE);
     let process = info + size as u64 - width;
     let mut command = format!("\"{name}\"");
@@ -390,7 +495,6 @@ pub(crate) fn shell_execute(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiR
         command.push(' ');
         command.push_str(&parameters);
     }
-    let cwd = (!directory.is_empty()).then_some(directory.as_str());
     let child = match prepare_child(emu, &name, command, cwd) {
         Ok(child) => child,
         Err(error) => {

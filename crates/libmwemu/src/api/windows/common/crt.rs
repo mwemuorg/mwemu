@@ -306,6 +306,58 @@ pub(crate) fn task_free(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
 }
 
 /// Normal cdecl math calls read stack arguments on x86 and XMM arguments on x64.
+pub(crate) fn math_unary_f32(
+    emu: &mut Emu,
+    call: WindowsAbi,
+    operation: fn(f32) -> f32,
+) -> ApiResult {
+    let value = call.arg_f32(emu, 0, 0)?;
+    let result = operation(value);
+    log_api!(emu, "value={value} => {result}");
+    Ok(ApiExit::Float32(result))
+}
+
+pub(crate) enum PreciseMath {
+    Log,
+    Log10,
+    Exp,
+}
+
+// These x86 SSE2 intrinsics pass and return a scalar in XMM0.
+// ApiExit::Float would push the result onto the x87 stack.
+pub(crate) fn precise_math(
+    emu: &mut Emu,
+    _call: WindowsAbi,
+    runtime: Runtime,
+    operation: PreciseMath,
+) -> ApiResult {
+    if emu.cfg.arch != Arch::X86 {
+        return Ok(ApiExit::Unsupported);
+    }
+    let input = f64::from_bits(emu.regs().xmm0 as u64);
+    let result = match operation {
+        PreciseMath::Log => input.ln(),
+        PreciseMath::Log10 => input.log10(),
+        PreciseMath::Exp => input.exp(),
+    };
+    let error = match operation {
+        PreciseMath::Log | PreciseMath::Log10 if input < 0.0 => Some(EDOM),
+        PreciseMath::Log | PreciseMath::Log10 if input == 0.0 => Some(ERANGE),
+        PreciseMath::Exp if input.is_finite() && (result.is_infinite() || result == 0.0) => {
+            Some(ERANGE)
+        }
+        _ => None,
+    };
+    if let Some(error) = error
+        && !record_errno(emu, runtime, error)
+    {
+        return Ok(ApiExit::Stopped);
+    }
+    log_api!(emu, "input={input} => {result}");
+    emu.regs_mut().xmm0 = result.to_bits() as u128;
+    Ok(ApiExit::Void)
+}
+
 pub(crate) fn math_unary(emu: &mut Emu, call: WindowsAbi, operation: fn(f64) -> f64) -> ApiResult {
     let value = call.arg_f64(emu, 0, 0)?;
     let result = operation(value);
@@ -562,13 +614,43 @@ fn fp_masks(word: u32, shift: u32, rounding: u32, value: u32, mask: u32) -> (u32
     (updated, result | ((updated >> distance) & _MCW_RC))
 }
 
+fn arm64_controlfp(emu: &mut Emu, value: u32, mask: u32) -> u32 {
+    // FPCR enables exceptions where the CRT masks them. The rounding bits are reversed.
+    const FIELDS: [(u32, u64); 8] = [
+        (_EM_INVALID, 1 << 8),
+        (_EM_ZERODIVIDE, 1 << 9),
+        (_EM_OVERFLOW, 1 << 10),
+        (_EM_UNDERFLOW, 1 << 11),
+        (_EM_INEXACT, 1 << 12),
+        (_EM_DENORMAL, 1 << 15),
+        (_RC_UP, 1 << 22),
+        (_RC_DOWN, 1 << 23),
+    ];
+    let fpcr = &mut emu.regs_aarch64_mut().fpcr;
+    let mut result = 0;
+    for (flag, bit) in FIELDS {
+        let inverted = flag & _MCW_EM != 0;
+        if flag & mask != 0 && flag != _EM_DENORMAL {
+            if (value & flag != 0) != inverted {
+                *fpcr |= bit;
+            } else {
+                *fpcr &= !bit;
+            }
+        }
+        if (*fpcr & bit != 0) != inverted {
+            result |= flag;
+        }
+    }
+    result
+}
+
 fn controlfp(emu: &mut Emu, call: WindowsAbi, secure: bool) -> ApiResult {
     let output = if secure { call.arg(emu, 0)? } else { 0 };
     let value = call.arg_u32(emu, usize::from(secure))?;
     let mask = call.arg_u32(emu, usize::from(secure) + 1)?;
     log_api!(emu, "current={output:#x} value={value:#x} mask={mask:#x}");
     let x86 = emu.cfg.arch == Arch::X86;
-    if emu.cfg.arch.is_aarch64() || mask & !(_MCW_PC | _MCW_RC | _MCW_EM) != 0 {
+    if mask & !(_MCW_PC | _MCW_RC | _MCW_EM) != 0 {
         return Ok(ApiExit::Unsupported);
     }
     if output != 0
@@ -578,6 +660,24 @@ fn controlfp(emu: &mut Emu, call: WindowsAbi, secure: bool) -> ApiResult {
     {
         return Ok(ApiExit::Return(EINVAL as u64));
     }
+    if !x86 && secure && mask & _MCW_PC != 0 {
+        return Ok(ApiExit::Return(EINVAL as u64));
+    }
+    let result = if emu.cfg.arch.is_aarch64() {
+        arm64_controlfp(emu, value, mask)
+    } else {
+        let Some(result) = x86_controlfp(emu, value, mask) else {
+            return Ok(ApiExit::Unsupported);
+        };
+        result
+    };
+    if output != 0 {
+        emu.maps.write_dword(output, result);
+    }
+    Ok(ApiExit::Return(if secure { 0 } else { result as u64 }))
+}
+
+fn x86_controlfp(emu: &mut Emu, value: u32, mask: u32) -> Option<u32> {
     let (mxcsr, mut result) = fp_masks(
         emu.fpu().mxcsr,
         SSE_EXCEPTION_SHIFT,
@@ -585,32 +685,24 @@ fn controlfp(emu: &mut Emu, call: WindowsAbi, secure: bool) -> ApiResult {
         value,
         mask,
     );
-    if x86 {
+    if emu.cfg.arch == Arch::X86 {
         let ctrl = emu.fpu().get_ctrl();
         let (word, x87) = fp_masks(ctrl as u32, 0, X87_ROUNDING_SHIFT, value, mask);
         if result != x87 {
             result |= _EM_AMBIGUOUS;
         }
         let current = (ctrl & X87_PRECISION_MASK) >> X87_PRECISION_SHIFT;
-        let Some(&(precision, _)) = X87_PRECISIONS.iter().find(|&&(_, bits)| bits == current)
-        else {
-            return Ok(ApiExit::Unsupported);
-        };
+        let &(precision, _) = X87_PRECISIONS.iter().find(|&&(_, bits)| bits == current)?;
         let precision = (precision & !mask) | (value & mask & _MCW_PC);
-        let Some(&(_, bits)) = X87_PRECISIONS.iter().find(|&&(mode, _)| mode == precision) else {
-            return Ok(ApiExit::Unsupported);
-        };
+        let &(_, bits) = X87_PRECISIONS
+            .iter()
+            .find(|&&(mode, _)| mode == precision)?;
         emu.fpu_mut()
             .set_ctrl((word as u16 & !X87_PRECISION_MASK) | (bits << X87_PRECISION_SHIFT));
         result |= precision | x87;
-    } else if secure && mask & _MCW_PC != 0 {
-        return Ok(ApiExit::Return(EINVAL as u64));
     }
     emu.fpu_mut().mxcsr = mxcsr;
-    if output != 0 {
-        emu.maps.write_dword(output, result);
-    }
-    Ok(ApiExit::Return(if secure { 0 } else { result as u64 }))
+    Some(result)
 }
 
 fn begin_thread(emu: &mut Emu, call: WindowsAbi, runtime: Runtime, extended: bool) -> ApiResult {
@@ -682,6 +774,7 @@ enum Setting {
     FileMode,
     CommitMode,
     NewMode,
+    NewHandler,
     InvalidParameter,
     ThreadInvalidParameter,
 }
@@ -702,7 +795,7 @@ fn setting(
 ) -> ApiResult {
     let is_handler = matches!(
         setting,
-        Setting::InvalidParameter | Setting::ThreadInvalidParameter
+        Setting::NewHandler | Setting::InvalidParameter | Setting::ThreadInvalidParameter
     );
     let prefix = match runtime {
         Runtime::Ucrt => "ucrt",
@@ -710,6 +803,8 @@ fn setting(
     };
     let key = if setting == Setting::ThreadInvalidParameter {
         format!("{prefix}_invalid_parameter_{}", emu.current_thread().id)
+    } else if setting == Setting::NewHandler {
+        format!("{prefix}_new_handler")
     } else if is_handler {
         format!("{prefix}_invalid_parameter")
     } else if setting == Setting::NewMode {
@@ -774,6 +869,7 @@ fn setting(
 
 windows_exports! {
     Msvcrt, MEMORY, {
+        memcmp => string_operation(StringOp::CompareBytes, false, 3) trace("left right size", true),
         memcpy => copy() trace("destination source size", true),
         memmove => copy() trace("destination source size", true),
         memset => fill() trace("destination value size", true),
@@ -820,6 +916,10 @@ windows_exports! {
         __p__fmode => setting(Setting::FileMode, Access::Address, Runtime::from(library)),
         _set_fmode => setting(Setting::FileMode, Access::Set, Runtime::from(library)),
         _set_new_mode => setting(Setting::NewMode, Access::Set, Runtime::from(library)),
+        _set_new_handler => setting(Setting::NewHandler, Access::Set, Runtime::from(library)),
+        _query_new_handler => setting(Setting::NewHandler, Access::Get, Runtime::from(library)),
+        SetNewHandler32 as "?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z" => setting(Setting::NewHandler, Access::Set, Runtime::from(library)),
+        SetNewHandler64 as "?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z" => setting(Setting::NewHandler, Access::Set, Runtime::from(library)),
         _query_new_mode => setting(Setting::NewMode, Access::Get, Runtime::from(library)),
         _get_invalid_parameter_handler => setting(Setting::InvalidParameter, Access::Get, Runtime::from(library)),
         _set_invalid_parameter_handler => setting(Setting::InvalidParameter, Access::Set, Runtime::from(library)),
@@ -836,7 +936,6 @@ windows_exports! {
         "_lock",
         "_unlock",
         "ptr",
-        "_EH_prolog",
         "_EH_prolog3",
         "_EH_prolog3_catch",
         "_EH_prolog3_GS",
@@ -851,7 +950,6 @@ windows_exports! {
         "_set_error_mode",
         "_set_se_translator",
         "__setusermatherr",
-        "_set_new_handler",
         "set_terminate",
         "set_unexpected",
         "swprintf",
@@ -862,8 +960,6 @@ windows_exports! {
         "_sprintf_p",
         "vwprintf",
         "wprintf",
-        "__stdio_common_vsprintf",
-        "__stdio_common_vsprintf_s",
         "__stdio_common_vsscanf",
         "_sprintf_l",
         "_setmode",

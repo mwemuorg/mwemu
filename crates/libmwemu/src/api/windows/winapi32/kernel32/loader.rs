@@ -16,14 +16,13 @@ pub fn load_library(emu: &mut emu::Emu, libname: &str) -> u64 {
         Some(base) => base,
         None => {
             if let Some(path) = emu.ensure_maps_dll(&dll) {
-                let image = match emu.load_pe32(&path.to_string_lossy(), false, 0) {
+                let image = match emu.load_system_pe32(&path.to_string_lossy(), &dll) {
                     Ok(image) => image,
                     Err(error) => {
                         log::error!("cannot load library {dll}: {error}");
                         return 0;
                     }
                 };
-                peb32::dynamic_link_module(image.base, image.header_offset, &dll, emu);
                 emu.library_loaded = true; // Signal to GDB that library list changed
                 image.base
             } else if let Some(exports) = get_stub_exports(&dll, emu.cfg.arch) {

@@ -1,3 +1,4 @@
+use crate::arch::x86::XSAVE_LEGACY_BYTES;
 use crate::fpu::FPU;
 use crate::maps::Maps;
 use crate::regs64::Regs64;
@@ -37,6 +38,7 @@ impl Context32 {
     pub const FLAGS_OFFSET: u64 = 0x0;
     pub const EFLAGS_OFFSET: u64 = 0xc0;
     pub const INTEGER_CONTROL_SIZE: u64 = 0xcc;
+    pub(crate) const GUEST_SIZE: u64 = Self::INTEGER_CONTROL_SIZE + XSAVE_LEGACY_BYTES;
 
     const DR0_OFFSET: u64 = 0x04;
     const DR1_OFFSET: u64 = 0x08;

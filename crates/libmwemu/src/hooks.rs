@@ -27,6 +27,24 @@ pub type TypeHookOnWinApiCall = Box<dyn FnMut(&mut emu::Emu, u64, u64) -> bool>;
 // the syscall (it set the return register itself) to skip the default handler.
 pub type TypeHookOnSyscall = Box<dyn FnMut(&mut emu::Emu, u64) -> bool>;
 
+/// Events for assemblies bound by the managed runtime after startup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClrAssemblyEvent {
+    LoadedFromBytes,
+    LoadedFromFile,
+    /// The first invocation of this assembly's managed entry point.
+    EntryPoint,
+}
+
+/// The original PE file layout is available only for the duration of the callback.
+pub struct ClrAssembly<'a> {
+    pub event: ClrAssemblyEvent,
+    pub name: &'a str,
+    pub bytes: &'a [u8],
+}
+
+pub type TypeHookOnClrAssembly = Box<dyn Fn(&emu::Emu, ClrAssembly<'_>)>;
+
 /// Callback hooks for intercepting emulation events (interrupts, exceptions, memory, instructions, API calls).
 pub struct Hooks {
     pub hook_on_interrupt: Option<TypeHookOnInterrupt>,
@@ -37,6 +55,7 @@ pub struct Hooks {
     pub hook_on_post_instruction: Option<TypeHookOnPostInstruction>,
     pub hook_on_winapi_call: Option<TypeHookOnWinApiCall>,
     pub hook_on_syscall: Option<TypeHookOnSyscall>,
+    pub hook_on_clr_assembly: Option<TypeHookOnClrAssembly>,
 }
 
 impl Default for Hooks {
@@ -57,6 +76,7 @@ impl Hooks {
             hook_on_post_instruction: None,
             hook_on_winapi_call: None,
             hook_on_syscall: None,
+            hook_on_clr_assembly: None,
         }
     }
 
@@ -147,6 +167,15 @@ impl Hooks {
     /// Register a syscall hook. Return false to skip the default syscall handler.
     pub fn on_syscall(&mut self, hook: impl FnMut(&mut emu::Emu, u64) -> bool + 'static) {
         self.hook_on_syscall = Some(Box::new(hook));
+    }
+
+    /// Observe managed assembly loads and entry points without modifying the guest.
+    pub fn on_clr_assembly(&mut self, hook: impl Fn(&emu::Emu, ClrAssembly<'_>) + 'static) {
+        self.hook_on_clr_assembly = Some(Box::new(hook));
+    }
+
+    pub fn disable_clr_assembly(&mut self) {
+        self.hook_on_clr_assembly = None;
     }
 
     /// Remove the syscall hook.
@@ -243,6 +272,11 @@ impl emu::Emu {
     /// Register a syscall hook. Return false to skip the default syscall handler.
     pub fn set_hook_on_syscall(&mut self, hook: impl FnMut(&mut emu::Emu, u64) -> bool + 'static) {
         self.hooks.on_syscall(hook);
+    }
+
+    /// Observe the managed images loaded by the current CLR invocation.
+    pub fn set_hook_on_clr_assembly(&mut self, hook: impl Fn(&Self, ClrAssembly<'_>) + 'static) {
+        self.hooks.on_clr_assembly(hook);
     }
 
     /// Remove all installed hooks.

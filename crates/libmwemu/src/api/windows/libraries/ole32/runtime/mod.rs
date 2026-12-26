@@ -5,6 +5,8 @@ pub use apartment::{CoTestCancel, OleBuildVersion};
 pub(crate) mod activation;
 pub use activation::{CoCreateInstance, CoGetInstanceFromFile, CoGetInstanceFromIStorage};
 
+pub(crate) mod context;
+pub(crate) use context::ObjectContext;
 pub(crate) mod identifiers;
 mod interface;
 pub(crate) mod stream;

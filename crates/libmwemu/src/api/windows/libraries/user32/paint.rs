@@ -9,7 +9,8 @@ use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::memory::pointer_size;
-use crate::winapi::libraries::gdi32::{paint_dc, region_bounds};
+use crate::winapi::common::strings::{decode_wide, string_bytes};
+use crate::winapi::libraries::gdi32::{font_cell, paint_dc, region_bounds};
 use crate::windows::constants::controls::*;
 use crate::windows::constants::errors::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,
@@ -19,6 +20,85 @@ const PAINTSTRUCT32_BYTES: usize = 64;
 const PAINTSTRUCT64_BYTES: usize = 72;
 const MAX_UPDATE_RECTS: usize = 256;
 const ENTIRE_WINDOW: u64 = 1;
+
+// Measure using the same fixed-width font as GetTextExtentPoint32.
+fn text_cells(text: &str, columns: usize, flags: u32) -> (usize, usize) {
+    const TAB_WIDTH: usize = 8;
+    let wrap = flags & DT_SINGLELINE == 0 && flags & DT_WORDBREAK != 0;
+    let mut width = 0;
+    let mut lines = 0;
+    for line in text.lines() {
+        let mut used = 0;
+        let mut gap = 0;
+        for part in line.split_inclusive([' ', '\t']) {
+            let word = part.trim_end_matches([' ', '\t']).encode_utf16().count();
+            if wrap && used != 0 && word != 0 && used + gap + word > columns {
+                width = width.max(used);
+                used = 0;
+                gap = 0;
+                lines += 1;
+            }
+            if word != 0 {
+                used += gap + word;
+                gap = 0;
+            }
+            if part.ends_with('\t') && flags & DT_EXPANDTABS != 0 {
+                gap += TAB_WIDTH - (used + gap) % TAB_WIDTH;
+            } else if part.ends_with([' ', '\t']) {
+                gap += 1;
+            }
+        }
+        width = width.max(used + gap);
+        lines += 1;
+    }
+    (width, lines)
+}
+
+pub(crate) fn draw_text(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [dc, address, count, output, format] = call.args(emu)?;
+    let flags = format as u32;
+    let count = count as i32;
+    log_api!(
+        emu,
+        "dc={dc:#x} text={address:#x} count={count} rect={output:#x} format={flags:#x}"
+    );
+    let supported = DT_CALCRECT | DT_WORDBREAK | DT_SINGLELINE | DT_EXPANDTABS | DT_NOPREFIX;
+    if flags & DT_CALCRECT == 0 || flags & !supported != 0 {
+        return Ok(ApiExit::Unsupported);
+    }
+    let mut measure = || {
+        let [left, top, right, _] = Rect::read(emu, output)?.coords();
+        let (width, height) = font_cell(emu, dc)?;
+        let limit = match count {
+            -1 => None,
+            0.. => Some(count as usize),
+            _ => return None,
+        };
+        let bytes = string_bytes(emu, address, wide, limit)?;
+        let mut text = if wide {
+            decode_wide(&bytes)
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        if flags & DT_NOPREFIX == 0 {
+            let mut prefix = false;
+            text.retain(|c| {
+                prefix = c == '&' && !prefix;
+                !prefix
+            });
+        }
+        if flags & DT_SINGLELINE != 0 {
+            text = text.replace(['\r', '\n'], " ");
+        }
+        let columns = right.saturating_sub(left).max(0) as usize / width as usize;
+        let (cells, lines) = text_cells(&text, columns, flags);
+        let x = i32::try_from(cells.checked_mul(width as usize)?).ok()?;
+        let y = i32::try_from(lines.checked_mul(height as usize)?).ok()?;
+        let bounds = Rect::new(left, top, left.checked_add(x)?, top.checked_add(y)?);
+        bounds.write(emu, output).then_some(y.max(1) as u64)
+    };
+    Ok(ApiExit::Return(measure().unwrap_or(0)))
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PaintState {
@@ -132,6 +212,10 @@ fn change(emu: &mut Emu, hwnd: u64, rect: Option<Rect>, flags: u32) -> Vec<u64> 
         }
     }
     changed
+}
+
+pub(super) fn redraw_control(emu: &mut Emu, hwnd: u64) {
+    change(emu, hwnd, None, RDW_INVALIDATE | RDW_NOCHILDREN);
 }
 
 fn request(emu: &Emu, hwnd: u64, rect: u64, region: u64) -> Result<(u64, Option<Rect>), u64> {

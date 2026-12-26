@@ -273,6 +273,7 @@ const WINAPI_LIBRARIES: &[&str] = &[
     "cryptbase.dll",
     "urlmon.dll",
     "vcruntime140.dll",
+    "msvcr110.dll",
 ];
 
 pub fn prepare_winapi(is64: bool) -> (Emu, u64) {

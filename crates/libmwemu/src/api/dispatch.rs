@@ -8,7 +8,7 @@ use crate::api::abi::windows::{
     WindowsAbi,
     WindowsAbi::WinApi,
 };
-use crate::api::abi::{set_f64_return, set_u64_return};
+use crate::api::abi::{set_f32_return, set_f64_return, set_u64_return};
 use crate::api::unix::{self, ApiError};
 use crate::api::windows::{Continuation, policy};
 use crate::emu::Emu;
@@ -18,6 +18,7 @@ use crate::exception::types::ExceptionType;
 pub(crate) enum ApiExit {
     Return(u64),
     Return64(u64),
+    Float32(f32),
     Float(f64),
     Void,
     /// Apply the platform policy while the argument frame is still intact.
@@ -210,6 +211,7 @@ where
         match exit {
             ApiExit::Return(value) => abi.store(emu, value),
             ApiExit::Return64(value) => set_u64_return(emu, value),
+            ApiExit::Float32(value) => set_f32_return(emu, value),
             ApiExit::Float(value) => set_f64_return(emu, value),
             ApiExit::Void => {}
             ApiExit::Unsupported => return abi.unsupported(emu, x86_words),

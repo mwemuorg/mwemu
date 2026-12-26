@@ -2,6 +2,7 @@ use std::{env, fs};
 
 use itertools::iproduct;
 
+use crate::api::abi::windows::WindowsAbi::WinSyscall;
 use crate::arch::OperatingSystem;
 use crate::maps::Maps;
 use crate::maps::mem64::Permission;
@@ -302,7 +303,7 @@ fn syscall_protection_and_query_use_page_ranges() {
                 size_of::<MemoryBasicInformation64>() as u64
             ));
             assert!(emu.maps.write_qword(emu.regs().rsp + 0x30, 0));
-            nt_query_virtual_memory(&mut emu);
+            nt_query_virtual_memory(&mut emu, WinSyscall);
             assert_eq!(emu.regs().rax, STATUS_SUCCESS);
             assert_eq!(emu.maps.read_qword(io + 32), Some(BASE + PAGE_SIZE));
             assert_eq!(emu.maps.read_qword(io + 40), Some(BASE));

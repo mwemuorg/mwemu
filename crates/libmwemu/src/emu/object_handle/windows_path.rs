@@ -1,6 +1,8 @@
 use std::collections::LinkedList;
+use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::string::FromUtf16Error;
 use std::{fmt, ops};
 
@@ -279,7 +281,14 @@ impl ops::DivAssign for WindowsPath {
     }
 }
 
-// TryFrom implementations for common types
+impl FromStr for WindowsPath {
+    type Err = Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from_string(value))
+    }
+}
+
 impl TryFrom<&Path> for WindowsPath {
     type Error = FromUtf16Error;
 
@@ -318,7 +327,11 @@ mod tests {
 
     #[test]
     fn absolute_path() {
-        let path = WindowsPath::from_string("C:\\Windows\\System32");
+        let input = r"C:\Windows\System32";
+        let path = input.parse::<WindowsPath>().unwrap();
+        assert_eq!(path, WindowsPath::from_string(input));
+        assert_eq!(path, WindowsPath::try_from(input).unwrap());
+        assert_eq!(path, WindowsPath::try_from(input.to_owned()).unwrap());
         assert!(path.is_absolute());
         assert_eq!(path.get_drive(), Some('c'));
         assert_eq!(path.leaf(), Some("system32"));

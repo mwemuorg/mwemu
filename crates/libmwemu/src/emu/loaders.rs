@@ -7,9 +7,10 @@
 
 use std::fs;
 
-use rs_header::pe::{IMAGE_FILE_MACHINE_I386, pe_machine_type};
+use rs_header::pe::pe_machine_type;
 
 use crate::api::abi::windows::{X64_SHADOW_SPACE, X64_STACK_ALIGNMENT};
+use crate::arch::Arch;
 use crate::emu::Emu;
 use crate::err::MwemuError;
 use crate::maps::mem64::Permission;
@@ -34,6 +35,7 @@ mod pe_stub;
 pub(crate) mod pe_stub_exports;
 
 use detect::BinaryFormat;
+pub use detect::PeTarget;
 use format::{FormatLoader, LoadInput};
 
 /// Initial CPU state for a Windows x86 or x64 image. By default the loader
@@ -97,34 +99,19 @@ impl Emu {
         BinaryFormat::detect(&raw, filename, false).is_non_windows()
     }
 
-    /// Detect the PE COFF `Machine` field of an input file without initializing
-    /// the emulator or touching any maps. Returns:
-    /// * `Some(IMAGE_FILE_MACHINE_I386)`  for PE32 (x86)
-    /// * `Some(IMAGE_FILE_MACHINE_AMD64)` for PE32+ (x86_64)
-    /// * `Some(IMAGE_FILE_MACHINE_ARM64)` for PE32+ (ARM64)
-    /// * `None` for ELF, Mach-O, shellcode, malformed, or unreadable inputs.
-    ///
-    /// This is the CLI's pre-load check: it lets us reject `-6` (x86_64) combined
-    /// with a PE32 (x86) input *before* any `--winver`/symbol-server download,
-    /// while leaving shellcode, ELF, and Mach-O on their existing paths. The
-    /// detector is `rs_header::pe::pe_machine_type`, the same one `load_code`
-    /// uses for its dispatch, so this never disagrees with the loader.
+    /// Return the raw COFF machine field. Use [`PeTarget::detect`] to choose
+    /// the guest for an AnyCPU application.
     pub fn detect_pe_arch(filename: &str) -> Option<u16> {
-        let raw = fs::read(filename).unwrap_or_default();
-        pe_machine_type(&raw)
+        pe_machine_type(&fs::read(filename).ok()?)
     }
 
-    /// Pure decision helper for the CLI: does the requested architecture
-    /// conflict with the input file's PE architecture? Returns the user-facing
-    /// error message when so, `None` when the combination is fine or the input
-    /// is not a PE (shellcode, ELF, Mach-O, garbage all fall through — the
-    /// CLI's later handlers deal with those).
-    ///
-    /// Kept as a free-standing pure function (no `self`, no maps, no I/O beyond
-    /// a single `std::fs::read`) so it can be unit-tested without bringing up
-    /// `load_code` or the Windows simulator.
+    /// Compatibility check for callers that only distinguish PE32 from x64.
     pub fn pe32_x64_mismatch_error(filename: &str, x64_requested: bool) -> Option<&'static str> {
-        if x64_requested && Self::detect_pe_arch(filename) == Some(IMAGE_FILE_MACHINE_I386) {
+        if !x64_requested {
+            return None;
+        }
+        let target = PeTarget::detect(&fs::read(filename).ok()?)?;
+        if target == PeTarget::Fixed(Arch::X86) {
             Some("input binary is PE32/x86, but -6 requests x86_64 emulation")
         } else {
             None
@@ -183,8 +170,11 @@ impl Emu {
 
     /// A guest path must never be reopened on the host or retried as shellcode.
     pub(crate) fn load_child_pe(&mut self, name: &str, bytes: &[u8]) -> Result<(), MwemuError> {
-        let format = BinaryFormat::detect(bytes, name, false);
-        if !matches!(format, BinaryFormat::Pe32 | BinaryFormat::Pe64X64) {
+        let format = BinaryFormat::detect_pe(bytes);
+        if !matches!(
+            format,
+            BinaryFormat::Pe32 | BinaryFormat::Pe64X64 | BinaryFormat::Pe64Arm64
+        ) {
             return Err(MwemuError::new("unsupported Windows child image"));
         }
         let input = LoadInput {

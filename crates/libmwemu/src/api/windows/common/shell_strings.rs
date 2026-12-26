@@ -1,10 +1,14 @@
 use std::cmp::{Ordering, Reverse};
 
+use crc32fast::Hasher;
+
 use crate::api::abi::windows::WindowsAbi;
 use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::catalog::windows_exports;
-use crate::winapi::common::memory::read_guest_bytes;
+use crate::winapi::common::memory::{
+    pointer_size, read_guest_bytes, writable_pointer, write_pointer,
+};
 use crate::winapi::environment_store::Encoding;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::nls::*;
@@ -30,6 +34,23 @@ pub(crate) enum SortMode {
     String,
 }
 
+fn supported_sort_unit(unit: u16) -> bool {
+    matches!(unit, 0 | 9..=13 | 32..=126)
+}
+
+fn primary_weight(byte: u8) -> u8 {
+    // en-US assigns primary weights to punctuation before digits and letters.
+    const SYMBOLS: &[u8] = b"'- \t\n\x0b\x0c\r!\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
+    if byte.is_ascii_alphanumeric() {
+        byte.to_ascii_lowercase()
+    } else {
+        SYMBOLS
+            .iter()
+            .position(|&symbol| symbol == byte)
+            .unwrap_or(SYMBOLS.len()) as u8
+    }
+}
+
 pub(crate) fn compare_units(
     left: &[u16],
     right: &[u16],
@@ -50,22 +71,9 @@ pub(crate) fn compare_units(
         return Some(left.iter().map(upper).cmp(right.iter().map(upper)));
     }
 
-    // en-US assigns primary weights to punctuation before digits and letters.
-    const SYMBOLS: &[u8] = b"'- \t\n\x0b\x0c\r!\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
-    let supported = |&unit: &u16| matches!(unit, 0 | 9..=13 | 32..=126);
-    if !left.iter().chain(right).all(supported) {
+    if !left.iter().chain(right).copied().all(supported_sort_unit) {
         return None;
     }
-    let weight = |byte: u8| {
-        if byte.is_ascii_alphanumeric() {
-            byte.to_ascii_lowercase() as usize
-        } else {
-            SYMBOLS
-                .iter()
-                .position(|&symbol| symbol == byte)
-                .unwrap_or(SYMBOLS.len())
-        }
-    };
     let units = |&unit: &u16| (unit != 0).then_some(unit as u8);
     let deferred = |byte: u8| mode == SortMode::Word && matches!(byte, b'-' | b'\'');
     let primary = |&byte: &u8| !deferred(byte);
@@ -73,7 +81,10 @@ pub(crate) fn compare_units(
     let b = right.iter().filter_map(units);
     let first = a.clone().filter(primary);
     let second = b.clone().filter(primary);
-    let mut order = first.clone().map(weight).cmp(second.clone().map(weight));
+    let mut order = first
+        .clone()
+        .map(primary_weight)
+        .cmp(second.clone().map(primary_weight));
     if order.is_eq() && !ignore_case {
         let upper = |byte: u8| byte.is_ascii_uppercase();
         order = first.map(upper).cmp(second.map(upper));
@@ -272,7 +283,7 @@ pub(crate) fn trim(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
     Ok(ApiExit::Return(u64::from(changed)))
 }
 
-fn convert(unit: u16, upper: bool) -> u16 {
+pub(super) fn map_unit_case(unit: u16, upper: bool) -> u16 {
     let Some(ch) = char::from_u32(u32::from(unit)) else {
         return unit;
     };
@@ -310,7 +321,7 @@ fn map_character_case(
             } else {
                 codec.decode_byte(ptr as u8)
             };
-            let mapped = convert(unit, upper);
+            let mapped = map_unit_case(unit, upper);
             return Some(if wide {
                 u64::from(mapped)
             } else {
@@ -338,7 +349,7 @@ fn map_character_case(
         };
         let mut bytes = Vec::with_capacity(units.len() * codec.width());
         for u in &units {
-            let value = convert(*u, upper);
+            let value = map_unit_case(*u, upper);
             // One input unit occupies one output unit, including unpaired surrogates.
             if wide {
                 bytes.extend(value.to_le_bytes());
@@ -399,7 +410,7 @@ pub(crate) fn find_ordinal(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
         let matches = |window: &[u16]| {
             window.iter().zip(&needle).all(|(&a, &b)| {
                 if ignore {
-                    convert(a, true) == convert(b, true)
+                    map_unit_case(a, true) == map_unit_case(b, true)
                 } else {
                     a == b
                 }
@@ -438,23 +449,100 @@ pub(crate) fn find_ordinal(emu: &mut Emu, call: WindowsAbi) -> ApiResult {
     Ok(ApiExit::Return(u64::from(value)))
 }
 
+// The guest profile has stable locale IDs. Use those as opaque sort tokens
+// so the caller can reuse one without allocating a host object.
+fn sort_token(emu: &Emu, name: u64) -> Option<u64> {
+    if name == 0 {
+        return Some(EN_US_LOCALE as u64);
+    }
+    let text = Encoding::Wide.read(emu, name).ok()?;
+    if text.is_empty() {
+        Some(LOCALE_INVARIANT)
+    } else {
+        String::from_utf16_lossy(&text)
+            .eq_ignore_ascii_case("en-US")
+            .then_some(EN_US_LOCALE as u64)
+    }
+}
+
+fn query_sort_handle(emu: &mut Emu, locale: u64, dest: u64, capacity: i32) -> ApiResult {
+    if dest == 0 || capacity != pointer_size(emu) as i32 {
+        emu.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiExit::Return(0));
+    }
+    let Some(token) = sort_token(emu, locale) else {
+        return Ok(ApiExit::Unsupported);
+    };
+    if !writable_pointer(emu, dest) || !write_pointer(emu, dest, token) {
+        emu.set_last_error(ERROR_NOACCESS);
+        return Ok(ApiExit::Return(0));
+    }
+    Ok(ApiExit::Return(token))
+}
+
+// Hash the same ASCII weights as compare_units. The value is local to
+// this guest collation model and can differ from a host NLS version.
+fn sort_hash(text: &[u16], ignore_case: bool) -> Option<u32> {
+    let mut hasher = Hasher::new();
+    for &unit in text {
+        if unit == 0 {
+            continue;
+        }
+        if !supported_sort_unit(unit) {
+            return None;
+        }
+        let byte = unit as u8;
+        let case = !ignore_case && byte.is_ascii_uppercase();
+        hasher.update(&[primary_weight(byte), u8::from(case)]);
+    }
+    hasher.update(&[0]);
+    Some(hasher.finalize())
+}
+
+fn write_sort_hash(emu: &mut Emu, dest: u64, text: &[u16], flags: u32) -> Result<Option<u64>, u64> {
+    let Some(hash) = sort_hash(text, flags & NORM_IGNORECASE != 0) else {
+        return Ok(None);
+    };
+    if !emu.maps.validate_write_range(dest, size_of::<u32>() as u64)
+        || !emu.maps.write_dword(dest, hash)
+    {
+        return Err(ERROR_NOACCESS);
+    }
+    Ok(Some(hash as u64))
+}
+
 fn map_locale_string(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> ApiResult {
     let [locale, flags, src, count, dest, capacity] = call.args(emu)?;
     let flags = flags as u32;
     let count = count as i32;
     let capacity = capacity as i32;
+    log_api!(
+        emu,
+        "locale={locale:#x} flags={flags:#x} source={src:#x} length={count} output={dest:#x} capacity={capacity}"
+    );
 
     let supported = if ex {
         let version = call.arg(emu, 6)?;
         let reserved = call.arg(emu, 7)?;
         let sort = call.arg(emu, 8)?;
-        version == 0
-            && reserved == 0
-            && sort == 0
-            && (locale == 0
-                || Encoding::Wide.read(emu, locale).is_ok_and(|v| {
-                    v.is_empty() || String::from_utf16_lossy(&v).eq_ignore_ascii_case("en-US")
-                }))
+        if version != 0 || reserved != 0 {
+            return Ok(ApiExit::Unsupported);
+        }
+        if flags & LCMAP_SORTHANDLE != 0 {
+            if flags != LCMAP_SORTHANDLE || src != 0 || count != 0 || sort != 0 {
+                emu.set_last_error(ERROR_INVALID_PARAMETER);
+                return Ok(ApiExit::Return(0));
+            }
+            return query_sort_handle(emu, locale, dest, capacity);
+        }
+        if sort == 0 {
+            sort_token(emu, locale).is_some()
+        } else if locale == 0 && [LOCALE_INVARIANT, EN_US_LOCALE as u64].contains(&sort) {
+            true
+        } else {
+            emu.set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok(ApiExit::Return(0));
+        }
     } else {
         [
             0,
@@ -467,14 +555,21 @@ fn map_locale_string(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> A
     };
     // The guest en-US profile uses the same case pairs for both modes.
     let casing = flags & !LCMAP_LINGUISTIC_CASING;
-    if !supported || !matches!(casing, LCMAP_UPPERCASE | LCMAP_LOWERCASE) {
+    let hashing = ex && flags & !(NORM_IGNORECASE | SORT_STRINGSORT) == LCMAP_HASH;
+    if !supported || (!hashing && !matches!(casing, LCMAP_UPPERCASE | LCMAP_LOWERCASE)) {
         return Ok(ApiExit::Unsupported);
     }
     let result = (|| {
         if count == 0 || capacity < 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
+        if hashing && (dest == 0 || capacity != size_of::<u32>() as i32) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         let mut text = source_units(emu, src, count.max(-1), wide)?;
+        if hashing {
+            return write_sort_hash(emu, dest, &text, flags);
+        }
         if count < 0 {
             text.push(0);
         }
@@ -485,7 +580,7 @@ fn map_locale_string(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> A
             }
             // Windows preserves the micro sign. In CP1252, uppercase Ƒ maps back to ƒ.
             if *unit != 'µ' as u16 && (wide || *unit != 'ƒ' as u16) {
-                *unit = convert(*unit, upper);
+                *unit = map_unit_case(*unit, upper);
             }
         }
         let required = text.len() as u64;
@@ -515,10 +610,6 @@ fn map_locale_string(emu: &mut Emu, call: WindowsAbi, wide: bool, ex: bool) -> A
             0
         }
     };
-    log_api!(
-        emu,
-        "flags={flags:#x} source={src:#x} length={count} output={dest:#x} capacity={capacity}"
-    );
     Ok(ApiExit::Return(value))
 }
 

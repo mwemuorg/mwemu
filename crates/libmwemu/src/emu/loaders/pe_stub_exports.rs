@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
 use crate::arch::Arch;
+use crate::winapi::catalog::Library;
+use crate::winapi::common::modules::module_stem;
 
 pub fn kernel32_exports() -> &'static [&'static str] {
     &[
@@ -25,6 +27,8 @@ pub fn kernel32_exports() -> &'static [&'static str] {
         "CreateThread",
         "GetLastError",
         "SetLastError",
+        "DisableThreadLibraryCalls",
+        "RtlPcToFileHeader",
         "GetModuleHandleA",
         "GetModuleHandleW",
         "GetModuleFileNameA",
@@ -44,6 +48,10 @@ pub fn kernel32_exports() -> &'static [&'static str] {
         "ReadFile",
         "WriteFile",
         "GetFileType",
+        "CreateJobObjectA",
+        "CreateJobObjectW",
+        "AssignProcessToJobObject",
+        "SetInformationJobObject",
         "CreateProcessA",
         "CreateProcessW",
         "WaitForSingleObject",
@@ -261,6 +269,7 @@ pub fn kernel32_exports() -> &'static [&'static str] {
         "DeviceIoControl",
         "GetProcessPriorityBoost",
         "SetProcessPriorityBoost",
+        "GenerateConsoleCtrlEvent",
         "SetConsoleCtrlHandler",
         "SwitchToThread",
         "timeBeginPeriod",
@@ -317,6 +326,7 @@ pub fn ntdll_exports() -> &'static [&'static str] {
         "RtlAddVectoredExceptionHandler",
         "NtQuerySystemInformation",
         "RtlCaptureContext",
+        "RtlPcToFileHeader",
         "RtlAddVectoredContinueHandler",
         "RtlRemoveVectoredContinueHandler",
         "RtlRemoveVectoredExceptionHandler",
@@ -343,6 +353,7 @@ pub fn kernelbase_exports() -> &'static [&'static str] {
         "DeviceIoControl",
         "GetProcessPriorityBoost",
         "SetProcessPriorityBoost",
+        "GenerateConsoleCtrlEvent",
         "SetConsoleCtrlHandler",
         "SwitchToThread",
         "timeBeginPeriod",
@@ -411,8 +422,17 @@ pub fn advapi32_exports() -> &'static [&'static str] {
         "GetTokenInformation",
         "AdjustTokenPrivileges",
         "RegOpenKeyExA",
+        "RegOpenKeyExW",
         "RegQueryValueExA",
+        "RegQueryValueExW",
+        "RegGetValueA",
+        "RegGetValueW",
         "RegCloseKey",
+        "RegisterEventSourceA",
+        "RegisterEventSourceW",
+        "ReportEventA",
+        "ReportEventW",
+        "DeregisterEventSource",
         "GetUserNameA",
         "GetUserNameW",
         "AllocateAndInitializeSid",
@@ -469,6 +489,13 @@ pub fn shell32_exports() -> &'static [&'static str] {
     &[
         "ShellExecuteA",
         "ShellExecuteW",
+        "ShellExecuteExA",
+        "ShellExecuteExW",
+        "SHGetMalloc",
+        "SHGetFileInfoA",
+        "SHGetFileInfoW",
+        "SHFileOperationA",
+        "SHFileOperationW",
         "SHGetFolderPathA",
         "SHGetFolderPathW",
     ]
@@ -483,7 +510,10 @@ pub fn user32_exports() -> &'static [&'static str] {
         "CharLowerW",
         "GetDesktopWindow",
         "GetProcessWindowStation",
+        "GetUserObjectInformationA",
         "GetUserObjectInformationW",
+        "SetUserObjectInformationA",
+        "SetUserObjectInformationW",
         "MessageBoxA",
         "MessageBoxW",
         "wsprintfA",
@@ -517,15 +547,8 @@ pub fn winhttp_exports() -> &'static [&'static str] {
 
 /// Look up the stub export list for a DLL name (case-insensitive basename).
 pub fn get_stub_exports(dll_name: &str, arch: Arch) -> Option<Cow<'static, [&'static str]>> {
-    let lower = dll_name.to_ascii_lowercase();
-    let base = lower
-        .rsplit('/')
-        .next()
-        .unwrap_or(&lower)
-        .rsplit('\\')
-        .next()
-        .unwrap_or(&lower)
-        .trim_end_matches(".dll");
+    let lower = module_stem(dll_name).to_ascii_lowercase();
+    let base = lower.as_str();
     let common = match base {
         "kernel32" => Some(kernel32_exports()),
         "ntdll" => Some(ntdll_exports()),
@@ -537,32 +560,70 @@ pub fn get_stub_exports(dll_name: &str, arch: Arch) -> Option<Cow<'static, [&'st
         "shfolder" => Some(&["SHGetFolderPathA", "SHGetFolderPathW"][..]),
         "iphlpapi" => Some(iphlpapi_exports()),
         "user32" => Some(user32_exports()),
+        "combase" => Some(&[][..]),
+        "ole32" => Some(
+            &[
+                "OleInitialize",
+                "OleUninitialize",
+                "CoInitialize",
+                "CoInitializeEx",
+                "CoUninitialize",
+                "CoCreateInstance",
+                "CoTaskMemAlloc",
+                "CoTaskMemFree",
+                "CoTaskMemRealloc",
+                "CreateStreamOnHGlobal",
+                "CLSIDFromString",
+            ][..],
+        ),
         "winhttp" => Some(winhttp_exports()),
         "cryptbase" => Some(cryptbase_exports()),
         "bcryptprimitives" => Some(bcryptprimitives_exports()),
         "winmm" => Some(winmm_exports()),
         "mscoree" => Some(mscoree_exports()),
-        "comctl32" => Some(&["InitCommonControls", "InitCommonControlsEx"][..]),
+        "comctl32" => Some(&["InitCommonControls", "InitCommonControlsEx", "TaskDialog"][..]),
         "gdi32" => Some(gdi32_exports()),
         "msvcrt" => Some(msvcrt_exports()),
-        "vcruntime140" => Some(&["memcpy", "memmove", "memset", "strrchr"][..]),
+        "vcruntime140" => Some(&["memcmp", "memcpy", "memmove", "memset", "strrchr"][..]),
         "msvcp60" => Some(msvcp60_exports()),
         "shlwapi" => Some(shlwapi_exports()),
         "urlmon" => Some(urlmon_exports()),
         "gdiplus" => Some(gdiplus_exports()),
         _ => None,
     }?;
+    // Keep the original synthetic ordinals stable. Delay-loaded imports must
+    // also see the modeled exports through GetProcAddress without a host DLL.
+    if matches!(
+        base,
+        "user32" | "shell32" | "ole32" | "combase" | "ws2_32" | "gdi32" | "advapi32" | "shlwapi"
+    ) && let Some(library) = Library::from_name(base)
+    {
+        let mut names = common.to_vec();
+        names.extend(
+            library
+                .modeled_names(arch)
+                .filter(|name| !common.contains(name)),
+        );
+        names[common.len()..].sort_unstable();
+        return Some(Cow::Owned(names));
+    }
     let extra: &[&str] = match (arch.is_64bits(), base) {
         (true, "ntdll") => &[
             "RtlLookupFunctionEntry",
             "RtlVirtualUnwind",
             "RtlAddFunctionTable",
             "RtlDeleteFunctionTable",
+            "RtlAddGrowableFunctionTable",
+            "RtlGrowFunctionTable",
+            "RtlDeleteGrowableFunctionTable",
+            "RtlInstallFunctionTableCallback",
         ],
         (true, "kernel32") => &[
             "RtlLookupFunctionEntry",
             "RtlAddFunctionTable",
             "RtlDeleteFunctionTable",
+            "RtlVirtualUnwind",
+            "RtlInstallFunctionTableCallback",
         ],
         _ => return Some(Cow::Borrowed(common)),
     };

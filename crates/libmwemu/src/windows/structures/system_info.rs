@@ -2,9 +2,14 @@ use super::layout;
 use crate::err::MwemuError;
 use crate::maps::virtual_memory::{ALLOCATION_GRANULARITY, PAGE_SIZE};
 use crate::windows::constants::memory::{USER32_ADDRESS_LIMIT, USER64_ADDRESS_LIMIT};
+use crate::windows::constants::system::{
+    RELATION_ALL, RELATION_GROUP, RELATION_NUMA_NODE, RELATION_PROCESSOR_CORE,
+    RELATION_PROCESSOR_PACKAGE,
+};
 
-const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
-const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
+pub(crate) const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
+pub(crate) const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
+
 const PROCESSOR_INTEL_PENTIUM: u32 = 586;
 const PROCESSOR_AMD_X8664: u32 = 8664;
 
@@ -76,4 +81,60 @@ layout::fields! {
         processor_level,
         processor_revision,
     }
+}
+
+// One package and one NUMA node, with one logical processor per core.
+pub(crate) fn processor_topology(width: usize, filter: Option<u32>) -> Vec<u8> {
+    const RELATION_HEADER: usize = 2 * size_of::<u32>();
+    const GROUP_DATA: usize = 24;
+    const GROUP_MASK_OFFSET: usize = 40;
+    const CLASSIC_UNION: usize = 16;
+    let active = ACTIVE_PROCESSOR_MASK as u64;
+    let mut result = Vec::new();
+    let mut append = |relation: u32, mask: u64| {
+        if let Some(request) = filter {
+            if request != RELATION_ALL && request != relation {
+                return;
+            }
+            let group = relation == RELATION_GROUP;
+            let size =
+                RELATION_HEADER + GROUP_DATA + width + if group { GROUP_MASK_OFFSET } else { 8 };
+            result.extend(relation.to_le_bytes());
+            result.extend((size as u32).to_le_bytes());
+            let mut payload = [0u8; GROUP_DATA];
+            if group {
+                payload[..2].copy_from_slice(&1u16.to_le_bytes());
+                payload[2..4].copy_from_slice(&1u16.to_le_bytes());
+            } else {
+                payload[GROUP_DATA - 2..].copy_from_slice(&1u16.to_le_bytes());
+            }
+            result.extend(payload);
+            if group {
+                let mut info = [0u8; GROUP_MASK_OFFSET];
+                info[..2].fill(PROCESSORS as u8);
+                result.extend(info);
+            }
+            result.extend_from_slice(&mask.to_le_bytes()[..width]);
+            if !group {
+                // GROUP_AFFINITY has one group number and three reserved words.
+                result.extend([0; 8]);
+            }
+        } else {
+            result.extend_from_slice(&mask.to_le_bytes()[..width]);
+            result.extend(relation.to_le_bytes());
+            result.resize(
+                result.len().next_multiple_of(size_of::<u64>()) + CLASSIC_UNION,
+                0,
+            );
+        }
+    };
+    for index in 0..PROCESSORS {
+        append(RELATION_PROCESSOR_CORE, 1 << index);
+    }
+    append(RELATION_NUMA_NODE, active);
+    append(RELATION_PROCESSOR_PACKAGE, active);
+    if filter.is_some() {
+        append(RELATION_GROUP, active);
+    }
+    result
 }

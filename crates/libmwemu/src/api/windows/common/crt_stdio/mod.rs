@@ -11,6 +11,7 @@ use filelength::filelength;
 use fileno::fileno;
 use fopen::fopen;
 use fopen_s::fopen_s;
+use formatted::CommonBuffer;
 use fread::fread;
 use fseek::fseek;
 use ftell::ftell;
@@ -339,6 +340,11 @@ windows_exports! {
         _vsnprintf => formatted::buffer(formatted::BufferLimit::Legacy, true),
         fprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stream, false),
         vfprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stream, true),
+        __stdio_common_vsprintf => formatted::narrow_buffer(Runtime::from(library), CommonBuffer::Plain),
+        __stdio_common_vsprintf_s => formatted::narrow_buffer(Runtime::from(library), CommonBuffer::Secure),
+        __stdio_common_vsnprintf_s => formatted::narrow_buffer(Runtime::from(library), CommonBuffer::CountedSecure),
+        __stdio_common_vswprintf => formatted::wide_buffer(Runtime::from(library), CommonBuffer::Plain),
+        __stdio_common_vsnwprintf_s => formatted::wide_buffer(Runtime::from(library), CommonBuffer::CountedSecure),
         __stdio_common_vfprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Common, true),
         printf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stdout, false),
         vprintf => formatted::print(Runtime::from(library), formatted::PrintTarget::Stdout, true),

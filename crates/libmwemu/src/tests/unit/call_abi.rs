@@ -13,6 +13,7 @@ use crate::tests::helpers::with_winapi_args;
 use crate::winapi::catalog::{Kernel32, Libgcc, Library, Msvcrt, Ntdll, User32};
 use crate::winapi::policy::{self, ApiRoute};
 use crate::{emu_aarch64, emu32, emu64};
+use std::array;
 
 const STACK: u64 = 0x500003;
 const DWORD_BYTES: u64 = size_of::<u32>() as u64;
@@ -225,7 +226,7 @@ fn floating_arguments_use_their_type_width_and_register_class() {
 
 #[test]
 fn winapi_test_frame_passes_integer_slots_across_the_register_boundary() {
-    let args: [u64; 10] = std::array::from_fn(|i| VALUE + i as u64);
+    let args: [u64; 10] = array::from_fn(|i| VALUE + i as u64);
     for mut emu in [emu32(), emu64(), emu_aarch64()] {
         let mask = if emu.cfg.arch.is_64bits() {
             u64::MAX
@@ -262,8 +263,10 @@ fn arm64_integer_arguments_do_not_use_x64_shadow_space() {
     map_bytes(&mut emu, STACK, &(VALUE + 1).to_le_bytes(), false);
     assert_eq!(WinApi(Stdcall).arg(&emu, 7), Ok(VALUE));
     assert_eq!(WinApi(Stdcall).arg(&emu, 8), Ok(VALUE + 1));
+    emu.regs_aarch64_mut().v[0] = 2.5f64.to_bits() as u128;
+    assert_eq!(WinApi(Stdcall).arg_f64(&emu, 0, 0), Ok(2.5));
     assert_eq!(
-        WinApi(Stdcall).arg_f64(&emu, 0, 0).unwrap_err().fault,
+        WinApi(Stdcall).arg_f64(&emu, 1, 2).unwrap_err().fault,
         ArgumentFault::UnsupportedConvention
     );
 }

@@ -6,10 +6,11 @@ use crate::api::windows::policy;
 use crate::emu::Emu;
 use crate::emu::object_handle::NativeObject;
 use crate::maps::mem64::Permission;
-use crate::maps::virtual_memory::PAGE_SIZE;
+use crate::syscall::windows::win32k::{USERCONNECT_SIZE, write_user_connect};
 use crate::winapi::policy::api_try;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::PAGE_READWRITE;
+use crate::windows::constants::security::SECURITY_QOS_SIZE;
 use crate::windows::structures::Peb64;
 
 pub(super) fn session_object(emu: &Emu, name: &str, object: &str) -> bool {
@@ -37,12 +38,9 @@ const CSR_CONNECT_SIZE: usize = CSR_CONNECT_REQUEST + 24;
 const CSR_CONNECT_DATA: usize = CSR_CONNECT_REQUEST + 8;
 const CSR_CONNECT_DATA_LENGTH: usize = CSR_CONNECT_DATA + size_of::<u64>();
 const USERSRV_SERVERDLL_INDEX: u32 = 3;
-const USERCONNECT_SIZE: u64 = 0x248;
-const USERCONNECT_SHARED_INFO: u64 = 8;
 const CAPTURE_POINTER_COUNT: u64 = 16;
 const CAPTURE_POINTER_OFFSETS: u64 = 32;
 const CAPTURE_HEADER_SIZE: u64 = CAPTURE_POINTER_OFFSETS + size_of::<u64>() as u64;
-const USER_SERVER_INFO_MAP: &str = "win32_user_server_info";
 
 fn csr_port(name: &str) -> bool {
     if name.eq_ignore_ascii_case(r"\Windows\ApiPort") {
@@ -171,25 +169,6 @@ fn user_connect_data(
     Ok(data)
 }
 
-fn write_user_connect(emu: &mut Emu, data: u64) -> Result<(), u64> {
-    let server = match emu.maps.get_map_by_name(USER_SERVER_INFO_MAP) {
-        Some(server) => server.get_base(),
-        None => {
-            let address = emu
-                .maps
-                .map(USER_SERVER_INFO_MAP, PAGE_SIZE, Permission::READ);
-            if address == 0 {
-                return Err(STATUS_NO_MEMORY);
-            }
-            address
-        }
-    };
-    let mut info = [0; USERCONNECT_SIZE as usize - USERCONNECT_SHARED_INFO as usize];
-    info[..size_of::<u64>()].copy_from_slice(&server.to_le_bytes());
-    emu.maps.write_bytes(data + USERCONNECT_SHARED_INFO, &info);
-    Ok(())
-}
-
 pub(super) fn nt_alpc_send_wait_receive_port(emu: &mut Emu) {
     let call = WinSyscall;
     let [
@@ -309,7 +288,6 @@ pub(super) fn nt_alpc_send_wait_receive_port(emu: &mut Emu) {
 }
 
 pub(super) fn nt_connect_port(emu: &mut Emu) {
-    const SECURITY_QOS_SIZE: usize = 12;
     const PORT_VIEW_SIZE: usize = 48;
     const PORT_MAXIMUM_MESSAGE_LENGTH: u32 = 512;
     let call = WinSyscall;

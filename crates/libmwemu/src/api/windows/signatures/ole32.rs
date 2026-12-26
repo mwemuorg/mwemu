@@ -1,6 +1,14 @@
 use super::{CallingConvention, Contract, Layout, Parameter, ReturnType, Signature};
 
 contracts! {
+    Combase prototypes {
+        RoInitialize => signature!(Stdcall, Hresult, 1; Dword(init_type)),
+        RoUninitialize => signature!(Stdcall, Void, 0; ),
+    }
+    frames {}
+}
+
+contracts! {
     Ole32 prototypes {
         WdtpInterfacePointer_UserSize | WdtpInterfacePointer_UserSize64 => signature!(Stdcall, Generic, 5; Pointer(flags), Dword(marshal_context), Dword(starting_offset), Pointer(interface), Pointer(iid)),
         WdtpInterfacePointer_UserMarshal | WdtpInterfacePointer_UserMarshal64 => signature!(Stdcall, Generic, 5; Pointer(flags), Dword(marshal_context), Pointer(buffer), Pointer(interface), Pointer(iid)),

@@ -32,6 +32,25 @@ fn bics_sets_zero_and_negative_flags() {
 }
 
 #[test]
+fn bitfields_preserve_full_width_and_extend_from_the_inserted_sign_bit() {
+    const VALUE: u64 = 0x8000_0000_1234_568a;
+    for (instruction, expected) in [
+        (0xd340fc20, VALUE),                 // lsr x0, x1, #0
+        (0x9340fc20, VALUE),                 // asr x0, x1, #0
+        (0xb340fc20, VALUE),                 // bfxil x0, x1, #0, #64
+        (0x53007c20, VALUE as u32 as u64),   // lsr w0, w1, #0
+        (0x937ff820, VALUE << 1),            // sbfiz x0, x1, #1, #63
+        (0x93781c20, 0xffff_ffff_ffff_8a00), // sbfiz x0, x1, #8, #8
+        (0x93401c20, 0xffff_ffff_ffff_ff8a), // sxtb x0, w1
+    ] {
+        let mut emu = emu_with(&[instruction]);
+        emu.regs_aarch64_mut().x[1] = VALUE;
+        step_ok(&mut emu);
+        assert_eq!(emu.regs_aarch64().x[0], expected, "{instruction:#x}");
+    }
+}
+
+#[test]
 fn bfxil_replaces_low_bits_only() {
     let mut emu = emu_with(&[0xb3483c20]); // bfxil x0, x1, #8, #8
     emu.regs_aarch64_mut().x[0] = 0xAAAA_AAAA_AAAA_AAAA;

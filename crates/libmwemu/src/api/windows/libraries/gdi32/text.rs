@@ -11,7 +11,7 @@ const CELL_HEIGHT: u32 = 16;
 const TEXTMETRICA_BYTES: usize = 56;
 const TEXTMETRICW_BYTES: usize = 60;
 
-fn cell(emu: &mut Emu, dc: u64) -> Option<(u32, u32)> {
+pub(crate) fn cell(emu: &mut Emu, dc: u64) -> Option<(u32, u32)> {
     let current = objects::current_font(emu, dc)?;
     let GraphicObject::Font { header, .. } = &emu.handle_management.graphic(current)?.object else {
         return None;

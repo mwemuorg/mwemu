@@ -267,11 +267,12 @@ impl PendingWait {
             }
             // Polls and waits already satisfied by another target must not run a child.
             if let Some(pid) = self.targets.iter().find_map(|target| match target {
-                Target::Child { pid, .. }
-                    if emu.handle_management.child(*pid)?.exit_code.is_none() =>
-                {
-                    Some(*pid)
-                }
+                Target::Child { pid, .. } if runnable_child(emu, *pid) => Some(*pid),
+                Target::Completion(port) => emu
+                    .handle_management
+                    .completions
+                    .members(*port)
+                    .find(|pid| runnable_child(emu, *pid)),
                 _ => None,
             }) {
                 if !process::run_child(emu, pid) {
@@ -430,6 +431,12 @@ pub(crate) fn alertable_delay(
     PendingWait::new(emu, timeout, true, Action::Sleep).begin(emu)
 }
 
+fn runnable_child(emu: &Emu, pid: u32) -> bool {
+    emu.handle_management
+        .child(pid)
+        .is_some_and(|child| child.exit_code.is_none() && child.suspend_count == 0)
+}
+
 pub(crate) fn remove_completion(
     emu: &mut Emu,
     handle: u64,
@@ -449,7 +456,8 @@ pub(crate) fn remove_completion(
 
 pub(crate) fn can_suspend(emu: &Emu) -> bool {
     emu.cfg.enable_threading
-        && emu.call_depth == 0
+        // A second suspended host frame would require another owner.
+        && emu.call_depth <= 1
         && emu
             .threads
             .iter()

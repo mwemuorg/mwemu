@@ -1,5 +1,5 @@
 use crate::exception::handlers::Vectored;
-use crate::syscall::windows::syscall64::query_system_information;
+use crate::syscall::windows::ntapi::system::query_system_information;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::nt_status;
 use crate::winapi::common::ntdll;
@@ -16,6 +16,10 @@ windows_exports! {
         NtGetContextThread => threads::nt_get_context_thread(),
         RtlExitUserThread => threads::exit_thread(),
         NtGetTickCount => ntdll::native_tick(),
+        RtlDllShutdownInProgress => ntdll::dll_shutdown_in_progress(),
+        RtlRandom => ntdll::random(false),
+        RtlRandomEx => ntdll::random(false),
+        RtlUniform => ntdll::random(true),
         NtQueryPerformanceCounter => nt_performance(),
         RtlQueryPerformanceCounter => win_performance(false),
         RtlNtStatusToDosError => nt_status::to_win32(),

@@ -41,6 +41,8 @@ impl RtlUserProcessParameters64 {
     const FLAGS_OFFSET: u64 = 0x08;
     const DEBUG_FLAGS_OFFSET: u64 = 0x0c;
     const RESERVED2_OFFSET: u64 = 0x10;
+    pub(crate) const STANDARD_OUTPUT_OFFSET: u64 = 0x28;
+    pub(crate) const STANDARD_ERROR_OFFSET: u64 = 0x30;
     pub(crate) const DLL_PATH_OFFSET: u64 = 0x50;
     pub(crate) const IMAGE_PATH_NAME_OFFSET: u64 = 0x60;
     pub(crate) const COMMAND_LINE_OFFSET: u64 = 0x70;

@@ -38,8 +38,9 @@ use crate::winapi::common::crt_stdio::CrtIoState;
 use crate::winapi::common::winsock::sockets::SocketState;
 use crate::winapi::{winapi32, winapi64};
 use crate::windows::constants::memory::{
-    DEFAULT_STACK_RESERVE, HEAP_CREATE_ENABLE_EXECUTE, USER32_ADDRESS_LIMIT,
+    DEFAULT_STACK_RESERVE, HEAP_CREATE_ENABLE_EXECUTE, USER32_ADDRESS_LIMIT, USER64_ADDRESS_LIMIT,
 };
+use crate::windows::constants::process::ARM64_TEB_REGISTER;
 use crate::windows::kuser_shared;
 use crate::windows::peb::{peb32, peb64};
 use crate::windows::structures::{self, Structure, TEB};
@@ -71,6 +72,10 @@ impl Default for Emu {
         Emu::new(Arch::X86)
     }
 }
+
+const STACK_STARTUP_FRAME: u64 = 0x100;
+const DEFAULT_STACK64_BASE: u64 = 0x22_a000;
+const STACK64_HEADROOM: u64 = 2 * PAGE_SIZE;
 
 impl Emu {
     /// Create a new emulator for the given architecture.
@@ -109,6 +114,7 @@ impl Emu {
             heap_terminate_on_corruption: false,
             process_error_mode: 0,
             wer_flags: None,
+            wer_modules: Vec::new(),
             console_host_process: 0,
             raise_on_invalid_handle_close: false,
             process_execute_flags: None,
@@ -136,6 +142,7 @@ impl Emu {
             gdi_cookie: 0,
             com_apartments: Default::default(),
             movable_locks: Default::default(),
+            com_contexts: Default::default(),
             com_streams: Default::default(),
             task_allocator_refs: 0,
             keyboard_state: Default::default(),
@@ -211,7 +218,7 @@ impl Emu {
             handle_management: HandleManagement::new(),
             library_loaded: false,
             section_handles: HashMap::new(),
-            file_section_names: HashMap::new(),
+            file_image_sections: HashMap::new(),
             file_handles: HashMap::new(),
             failed_dll_downloads: HashSet::new(),
             virtual_system32_dlls: HashSet::new(),
@@ -297,11 +304,44 @@ impl Emu {
             self.init_stack32();
             return Ok(());
         }
-        const DEFAULT_STACK_BASE: u64 = 0x200000;
-        const STARTUP_FRAME: u64 = 0x100;
+        let (base, top, limit) = self.reserve_pe_stack(reserve, commit, USER32_ADDRESS_LIMIT)?;
+        self.regs_mut().set_esp(top - STACK_STARTUP_FRAME);
+        self.regs_mut().set_ebp(top - size_of::<u32>() as u64);
+        self.set_stack32_bounds(top, limit, base);
+        Ok(())
+    }
 
+    pub(crate) fn init_pe_stack64(&mut self, reserve: u64, commit: u64) -> Result<(), MwemuError> {
+        // An AnyCPU image can relocate into the low address range normally used by the x64 stack.
+        let use_default_stack = reserve.max(commit) <= DEFAULT_STACK_RESERVE
+            && !self.maps.overlaps(
+                DEFAULT_STACK64_BASE,
+                DEFAULT_STACK_RESERVE + STACK64_HEADROOM,
+            );
+        if self.cfg.emulate_winapi
+            || self.cfg.stack_addr != 0
+            || self.maps.exists_mapname("stack")
+            || use_default_stack
+        {
+            self.init_stack64();
+            return self.init_teb64_stack();
+        }
+        let (_, top, limit) = self.reserve_pe_stack(reserve, commit, USER64_ADDRESS_LIMIT)?;
+        let regs = self.regs_mut();
+        regs.rsp = top - STACK_STARTUP_FRAME;
+        regs.rbp = top - size_of::<u64>() as u64;
+        self.set_teb64_stack(top, limit)
+    }
+
+    fn reserve_pe_stack(
+        &mut self,
+        reserve: u64,
+        commit: u64,
+        address_limit: u64,
+    ) -> Result<(u64, u64, u64), MwemuError> {
+        const DEFAULT_STACK_BASE: u64 = 0x200000;
         let commit = align_up(commit.max(PAGE_SIZE), PAGE_SIZE)
-            .ok_or_else(|| MwemuError::new("invalid PE32 stack commit"))?;
+            .ok_or_else(|| MwemuError::new("invalid PE stack commit"))?;
         let reserve = if reserve == 0 {
             DEFAULT_STACK_RESERVE
         } else {
@@ -309,44 +349,39 @@ impl Emu {
         };
         let minimum = commit
             .checked_add(PAGE_SIZE)
-            .ok_or_else(|| MwemuError::new("invalid PE32 stack commit"))?;
+            .ok_or_else(|| MwemuError::new("invalid PE stack commit"))?;
         if commit > self.maps.max_alloc_size {
-            return Err(MwemuError::new(
-                "PE32 stack commit exceeds allocation limit",
-            ));
+            return Err(MwemuError::new("PE stack commit exceeds allocation limit"));
         }
         let size = align_up(reserve.max(minimum), ALLOCATION_GRANULARITY)
-            .ok_or_else(|| MwemuError::new("invalid PE32 stack reserve"))?;
+            .ok_or_else(|| MwemuError::new("invalid PE stack reserve"))?;
         let base = if self.cfg.stack_addr == 0 {
             self.maps
                 .find_free_range(
                     size,
                     ALLOCATION_GRANULARITY,
                     DEFAULT_STACK_BASE,
-                    USER32_ADDRESS_LIMIT - PAGE_SIZE,
+                    address_limit - PAGE_SIZE,
                 )
-                .ok_or_else(|| MwemuError::new("no free range for PE32 stack"))?
+                .ok_or_else(|| MwemuError::new("no free range for PE stack"))?
         } else {
             let base = self.cfg.stack_addr;
             if !base.is_multiple_of(PAGE_SIZE)
                 || base
                     .checked_add(size)
-                    .is_none_or(|end| end >= USER32_ADDRESS_LIMIT)
+                    .is_none_or(|end| end >= address_limit)
             {
-                return Err(MwemuError::new("invalid configured PE32 stack address"));
+                return Err(MwemuError::new("invalid configured PE stack address"));
             }
             base
         };
         let top = base + size;
         let limit = top - commit;
         self.maps
-            .reserve_stack32(base, size, commit)
-            .map_err(|err| MwemuError::new(&format!("cannot reserve PE32 stack: {err:?}")))?;
+            .reserve_stack(base, size, commit)
+            .map_err(|err| MwemuError::new(&format!("cannot reserve PE stack: {err:?}")))?;
         self.cfg.stack_addr = base;
-        self.regs_mut().set_esp(top - STARTUP_FRAME);
-        self.regs_mut().set_ebp(top - size_of::<u32>() as u64);
-        self.set_stack32_bounds(top, limit, base);
-        Ok(())
+        Ok((base, top, limit))
     }
 
     /// This inits the 64bits stack, it's called from init_cpu() and init()
@@ -356,9 +391,9 @@ impl Emu {
         // fallback for unresolved dependencies runs each DllMain once and
         // unwinds normally, so additional headroom isn't needed in practice.
         let stack_size = if self.cfg.emulate_winapi {
-            0x400000
+            4 * DEFAULT_STACK_RESERVE
         } else {
-            0x100000
+            DEFAULT_STACK_RESERVE
         };
 
         // default if not set via clap args
@@ -366,10 +401,10 @@ impl Emu {
             self.cfg.stack_addr = if self.cfg.emulate_winapi {
                 0x10000
             } else {
-                0x22a000
+                DEFAULT_STACK64_BASE
             };
             self.regs_mut().rsp = self.cfg.stack_addr + stack_size;
-            self.regs_mut().rbp = self.cfg.stack_addr + stack_size + 0x1000;
+            self.regs_mut().rbp = self.cfg.stack_addr + stack_size + PAGE_SIZE;
         }
 
         // Store register values in local variables
@@ -383,7 +418,7 @@ impl Emu {
             match self.maps.create_map(
                 "stack",
                 self.cfg.stack_addr,
-                stack_size + 0x2000,
+                stack_size + STACK64_HEADROOM,
                 Permission::READ_WRITE,
             ) {
                 Ok(stack) => (stack.get_base(), stack.get_bottom()),
@@ -503,7 +538,10 @@ impl Emu {
         clear_flags: bool,
     ) -> Result<(), MwemuError> {
         self.init_windows_environment(clear_registers, clear_flags)?;
-        if !self.cfg.arch.is_64bits() {
+        if self.cfg.arch == Arch::X86_64 {
+            self.init_stack64();
+            self.init_teb64_stack()?;
+        } else if !self.cfg.arch.is_64bits() {
             self.init_win32_process_maps()?;
             self.init_stack32();
         }
@@ -563,12 +601,11 @@ impl Emu {
             self.maps.is_64bits = true;
             if self.cfg.is_aarch64() {
                 self.init_stack_aarch64();
-                self.init_win32_mem64()?;
-            } else {
-                self.init_win32_mem64()?;
-                self.init_stack64();
             }
-            self.init_teb64_stack()?;
+            self.init_win32_mem64()?;
+            if self.cfg.is_aarch64() {
+                self.init_teb64_stack()?;
+            }
         } else {
             // 32bits
             self.maps.is_64bits = false;
@@ -1172,6 +1209,10 @@ impl Emu {
             .get_map_by_name("stack")
             .ok_or_else(|| MwemuError::new("missing stack map"))?
             .get_base();
+        self.set_teb64_stack(stack_base, stack_limit)
+    }
+
+    fn set_teb64_stack(&mut self, stack_base: u64, stack_limit: u64) -> Result<(), MwemuError> {
         let teb_map = self
             .maps
             .get_map_by_name_mut("teb")
@@ -1184,8 +1225,7 @@ impl Emu {
         teb.save(teb_addr, teb_map)?;
 
         if self.cfg.is_aarch64() {
-            const WINDOWS_TEB_REGISTER: usize = 18;
-            self.regs_aarch64_mut().x[WINDOWS_TEB_REGISTER] = teb_addr;
+            self.regs_aarch64_mut().x[ARM64_TEB_REGISTER] = teb_addr;
         }
         Ok(())
     }

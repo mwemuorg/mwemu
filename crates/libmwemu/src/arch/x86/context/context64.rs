@@ -56,7 +56,8 @@ impl Context64 {
 
     pub(crate) const MXCSR_OFFSET: u64 = 0x34;
     pub(crate) const RAX_OFFSET: u64 = 0x78;
-    pub(crate) const FXSAVE_MXCSR_OFFSET: u64 = 0x118;
+    pub(crate) const FXSAVE_OFFSET: u64 = 0x100;
+    pub(crate) const FXSAVE_MXCSR_OFFSET: u64 = Self::FXSAVE_OFFSET + 0x18;
     pub(crate) const XMM0_OFFSET: u64 = 0x1a0;
     pub(crate) const GUEST_SIZE: u64 = 0x4d0;
 

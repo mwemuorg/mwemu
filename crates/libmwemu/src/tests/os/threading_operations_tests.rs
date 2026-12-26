@@ -6,6 +6,8 @@ use itertools::iproduct;
 use rs_header::pe::pe32::PE32;
 use rs_header::pe::pe64::{IMAGE_DIRECTORY_ENTRY_TLS, PE64};
 
+use crate::arch::OperatingSystem;
+use crate::arch::aarch64::context::ContextArm64;
 use crate::context::context32::Context32;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
@@ -307,6 +309,36 @@ fn windows_thread_creation_prepares_stack_and_preserves_parent() {
 }
 
 #[test]
+fn arm64_thread_starts_with_a_private_teb_and_returns_a_dword() {
+    const RET: u32 = 0xd65f_03c0;
+    const ARGUMENT: u64 = 0x1_0000_002a;
+    let mut emu = emu_aarch64();
+    emu.set_os(OperatingSystem::Windows);
+    emu.load_code_bytes(&RET.to_le_bytes()).unwrap();
+    let entry = emu.pc();
+    emu.regs_aarch64_mut().x[..6].copy_from_slice(&[0, 0, entry, ARGUMENT, 0, 0]);
+    helpers::invoke_winapi_export(&mut emu, "kernel32.dll", "CreateThread");
+    let handle = emu.regs_aarch64().x[0];
+    assert_ne!(handle, 0);
+    assert_eq!(emu.current_thread_id, 0);
+    let child = &emu.threads[1];
+    let regs = child.regs_aarch64();
+    assert_eq!(child.handle, handle);
+    assert_eq!(regs.pc, entry);
+    assert_eq!(regs.sp % 16, 0);
+    assert!(emu.maps.validate_write_range(regs.sp - 16, 16));
+    assert_eq!(regs.x[0], ARGUMENT);
+    assert_ne!(child.windows.teb, 0);
+    assert_eq!(regs.x[18], child.windows.teb);
+    assert_ne!(regs.x[18], emu.regs_aarch64().x[18]);
+    assert_eq!(regs.x[30], RETURN_THREAD as u64);
+    emu.current_thread_id = 1;
+    assert!(emu.step());
+    assert_eq!(emu.current_thread().exit_value, Some(42));
+    assert_eq!(emu.threads[0].exit_value, None);
+}
+
+#[test]
 fn windows_thread_creation_failure_does_not_publish_a_thread() {
     for is_64 in [false, true] {
         let mut emu = if is_64 { emu64() } else { emu32() };
@@ -404,6 +436,20 @@ fn secondary_threads_start_with_the_image_tls_template() {
             let vector =
                 read_pointer(&emu, emu.threads[index].windows.teb + pointer_offset).unwrap();
             assert_ne!(vector, parent_vector);
+            let child = emu.threads[index].windows.teb;
+            let (stack, slot) = if emu.cfg.arch.is_64bits() {
+                (
+                    child + 0x290,
+                    child + TEB64::ACTIVATION_CONTEXT_STACK_POINTER_OFFSET,
+                )
+            } else {
+                (
+                    child + 0x184,
+                    child + TEB::ACTIVATION_CONTEXT_STACK_POINTER_OFFSET,
+                )
+            };
+            assert_eq!(read_pointer(&emu, slot), Some(stack));
+            assert_eq!(read_pointer(&emu, stack), Some(0));
             let tls = read_pointer(&emu, vector).unwrap();
             assert_eq!(emu.maps.read_qword(tls), Some(INITIAL as u64));
             assert!(emu.maps.write_qword(tls, u64::MAX));
@@ -962,6 +1008,301 @@ fn windows_waits_resume_on_signal_thread_exit_and_timeout() {
         );
         assert_eq!(call(&mut emu, kernel, "ReleaseMutex", &[mutex]), 1);
     }
+}
+
+#[test]
+fn locate_xstate_checks_the_guest_context_and_the_enabled_feature_mask() {
+    const X87: u64 = 0;
+    const SSE: u64 = 1;
+    const AVX: u64 = 2;
+    const CET_USER: u64 = 11;
+    const CHUNK_OFFSET: u64 = 16;
+    const HEADER_SIZE: u64 = 64;
+    for is64 in [false, true] {
+        let (mut emu, data) = prepare_winapi(is64);
+        let (flags, mask, size, fx) = if is64 {
+            (
+                Context64::FLAGS_OFFSET,
+                CONTEXT_XSTATE,
+                Context64::GUEST_SIZE,
+                Context64::FXSAVE_OFFSET,
+            )
+        } else {
+            (
+                Context32::FLAGS_OFFSET,
+                WOW64_CONTEXT_XSTATE,
+                Context32::GUEST_SIZE,
+                Context32::INTEGER_CONTROL_SIZE,
+            )
+        };
+        let length = data + 0x900;
+        let locate = |emu: &mut Emu, id, output| {
+            call(
+                emu,
+                "kernel32.dll",
+                "LocateXStateFeature",
+                &[data, id, output],
+            )
+        };
+        assert_eq!(locate(&mut emu, SSE, length), 0);
+        emu.maps.write_dword(data + flags, mask);
+        assert_eq!(locate(&mut emu, CET_USER, 0), 0);
+        assert_eq!(locate(&mut emu, u64::MAX, 0), 0);
+        assert_eq!(locate(&mut emu, X87, length), data + fx);
+        assert_eq!(emu.maps.read_dword(length), Some(160));
+        assert_eq!(locate(&mut emu, SSE, 0), data + fx + 160);
+        assert_eq!(locate(&mut emu, AVX, length), 0);
+        let chunk = data + size + CHUNK_OFFSET;
+        let extended = data + 0x600;
+        emu.maps.write_dword(chunk, (extended - data - size) as u32);
+        emu.maps.write_dword(chunk + 4, HEADER_SIZE as u32 + 256);
+        assert_eq!(locate(&mut emu, AVX, length), extended + HEADER_SIZE);
+        assert_eq!(emu.maps.read_dword(length), Some(256));
+    }
+}
+
+#[test]
+fn arm64_tls_is_private_to_the_thread_and_cleared_on_reuse() {
+    const VALUE: u64 = 0x1_0000_0042;
+    let mut emu = emu_aarch64();
+    let kernel = "kernel32.dll";
+    let slot = call(&mut emu, kernel, "TlsAlloc", &[]);
+    assert_eq!(call(&mut emu, kernel, "TlsSetValue", &[slot, VALUE]), 1);
+    let mut emu = roundtrip_snapshot(&emu);
+    assert_eq!(call(&mut emu, kernel, "TlsGetValue", &[slot]), VALUE);
+    let mut other = emu.current_thread().clone();
+    other.windows = Default::default();
+    other.id += 1;
+    emu.threads.push(other);
+    emu.current_thread_id = 1;
+    assert_eq!(call(&mut emu, kernel, "TlsGetValue", &[slot]), 0);
+    assert_eq!(call(&mut emu, kernel, "TlsSetValue", &[slot, 3]), 1);
+    emu.current_thread_id = 0;
+    assert_eq!(call(&mut emu, kernel, "TlsGetValue", &[slot]), VALUE);
+    assert_eq!(call(&mut emu, kernel, "TlsFree", &[slot]), 1);
+    assert_eq!(call(&mut emu, kernel, "TlsAlloc", &[]), slot);
+    emu.current_thread_id = 1;
+    assert_eq!(call(&mut emu, kernel, "TlsGetValue", &[slot]), 0);
+}
+
+#[test]
+fn special_apcs_receive_the_return_context_and_resume_with_guest_edits() {
+    const CALLBACK: u64 = 0x1_0000_0000;
+    const CALLER: u64 = CALLBACK + 0x100;
+    const OUTPUT: u64 = CALLBACK + 0x200;
+    const FLAGS: u32 = QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC | QUEUE_USER_APC_CALLBACK_DATA_CONTEXT;
+    for arm in [false, true] {
+        let mut emu = if arm { emu_aarch64() } else { emu64() };
+        emu.cfg.max_instructions = Some(64);
+        emu.maps
+            .create_map(
+                "callback",
+                CALLBACK,
+                PAGE_SIZE,
+                Permission::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        emu.set_pc(CALLER);
+        // Save the callback data address and change one saved nonvolatile register.
+        if arm {
+            for (i, op) in [
+                0xf940_0001, // ldr x1, [x0]
+                0xf900_0020, // str x0, [x1]
+                0xf940_0402, // ldr x2, [x0, #8]
+                0xf900_5041, // str x1, [x2, #0xa0] (saved x19)
+                0xd65f_03c0, // ret
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                emu.maps.write_dword(CALLBACK + i as u64 * 4, op);
+            }
+            emu.regs_aarch64_mut().x[30] = CALLER;
+            emu.regs_aarch64_mut().v[0] = u128::MAX;
+        } else {
+            emu.maps.write_bytes(
+                CALLBACK,
+                &[
+                    0x48, 0x8b, 0x01, // mov rax, [rcx]
+                    0x48, 0x89, 0x08, // mov [rax], rcx
+                    0x48, 0x8b, 0x51, 8, // mov rdx, [rcx + 8]
+                    0x48, 0x89, 0x82, 0x90, 0, 0, 0, // mov [rdx + 90h], rax (saved rbx)
+                    0xc3,
+                ],
+            );
+        }
+        let args = [CALLBACK, NT_CURRENT_THREAD, OUTPUT, FLAGS as u64];
+        assert_eq!(call(&mut emu, "kernelbase.dll", "QueueUserAPC2", &args), 1);
+        assert_eq!(emu.pc(), CALLER);
+        let data = emu.maps.read_qword(OUTPUT).unwrap();
+        assert_ne!(data, 0);
+        assert_eq!(emu.maps.read_qword(data), Some(OUTPUT));
+        let context = emu.maps.read_qword(data + 8).unwrap();
+        assert_eq!(context % 16, 0);
+        assert_eq!(emu.maps.read_128bits_le(data + 16), Some(0));
+        if arm {
+            assert_eq!(emu.maps.read_dword(context), Some(CONTEXT_ARM64_FULL));
+            assert_eq!(
+                emu.maps.read_qword(context + ContextArm64::SP),
+                Some(emu.sp())
+            );
+            assert_eq!(
+                emu.maps.read_qword(context + ContextArm64::PC),
+                Some(CALLER)
+            );
+            assert_eq!(
+                emu.maps.read_128bits_le(context + ContextArm64::V),
+                Some(u128::MAX)
+            );
+            assert_eq!(emu.regs_aarch64().x[19], OUTPUT);
+            assert_eq!(emu.regs_aarch64().x[30], CALLER);
+        } else {
+            assert_eq!(
+                emu.maps.read_dword(context + Context64::FLAGS_OFFSET),
+                Some(CONTEXT_FULL)
+            );
+            assert_eq!(
+                emu.maps.read_qword(context + Context64::RSP_OFFSET),
+                Some(emu.sp())
+            );
+            assert_eq!(
+                emu.maps.read_qword(context + Context64::RIP_OFFSET),
+                Some(CALLER)
+            );
+            assert_eq!(emu.regs().rbx, OUTPUT);
+        }
+    }
+}
+
+#[test]
+fn special_apc_resumes_only_the_register_groups_selected_by_the_callback() {
+    const CALLBACK: u64 = 0x2800_0000;
+    const FLAGS: u32 = QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC | QUEUE_USER_APC_CALLBACK_DATA_CONTEXT;
+    let (mut emu, _) = prepare_winapi(true);
+    emu.maps
+        .create_map(
+            "context_groups",
+            CALLBACK,
+            PAGE_SIZE,
+            Permission::READ_WRITE_EXECUTE,
+        )
+        .unwrap();
+    // Select only the control group and overwrite the saved integer result.
+    let mut code = vec![
+        0x48,
+        0x8b,
+        0x51,
+        8,
+        0xc7,
+        0x42,
+        Context64::FLAGS_OFFSET as u8,
+    ];
+    code.extend_from_slice(&CONTEXT_CONTROL.to_le_bytes());
+    code.extend_from_slice(&[
+        0x48,
+        0xc7,
+        0x42,
+        Context64::RAX_OFFSET as u8,
+        0x2a,
+        0,
+        0,
+        0,
+        0xc3,
+    ]);
+    emu.maps.write_bytes(CALLBACK, &code);
+    assert_eq!(
+        call(
+            &mut emu,
+            "kernel32.dll",
+            "QueueUserAPC2",
+            &[CALLBACK, NT_CURRENT_THREAD, 0, FLAGS as u64]
+        ),
+        1
+    );
+}
+
+#[test]
+fn special_apcs_leave_ordinary_apcs_queued_until_an_alertable_wait() {
+    let (mut emu, data) = prepare_winapi(true);
+    let callback = counter_callback(&mut emu, true);
+    let kernel = "kernel32.dll";
+    let queue = |emu: &mut Emu, flags: u32| {
+        call(
+            emu,
+            kernel,
+            "QueueUserAPC2",
+            &[callback, NT_CURRENT_THREAD, data, flags as u64],
+        )
+    };
+    assert_eq!(queue(&mut emu, u32::MAX), 0);
+    assert_eq!(emu.get_last_error(), ERROR_INVALID_PARAMETER);
+    assert_eq!(queue(&mut emu, QUEUE_USER_APC_FLAGS_NONE), 1);
+    assert_eq!(emu.maps.read_dword(data), Some(0));
+    assert_eq!(queue(&mut emu, QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC), 1);
+    assert_eq!(emu.maps.read_dword(data), Some(1));
+    assert_eq!(
+        call(&mut emu, kernel, "SleepEx", &[0, 1]),
+        WAIT_IO_COMPLETION
+    );
+    assert_eq!(emu.maps.read_dword(data), Some(2));
+}
+
+#[test]
+fn special_apcs_wait_for_a_blocked_owner_to_resume_even_across_a_snapshot() {
+    let (mut emu, data) = prepare_winapi(true);
+    let callback = counter_callback(&mut emu, true);
+    let kernel = "kernel32.dll";
+    let event = call(&mut emu, kernel, "CreateEventW", &[0, 0, 0, 0]);
+    let owner = emu.current_thread().id;
+    let handle = call(
+        &mut emu,
+        kernel,
+        "OpenThread",
+        &[THREAD_SET_CONTEXT as u64, 0, owner],
+    );
+    let denied = call(
+        &mut emu,
+        kernel,
+        "OpenThread",
+        &[SYNCHRONIZE as u64, 0, owner],
+    );
+    emu.enable_threading(true);
+    assert_ne!(
+        call(&mut emu, kernel, "CreateThread", &[0, 0, callback, 0, 0, 0]),
+        0
+    );
+    call(
+        &mut emu,
+        kernel,
+        "WaitForSingleObject",
+        &[event, INFINITE as u64],
+    );
+    assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+    let queue = |emu: &mut Emu, target| {
+        call(
+            emu,
+            kernel,
+            "QueueUserAPC2",
+            &[
+                callback,
+                target,
+                data,
+                QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC as u64,
+            ],
+        )
+    };
+    assert_eq!(queue(&mut emu, denied), 0);
+    assert_eq!(emu.get_last_error(), ERROR_ACCESS_DENIED);
+    assert_eq!(queue(&mut emu, handle), 1);
+    emu = roundtrip_snapshot(&emu);
+    assert!(!ThreadScheduler::schedule_next_thread(&mut emu));
+    assert_ne!(emu.current_thread().id, owner);
+    assert_eq!(emu.maps.read_dword(data), Some(0));
+    assert_eq!(call(&mut emu, kernel, "SetEvent", &[event]), 1);
+    assert!(ThreadScheduler::schedule_next_thread(&mut emu));
+    assert_eq!(emu.current_thread().id, owner);
+    assert_eq!(emu.regs().rax, WAIT_OBJECT_0);
+    assert_eq!(emu.maps.read_dword(data), Some(1));
 }
 
 #[test]

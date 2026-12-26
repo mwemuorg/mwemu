@@ -10,7 +10,7 @@ use crate::arch::OperatingSystem;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
 use crate::tests::helpers::{self, LOADER32, LOADER64, prepare_winapi};
-use crate::{emu32, emu64};
+use crate::{emu_aarch64, emu32, emu64};
 
 const MODULE_BASE: u64 = 0x7FF0_0000_0000;
 const NATIVE_MAP_BASE: u64 = MODULE_BASE + 0x1_000;
@@ -29,6 +29,41 @@ fn linux_rejects_an_unmapped_instruction_pointer() {
     }
     assert!(!x86.set_eip(UNMAPPED, false));
     assert!(!x64.set_rip_with_check(UNMAPPED, false));
+}
+
+#[test]
+fn arm64_imports_return_via_lr_and_preserve_the_strict_stop() {
+    const METRICS: u64 = 0x2100;
+    const UNKNOWN: u64 = 0x2120;
+    const ORDINAL: u64 = (1 << 63) | 17;
+    let mut emu = emu_aarch64();
+    emu.set_os(OperatingSystem::Windows);
+    emu.set_api_mode(ApiMode::Strict);
+    let mut pe = PE64::parse("test.exe", LOADER64).expect("valid PE fixture");
+    pe.iat_names
+        .insert(METRICS, "USER32.dll!GetSystemMetrics".into());
+    pe.iat_names.insert(ORDINAL, "COMCTL32.dll!#17".into());
+    pe.iat_names.insert(UNKNOWN, "missing.dll!Probe".into());
+    emu.pe64 = Some(pe);
+    emu.set_sp(STACK_TOP);
+    emu.regs_aarch64_mut().x[30] = CALLER_IP;
+    emu.regs_aarch64_mut().x[0] = 0;
+    assert!(emu.set_pc_aarch64(METRICS));
+    assert_eq!(emu.pc(), CALLER_IP);
+    assert_eq!(emu.sp(), STACK_TOP);
+    assert_eq!(emu.regs_aarch64().x[0], 1920);
+    assert!(emu.set_pc_aarch64(ORDINAL));
+    assert_eq!(emu.pc(), CALLER_IP);
+    assert!(!emu.api_policy.stopped());
+    assert_eq!(emu.sp(), STACK_TOP);
+    assert!(emu.set_pc_aarch64(UNKNOWN));
+    let outcome = emu.api_policy.last_outcome.as_ref().unwrap();
+    assert_eq!(outcome.call.route, ApiRoute::Import);
+    assert_eq!(outcome.call.name, "Probe");
+    assert_eq!(
+        outcome.disposition,
+        ApiDisposition::Stopped(ApiStopReason::StrictPolicy)
+    );
 }
 
 #[test]
@@ -231,6 +266,21 @@ fn msvcrt_native_executes_text_section_bytes() {
         emu.call_stack().last().is_some(),
         "native gadget must inherit the call-stack frame",
     );
+}
+
+#[test]
+fn mapped_crt_private_branches_keep_the_original_return_address() {
+    let mut emu = build_native_emu("msvcrt.dll", "msvcrt.text", "future_export");
+    // A private branch must not consume the return address pushed by the original call.
+    emu.regs_mut().rax = NATIVE_MAP_BASE;
+    emu.regs_mut().rip = CALLER_IP;
+    emu.regs_mut().rsp = STACK_TOP;
+    assert!(emu.step());
+    assert!(emu.set_rip_with_check(NATIVE_MAP_BASE + 0x1c, true));
+    assert_eq!(emu.pc(), NATIVE_MAP_BASE + 0x1c);
+    assert_eq!(emu.sp(), STACK_TOP - 8);
+    assert_eq!(emu.maps.read_qword(emu.sp()), Some(CALLER_NEXT));
+    assert!(!emu.api_policy.stopped());
 }
 
 #[test]

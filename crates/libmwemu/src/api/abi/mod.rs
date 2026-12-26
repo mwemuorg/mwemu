@@ -152,6 +152,14 @@ pub(crate) fn take_return_address(emu: &mut Emu) -> bool {
     }
 }
 
+pub(crate) fn integer_return(emu: &Emu) -> u64 {
+    if emu.cfg.arch.is_aarch64() {
+        emu.regs_aarch64().x[0]
+    } else {
+        emu.regs().rax
+    }
+}
+
 pub(crate) fn set_integer_return(emu: &mut Emu, value: u64) {
     if emu.cfg.arch.is_aarch64() {
         emu.regs_aarch64_mut().x[0] = value;
@@ -166,6 +174,16 @@ pub(crate) fn set_u64_return(emu: &mut Emu, value: u64) {
     } else {
         emu.regs_mut().rax = value as u32 as u64;
         emu.regs_mut().rdx = value >> u32::BITS;
+    }
+}
+
+pub(crate) fn set_f32_return(emu: &mut Emu, value: f32) {
+    if emu.cfg.arch.is_aarch64() {
+        emu.regs_aarch64_mut().v[0] = value.to_bits() as u128;
+    } else if emu.cfg.arch.is_64bits() {
+        emu.regs_mut().xmm0 = value.to_bits() as u128;
+    } else {
+        emu.fpu_mut().push_f64(value as f64);
     }
 }
 

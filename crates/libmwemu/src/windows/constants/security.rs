@@ -1,11 +1,16 @@
 pub const DELETE: u32 = 0x0001_0000;
 pub const READ_CONTROL: u32 = 0x0002_0000;
+pub const WRITE_DAC: u32 = 0x0004_0000;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;
 
 pub const GENERIC_READ: u32 = 0x80000000;
 pub const GENERIC_WRITE: u32 = 0x40000000;
 pub const GENERIC_EXECUTE: u32 = 0x20000000;
 pub const GENERIC_ALL: u32 = 0x10000000;
+
+pub const SECURITY_QOS_SIZE: usize = 12;
+pub const IMPERSONATION_LEVEL_IMPERSONATION: u32 = 2;
+pub const SECURITY_DYNAMIC_TRACKING: u8 = 1;
 
 pub const EVENT_MODIFY_STATE: u32 = 0x0002;
 

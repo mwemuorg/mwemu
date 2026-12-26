@@ -681,6 +681,145 @@ pub(crate) fn wsa_endpoint(emu: &mut Emu, call: WindowsAbi, wide: bool, parse: b
     return_result(emu, result, false)
 }
 
+// WSAPROTOCOL_INFO has the same layout on both guest pointer widths.
+const PROTOCOL_NAME_OFFSET: usize = 116;
+const PROTOCOL_NAME_UNITS: usize = 256;
+const XP1_CONNECTIONLESS: u32 = 1;
+const XP1_GUARANTEED_DELIVERY: u32 = 2;
+const XP1_GUARANTEED_ORDER: u32 = 4;
+const XP1_MESSAGE_ORIENTED: u32 = 8;
+const XP1_GRACEFUL_CLOSE: u32 = 0x20;
+const XP1_SUPPORT_BROADCAST: u32 = 0x200;
+const PFL_MATCHES_PROTOCOL_ZERO: u32 = 8;
+
+fn write_protocol(record: &mut [u8], id: u32, family: u32, protocol: u32, wide: bool) {
+    // All four base protocols use the same synthetic transport provider.
+    const PROVIDER: [u8; 16] = *b"mwemu-ip-sockets";
+    const CATALOG_ID_OFFSET: usize = 36;
+    const VERSION_OFFSET: usize = 72;
+    const BASE_PROTOCOL: u32 = 1;
+    const PROTOCOL_VERSION: u32 = 2;
+    let (kind, flags, name, maximum) = if protocol == IPPROTO_TCP {
+        (
+            SOCK_STREAM,
+            XP1_GUARANTEED_DELIVERY | XP1_GUARANTEED_ORDER | XP1_GRACEFUL_CLOSE,
+            "TCP",
+            0,
+        )
+    } else {
+        (
+            SOCK_DGRAM,
+            XP1_CONNECTIONLESS | XP1_MESSAGE_ORIENTED | XP1_SUPPORT_BROADCAST,
+            "UDP",
+            65_507,
+        )
+    };
+    let (addr_len, version) = if family == AF_INET {
+        (SOCKADDR_IN_SIZE as u32, "IPv4")
+    } else {
+        (SOCKADDR_IN6_SIZE as u32, "IPv6")
+    };
+    let mut append = |offset: usize, fields: &[u32]| {
+        for (slot, word) in record[offset..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(fields)
+        {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+    };
+    append(0, &[flags, 0, 0, 0, PFL_MATCHES_PROTOCOL_ZERO]);
+    append(CATALOG_ID_OFFSET, &[id, BASE_PROTOCOL]);
+    append(
+        VERSION_OFFSET,
+        &[
+            PROTOCOL_VERSION,
+            family,
+            addr_len,
+            addr_len,
+            kind,
+            protocol,
+            0,
+            0,
+            0,
+            maximum,
+            0,
+        ],
+    );
+    record[CATALOG_ID_OFFSET - PROVIDER.len()..CATALOG_ID_OFFSET].copy_from_slice(&PROVIDER);
+    let stride = if wide { size_of::<u16>() } else { 1 };
+    for (out, byte) in record[PROTOCOL_NAME_OFFSET..]
+        .iter_mut()
+        .step_by(stride)
+        .zip(format!("{name}/{version}").bytes())
+    {
+        *out = byte;
+    }
+}
+
+fn protocol_filter(emu: &Emu, mut at: u64) -> Result<(bool, bool), u64> {
+    if at == 0 {
+        return Ok((true, true));
+    }
+    let (mut tcp, mut udp) = (false, false);
+    const MAX_FILTER_ENTRIES: usize = 256;
+    for _ in 0..MAX_FILTER_ENTRIES {
+        match emu.maps.read_dword(at).ok_or(WSAEFAULT)? {
+            0 => return Ok((tcp, udp)),
+            IPPROTO_TCP => tcp = true,
+            IPPROTO_UDP => udp = true,
+            _ => {}
+        }
+        at = at.checked_add(size_of::<u32>() as u64).ok_or(WSAEFAULT)?;
+    }
+    Err(WSAEINVAL)
+}
+
+pub(crate) fn enum_protocols(emu: &mut Emu, call: WindowsAbi, wide: bool) -> ApiResult {
+    let [filter, buffer, length] = call.args(emu)?;
+    let result = (|| {
+        if emu.sockets.startups == 0 {
+            return Err(WSANOTINITIALISED);
+        }
+        let capacity = emu.maps.read_dword(length).ok_or(WSAEFAULT)?;
+        let (tcp, udp) = protocol_filter(emu, filter)?;
+        let record_size =
+            PROTOCOL_NAME_OFFSET + PROTOCOL_NAME_UNITS * if wide { size_of::<u16>() } else { 1 };
+        let mut bytes = Vec::new();
+        let mut count = 0;
+        for (i, family) in [AF_INET, AF_INET6].into_iter().enumerate() {
+            for (j, (include, protocol)) in [(tcp, IPPROTO_TCP), (udp, IPPROTO_UDP)]
+                .into_iter()
+                .enumerate()
+            {
+                if include {
+                    let start = bytes.len();
+                    bytes.resize(start + record_size, 0);
+                    let id = (i * 2 + j + 1) as u32;
+                    write_protocol(&mut bytes[start..], id, family, protocol, wide);
+                    count += 1;
+                }
+            }
+        }
+        if !emu.maps.write_dword(length, bytes.len() as u32) {
+            return Err(WSAEFAULT);
+        }
+        if bytes.len() > capacity as usize {
+            return Err(WSAENOBUFS);
+        }
+        if !bytes.is_empty() && (buffer == 0 || !emu.maps.write_bytes(buffer, &bytes)) {
+            return Err(WSAEFAULT);
+        }
+        Ok(count)
+    })();
+    log_api!(
+        emu,
+        "protocols={filter:#x} buffer={buffer:#x} length={length:#x} result={result:?}"
+    );
+    return_result(emu, result, false)
+}
+
 pub fn WSACleanup(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
     let result = if emu.sockets.startups == 0 {
         Err(WSANOTINITIALISED)

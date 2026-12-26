@@ -10,7 +10,7 @@ pub struct PebLdrData {
     pub in_memory_order_module_list: ListEntry,
     pub in_initialization_order_module_list: ListEntry,
     pub entry_in_progress: u32,
-    pub shutdown_in_progress: u32,
+    pub shutdown_in_progress: u8,
     pub shutdown_thread_id: u32,
 }
 
@@ -28,7 +28,7 @@ impl PebLdrData {
     const INITIALIZED_OFFSET: u64 = 0x04;
     const SSHANDLE_OFFSET: u64 = 0x08;
     const ENTRY_IN_PROGRESS_OFFSET: u64 = 0x24;
-    const SHUTDOWN_IN_PROGRESS_OFFSET: u64 = 0x28;
+    pub(crate) const SHUTDOWN_IN_PROGRESS_OFFSET: u64 = 0x28;
     const SHUTDOWN_THREAD_ID_OFFSET: u64 = 0x2c;
 
     pub fn size() -> usize {

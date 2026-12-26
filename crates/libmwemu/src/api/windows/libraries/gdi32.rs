@@ -10,6 +10,7 @@ mod context;
 pub(crate) mod dib;
 mod objects;
 mod text;
+pub(crate) use text::cell as font_cell;
 
 use text::Width;
 

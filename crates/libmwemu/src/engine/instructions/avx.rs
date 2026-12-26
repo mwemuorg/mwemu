@@ -1,7 +1,7 @@
 //! Shared operand operations for VEX-encoded AVX/AVX2 instructions.
 //! Vertical operations apply a 128-bit lane operation to each half of a 256-bit operand.
 
-use iced_x86::Instruction;
+use iced_x86::{Instruction, OpKind};
 
 use crate::arch::x86::regs::U256;
 use crate::emu::Emu;
@@ -413,6 +413,40 @@ pub fn pmovx(emu: &mut Emu, ins: &Instruction, sbits: u32, dbits: u32, sign: boo
     }
 }
 
+pub fn variable_blend(emu: &mut Emu, ins: &Instruction, bits: u32) -> bool {
+    let blend = |first: u128, second: u128, mask: u128| {
+        let lane = (1u128 << bits) - 1;
+        let mut select = 0;
+        for i in 0..u128::BITS / bits {
+            let shift = i * bits;
+            if mask & (1u128 << (shift + bits - 1)) != 0 {
+                select |= lane << shift;
+            }
+        }
+        (first & !select) | (second & select)
+    };
+    if ins.op_count() != 4 {
+        let first = try_operand!(emu.get_operand_xmm_value_128(ins, 0, true));
+        let second = try_operand!(emu.get_operand_xmm_value_128(ins, 1, true));
+        return emu.set_operand_xmm_value_128(ins, 0, blend(first, second, emu.regs().xmm0));
+    }
+    match emu.get_operand_sz(ins, 0) {
+        128 => {
+            let first = try_operand!(emu.get_operand_xmm_value_128(ins, 1, true));
+            let second = try_operand!(emu.get_operand_xmm_value_128(ins, 2, true));
+            let mask = try_operand!(emu.get_operand_xmm_value_128(ins, 3, true));
+            emu.set_operand_xmm_value_128(ins, 0, blend(first, second, mask))
+        }
+        256 => {
+            let (a, b) = to_pair(try_operand!(emu.get_operand_ymm_value_256(ins, 1, true)));
+            let (c, d) = to_pair(try_operand!(emu.get_operand_ymm_value_256(ins, 2, true)));
+            let (lo, hi) = to_pair(try_operand!(emu.get_operand_ymm_value_256(ins, 3, true)));
+            emu.set_operand_ymm_value_256(ins, 0, from_pair(blend(a, c, lo), blend(b, d, hi)))
+        }
+        _ => false,
+    }
+}
+
 /// VEX broadcast: replicate the low `bits`-wide element of the source across the
 /// whole destination (xmm or ymm).
 pub fn broadcast(emu: &mut Emu, ins: &Instruction, bits: u32) -> bool {
@@ -421,7 +455,7 @@ pub fn broadcast(emu: &mut Emu, ins: &Instruction, bits: u32) -> bool {
     } else {
         (1u128 << bits) - 1
     };
-    let val = if ins.op_kind(1) == iced_x86::OpKind::Memory {
+    let val = if bits < u128::BITS && ins.op_kind(1) == OpKind::Memory {
         (try_operand!(emu.get_operand_value(ins, 1, true)) as u128) & mask
     } else {
         try_operand!(emu.get_operand_xmm_value_128(ins, 1, true)) & mask
@@ -441,6 +475,32 @@ pub fn broadcast(emu: &mut Emu, ins: &Instruction, bits: u32) -> bool {
 
 /// 4-operand VEX binary op with imm8 (op3): DEST = f(SRC1, SRC2, imm8) per half.
 pub fn binop_imm<F: Fn(u128, u128, u8) -> u128>(emu: &mut Emu, ins: &Instruction, f: F) -> bool {
+    binop_imm_halves(emu, ins, 0, f)
+}
+
+/// VPBLENDW reuses all eight mask bits in each half. The wider lanes use separate bits.
+pub(super) fn blend_immediate(emu: &mut Emu, ins: &Instruction, bits: u32) -> bool {
+    let count = u128::BITS / bits;
+    let per_half = if bits == u16::BITS { 0 } else { count as u8 };
+    binop_imm_halves(emu, ins, per_half, |a, b, control| {
+        let lane_mask = (1u128 << bits) - 1;
+        let mut mask = 0;
+        for lane in 0..count {
+            if control & (1 << lane) != 0 {
+                mask |= lane_mask << (lane * bits);
+            }
+        }
+        (a & !mask) | (b & mask)
+    })
+}
+
+/// Some instructions use a separate group of immediate bits for each 128-bit half.
+pub fn binop_imm_halves<F: Fn(u128, u128, u8) -> u128>(
+    emu: &mut Emu,
+    ins: &Instruction,
+    bits_per_half: u8,
+    f: F,
+) -> bool {
     let imm = try_operand!(emu.get_operand_value(ins, 3, true)) as u8;
     match emu.get_operand_sz(ins, 0) {
         128 => {
@@ -451,7 +511,11 @@ pub fn binop_imm<F: Fn(u128, u128, u8) -> u128>(emu: &mut Emu, ins: &Instruction
         256 => {
             let (a0, a1) = to_pair(try_operand!(emu.get_operand_ymm_value_256(ins, 1, true)));
             let (b0, b1) = to_pair(try_operand!(emu.get_operand_ymm_value_256(ins, 2, true)));
-            emu.set_operand_ymm_value_256(ins, 0, from_pair(f(a0, b0, imm), f(a1, b1, imm)))
+            emu.set_operand_ymm_value_256(
+                ins,
+                0,
+                from_pair(f(a0, b0, imm), f(a1, b1, imm >> bits_per_half)),
+            )
         }
         _ => false,
     }

@@ -11,12 +11,14 @@ use crate::maps::mem64::Permission;
 use crate::winapi::catalog::windows_exports;
 use crate::winapi::common::memory::{pointer_size, read_array, read_guest_bytes, read_pointer};
 use crate::winapi::common::process::query_current_process;
+use crate::winapi::common::shell_strings::map_unit_case;
 use crate::winapi::common::{heap, memory, security};
 use crate::winapi::registry;
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::memory::*;
 use crate::windows::constants::system::*;
+use crate::windows::structures::{Peb, Peb64, PebLdrData, PebLdrData64};
 
 // Counted strings reserve one code unit for the terminator in a USHORT capacity.
 const ANSI_STRING_MAX_BYTES: u16 = u16::MAX;
@@ -245,162 +247,121 @@ pub(crate) fn xpress_decompress(input: &[u8], max_output: usize) -> Option<Vec<u
     Some(out)
 }
 
-pub(crate) fn xpress_huff_decompress(input: &[u8], max_output: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(max_output.min(65536));
-    let mut src_pos = 0;
+// MS-XCA 2.2.4. The stream is MSB-first within little-endian words.
+// Length extensions live at the input cursor, beyond the prefetched bits.
+const XPRESS_CODE_BITS: u32 = 15;
+const XPRESS_TABLE_BYTES: usize = 256;
+const XPRESS_BLOCK: usize = 64 * 1024;
 
-    while src_pos < input.len() && out.len() < max_output {
-        if src_pos + 256 > input.len() {
-            break;
-        }
+struct XpressBits<'a> {
+    rest: &'a [u8],
+    bits: u32,
+    available: u32,
+}
 
-        let table_data = &input[src_pos..src_pos + 256];
-        src_pos += 256;
-
-        let mut lens = [0u8; 512];
-        for i in 0..256 {
-            lens[i * 2] = table_data[i] & 0x0F;
-            lens[i * 2 + 1] = (table_data[i] >> 4) & 0x0F;
-        }
-
-        let mut decode_table = [0u16; 1 << 15];
-        let mut code = 0u32;
-        for bit_len in 1..=15u8 {
-            for sym in 0..512u16 {
-                if lens[sym as usize] != bit_len {
-                    continue;
-                }
-                let fill_count = 1u32 << (15 - bit_len);
-                let reversed = (code as u16).reverse_bits() >> (16 - bit_len);
-                let base = (reversed as u32) << (15 - bit_len);
-                for j in 0..fill_count {
-                    let idx = (base + j) as usize;
-                    if idx < decode_table.len() {
-                        decode_table[idx] = sym | ((bit_len as u16) << 9);
-                    }
-                }
-                code += 1;
-            }
-            code <<= 1;
-        }
-
-        let chunk_end = (src_pos + 65536).min(input.len());
-        let chunk_data = &input[src_pos..chunk_end];
-        let chunk_out_limit = (out.len() + 65536).min(max_output);
-
-        if chunk_data.is_empty() {
-            break;
-        }
-
-        let mut bit_buf: u32 = 0;
-        let mut bits_left: u32 = 0;
-        let mut cpos = 0;
-
-        let refill = |buf: &mut u32, left: &mut u32, data: &[u8], p: &mut usize| {
-            while *left < 16 && *p + 1 < data.len() {
-                *buf |= (u16::from_le_bytes([data[*p], data[*p + 1]]) as u32) << *left;
-                *left += 16;
-                *p += 2;
-            }
-        };
-
-        refill(&mut bit_buf, &mut bits_left, chunk_data, &mut cpos);
-
-        while out.len() < chunk_out_limit {
-            if bits_left < 15 {
-                refill(&mut bit_buf, &mut bits_left, chunk_data, &mut cpos);
-                if bits_left == 0 {
-                    break;
-                }
-            }
-
-            let peek = (bit_buf & 0x7FFF) as usize;
-            let entry = decode_table[peek];
-            let sym = entry & 0x1FF;
-            let nbits = (entry >> 9) as u32;
-
-            if nbits == 0 {
-                break;
-            }
-
-            bit_buf >>= nbits;
-            bits_left -= nbits;
-
-            if sym < 256 {
-                out.push(sym as u8);
-            } else {
-                let match_sym = sym - 256;
-                let offset_log = (match_sym >> 4) as u32;
-                let mut length = (match_sym & 0xF) as usize;
-
-                if offset_log == 0 {
-                    break;
-                }
-
-                let extra_offset_bits = offset_log - 1;
-                if bits_left < extra_offset_bits {
-                    refill(&mut bit_buf, &mut bits_left, chunk_data, &mut cpos);
-                }
-                let offset = if extra_offset_bits > 0 {
-                    let extra = (bit_buf & ((1 << extra_offset_bits) - 1)) as usize;
-                    bit_buf >>= extra_offset_bits;
-                    bits_left -= extra_offset_bits;
-                    (1usize << extra_offset_bits) + extra
-                } else {
-                    1
-                };
-
-                if length == 15 {
-                    if cpos >= chunk_data.len() {
-                        break;
-                    }
-                    let extra = chunk_data[cpos] as usize;
-                    cpos += 1;
-                    if extra == 255 {
-                        if cpos + 2 > chunk_data.len() {
-                            break;
-                        }
-                        let len16 =
-                            u16::from_le_bytes([chunk_data[cpos], chunk_data[cpos + 1]]) as usize;
-                        cpos += 2;
-                        if len16 == 0 {
-                            if cpos + 4 > chunk_data.len() {
-                                break;
-                            }
-                            length = u32::from_le_bytes([
-                                chunk_data[cpos],
-                                chunk_data[cpos + 1],
-                                chunk_data[cpos + 2],
-                                chunk_data[cpos + 3],
-                            ]) as usize;
-                            cpos += 4;
-                        } else {
-                            length = len16;
-                        }
-                    } else {
-                        length = extra + 15;
-                    }
-                }
-                length += 3;
-
-                if offset > out.len() || offset == 0 {
-                    break;
-                }
-                for i in 0..length {
-                    if out.len() >= chunk_out_limit {
-                        break;
-                    }
-                    let src = out.len() - offset;
-                    let b = out[src + (i % offset)];
-                    out.push(b);
-                }
-            }
-        }
-
-        src_pos = chunk_end;
+impl<'a> XpressBits<'a> {
+    fn new(input: &'a [u8]) -> Option<Self> {
+        let (words, rest) = input.split_first_chunk::<4>()?;
+        Some(Self {
+            rest,
+            bits: u32::from_le_bytes(*words).rotate_left(16),
+            available: u32::BITS,
+        })
     }
 
-    if out.is_empty() { None } else { Some(out) }
+    fn take(&mut self, count: u32) -> Option<usize> {
+        if count == 0 {
+            return Some(0);
+        }
+        let value = self.bits >> (u32::BITS - count);
+        self.bits <<= count;
+        self.available -= count;
+        if self.available < u16::BITS {
+            let (word, rest) = self.rest.split_first_chunk::<2>()?;
+            self.rest = rest;
+            self.bits |= (u16::from_le_bytes(*word) as u32) << (u16::BITS - self.available);
+            self.available += u16::BITS;
+        }
+        Some(value as usize)
+    }
+
+    fn match_length(&mut self, short: usize) -> Option<usize> {
+        const ESCAPE: usize = 15;
+        let length = if short != ESCAPE {
+            short
+        } else {
+            let (&byte, rest) = self.rest.split_first()?;
+            self.rest = rest;
+            if byte != u8::MAX {
+                ESCAPE + byte as usize
+            } else {
+                let (word, rest) = self.rest.split_first_chunk::<2>()?;
+                self.rest = rest;
+                let mut length = u16::from_le_bytes(*word) as usize;
+                if length == 0 {
+                    let (long, rest) = self.rest.split_first_chunk::<4>()?;
+                    self.rest = rest;
+                    length = u32::from_le_bytes(*long) as usize;
+                }
+                if length < ESCAPE {
+                    return None;
+                }
+                length
+            }
+        };
+        length.checked_add(3)
+    }
+}
+
+pub(crate) fn xpress_huff_decompress(mut input: &[u8], max_output: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(max_output.min(XPRESS_BLOCK));
+    let mut table = vec![0u16; 1 << XPRESS_CODE_BITS];
+    while out.len() < max_output {
+        let (lengths, data) = input.split_first_chunk::<XPRESS_TABLE_BYTES>()?;
+        let mut bits = XpressBits::new(data)?;
+        let mut next = 0;
+        for width in 1..=XPRESS_CODE_BITS {
+            for symbol in 0..2 * XPRESS_TABLE_BYTES {
+                let length = (lengths[symbol / 2] >> (4 * (symbol % 2))) & 0xf;
+                if length as u32 == width {
+                    let end = next + (1 << (XPRESS_CODE_BITS - width));
+                    table
+                        .get_mut(next..end)?
+                        .fill(((length as u16) << 9) | symbol as u16);
+                    next = end;
+                }
+            }
+        }
+        if next == 0 {
+            return None;
+        }
+        let end = out.len().saturating_add(XPRESS_BLOCK).min(max_output);
+        while out.len() < end {
+            let prefix = (bits.bits >> (u32::BITS - XPRESS_CODE_BITS)) as usize;
+            if prefix >= next {
+                return None;
+            }
+            let entry = table[prefix];
+            bits.take((entry >> 9) as u32)?;
+            let symbol = (entry & 0x1ff) as usize;
+            if symbol < 256 {
+                out.push(symbol as u8);
+                continue;
+            }
+            let token = symbol - 256;
+            let length = bits.match_length(token & 0xf)?;
+            let width = (token >> 4) as u32;
+            let distance = (1 << width) + bits.take(width)?;
+            if distance > out.len() || length > max_output - out.len() {
+                return None;
+            }
+            for _ in 0..length {
+                out.push(out[out.len() - distance]);
+            }
+        }
+        input = bits.rest;
+    }
+    Some(out)
 }
 
 pub(crate) fn rtl_decompress_buffer(
@@ -686,6 +647,11 @@ pub(crate) struct ObjectAttributes<P> {
 }
 
 pub(crate) fn read_unicode_string(emu: &emu::Emu, descriptor: u64) -> Result<String, u64> {
+    let words = read_counted_units(emu, descriptor)?;
+    String::from_utf16(&words).map_err(|_| STATUS_OBJECT_NAME_INVALID)
+}
+
+fn read_counted_units(emu: &emu::Emu, descriptor: u64) -> Result<Vec<u16>, u64> {
     let width = pointer_size(emu);
     if descriptor == 0
         || !emu
@@ -706,7 +672,7 @@ pub(crate) fn read_unicode_string(emu: &emu::Emu, descriptor: u64) -> Result<Str
         return Err(STATUS_INVALID_PARAMETER);
     }
     if len == 0 {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     let buf = read_pointer(emu, descriptor + width).ok_or(STATUS_ACCESS_VIOLATION)?;
     if buf == 0 {
@@ -720,7 +686,7 @@ pub(crate) fn read_unicode_string(emu: &emu::Emu, descriptor: u64) -> Result<Str
         .copied()
         .map(u16::from_le_bytes)
         .collect::<Vec<_>>();
-    String::from_utf16(&words).map_err(|_| STATUS_OBJECT_NAME_INVALID)
+    Ok(words)
 }
 
 fn build_number(emu: &emu::Emu) -> u32 {
@@ -1067,6 +1033,56 @@ pub(crate) fn restore_last_error(emu: &mut emu::Emu, call: WindowsAbi) -> ApiRes
     Ok(ApiExit::Void)
 }
 
+pub(crate) fn dll_shutdown_in_progress(emu: &mut emu::Emu, _call: WindowsAbi) -> ApiResult {
+    let (ldr, flag) = if emu.cfg.arch.is_64bits() {
+        (Peb64::LDR_OFFSET, PebLdrData64::SHUTDOWN_IN_PROGRESS_OFFSET)
+    } else {
+        (Peb::LDR_OFFSET, PebLdrData::SHUTDOWN_IN_PROGRESS_OFFSET)
+    };
+    let Some(value) = emu
+        .maps
+        .get_map_by_name("peb")
+        .and_then(|peb| peb.get_base().checked_add(ldr))
+        .and_then(|field| read_pointer(emu, field))
+        .filter(|&address| address != 0)
+        .and_then(|address| address.checked_add(flag))
+        .and_then(|address| emu.maps.read_byte(address))
+    else {
+        return Ok(ApiExit::bad_address(emu));
+    };
+    log_api!(emu, "shutdown={value}");
+    Ok(ApiExit::Return(u64::from(value != 0)))
+}
+
+pub(crate) fn rtl_sample(emu: &mut emu::Emu, address: u64, uniform: bool) -> Option<u32> {
+    const MODULUS: u64 = i32::MAX as u64;
+    const MULTIPLIER: u64 = 0x7fff_ffed;
+    const INCREMENT: u64 = 0x7fff_ffc3;
+
+    let seed = emu.maps.read_dword(address)? as u64;
+    let next = (seed * MULTIPLIER + INCREMENT) % MODULUS;
+    if !emu.maps.write_dword(address, next as u32) {
+        return None;
+    }
+    // Windows updates the caller's seed separately from the random value.
+    // Use the guest RNG for the latter so a seeded run can be replayed.
+    let sample = if uniform {
+        next
+    } else {
+        (emu.random_u64() % MODULUS + next) % MODULUS
+    };
+    Some(sample as u32)
+}
+
+pub(crate) fn random(emu: &mut emu::Emu, call: WindowsAbi, uniform: bool) -> ApiResult {
+    let address = call.arg(emu, 0)?;
+    log_api!(emu, "seed={address:#x}");
+    Ok(match rtl_sample(emu, address, uniform) {
+        Some(result) => ApiExit::Return(result as u64),
+        None => ApiExit::bad_address(emu),
+    })
+}
+
 pub(crate) fn native_tick(emu: &mut emu::Emu, _call: WindowsAbi) -> ApiResult {
     log_api!(emu, "tick={}", emu.tick);
     Ok(ApiExit::Return(u64::from(emu.tick as u32)))
@@ -1256,8 +1272,54 @@ windows_exports! {
     }
 }
 
+fn compare_unicode(emu: &mut emu::Emu, call: WindowsAbi, equal: bool) -> ApiResult {
+    let [left, right, insensitive] = call.args(emu)?;
+    let ignore_case = insensitive as u8 != 0;
+    log_api!(
+        emu,
+        "left={left:#x} right={right:#x} ignore_case={ignore_case}"
+    );
+    let (Ok(a), Ok(b)) = (
+        read_counted_units(emu, left),
+        read_counted_units(emu, right),
+    ) else {
+        return Ok(ApiExit::Unsupported);
+    };
+    let fold = |c| {
+        if ignore_case {
+            map_unit_case(c, true)
+        } else {
+            c
+        }
+    };
+    // Compare counted UTF-16 units, including embedded nulls and isolated surrogates.
+    let delta = a
+        .iter()
+        .zip(&b)
+        .map(|(&x, &y)| fold(x) as i32 - fold(y) as i32)
+        .find(|&difference| difference != 0)
+        .unwrap_or_else(|| size_of_val(a.as_slice()) as i32 - size_of_val(b.as_slice()) as i32);
+    let result = if equal {
+        (delta == 0) as u64
+    } else {
+        delta as u32 as u64
+    };
+    Ok(ApiExit::Return(result))
+}
+
+fn unicode_case(emu: &mut emu::Emu, call: WindowsAbi, uppercase: bool) -> ApiResult {
+    let unit = call.arg_u16(emu, 0)?;
+    let result = map_unit_case(unit, uppercase);
+    log_api!(emu, "character={unit:#x} => {result:#x}");
+    Ok(ApiExit::Return(result as u64))
+}
+
 windows_exports! {
     Ntdll, COUNTED_STRINGS, {
+        RtlCompareUnicodeString => compare_unicode(false),
+        RtlEqualUnicodeString => compare_unicode(true),
+        RtlUpcaseUnicodeChar => unicode_case(true),
+        RtlDowncaseUnicodeChar => unicode_case(false),
         RtlInitUnicodeString => initialize_counted_string(true, false),
         RtlInitUnicodeStringEx => initialize_counted_string(true, true),
         RtlInitAnsiString => initialize_counted_string(false, false),

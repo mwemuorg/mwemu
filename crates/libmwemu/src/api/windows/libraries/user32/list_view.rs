@@ -153,6 +153,28 @@ fn column_message(emu: &mut Emu, hwnd: u64, message: u32, index: usize, address:
 
 pub(super) fn message(emu: &mut Emu, hwnd: u64, id: u32, wparam: u64, lparam: u64) -> ApiExit {
     let index = wparam as usize;
+    if id == LVM_SETITEMCOUNT {
+        // Ordinary views use the count as a reservation hint. Only an
+        // owner-data view exposes the new count without inserting rows.
+        if emu
+            .guest_windows
+            .get(hwnd)
+            .is_some_and(|w| w.style & LVS_OWNERDATA != 0)
+        {
+            const MAX_VIRTUAL_ITEMS: u32 = 100_000_000;
+            let count = wparam as u32;
+            if count > MAX_VIRTUAL_ITEMS {
+                return ApiExit::Return(0);
+            }
+            emu.guest_windows
+                .user
+                .list_views
+                .entry(hwnd)
+                .or_default()
+                .virtual_items = count;
+        }
+        return ApiExit::Return(1);
+    }
     let views = &mut emu.guest_windows.user.list_views;
     match id {
         LVM_INSERTCOLUMNA | LVM_INSERTCOLUMNW | LVM_GETCOLUMNA | LVM_GETCOLUMNW => {
@@ -176,6 +198,9 @@ pub(super) fn message(emu: &mut Emu, hwnd: u64, id: u32, wparam: u64, lparam: u6
                 _ => view.and_then(|v| v.text_background).unwrap_or(CLR_DEFAULT),
             };
             ApiExit::Return(color as u64)
+        }
+        LVM_GETITEMCOUNT => {
+            ApiExit::Return(views.get(&hwnd).map_or(0, |view| view.virtual_items as u64))
         }
         LVM_GETCOLUMNWIDTH => {
             let column = views.get(&hwnd).and_then(|view| view.columns.get(index));

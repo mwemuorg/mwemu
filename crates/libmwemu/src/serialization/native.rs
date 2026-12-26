@@ -1,9 +1,10 @@
 use crate::api::windows::export_index::ModuleExportIndex;
+use crate::config::DepPolicy;
 use crate::emu::loaders::guest_dll::GuestDll;
 use crate::syscall::linux::files::{FileTable, LinuxFiles};
 use crate::syscall::linux::thread::LinuxThreadState;
 use crate::syscall::linux::tls32::Tls32;
-use crate::syscall::windows::syscall64::wnf::WnfSubscriptions;
+use crate::syscall::windows::ntapi::wnf::WnfSubscriptions;
 use crate::threading::process::LinuxProcessState;
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ use crate::winapi::common::process::Priorities;
 use crate::winapi::common::winsock::sockets::SocketState;
 use crate::winapi::environment_store::Environment;
 use crate::winapi::libraries::kernel32::atoms::AtomTables;
-use crate::winapi::libraries::ole32::runtime::{Apartment, GlobalStream};
+use crate::winapi::libraries::ole32::runtime::{Apartment, GlobalStream, ObjectContext};
 use crate::winapi::profile_store::ProfileStore;
 use crate::winapi::registry_store::Registry;
 use crate::winapi::window_table::{TimerTable, WindowTable};
@@ -158,6 +159,7 @@ pub(crate) struct NativeSnapshotUnstable {
     guest_windows: WindowTable,
     com_apartments: BTreeMap<u64, Apartment>,
     movable_locks: BTreeMap<u64, u8>,
+    com_contexts: BTreeMap<u64, ObjectContext>,
     com_streams: BTreeMap<u64, GlobalStream>,
     task_allocator_refs: u32,
     keyboard_state: BTreeMap<u64, Vec<u8>>,
@@ -165,8 +167,10 @@ pub(crate) struct NativeSnapshotUnstable {
     crt_environments: [CrtEnvironment; 2],
     process_error_mode: u32,
     wer_flags: Option<u32>,
+    wer_modules: Vec<(String, u64)>,
     console_host_process: u64,
     raise_on_invalid_handle_close: bool,
+    dep_policy: DepPolicy,
     process_execute_flags: Option<u32>,
     ipc: IpcState,
     tls_slots: Vec<bool>,
@@ -230,6 +234,7 @@ impl From<&Emu> for NativeSnapshotUnstable {
             guest_windows: emu.guest_windows.clone(),
             com_apartments: emu.com_apartments.clone(),
             movable_locks: emu.movable_locks.clone(),
+            com_contexts: emu.com_contexts.clone(),
             com_streams: emu.com_streams.clone(),
             task_allocator_refs: emu.task_allocator_refs,
             keyboard_state: emu.keyboard_state.clone(),
@@ -237,8 +242,10 @@ impl From<&Emu> for NativeSnapshotUnstable {
             crt_environments: emu.crt_environments.clone(),
             process_error_mode: emu.process_error_mode,
             wer_flags: emu.wer_flags,
+            wer_modules: emu.wer_modules.clone(),
             console_host_process: emu.console_host_process,
             raise_on_invalid_handle_close: emu.raise_on_invalid_handle_close,
+            dep_policy: emu.cfg.dep_policy,
             process_execute_flags: emu.process_execute_flags,
             ipc: emu.ipc.clone(),
             tls_slots: emu.windows_tls_slots.clone(),
@@ -311,6 +318,7 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.guest_windows = snapshot.guest_windows;
         emu.com_apartments = snapshot.com_apartments;
         emu.movable_locks = snapshot.movable_locks;
+        emu.com_contexts = snapshot.com_contexts;
         emu.com_streams = snapshot.com_streams;
         emu.task_allocator_refs = snapshot.task_allocator_refs;
         emu.keyboard_state = snapshot.keyboard_state;
@@ -318,8 +326,10 @@ impl TryFrom<NativeSnapshotUnstable> for Emu {
         emu.crt_environments = snapshot.crt_environments;
         emu.process_error_mode = snapshot.process_error_mode;
         emu.wer_flags = snapshot.wer_flags;
+        emu.wer_modules = snapshot.wer_modules;
         emu.console_host_process = snapshot.console_host_process;
         emu.raise_on_invalid_handle_close = snapshot.raise_on_invalid_handle_close;
+        emu.cfg.dep_policy = snapshot.dep_policy;
         emu.process_execute_flags = snapshot.process_execute_flags;
         emu.ipc = snapshot.ipc;
         emu.windows_tls_slots = snapshot.tls_slots;

@@ -9,6 +9,39 @@ use crate::emu::trace::InstructionTrace;
 use crate::err::MwemuError;
 
 impl Emu {
+    #[inline]
+    pub(super) fn callback_needs_scheduler(&self) -> bool {
+        if self.call_depth == 0 || !self.os.is_windows() {
+            return false;
+        }
+        let thread = self.current_thread();
+        // RtlEnterCriticalSection queues its caller on the lock, outside the wait API.
+        thread.windows.pending_wait.is_some() || thread.blocked_on_cs.is_some()
+    }
+
+    /// Run peers until the scheduler wakes the owner of the synchronous call.
+    /// A peer returning to the same address must not complete the owner's call.
+    pub(super) fn run_callback_peers(
+        &mut self,
+        schedule: impl FnOnce(&mut Self, usize) -> Result<u64, MwemuError>,
+    ) -> Result<(), MwemuError> {
+        let owner = self.current_thread_id;
+        let sentinel = self.host_call_return.take();
+        let result = schedule(self, owner);
+        self.host_call_return = sentinel;
+        let resumed =
+            self.current_thread_id == owner && self.current_thread().is_runnable(self.tick);
+        self.current_thread_id = owner;
+        result?;
+        if !resumed {
+            return Err(MwemuError::new(
+                "execution stopped while a callback was waiting",
+            ));
+        }
+        self.reset_active_instruction_cache();
+        Ok(())
+    }
+
     /// Bound host recursion from callbacks and loader entry points.
     pub(crate) fn check_host_call(&self) -> Result<(), MwemuError> {
         const MAX_CALL_DEPTH: u32 = 32;

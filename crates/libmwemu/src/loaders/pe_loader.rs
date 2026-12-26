@@ -5,6 +5,8 @@
 use rs_header::pe::PeLoader;
 
 use crate::emu::Emu;
+use crate::winapi::common::modules;
+use crate::winapi::export_index::{IndexedExport, normalize_export_name};
 use crate::winapi::{winapi32, winapi64};
 
 impl PeLoader for Emu {
@@ -53,11 +55,34 @@ impl PeLoader for Emu {
     }
 
     fn resolve_api_name_in_module(&mut self, module: &str, name: &str) -> u64 {
-        if self.cfg.arch.is_64bits() {
-            winapi64::kernel32::resolve_api_name_in_module(self, module, name)
+        let resolve = if self.cfg.arch.is_64bits() {
+            winapi64::kernel32::resolve_api_name_in_module
         } else {
-            winapi32::kernel32::resolve_api_name_in_module(self, module, name)
+            winapi32::kernel32::resolve_api_name_in_module
+        };
+        let address = resolve(self, module, name);
+        if address != 0 {
+            return address;
         }
+        // A forwarder may be the first reference to an API-set host in this process.
+        let Some(IndexedExport::Forwarder { value }) = self
+            .export_indexes
+            .get_by_name(module)
+            .and_then(|index| index.resolve_name(&normalize_export_name(name)))
+        else {
+            return 0;
+        };
+        let Some((contract, _)) = value.split_once('.') else {
+            return 0;
+        };
+        if !modules::is_api_set_contract(contract) {
+            return 0;
+        }
+        let host = modules::api_set_hosts(contract)[0];
+        if self.export_indexes.get_by_name(host).is_some() || self.link_library(host) == 0 {
+            return 0;
+        }
+        resolve(self, module, name)
     }
 
     fn resolve_api_ordinal_in_module(&mut self, module: &str, ordinal: u16) -> u64 {

@@ -195,7 +195,6 @@ windows_exports! {
         strncmp => string_operation(StringOp::Compare, false, 3) trace(),
         _strnicmp => string_operation(StringOp::CompareFolded, false, 3) trace(),
         _wcsnicmp => string_operation(StringOp::CompareFolded, true, 3) trace(),
-        memcmp => string_operation(StringOp::CompareBytes, false, 3) trace(),
         memchr => string_operation(StringOp::Scan, false, 3) trace(),
     }
 }

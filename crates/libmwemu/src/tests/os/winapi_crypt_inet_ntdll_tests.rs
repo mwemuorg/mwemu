@@ -1,6 +1,9 @@
+use std::mem::offset_of;
+
 use goblin::pe::exception::RuntimeFunction;
 use goblin::pe::header::PE_POINTER_OFFSET;
 
+use crate::arch::aarch64::context::ContextArm64;
 use crate::context::context64::Context64;
 use crate::emu::Emu;
 use crate::maps::mem64::Permission;
@@ -14,11 +17,11 @@ use crate::winapi::policy::{ApiDisposition, ApiMode, ApiStopReason};
 use crate::windows::constants::crypto::*;
 use crate::windows::constants::errors::*;
 use crate::windows::constants::exceptions::{
-    EXCEPTION_EXIT_UNWIND, EXCEPTION_UNWINDING, UNW_FLAG_EHANDLER,
+    CONTEXT_UNWOUND_TO_CALL, EXCEPTION_EXIT_UNWIND, EXCEPTION_UNWINDING, UNW_FLAG_EHANDLER,
 };
 use crate::windows::constants::network::*;
 use crate::windows::constants::system::*;
-use crate::{emu32, emu64};
+use crate::{emu_aarch64, emu32, emu64};
 
 // ─── crypt32 64-bit: CryptStringToBinaryA ───
 
@@ -1142,6 +1145,280 @@ fn static_function_table_must_fit_in_its_image() {
             }
         }
     }
+}
+
+#[test]
+fn arm64_virtual_unwind_restores_saved_pairs_and_reports_the_caller_frame() {
+    const IMAGE: u64 = 0x2100_0000;
+    const ENTRY: u64 = IMAGE + 0x100;
+    const XDATA: u64 = IMAGE + 0x200;
+    const START: u64 = IMAGE + 0x300;
+    const CONTEXT: u64 = IMAGE + 0x400;
+    const FRAME: u64 = IMAGE + 0x800;
+    const HANDLER_DATA: u64 = IMAGE + 0x900;
+    const FRAME_OUT: u64 = HANDLER_DATA + 8;
+    const POINTERS: u64 = IMAGE + 0xa00;
+    const PARENT: u64 = IMAGE + 0xb00;
+    const RET: u64 = IMAGE + 0xc00;
+    const FP: u64 = ContextArm64::X + ContextArm64::FP as u64 * 8;
+    const LR: u64 = ContextArm64::X + ContextArm64::LR as u64 * 8;
+    const X19: u64 = ContextArm64::X + 19 * 8;
+    const HANDLER_RVA: u32 = 0xd00;
+    const X: u32 = 1 << 20;
+    const E: u32 = 1 << 21;
+    const WORDS: u32 = 2 << 27;
+    let mut emu = emu_aarch64();
+    emu.maps
+        .create_map("jit_frame", IMAGE, 4096, Permission::READ_WRITE)
+        .unwrap();
+    emu.maps.write_dword(ENTRY, (START - IMAGE) as u32);
+    emu.maps.write_dword(ENTRY + 4, (XDATA - IMAGE) as u32);
+    emu.maps.write_dword(XDATA, 32 | WORDS | E | X | (1 << 22));
+    // set_fp, save_next, save_regp x19,x20 at sp+16, save_fplr_x 48, end
+    emu.maps
+        .write_bytes(XDATA + 4, &[0xe1, 0xe6, 0xc8, 2, 0x85, 0xe4, 0xe3, 0xe3]);
+    emu.maps.write_dword(XDATA + 12, HANDLER_RVA);
+    emu.maps.write_qword(FRAME, PARENT);
+    emu.maps.write_qword(FRAME + 8, RET);
+    for reg in 0..4 {
+        emu.maps.write_qword(FRAME + 16 + reg * 8, 19 + reg);
+    }
+    emu.maps.write_qword(CONTEXT + FP, FRAME);
+    emu.maps.write_qword(CONTEXT + ContextArm64::SP, FRAME - 16);
+    let walk = |emu: &mut Emu, pc| {
+        call(
+            emu,
+            "kernel32.dll",
+            "RtlVirtualUnwind",
+            &[
+                UNW_FLAG_EHANDLER as u64,
+                IMAGE,
+                pc,
+                ENTRY,
+                CONTEXT,
+                HANDLER_DATA,
+                FRAME_OUT,
+                POINTERS,
+            ],
+        )
+    };
+    assert_eq!(walk(&mut emu, START + 32), IMAGE + HANDLER_RVA as u64);
+    assert_eq!(emu.maps.read_qword(HANDLER_DATA), Some(XDATA + 16));
+    assert_eq!(emu.maps.read_qword(FRAME_OUT), Some(FRAME + 48));
+    assert_eq!(
+        emu.maps.read_qword(CONTEXT + ContextArm64::SP),
+        Some(FRAME + 48)
+    );
+    assert_eq!(emu.maps.read_qword(CONTEXT + ContextArm64::PC), Some(RET));
+    assert_eq!(emu.maps.read_qword(CONTEXT + LR), Some(RET));
+    assert_eq!(emu.maps.read_qword(CONTEXT + FP), Some(PARENT));
+    assert_eq!(emu.maps.read_dword(CONTEXT), Some(CONTEXT_UNWOUND_TO_CALL));
+    for reg in 0..4 {
+        assert_eq!(emu.maps.read_qword(CONTEXT + X19 + reg * 8), Some(19 + reg));
+        assert_eq!(
+            emu.maps.read_qword(POINTERS + reg * 8),
+            Some(FRAME + 16 + reg * 8)
+        );
+    }
+    // With only the return instruction left, all saves have already been undone.
+    emu.maps.write_qword(CONTEXT + LR, RET + 8);
+    assert_eq!(walk(&mut emu, START + 31 * 4), 0);
+    assert_eq!(
+        emu.maps.read_qword(CONTEXT + ContextArm64::PC),
+        Some(RET + 8)
+    );
+    assert_eq!(
+        emu.maps.read_qword(CONTEXT + ContextArm64::SP),
+        Some(FRAME + 48)
+    );
+    // Before the prologue runs the return address still lives in LR.
+    emu.maps.write_qword(CONTEXT + LR, RET + 4);
+    assert_eq!(walk(&mut emu, START), 0);
+    assert_eq!(
+        emu.maps.read_qword(CONTEXT + ContextArm64::PC),
+        Some(RET + 4)
+    );
+    assert_eq!(
+        emu.maps.read_qword(CONTEXT + ContextArm64::SP),
+        Some(FRAME + 48)
+    );
+}
+
+#[test]
+fn arm64_virtual_unwind_rejects_an_incomplete_saved_pair_without_committing_the_first_register() {
+    const IMAGE: u64 = 0x2100_0000;
+    const ENTRY: u64 = IMAGE + 0x100;
+    const XDATA: u64 = IMAGE + 0x200;
+    const PC: u64 = IMAGE + 0x300;
+    const CONTEXT: u64 = IMAGE + 0x400;
+    const FRAME: u64 = IMAGE + 4096 - 8;
+    const SAVED_FP: u64 = CONTEXT + ContextArm64::X + ContextArm64::FP as u64 * 8;
+    let mut emu = emu_aarch64();
+    emu.maps
+        .create_map("truncated_frame", IMAGE, 4096, Permission::READ_WRITE)
+        .unwrap();
+    emu.maps.write_dword(ENTRY, (PC - IMAGE) as u32);
+    emu.maps.write_dword(ENTRY + 4, (XDATA - IMAGE) as u32);
+    emu.maps.write_dword(XDATA, 16 | (1 << 27));
+    emu.maps.write_bytes(XDATA + 4, &[0x81, 0xe4, 0xe3, 0xe3]);
+    emu.maps.write_qword(CONTEXT + ContextArm64::SP, FRAME);
+    emu.maps.write_qword(FRAME, IMAGE);
+    with_winapi_args(
+        &mut emu,
+        |emu| invoke_winapi_export(emu, "ntdll.dll", "RtlVirtualUnwind"),
+        &[0, IMAGE, PC + 8, ENTRY, CONTEXT, 0, 0, 0],
+    );
+    assert_eq!(
+        emu.api_policy
+            .last_outcome
+            .as_ref()
+            .map(|status| &status.disposition),
+        Some(&ApiDisposition::Stopped(ApiStopReason::InvalidMemory))
+    );
+    assert_eq!(emu.maps.read_qword(SAVED_FP), Some(0));
+    assert_eq!(emu.maps.read_qword(CONTEXT + ContextArm64::SP), Some(FRAME));
+}
+
+#[test]
+fn arm64_runtime_functions_read_packed_and_external_lengths_in_instructions() {
+    const BASE: u64 = 0x2100_0000;
+    const TABLE: u64 = BASE + 0x100;
+    const XDATA: u32 = 0x200;
+    const PACKED: u32 = 1;
+    const COUNT: u32 = 4;
+    let mut emu = emu_aarch64();
+    emu.maps
+        .create_map("function_table", BASE, 4096, Permission::READ_WRITE)
+        .unwrap();
+    emu.maps.write_dword(TABLE, 0x300);
+    emu.maps.write_dword(TABLE + 4, (COUNT << 2) | PACKED);
+    emu.maps.write_dword(TABLE + 8, 0x400);
+    emu.maps.write_dword(TABLE + 12, XDATA);
+    emu.maps.write_dword(BASE + XDATA as u64, COUNT);
+    assert_eq!(
+        call(
+            &mut emu,
+            "ntdll.dll",
+            "RtlAddFunctionTable",
+            &[TABLE, 2, BASE]
+        ),
+        1
+    );
+    for (pc, entry) in [(BASE + 0x300, TABLE), (BASE + 0x400, TABLE + 8)] {
+        assert_eq!(emu.resolve_function_range(pc), Some((pc, pc + 16)));
+        assert_eq!(
+            call(
+                &mut emu,
+                "ntdll.dll",
+                "RtlLookupFunctionEntry",
+                &[pc + 12, BASE, 0]
+            ),
+            entry
+        );
+        assert_eq!(emu.resolve_function_range(pc + 16), None);
+    }
+}
+
+#[test]
+fn growable_runtime_function_tables_publish_only_visible_entries() {
+    let (mut emu, data) = prepare_winapi(true);
+    const BASE: u64 = 0x1_8000_0000;
+    let output = data + 0x100;
+    let table = data + 0x200;
+    let stride = size_of::<RuntimeFunction>() as u64;
+    let end = offset_of!(RuntimeFunction, end_address) as u64;
+    for (index, start) in [0x100, 0x200].into_iter().enumerate() {
+        let entry = table + index as u64 * stride;
+        emu.maps.write_dword(entry, start);
+        emu.maps.write_dword(entry + end, start + 0x40);
+    }
+    let add = |emu: &mut Emu, count| {
+        call(
+            emu,
+            "ntdll.dll",
+            "RtlAddGrowableFunctionTable",
+            &[output, table, count, 2, BASE, BASE + 0x800],
+        )
+    };
+    assert_eq!(add(&mut emu, 3), STATUS_INVALID_PARAMETER);
+    assert_eq!(add(&mut emu, 1), STATUS_SUCCESS);
+    let handle = emu.maps.read_qword(output).unwrap();
+    assert_ne!(handle, 0);
+    let lookup = |emu: &mut Emu, rva: u64| {
+        call(
+            emu,
+            "ntdll.dll",
+            "RtlLookupFunctionEntry",
+            &[BASE + rva, output, 0],
+        )
+    };
+    assert_eq!(lookup(&mut emu, 0x100), table);
+    assert_eq!(lookup(&mut emu, 0x140), 0);
+    assert_eq!(lookup(&mut emu, 0x200), 0);
+    call(&mut emu, "ntdll.dll", "RtlGrowFunctionTable", &[handle, 3]);
+    assert_eq!(lookup(&mut emu, 0x200), 0);
+    call(&mut emu, "ntdll.dll", "RtlGrowFunctionTable", &[handle, 2]);
+    assert_eq!(lookup(&mut emu, 0x200), table + stride);
+    call(
+        &mut emu,
+        "ntdll.dll",
+        "RtlDeleteGrowableFunctionTable",
+        &[handle],
+    );
+    assert_eq!(lookup(&mut emu, 0x100), 0);
+}
+
+#[test]
+fn runtime_function_callbacks_are_lazy_scoped_and_survive_snapshots() {
+    let (mut emu, data) = prepare_winapi(true);
+    const CALLBACK: u64 = 0x2800_0000;
+    const BASE: u64 = 0x1_8000_0000;
+    const IDENTIFIER: u64 = BASE | 3;
+    const LENGTH: u64 = 0x1000;
+    let entry = data + 0x200;
+    let output = data + 0x100;
+    emu.maps
+        .create_map(
+            "function_callback",
+            CALLBACK,
+            4096,
+            Permission::READ_WRITE_EXECUTE,
+        )
+        .unwrap();
+    // Record the queried PC in the context and return the adjacent runtime entry.
+    emu.maps
+        .write_bytes(CALLBACK, &[0x48, 0x89, 0x0a, 0x48, 0x8d, 0x42, 0x08, 0xc3]);
+    emu.maps.write_dword(entry, 0);
+    emu.maps.write_dword(entry + 4, LENGTH as u32);
+    let context = entry - 8;
+    let register = |emu: &mut Emu, id| {
+        call(
+            emu,
+            "kernel32.dll",
+            "RtlInstallFunctionTableCallback",
+            &[id, BASE, LENGTH, CALLBACK, context, 0],
+        )
+    };
+    assert_eq!(register(&mut emu, BASE), 0);
+    assert_eq!(register(&mut emu, IDENTIFIER), 1);
+    let mut emu = roundtrip_snapshot(&emu);
+    let lookup =
+        |emu: &mut Emu, pc| call(emu, "ntdll.dll", "RtlLookupFunctionEntry", &[pc, output, 0]);
+    assert_eq!(lookup(&mut emu, BASE + LENGTH), 0);
+    assert_eq!(emu.maps.read_qword(context), Some(0));
+    assert_eq!(lookup(&mut emu, BASE + 8), entry);
+    assert_eq!(emu.maps.read_qword(context), Some(BASE + 8));
+    assert_eq!(emu.maps.read_qword(output), Some(BASE));
+    assert_eq!(
+        call(
+            &mut emu,
+            "kernel32.dll",
+            "RtlDeleteFunctionTable",
+            &[IDENTIFIER]
+        ),
+        1
+    );
+    assert_eq!(lookup(&mut emu, BASE + 8), 0);
 }
 
 #[test]

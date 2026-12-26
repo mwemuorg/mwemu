@@ -3,6 +3,7 @@ use crate::api::dispatch::{ApiExit, ApiResult};
 use crate::emu::Emu;
 use crate::winapi::common::crt::Runtime;
 use crate::winapi::common::memory::{pointer_size, read_guest_bytes};
+use crate::winapi::continuation::Continuation;
 
 mod strftime;
 pub(crate) use strftime::strftime;
@@ -46,4 +47,34 @@ pub(crate) fn abort(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
 pub(super) fn time_for_crt(emu: &mut Emu, call: WindowsAbi, runtime: Runtime) -> ApiResult {
     let narrow = matches!(runtime, Runtime::Msvcrt) && !emu.cfg.arch.is_64bits();
     seconds(emu, call, narrow)
+}
+
+pub(crate) fn eh_prolog(emu: &mut Emu, _call: WindowsAbi) -> ApiResult {
+    // The dispatcher consumed the return address. MSVC reuses its slot for saved EBP.
+    const SLOT: u64 = size_of::<u32>() as u64;
+    let handler = emu.regs().get_eax() as u32;
+    let frame = [
+        emu.seh() as u32,
+        handler,
+        u32::MAX,
+        emu.regs().get_ebp() as u32,
+    ];
+    let size = frame.len() as u64 * SLOT;
+    let Some(head) = emu.sp().checked_sub(size) else {
+        return Ok(ApiExit::bad_address(emu));
+    };
+    if !emu.maps.validate_write_range(head, size) {
+        return Ok(ApiExit::bad_address(emu));
+    }
+    for (index, word) in frame.into_iter().enumerate() {
+        if !emu.maps.write_dword(head + index as u64 * SLOT, word) {
+            return Ok(ApiExit::bad_address(emu));
+        }
+    }
+    let base = emu.sp() - SLOT;
+    log_api!(emu, "handler={handler:#x} frame={head:#x}");
+    Ok(ApiExit::resume(
+        Some(emu.gateway_return),
+        Continuation::InstallExceptionFrame32 { head, base },
+    ))
 }
