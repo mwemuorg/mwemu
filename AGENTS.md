@@ -10,6 +10,7 @@ MWEmu emulates x86, x86-64 and AArch64 instructions and models guest processes o
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for Rust style, guest layouts, logging and error handling. Propagate failures. Avoid `unwrap`, `expect` and panics in production code.
 - Preserve existing tests. If an expectation is wrong, explain the discrepancy and correct the test. Start in debug mode so release optimizations cannot mask errors.
 - Check [TEST.md](TEST.md) before handing off changes or pushing. Only commit or push when asked.
+- Never commit to `main` directly. Put every change on a branch and open a pull request.
 
 ## Skills
 
