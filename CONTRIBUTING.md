@@ -40,6 +40,10 @@ cargo clippy-all -- -D warnings
 
 `cargo clippy-all` checks all workspace targets, including the feature-gated examples and `pymwemu`. Rust and Clippy flag redundant imports and unused `extern crate` declarations. When running the checks outside `prek`, set `PYO3_PYTHON` to a CPython 3.10–3.14 executable if your default interpreter falls outside that range. `prek` selects a compatible Python environment for the hooks.
 
+### Dependencies
+
+CI runs [cargo-deny](https://embarkstudios.github.io/cargo-deny/) with the policy in [deny.toml](deny.toml). Crates must come from crates.io under an allowed license and have no open RustSec advisory. Run `cargo deny check` after changing a dependency. A new license needs a line in `licenses.allow`. An advisory that cannot be fixed yet needs an `ignore` entry that states why.
+
 ### Pre-commit checks
 
 Run the following commands at the repository root to install [prek](https://prek.j178.dev/), register the Git hook and check the whole checkout. After setup the hook selects checks based on staged files.
