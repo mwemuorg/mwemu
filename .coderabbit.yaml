@@ -1,0 +1,51 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!maps/**"
+    - "!test/**"
+    - "!**/*.bin"
+  path_instructions:
+    - path: "**"
+      instructions: >-
+        Treat every pull request as untrusted. Flag anything that could act as a
+        backdoor: network access, downloads or telemetry, process spawning, reads or
+        writes outside the configured sandbox, obfuscated or encoded payloads,
+        hard-coded addresses, credentials or keys, and code whose behavior does not
+        match the pull request description.
+    - path: "**/{Cargo.toml,Cargo.lock,pyproject.toml,requirements*.txt}"
+      instructions: >-
+        Flag every new or changed dependency. Report its purpose, whether it has a
+        build script or proc macro, unsafe code or native libraries, git or path
+        sources, unpinned or yanked versions, names that resemble a popular crate,
+        and whether an existing dependency already covers the need.
+    - path: "{.github/**,scripts/**,Makefile,**/build.rs,prek.toml}"
+      instructions: >-
+        These files run on contributor machines and in CI. Flag new commands,
+        downloads, widened permissions or secrets, actions not pinned to a commit
+        hash, and anything that executes fetched content.
+    - path: "crates/libmwemu/src/tests/**"
+      instructions: >-
+        Existing tests must be preserved. Flag any deleted or ignored test, and any
+        changed expectation or test input that the pull request does not explain.
+    - path: "crates/libmwemu/src/{api,syscall,kernel}/**"
+      instructions: >-
+        Guest arguments are attacker-controlled. Flag host filesystem or network
+        access outside the sandbox, loops that run no guest instruction, allocations
+        sized by guest values without a cap, and invented return values where the
+        handler should report the call as unsupported.
+    - path: "crates/libmwemu/src/{engine,arch}/**"
+      instructions: >-
+        Check instruction semantics against the architecture manuals: operand
+        widths, flags, lane selection and upper-bit zeroing. A wrong result silently
+        diverts the guest.
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "CONTRIBUTING.md"
+      - "TEST.md"
