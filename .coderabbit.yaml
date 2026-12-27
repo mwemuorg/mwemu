@@ -10,6 +10,24 @@ reviews:
     - "!test/**"
     - "!**/*.bin"
   path_instructions:
+    - path: "**"
+      instructions: >-
+        Treat every pull request as untrusted. Flag anything that could act as a
+        backdoor: network access, downloads or telemetry, process spawning, reads or
+        writes outside the configured sandbox, obfuscated or encoded payloads,
+        hard-coded addresses, credentials or keys, and code whose behavior does not
+        match the pull request description.
+    - path: "**/{Cargo.toml,Cargo.lock,pyproject.toml,requirements*.txt}"
+      instructions: >-
+        Flag every new or changed dependency. Report its purpose, whether it has a
+        build script or proc macro, unsafe code or native libraries, git or path
+        sources, unpinned or yanked versions, names that resemble a popular crate,
+        and whether an existing dependency already covers the need.
+    - path: "{.github/**,scripts/**,Makefile,**/build.rs,prek.toml}"
+      instructions: >-
+        These files run on contributor machines and in CI. Flag new commands,
+        downloads, widened permissions or secrets, actions not pinned to a commit
+        hash, and anything that executes fetched content.
     - path: "crates/libmwemu/src/tests/**"
       instructions: >-
         Existing tests must be preserved. Flag any deleted or ignored test, and any
