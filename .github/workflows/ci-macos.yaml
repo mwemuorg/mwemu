@@ -10,7 +10,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Do not cancel in-progress macOS runs: they are the slowest jobs and would
+  # otherwise always be superseded by the next push, leaving the check in a
+  # `cancelled` state (red) that continue-on-error does not mask.
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
