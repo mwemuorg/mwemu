@@ -1,0 +1,51 @@
+# Dependency policy checked by `cargo deny check` in CI.
+# A legitimate crates.io dependency passes without changes here. A new license
+# needs one line in `licenses.allow`.
+
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound crates always fail. Unmaintained crates fail only
+# when the workspace depends on them directly.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0176", reason = "pyo3 0.26: pymwemu does not call nth or nth_back on PyList or PyTuple iterators. Remove with the pyo3 upgrade." },
+    { id = "RUSTSEC-2026-0177", reason = "pyo3 0.26: pymwemu does not use PyCFunction::new_closure. Remove with the pyo3 upgrade." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no patched release. Remove when libmwemu moves to jiff or time." },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    # Weak copyleft. Only cbindgen, a build tool that is not linked in.
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Duplicate versions come from transitive dependencies and are not a defect.
+multiple-versions = "allow"
+# A registry dependency must state a version requirement.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Every crate must come from crates.io. A git dependency needs an explicit entry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
