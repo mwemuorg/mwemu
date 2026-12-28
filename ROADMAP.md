@@ -25,7 +25,6 @@
 
 # Tests
 
-- win11_ssdt_executes_enigma_entry fails with the asset suite: the loader never resumes the EXE at instruction 6642783. Find the divergence in the syscall path.
 - Critical sections under contention: TryEnterCriticalSection has no test, and no test has two guest threads compete for one section (one enters, the other waits and enters after the release).
 - AArch64 differential checks: tests/robustness/oracle.rs models x86 flags only. Add an AArch64 model for NZCV on add, sub, logical and shift instructions and fuzz against it.
 - GDB watchpoints (Z2, Z3, Z4) and the Ctrl-C interrupt have no remote test. Step, continue, software breakpoints and kill are covered.

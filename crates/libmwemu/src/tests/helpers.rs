@@ -459,6 +459,19 @@ pub fn system_dlls64() -> String {
     fixture_maps(folder.to_string_lossy().into_owned())
 }
 
+/// GUI guests import from these DLLs. Without them the Windows loader maps an
+/// image with no exports and ends the process with STATUS_INVALID_IMAGE_FORMAT.
+#[cfg(feature = "asset-tests")]
+pub fn require_gui_dlls64() {
+    let folder = system_dlls64();
+    for name in ["gdi32full.dll", "wintypes.dll"] {
+        require_asset(
+            &Path::new(&folder).join(name),
+            "--dll gdi32full.dll --dll wintypes.dll",
+        );
+    }
+}
+
 #[cfg(feature = "asset-tests")]
 pub fn fixture_maps_arm64() {
     let directory = repo_root().join("maps/windows/aarch64");

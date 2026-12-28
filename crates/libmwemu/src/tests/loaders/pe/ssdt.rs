@@ -184,6 +184,7 @@ fn enigma_ssdt_installs_the_tls_vector_in_the_teb() {
 fn exe64win_enigma_ssdt_runs_deep() {
     const TARGET: u64 = 50_000_000;
     helpers::setup();
+    helpers::require_gui_dlls64();
     let mut emu = ssdt_emu(ApiMode::Strict);
 
     emu.load_code(&sample!("exe64win_enigma.bin"))
@@ -209,6 +210,7 @@ fn win11_ssdt_executes_mingw_entry() {
 
 #[test]
 fn win11_ssdt_executes_enigma_entry() {
+    helpers::require_gui_dlls64();
     run_strict_ssdt_to_entry("exe64win_enigma.bin", 500_000);
 }
 
