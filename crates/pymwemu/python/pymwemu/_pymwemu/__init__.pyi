@@ -47,8 +47,8 @@ class Emu:
     @seed.setter
     def seed(self, value: typing.Optional[builtins.int]) -> None:
         r"""
-        Seed the random source (rdrand/rdseed) so a run is reproducible; None
-        goes back to OS entropy on the next run.
+        Seed the random source (rdrand/rdseed) so a run is reproducible. None
+        reseeds it from OS entropy.
         """
     @property
     def exit_position(self) -> builtins.int: ...
@@ -60,7 +60,7 @@ class Emu:
     def memory_guard(self, value: builtins.bool) -> None:
         r"""
         Enable/disable heap memory-safety analysis (UAF, double-free, overflow, leaks).
-        Call after load() and before run().
+        Call after load_binary() or load_code_bytes() and before run().
         """
     @property
     def dump_on_exit(self) -> builtins.bool: ...
@@ -560,12 +560,6 @@ class Emu:
         """
     def kernel_set_register(self, addr: builtins.int, value: builtins.int) -> None:
         r"""
-        Driver ops structs captured at `*_register_driver` time during init.
-        
-        Each entry is a tuple `(bus, name, struct_ptr, probe, probe_name,
-        id_table)`. This is the reachability bridge: after `run_module_init`,
-        drive the real `probe` with `kernel_call(probe, [dev, id_table])` and a
-        synthetic device, instead of guessing an entry point by name.
         Preload a device register (address -> value) before driving a probe, so
         a driver's chip-ID / version reads return the value the harness supplies
         instead of 0. This is the config-by-param escape hatch: steer
@@ -631,7 +625,15 @@ class Emu:
         Instruction budget of one kernel call / request (0 = unlimited); a
         driver polling a register that never changes stops here.
         """
-    def kernel_registered_drivers(self) -> builtins.list[tuple[builtins.str, builtins.str, builtins.int, builtins.int, builtins.str, builtins.int]]: ...
+    def kernel_registered_drivers(self) -> builtins.list[tuple[builtins.str, builtins.str, builtins.int, builtins.int, builtins.str, builtins.int]]:
+        r"""
+        Driver ops structs captured at `*_register_driver` time during init.
+        
+        Each entry is a tuple `(bus, name, struct_ptr, probe, probe_name,
+        id_table)`. This is the reachability bridge: after `run_module_init`,
+        drive the real `probe` with `kernel_call(probe, [dev, id_table])` and a
+        synthetic device, instead of guessing an entry point by name.
+        """
     def get_reg(self, reg: builtins.str) -> builtins.int:
         r"""
         read register value ie get_reg('rax') or get_reg('x0')
@@ -708,9 +710,9 @@ class Emu:
         r"""
         write a python list of int bytes to the emulator memory.
         """
-    def read_buffer(self, _from: builtins.int, sz: builtins.int) -> builtins.list[builtins.int]:
+    def read_buffer(self, _from: builtins.int, sz: builtins.int) -> builtins.bytes:
         r"""
-        read a buffer &from the emulator memory to a python list of int bytes.
+        read a buffer from the emulator memory as bytes.
         """
     def write_bytes(self, to: builtins.int, _from: typing.Sequence[builtins.int]) -> None:
         r"""
@@ -753,9 +755,9 @@ class Emu:
         r"""
         visualize a number of dwords on a given address.
         """
-    def read_bytes(self, addr: builtins.int, sz: builtins.int) -> builtins.list[builtins.int]:
+    def read_bytes(self, addr: builtins.int, sz: builtins.int) -> builtins.bytes:
         r"""
-        read an amount of bytes from an address to a python object.
+        read an amount of bytes from an address as bytes.
         """
     def read_string_of_bytes(self, addr: builtins.int, sz: builtins.int) -> builtins.str:
         r"""
@@ -895,7 +897,7 @@ class Emu:
         r"""
         emulate until next winapi call
         """
-    def serialize(self) -> builtins.list[builtins.int]:
+    def serialize(self) -> builtins.bytes:
         r"""
         serialize the whole emulator state to a bytes object, which can be saved to disk for example
         """
@@ -980,7 +982,7 @@ class Emu:
         r"""
         Auxiliary Carry Flag.
         """
-    def emulated_stdout(self) -> builtins.list[builtins.int]:
+    def emulated_stdout(self) -> builtins.bytes:
         r"""
         Captured stdout bytes from the emulated program.
         """

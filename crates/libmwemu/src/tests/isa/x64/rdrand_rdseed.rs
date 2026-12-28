@@ -79,3 +79,18 @@ fn rdrand_is_reproducible_with_a_seed() {
         "different seed, different values"
     );
 }
+
+#[test]
+fn clearing_the_seed_leaves_the_seeded_sequence() {
+    let mut seeded = emu64();
+    seeded.set_seed(42);
+    let mut cleared = emu64();
+    cleared.set_seed(42);
+    cleared.clear_seed();
+    assert_eq!(cleared.cfg.seed, None);
+    assert_ne!(cleared.random_u64(), seeded.random_u64());
+    // A later run must not bring the old seed back.
+    cleared.apply_cfg_seed();
+    seeded.set_seed(42);
+    assert_ne!(cleared.random_u64(), seeded.random_u64());
+}

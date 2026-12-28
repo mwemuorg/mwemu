@@ -347,6 +347,13 @@ impl Emu {
         self.rng = ChaCha12Rng::seed_from_u64(seed);
     }
 
+    /// Drop the seed and draw the random source from OS entropy again.
+    pub fn clear_seed(&mut self) {
+        self.cfg.seed = None;
+        self.rng_seed = None;
+        self.rng = ChaCha12Rng::from_os_rng();
+    }
+
     /// Apply `cfg.seed` if it changed since the random source was seeded.
     /// Called when a run starts, so `cfg.set_seed(..)` works without touching
     /// the emulator; `run_to` loops keep the sequence going.
