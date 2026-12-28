@@ -1,5 +1,5 @@
 #:schema https://www.schemastore.org/prek.json
-# pymwemu requires Python 3.10 or later. PyO3 0.26 supports CPython through 3.14.
+# pymwemu requires Python 3.10 or later. The hooks run on CPython through 3.14.
 [default_language_version]
 python = ">=3.10, <3.15"
 

@@ -19,7 +19,7 @@ use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
 #[gen_stub_pyclass]
-#[pyclass(name = "Permission", module = "pymwemu._pymwemu")]
+#[pyclass(name = "Permission", module = "pymwemu._pymwemu", from_py_object)]
 #[derive(Clone, Copy)]
 pub struct PyPermission(pub Permission);
 

@@ -18,16 +18,16 @@ name = "_pymwemu"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pyo3 = "0.26.0"
+pyo3 = "0.30"
 env_logger = "0.11.8"
 libmwemu = { path = "../libmwemu", version = "1.0.0" }
 log = "0.4.22"
-pyo3-stub-gen = "0.22.3"
+pyo3-stub-gen = "0.23.3"
 
 [build-dependencies]
 # `resolve-config` exposes the interpreter pyo3 picked, so build.rs can reject
 # a Python < 3.10 with a clear message (see build.rs).
-pyo3-build-config = { version = "0.26.0", features = ["resolve-config"] }
+pyo3-build-config = { version = "0.30", features = ["resolve-config"] }
 
 [features]
 extension-module = ["pyo3/extension-module"]

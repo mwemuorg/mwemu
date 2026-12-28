@@ -18,9 +18,7 @@ __all__ = [
 @typing.final
 class Emu:
     @property
-    def max_instructions(self) -> typing.Optional[builtins.int]: ...
-    @max_instructions.setter
-    def max_instructions(self, value: typing.Optional[builtins.int]) -> None: ...
+    def shellcode(self) -> builtins.bool: ...
     @property
     def guest_memory_limit(self) -> typing.Optional[builtins.int]: ...
     @guest_memory_limit.setter
@@ -28,7 +26,14 @@ class Emu:
     @property
     def backing_bytes_used(self) -> builtins.int: ...
     @property
-    def guest_memory_limit_exceeded(self) -> typing.Optional[tuple[builtins.int, builtins.int, builtins.int]]: ...
+    def guest_memory_limit_exceeded(self) -> typing.Optional[tuple[builtins.int, builtins.int, builtins.int]]:
+        r"""
+        First refusal as (limit, used, additional bytes).
+        """
+    @property
+    def max_instructions(self) -> typing.Optional[builtins.int]: ...
+    @max_instructions.setter
+    def max_instructions(self, value: typing.Optional[builtins.int]) -> None: ...
     @property
     def timeout_secs(self) -> typing.Optional[builtins.float]: ...
     @timeout_secs.setter
@@ -38,9 +43,25 @@ class Emu:
     @max_faults.setter
     def max_faults(self, value: typing.Optional[builtins.int]) -> None: ...
     @property
+    def seed(self) -> typing.Optional[builtins.int]: ...
+    @seed.setter
+    def seed(self, value: typing.Optional[builtins.int]) -> None:
+        r"""
+        Seed the random source (rdrand/rdseed) so a run is reproducible; None
+        goes back to OS entropy on the next run.
+        """
+    @property
     def exit_position(self) -> builtins.int: ...
     @exit_position.setter
     def exit_position(self, value: builtins.int) -> None: ...
+    @property
+    def memory_guard(self) -> builtins.bool: ...
+    @memory_guard.setter
+    def memory_guard(self, value: builtins.bool) -> None:
+        r"""
+        Enable/disable heap memory-safety analysis (UAF, double-free, overflow, leaks).
+        Call after load() and before run().
+        """
     @property
     def dump_on_exit(self) -> builtins.bool: ...
     @dump_on_exit.setter
@@ -62,6 +83,10 @@ class Emu:
     @trace_calls.setter
     def trace_calls(self, value: builtins.bool) -> None: ...
     @property
+    def trace_flags(self) -> builtins.bool: ...
+    @trace_flags.setter
+    def trace_flags(self, value: builtins.bool) -> None: ...
+    @property
     def module_name(self) -> builtins.str: ...
     @module_name.setter
     def module_name(self, value: builtins.str) -> None: ...
@@ -73,6 +98,10 @@ class Emu:
     def user_name(self) -> builtins.str: ...
     @user_name.setter
     def user_name(self, value: builtins.str) -> None: ...
+    @property
+    def host_name(self) -> builtins.str: ...
+    @host_name.setter
+    def host_name(self, value: builtins.str) -> None: ...
     @property
     def temp_path(self) -> builtins.str: ...
     @temp_path.setter
@@ -105,10 +134,43 @@ class Emu:
     def ssdt_use_ldr_initialize_thunk(self) -> builtins.bool: ...
     @ssdt_use_ldr_initialize_thunk.setter
     def ssdt_use_ldr_initialize_thunk(self, value: builtins.bool) -> None: ...
-    @trace_flags.setter
-    def trace_flags(self, value: builtins.bool) -> None: ...
-    @host_name.setter
-    def host_name(self, value: builtins.str) -> None: ...
+    @property
+    def entropy(self) -> builtins.bool: ...
+    @entropy.setter
+    def entropy(self, value: builtins.bool) -> None: ...
+    @property
+    def linux_real_libc(self) -> builtins.bool: ...
+    @linux_real_libc.setter
+    def linux_real_libc(self, value: builtins.bool) -> None: ...
+    @property
+    def max_alloc_size(self) -> builtins.int: ...
+    @max_alloc_size.setter
+    def max_alloc_size(self, value: builtins.int) -> None: ...
+    @property
+    def arguments(self) -> builtins.str: ...
+    @arguments.setter
+    def arguments(self, value: builtins.str) -> None: ...
+    @property
+    def verbose_at(self) -> typing.Optional[builtins.int]: ...
+    @verbose_at.setter
+    def verbose_at(self, value: typing.Optional[builtins.int]) -> None: ...
+    @property
+    def verbose_start(self) -> builtins.int: ...
+    @verbose_start.setter
+    def verbose_start(self, value: builtins.int) -> None: ...
+    @property
+    def verbose_end(self) -> builtins.int: ...
+    @verbose_end.setter
+    def verbose_end(self, value: builtins.int) -> None: ...
+    @property
+    def endpoint(self) -> builtins.bool: ...
+    @endpoint.setter
+    def endpoint(self, value: builtins.bool) -> None: ...
+    @property
+    def instruction_count(self) -> builtins.int:
+        r"""
+        Number of instructions emulated so far (same as get_position).
+        """
     def version(self) -> builtins.str:
         r"""
         get pymwemu version.
@@ -249,6 +311,7 @@ class Emu:
         inspect a memory area by providing a stirng like 'dword ptr [esp + 0x8]'
         """
     def enable_shellcode_mode(self) -> None: ...
+    def disable_shellcode_mode(self) -> None: ...
     def disable_inspect_sequence(self) -> None:
         r"""
         disable the memory inspector.
@@ -283,7 +346,7 @@ class Emu:
         """
     def set_api_mode(self, mode: builtins.str) -> None:
         r"""
-        Select strict, simulate-fail, or simulate-success without changing Banzai settings.
+        Select unsupported Windows API policy without changing Banzai settings.
         """
     def get_api_mode(self) -> builtins.str:
         r"""
@@ -439,6 +502,136 @@ class Emu:
         call a 64bits function, internally pushes params in reverse order.
         """
     def linux_call64(self, address: builtins.int, params: typing.Sequence[builtins.int]) -> builtins.int: ...
+    def load_kernel_module(self, path: builtins.str) -> builtins.int:
+        r"""
+        Load and link a kernel module (.ko, ET_REL) against the emulated
+        kernel. Returns the module base address. PC is left at init_module.
+        """
+    def run_module_init(self) -> builtins.int:
+        r"""
+        Run the module init (insmod). Returns its result (0 = success).
+        """
+    def run_module_exit(self) -> builtins.int:
+        r"""
+        Run the module exit (rmmod).
+        """
+    def module_symbol(self, name: builtins.str) -> typing.Optional[builtins.int]:
+        r"""
+        Address of a symbol the loaded module defines (an ioctl/file op/etc).
+        """
+    def call_module_symbol(self, name: builtins.str, args: typing.Sequence[builtins.int]) -> builtins.int:
+        r"""
+        Call one of the module's own functions by symbol name, with the
+        kernel calling convention. Returns rax.
+        """
+    def kernel_call(self, addr: builtins.int, args: typing.Sequence[builtins.int]) -> builtins.int:
+        r"""
+        Call an arbitrary address with the kernel calling convention and a
+        clean stop at the retpad. Handy for driving a captured callback.
+        """
+    def kernel_findings(self) -> builtins.list[builtins.str]:
+        r"""
+        Memory-safety findings the slab ledger recorded, each pre-formatted
+        like the KMWEMU BUG reports (kind, object, cache, alloc/free sites).
+        """
+    def kernel_found_uaf(self) -> builtins.bool:
+        r"""
+        True if any finding is a use-after-free.
+        """
+    def kernel_run_deferred(self) -> builtins.int:
+        r"""
+        Drain queued deferred work (call_rcu / workqueues / timers). Returns
+        how many callbacks ran. "Unregister now, free later" bugs surface here.
+        """
+    def kernel_free(self, ptr: builtins.int, api: builtins.str) -> builtins.bool:
+        r"""
+        Free a chunk behind the driver's back (models an external free path);
+        the ledger reports a double-free if it was already quarantined.
+        """
+    def kernel_set_fail_alloc(self, idx: typing.Optional[builtins.int]) -> None:
+        r"""
+        Arm allocation-failure injection: the allocation at this 0-based index
+        returns NULL (kmalloc failure), forcing the driver's error/cleanup
+        path — where most driver double-frees / UAFs live. None disables it.
+        """
+    def kernel_alloc_count(self) -> builtins.int:
+        r"""
+        How many allocations the driver has attempted so far.
+        """
+    def kernel_set_register(self, addr: builtins.int, value: builtins.int) -> None:
+        r"""
+        Driver ops structs captured at `*_register_driver` time during init.
+        
+        Each entry is a tuple `(bus, name, struct_ptr, probe, probe_name,
+        id_table)`. This is the reachability bridge: after `run_module_init`,
+        drive the real `probe` with `kernel_call(probe, [dev, id_table])` and a
+        synthetic device, instead of guessing an entry point by name.
+        Preload a device register (address -> value) before driving a probe, so
+        a driver's chip-ID / version reads return the value the harness supplies
+        instead of 0. This is the config-by-param escape hatch: steer
+        device-detection per target without any per-driver emulator code.
+        """
+    def kernel_get_register(self, addr: builtins.int) -> builtins.int:
+        r"""
+        Current value of a device register (0 if never written or preset).
+        """
+    def kernel_devices(self) -> builtins.list[tuple[builtins.str, builtins.int, builtins.int, builtins.int]]:
+        r"""
+        Devices the driver created in DriverEntry: `(name, address,
+        device_type, extension_size)`. The first one is the default target of
+        `kernel_ioctl`.
+        """
+    def kernel_symlinks(self) -> builtins.list[tuple[builtins.str, builtins.str]]:
+        r"""
+        `\DosDevices\X -> \Device\Y` symbolic links the driver created.
+        """
+    def kernel_dispatch_table(self) -> builtins.list[tuple[builtins.int, builtins.str, builtins.int]]:
+        r"""
+        The IRP_MJ_* dispatch routines the driver installed:
+        `(major, name, address)`.
+        """
+    def kernel_ioctl(self, code: builtins.int, input: typing.Sequence[builtins.int], output_len: builtins.int, device: typing.Optional[builtins.int]) -> typing.Any:
+        r"""
+        Send IRP_MJ_DEVICE_CONTROL `code` with `input` to `device` (0 = the
+        first device), as DeviceIoControl would, with the buffering the
+        control code's method asks for. Returns a dict: status, io_status,
+        information, output (bytes), completed, error, privops (list of
+        report strings), unimplemented (kernel APIs with no implementation).
+        """
+    def kernel_send_irp(self, major: builtins.int, minor: typing.Optional[builtins.int], device: typing.Optional[builtins.int]) -> typing.Any:
+        r"""
+        Send a bufferless IRP: 0 = create, 2 = close, 0x12 = cleanup, 0x10 = shutdown.
+        """
+    def kernel_ioctl_candidates(self) -> builtins.list[builtins.int]:
+        r"""
+        IOCTL control codes harvested from the driver's own code.
+        """
+    def kernel_scan_ioctls(self, device: typing.Optional[builtins.int], output_len: typing.Optional[builtins.int]) -> builtins.list[tuple[builtins.int, builtins.int, builtins.str]]:
+        r"""
+        Send every harvested IOCTL code with several input sizes. Returns a
+        list of `(code, input_len, report)`; the report names the status and
+        the privileged operations the request reached.
+        """
+    def kernel_privops(self) -> builtins.list[tuple[builtins.str, builtins.int, builtins.int, builtins.int, builtins.int, builtins.int]]:
+        r"""
+        Privileged operations the driver performed so far, as
+        `(kind, address, value, size, pc, step)`: kind is rdmsr, wrmsr, in,
+        out, map_io_space, unmap_io_space, phys_read, pci_read, pci_write, ...
+        """
+    def kernel_set_msr(self, index: builtins.int, value: builtins.int) -> None:
+        r"""
+        Preset an MSR the driver will read.
+        """
+    def kernel_set_port(self, port: builtins.int, value: builtins.int) -> None:
+        r"""
+        Preset an I/O port the driver will read.
+        """
+    def kernel_set_call_budget(self, instructions: builtins.int) -> None:
+        r"""
+        Instruction budget of one kernel call / request (0 = unlimited); a
+        driver polling a register that never changes stops here.
+        """
+    def kernel_registered_drivers(self) -> builtins.list[tuple[builtins.str, builtins.str, builtins.int, builtins.int, builtins.str, builtins.int]]: ...
     def get_reg(self, reg: builtins.str) -> builtins.int:
         r"""
         read register value ie get_reg('rax') or get_reg('x0')
@@ -715,6 +908,31 @@ class Emu:
         serialize the whole emulator state to a minidump file, which can be loaded later with load_from_minidump
         """
     def dump(self, filename: builtins.str) -> None: ...
+    def set_arch(self, arch: builtins.str) -> None:
+        r"""
+        Set the target architecture: "x86", "x86_64" (or "x64"/"amd64"), "aarch64" (or "arm64").
+        """
+    def get_arch(self) -> builtins.str:
+        r"""
+        Get the current architecture as a string.
+        """
+    def set_os(self, os: builtins.str) -> None:
+        r"""
+        Set the target OS: "windows" (or "win"), "linux", "macos" (or "osx"/"darwin").
+        Overrides the OS autodetected from the binary format.
+        """
+    def get_os(self) -> builtins.str:
+        r"""
+        Get the current target OS as a string.
+        """
+    def memory_guard_check_leaks(self) -> None:
+        r"""
+        Check for memory leaks (call after run completes).
+        """
+    def memory_guard_findings(self) -> builtins.list[builtins.str]:
+        r"""
+        Memory-safety findings from --memory-guard analysis.
+        """
     def open_trace_file(self) -> None: ...
     def get_call_stack(self) -> builtins.list[tuple[builtins.int, builtins.int]]: ...
     def get_api_call_log(self) -> builtins.list[tuple[builtins.int, builtins.int, builtins.int, builtins.str]]:
@@ -728,6 +946,63 @@ class Emu:
     def clear_api_call_log(self) -> None:
         r"""
         Clear the accumulated API call log.
+        """
+    def memory_guard_init(self) -> None:
+        r"""
+        Initialize the memory guard subsystem. Call after load_binary() and
+        before run() when memory_guard is enabled.
+        """
+    def flag_cf(self) -> builtins.bool:
+        r"""
+        Carry Flag.
+        """
+    def flag_zf(self) -> builtins.bool:
+        r"""
+        Zero Flag.
+        """
+    def flag_sf(self) -> builtins.bool:
+        r"""
+        Sign Flag.
+        """
+    def flag_of(self) -> builtins.bool:
+        r"""
+        Overflow Flag.
+        """
+    def flag_df(self) -> builtins.bool:
+        r"""
+        Direction Flag.
+        """
+    def flag_pf(self) -> builtins.bool:
+        r"""
+        Parity Flag.
+        """
+    def flag_af(self) -> builtins.bool:
+        r"""
+        Auxiliary Carry Flag.
+        """
+    def emulated_stdout(self) -> builtins.list[builtins.int]:
+        r"""
+        Captured stdout bytes from the emulated program.
+        """
+    def enable_fpu_trace(self) -> None:
+        r"""
+        Enable FPU state tracing (x86 only).
+        """
+    def disable_fpu_trace(self) -> None:
+        r"""
+        Disable FPU state tracing (x86 only).
+        """
+    def init_linux64_aarch64(self) -> None:
+        r"""
+        Initialize a Linux AArch64 emulation environment.
+        """
+    def init_macos64(self) -> None:
+        r"""
+        Initialize a macOS x86_64 emulation environment.
+        """
+    def init_macos_aarch64(self) -> None:
+        r"""
+        Initialize a macOS AArch64 emulation environment.
         """
     def enable_threading(self, enable: builtins.bool) -> None: ...
 

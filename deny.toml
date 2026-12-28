@@ -11,8 +11,6 @@ all-features = true
 unmaintained = "workspace"
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0176", reason = "pyo3 0.26: pymwemu does not call nth or nth_back on PyList or PyTuple iterators. Remove with the pyo3 upgrade." },
-    { id = "RUSTSEC-2026-0177", reason = "pyo3 0.26: pymwemu does not use PyCFunction::new_closure. Remove with the pyo3 upgrade." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no patched release. Remove when libmwemu moves to jiff or time." },
 ]
 
