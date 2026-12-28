@@ -19,7 +19,7 @@ use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
 #[gen_stub_pyclass]
-#[pyclass(name = "Permission", module = "pymwemu._pymwemu")]
+#[pyclass(name = "Permission", module = "pymwemu._pymwemu", from_py_object)]
 #[derive(Clone, Copy)]
 pub struct PyPermission(pub Permission);
 
@@ -761,12 +761,6 @@ impl Emu {
         self.emu.kernel_alloc_count()
     }
 
-    /// Driver ops structs captured at `*_register_driver` time during init.
-    ///
-    /// Each entry is a tuple `(bus, name, struct_ptr, probe, probe_name,
-    /// id_table)`. This is the reachability bridge: after `run_module_init`,
-    /// drive the real `probe` with `kernel_call(probe, [dev, id_table])` and a
-    /// synthetic device, instead of guessing an entry point by name.
     /// Preload a device register (address -> value) before driving a probe, so
     /// a driver's chip-ID / version reads return the value the harness supplies
     /// instead of 0. This is the config-by-param escape hatch: steer
@@ -890,6 +884,12 @@ impl Emu {
         self.emu.kernel_set_call_budget(instructions);
     }
 
+    /// Driver ops structs captured at `*_register_driver` time during init.
+    ///
+    /// Each entry is a tuple `(bus, name, struct_ptr, probe, probe_name,
+    /// id_table)`. This is the reachability bridge: after `run_module_init`,
+    /// drive the real `probe` with `kernel_call(probe, [dev, id_table])` and a
+    /// synthetic device, instead of guessing an entry point by name.
     fn kernel_registered_drivers(&self) -> Vec<(String, String, u64, u64, String, u64)> {
         self.emu
             .kernel_registered_drivers()
@@ -1086,7 +1086,8 @@ impl Emu {
         self.emu.maps.write_buffer(to, &_from);
     }
 
-    /// read a buffer &from the emulator memory to a python list of int bytes.
+    /// read a buffer from the emulator memory as bytes.
+    #[gen_stub(override_return_type(type_repr = "builtins.bytes", imports = ("builtins")))]
     pub fn read_buffer(&mut self, _from: u64, sz: usize) -> PyResult<Vec<u8>> {
         Ok(self.emu.maps.read_buffer(_from, sz))
     }
@@ -1150,7 +1151,8 @@ impl Emu {
         self.emu.maps.dump_dwords(addr, n);
     }
 
-    /// read an amount of bytes from an address to a python object.
+    /// read an amount of bytes from an address as bytes.
+    #[gen_stub(override_return_type(type_repr = "builtins.bytes", imports = ("builtins")))]
     pub fn read_bytes(&mut self, addr: u64, sz: usize) -> PyResult<Vec<u8>> {
         Ok(self.emu.maps.read_bytes(addr, sz).to_vec())
     }
@@ -1353,6 +1355,7 @@ impl Emu {
 
     // --- Serialization ---
     /// serialize the whole emulator state to a bytes object, which can be saved to disk for example
+    #[gen_stub(override_return_type(type_repr = "builtins.bytes", imports = ("builtins")))]
     pub fn serialize(&self) -> PyResult<Vec<u8>> {
         Serialization::serialize(&self.emu).map_err(PyErr::from)
     }
@@ -1432,13 +1435,13 @@ impl Emu {
         self.emu.cfg.max_faults
     }
 
-    /// Seed the random source (rdrand/rdseed) so a run is reproducible; None
-    /// goes back to OS entropy on the next run.
+    /// Seed the random source (rdrand/rdseed) so a run is reproducible. None
+    /// reseeds it from OS entropy.
     #[setter]
     pub fn set_seed(&mut self, seed: Option<u64>) {
         match seed {
             Some(s) => self.emu.set_seed(s),
-            None => self.emu.cfg.seed = None,
+            None => self.emu.clear_seed(),
         }
     }
 
@@ -1484,7 +1487,7 @@ impl Emu {
     }
 
     /// Enable/disable heap memory-safety analysis (UAF, double-free, overflow, leaks).
-    /// Call after load() and before run().
+    /// Call after load_binary() or load_code_bytes() and before run().
     #[setter]
     pub fn set_memory_guard(&mut self, enabled: bool) {
         self.emu.set_memory_guard(enabled);
@@ -1850,6 +1853,7 @@ impl Emu {
     }
 
     /// Captured stdout bytes from the emulated program.
+    #[gen_stub(override_return_type(type_repr = "builtins.bytes", imports = ("builtins")))]
     pub fn emulated_stdout(&self) -> Vec<u8> {
         self.emu.emulated_stdout.clone()
     }
