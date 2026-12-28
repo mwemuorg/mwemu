@@ -463,12 +463,21 @@ pub fn system_dlls64() -> String {
 /// image with no exports and ends the process with STATUS_INVALID_IMAGE_FORMAT.
 #[cfg(feature = "asset-tests")]
 pub fn require_gui_dlls64() {
-    let folder = system_dlls64();
+    let folder = PathBuf::from(system_dlls64());
+    // The asset script installs into the prepared maps only, never into a
+    // system directory selected by the host or by MWEMU_TEST_SYSTEM32.
+    let prepared = folder == Path::new(&win64_maps_folder());
     for name in ["gdi32full.dll", "wintypes.dll"] {
-        require_asset(
-            &Path::new(&folder).join(name),
-            "--dll gdi32full.dll --dll wintypes.dll",
-        );
+        let path = folder.join(name);
+        if prepared {
+            require_asset(&path, "--dll gdi32full.dll --dll wintypes.dll");
+        } else if !path.is_file() {
+            panic!(
+                "cannot read {}. Copy the DLL into that directory, or point \
+                 MWEMU_TEST_SYSTEM32 at a prepared maps/windows/x86_64",
+                path.display()
+            );
+        }
     }
 }
 
